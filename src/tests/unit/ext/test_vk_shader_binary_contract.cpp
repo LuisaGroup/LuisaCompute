@@ -1629,5 +1629,86 @@ int main(int argc, char *argv[]) {
             llvm_decoded.artifact.header.required_spirv_features,
             lc::spirv::target_feature::sampler_anisotropy));
     };
+    "vk_shader_artifact_codec_reconciles_ext_cooperative_vector_and_isolates_nv"_test = [] {
+        using namespace lc::vk::detail;
+        using namespace lc::spirv;
+        constexpr auto ext_bit = target_feature::cooperative_vector_ext;
+        constexpr auto nv_bit = target_feature::cooperative_vector;
+        expect(eq(ext_bit & nv_bit, 0u));
+        auto ext_spirv = assemble_shader_module(
+            ShaderArtifactSpirvStage::COMPUTE,
+            "OpCapability CooperativeVectorEXT\n"
+            "OpExtension \"SPV_EXT_cooperative_vector\"\n");
+        auto training_spirv = assemble_shader_module(
+            ShaderArtifactSpirvStage::COMPUTE,
+            "OpCapability CooperativeVectorTrainingEXT\n"
+            "OpExtension \"SPV_EXT_cooperative_vector\"\n");
+        auto nv_spirv = assemble_shader_module(
+            ShaderArtifactSpirvStage::COMPUTE,
+            "OpCapability CooperativeVectorNV\n"
+            "OpExtension \"SPV_NV_cooperative_vector\"\n");
+        constexpr std::array stages{ShaderArtifactSpirvStage::COMPUTE};
+        for (const auto &module : {ext_spirv, training_spirv}) {
+            std::array modules{luisa::span<const uint32_t>{module}};
+            auto exact = validate_spirv_artifact_modules(
+                ShaderCodegenDialect::XIR_SPIRV, ext_bit, modules, stages);
+            expect(static_cast<bool>(exact)) << exact.diagnostics;
+            expect(eq(exact.reconciled_features, ext_bit));
+            auto omitted = validate_spirv_artifact_modules(
+                ShaderCodegenDialect::XIR_SPIRV, 0u, modules, stages);
+            expect(omitted.error == ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH);
+            expect(eq(omitted.reconciled_features, ext_bit));
+            auto wrong = validate_spirv_artifact_modules(
+                ShaderCodegenDialect::XIR_SPIRV, nv_bit, modules, stages);
+            expect(wrong.error == ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH);
+            expect(eq(wrong.reconciled_features, ext_bit));
+        }
+        std::array nv_modules{luisa::span<const uint32_t>{nv_spirv}};
+        auto nv_exact = validate_spirv_artifact_modules(
+            ShaderCodegenDialect::XIR_SPIRV, nv_bit, nv_modules, stages);
+        expect(static_cast<bool>(nv_exact)) << nv_exact.diagnostics;
+        expect(eq(nv_exact.reconciled_features, nv_bit));
+        expect(eq(nv_exact.reconciled_features & ext_bit, 0u));
+        // Device compatibility is strict across the NV/EXT split.
+        constexpr auto nv_device = nv_bit;
+        constexpr auto ext_device = ext_bit;
+        auto ext_on_nv = check_spirv_target_feature_requirements(ext_bit, nv_device);
+        expect(!static_cast<bool>(ext_on_nv));
+        expect(eq(ext_on_nv.missing_required_bits, ext_bit));
+        expect(eq(ext_on_nv.unknown_required_bits, 0u));
+        expect(static_cast<bool>(check_spirv_target_feature_requirements(ext_bit, ext_device)));
+        auto nv_on_ext = check_spirv_target_feature_requirements(nv_bit, ext_device);
+        expect(!static_cast<bool>(nv_on_ext));
+        expect(eq(nv_on_ext.missing_required_bits, nv_bit));
+        expect(eq(nv_on_ext.unknown_required_bits, 0u));
+        expect(static_cast<bool>(check_spirv_target_feature_requirements(nv_bit, nv_device)));
+        // Persisted feature masks round-trip through the compute artifact codec.
+        std::array native_properties{
+            lc::shader_abi::Property{
+                lc::shader_abi::ShaderVariableType::SPIRVIndirectDispatch,
+                0u, 0u, 1u},
+            sampler_property()};
+        auto shader_md5 = test_md5("codec-ext-coopvec");
+        auto type_md5 = test_md5("codec-ext-coopvec-types");
+        auto bytes = encode_compute_shader_artifact(
+            {.properties = native_properties,
+            .shader_md5 = shader_md5,
+            .type_md5 = type_md5,
+            .block_size = {1u, 1u, 1u},
+            .spirv = ext_spirv,
+            .codegen_dialect = ShaderCodegenDialect::XIR_SPIRV,
+            .required_spirv_features = ext_bit});
+        MemoryBinaryStream stream{bytes};
+        auto decoded = decode_compute_shader_artifact(
+            stream, shader_md5, type_md5,
+            ShaderCodegenDialect::XIR_SPIRV);
+        expect(static_cast<bool>(decoded))
+            << shader_artifact_codec_error_name(decoded.error)
+            << " " << decoded.diagnostics;
+        expect(eq(decoded.artifact.header.required_spirv_features, ext_bit));
+        expect(eq(decoded.artifact.header.required_spirv_features & nv_bit, 0u));
+        expect(decoded.artifact.spirv ==
+            luisa::vector<uint32_t>{ext_spirv.begin(), ext_spirv.end()});
+    };
 #endif
 }

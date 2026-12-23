@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -213,6 +214,7 @@ OpFunctionEnd
 // One StorageBuffer block of four float32 slots: three inputs and one output.
 constexpr auto float_storage_module_prefix = R"(
 OpCapability Shader
+%glsl = OpExtInstImport "GLSL.std.450"
 OpMemoryModel Logical GLSL450
 OpEntryPoint GLCompute %main "main" %out
 OpExecutionMode %main LocalSize 1 1 1
@@ -228,6 +230,8 @@ $extra_decorations
 %bool = OpTypeBool
 %float = OpTypeFloat 32
 %uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%v2float = OpTypeVector %float 2
 %function = OpTypeFunction %void
 %block = OpTypeStruct %float %float %float %float
 %block_ptr = OpTypePointer StorageBuffer %block
@@ -252,6 +256,7 @@ $extra_declarations
 // One StorageBuffer block of two uint32 slots: one input and one output.
 constexpr auto uint_storage_module_prefix = R"(
 OpCapability Shader
+%glsl = OpExtInstImport "GLSL.std.450"
 OpMemoryModel Logical GLSL450
 OpEntryPoint GLCompute %main "main" %out
 OpExecutionMode %main LocalSize 1 1 1
@@ -276,6 +281,7 @@ $extra_decorations
 %eight = OpConstant %uint 8
 %nine = OpConstant %uint 9
 %false = OpConstantFalse %bool
+$extra_declarations
 %main = OpFunction %void None %function
 %entry = OpLabel
 %value_ptr = OpAccessChain %uint_ptr %out %zero
@@ -409,15 +415,18 @@ OpStore %dst_ptr %accumulator
     return module;
 }
 
-[[nodiscard]] std::string uint_storage_module(
-    luisa::string_view body, luisa::string_view extra_decorations = {}) {
-    auto module = replace_placeholder(
-        std::string{uint_storage_module_prefix},
-        "$extra_decorations", extra_decorations);
-    module += std::string{body};
-    module += std::string{storage_module_suffix};
-    return module;
-}
+  [[nodiscard]] std::string uint_storage_module(
+      luisa::string_view body, luisa::string_view extra_decorations = {},
+      luisa::string_view extra_declarations = {}) {
+      auto module = replace_placeholder(
+          std::string{uint_storage_module_prefix},
+          "$extra_decorations", extra_decorations);
+      module = replace_placeholder(
+          std::move(module), "$extra_declarations", extra_declarations);
+      module += std::string{body};
+      module += std::string{storage_module_suffix};
+      return module;
+  }
 
 [[nodiscard]] std::string make_accumulator_loop_module(
     luisa::string_view loop_control) {
@@ -827,6 +836,75 @@ struct SpirvInstructionRef {
     return std::nullopt;
 }
 
+// Formats exact IEEE-754 float32 bits as a SPIR-V assembly hex-float literal.
+// Using this instead of a decimal literal keeps NaN payloads and signed zero
+// bits exact through the assembler.
+[[nodiscard]] std::string hex_float_literal(uint32_t bits) {
+    const bool negative = (bits >> 31u) != 0u;
+    const auto exponent = (bits >> 23u) & 0xffu;
+    const auto mantissa = bits & 0x7fffffu;
+    std::string out = negative ? "-" : "";
+    char buffer[48];
+    if (exponent == 0xffu) {
+        if (mantissa == 0u) {
+            out += "0x1p+128";
+        } else {
+            std::snprintf(buffer, sizeof(buffer), "0x1.%06xp+128",
+                          mantissa << 1u);
+            out += buffer;
+        }
+        return out;
+    }
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            out += "0x0p+0";
+        } else {
+            auto normalized = mantissa;
+            auto shift = 0;
+            while ((normalized & 0x800000u) == 0u) {
+                normalized <<= 1u;
+                ++shift;
+            }
+            normalized &= 0x7fffffu;
+            std::snprintf(buffer, sizeof(buffer), "0x1.%06xp%d",
+                          normalized << 1u, -126 - shift);
+            out += buffer;
+        }
+        return out;
+    }
+    std::snprintf(buffer, sizeof(buffer), "0x1.%06xp%+d",
+                  mantissa << 1u,
+                  static_cast<int>(exponent) - 127);
+    out += buffer;
+    return out;
+}
+
+// Collects the constituent uint32 words of a constant result tree.
+void collect_uint_constant_words(const std::vector<uint32_t> &words,
+                                 uint32_t id,
+                                 std::vector<uint32_t> &out,
+                                 uint32_t depth = 0u) {
+    if (depth > 8u) { return; }
+    auto definition = find_definition(words, id);
+    if (!definition) { return; }
+    if (definition->opcode == spv::Op::OpConstant) {
+        auto word_count =
+            static_cast<size_t>(words[definition->offset] >> 16u);
+        if (word_count >= 4u) {
+            out.push_back(words[definition->offset + 3u]);
+        }
+    } else if (definition->opcode == spv::Op::OpConstantComposite) {
+        auto word_count =
+            static_cast<size_t>(words[definition->offset] >> 16u);
+        for (uint32_t index = 3u; index < word_count; ++index) {
+            collect_uint_constant_words(
+                words, words[definition->offset + index], out, depth + 1u);
+        }
+    } else if (definition->opcode == spv::Op::OpConstantNull) {
+        out.push_back(0u);
+    }
+}
+
 // Returns the declaring opcode of a type id.
 [[nodiscard]] spv::Op type_declaration_opcode(
     const std::vector<uint32_t> &words, uint32_t result_id) {
@@ -851,6 +929,29 @@ struct SpirvInstructionRef {
     auto instruction = find_instruction(words, spv::Op::OpStore);
     if (!instruction) { return std::nullopt; }
     return words[instruction->offset + 2u];
+}
+
+[[nodiscard]] std::optional<uint32_t> stored_uint32_constant(
+    const std::vector<uint32_t> &words) {
+    auto stored = single_store_object_id(words);
+    if (!stored) { return std::nullopt; }
+    auto definition = find_definition(words, *stored);
+    if (!definition || definition->opcode != spv::Op::OpConstant) {
+        return std::nullopt;
+    }
+    return words[definition->offset + 3u];
+}
+
+[[nodiscard]] std::optional<uint64_t> stored_uint64_constant(
+    const std::vector<uint32_t> &words) {
+    auto stored = single_store_object_id(words);
+    if (!stored) { return std::nullopt; }
+    auto definition = find_definition(words, *stored);
+    if (!definition || definition->opcode != spv::Op::OpConstant) {
+        return std::nullopt;
+    }
+    return static_cast<uint64_t>(words[definition->offset + 3u]) |
+           (static_cast<uint64_t>(words[definition->offset + 4u]) << 32u);
 }
 
 // Returns the OpFDiv denominator (in operand 1) of |ref|.
@@ -974,13 +1075,87 @@ public:
 [[nodiscard]] std::vector<uint32_t> assemble_test_module(
     luisa::string_view assembly = dead_arithmetic_module) {
     spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+    std::string diagnostics;
+    tools.SetMessageConsumer(
+        [&diagnostics](spv_message_level_t, const char *,
+                       const spv_position_t &, const char *message) {
+            if (!diagnostics.empty()) { diagnostics.push_back('\n'); }
+            diagnostics.append(message);
+        });
     std::vector<uint32_t> words;
     expect(tools.Assemble(std::string{assembly}, &words))
-        << "failed to assemble the SPIR-V optimizer fixture";
+        << "failed to assemble the SPIR-V optimizer fixture: "
+        << diagnostics << "\n" << assembly;
     expect(tools.Validate(words))
-        << "SPIR-V optimizer fixture must validate before optimization";
+        << "SPIR-V optimizer fixture must validate before optimization: "
+        << diagnostics << "\n" << assembly;
     return words;
 }
+
+// A minimal valid compute module that only declares one optional capability
+// (and its SPIR-V extension, when the capability needs one). Used to pin the
+// capability -> target-feature mapping without depending on any emitter.
+[[nodiscard]] std::string capability_only_module(
+    std::string_view capability, std::string_view extension) {
+    std::string assembly = "OpCapability Shader\n";
+    if (!capability.empty()) {
+        assembly += "OpCapability ";
+        assembly += capability;
+        assembly += "\n";
+    }
+    if (!extension.empty()) {
+        assembly += "OpExtension \"";
+        assembly += extension;
+        assembly += "\"\n";
+    }
+    assembly += R"(
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%main = OpFunction %void None %function
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+    return assembly;
+}
+
+struct CapabilityReconciliationExpectation {
+    const char *capability;
+    const char *extension;
+    lc::spirv::SpirvTargetFeatureMask feature;
+    bool capability_owned;
+};
+
+constexpr CapabilityReconciliationExpectation
+    capability_reconciliation_expectations[] = {
+        {"CooperativeVectorEXT", "SPV_EXT_cooperative_vector",
+         lc::spirv::target_feature::cooperative_vector_ext, true},
+        {"CooperativeVectorTrainingEXT", "SPV_EXT_cooperative_vector",
+         lc::spirv::target_feature::cooperative_vector_ext, true},
+        {"LongVectorEXT", "SPV_EXT_long_vector",
+         lc::spirv::target_feature::shader_long_vector, true},
+        {"Shader64BitIndexingEXT", "SPV_EXT_shader_64bit_indexing",
+         lc::spirv::target_feature::shader_64bit_indexing, false},
+        {"GroupNonUniformPartitionedEXT",
+         "SPV_EXT_shader_subgroup_partitioned",
+         lc::spirv::target_feature::shader_subgroup_partitioned, true},
+        {"Float4EXT", "SPV_EXT_ocp_microscaling_types",
+         lc::spirv::target_feature::shader_ocp_microscaling_types, true},
+        {"Float6EXT", "SPV_EXT_ocp_microscaling_types",
+         lc::spirv::target_feature::shader_ocp_microscaling_types, true},
+        {"Float8UnsignedE8M0EXT", "SPV_EXT_ocp_microscaling_types",
+         lc::spirv::target_feature::shader_ocp_microscaling_types, true},
+        {"MXInt8EXT", "SPV_EXT_ocp_microscaling_types",
+         lc::spirv::target_feature::shader_ocp_microscaling_types, true},
+        {"BitcastExtractEXT", "SPV_EXT_ocp_microscaling_types",
+         lc::spirv::target_feature::shader_ocp_microscaling_types, true},
+        {"ConstantDataKHR", "SPV_KHR_constant_data",
+         lc::spirv::target_feature::shader_constant_data, true},
+        {"AbortKHR", "SPV_KHR_abort",
+         lc::spirv::target_feature::shader_abort, true}};
 
 [[nodiscard]] std::string disassemble(const std::vector<uint32_t> &words) {
     spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
@@ -2707,6 +2882,103 @@ int main(int argc, char *argv[]) {
                std::string::npos);
     };
 
+    "spirv_capability_reconciliation_maps_ext_and_shader_capabilities"_test = [] {
+        using namespace lc::spirv;
+        auto plain = assemble_test_module();
+        for (auto const &expectation : capability_reconciliation_expectations) {
+            auto words = assemble_test_module(capability_only_module(
+                expectation.capability, expectation.extension));
+            expect(spirv_target_feature_is_capability_owned(expectation.feature) ==
+                   expectation.capability_owned)
+                << "capability ownership mismatch for " << expectation.capability;
+            // A present declaration always recovers the bit, even when the
+            // emission contract omitted it.
+            expect(eq(reconcile_spirv_target_features(
+                          words.data(), words.size(), 0u),
+                      expectation.feature))
+                << "capability not mapped to its target feature: "
+                << expectation.capability;
+            // A present declaration retains the bit when it was already
+            // recorded.
+            expect(eq(reconcile_spirv_target_features(
+                          words.data(), words.size(), expectation.feature),
+                      expectation.feature));
+            // Absence of a capability-owned declaration drops the provisional
+            // bit; a runtime-owned requirement survives absence.
+            auto absent = reconcile_spirv_target_features(
+                plain.data(), plain.size(), expectation.feature);
+            expect(eq(absent,
+                      expectation.capability_owned ? 0u : expectation.feature))
+                << "absence reconciliation mismatch for "
+                << expectation.capability;
+        }
+    };
+
+    "spirv_capability_reconciliation_does_not_collapse_nv_and_ext_cooperative_vector"_test = [] {
+        using namespace lc::spirv;
+        constexpr auto nv = target_feature::cooperative_vector;
+        constexpr auto ext = target_feature::cooperative_vector_ext;
+        auto ext_module = assemble_test_module(capability_only_module(
+            "CooperativeVectorEXT", "SPV_EXT_cooperative_vector"));
+        auto ext_training = assemble_test_module(capability_only_module(
+            "CooperativeVectorTrainingEXT", "SPV_EXT_cooperative_vector"));
+        auto nv_module = assemble_test_module(capability_only_module(
+            "CooperativeVectorNV", "SPV_NV_cooperative_vector"));
+        auto nv_training = assemble_test_module(capability_only_module(
+            "CooperativeVectorTrainingNV", "SPV_NV_cooperative_vector"));
+        expect(eq(reconcile_spirv_target_features(
+                      ext_module.data(), ext_module.size(), 0u),
+                  ext));
+        expect(eq(reconcile_spirv_target_features(
+                      ext_training.data(), ext_training.size(), 0u),
+                  ext));
+        expect(eq(reconcile_spirv_target_features(
+                      nv_module.data(), nv_module.size(), 0u),
+                  nv));
+        expect(eq(reconcile_spirv_target_features(
+                      nv_training.data(), nv_training.size(), 0u),
+                  nv));
+        for (auto const &words : {ext_module, ext_training}) {
+            auto reconciled = reconcile_spirv_target_features(
+                words.data(), words.size(), nv);
+            expect(eq(reconciled, ext));
+            expect(eq(reconciled & nv, 0u))
+                << "an EXT artifact must not acquire the NV feature bit";
+        }
+        for (auto const &words : {nv_module, nv_training}) {
+            auto reconciled = reconcile_spirv_target_features(
+                words.data(), words.size(), ext);
+            expect(eq(reconciled, nv));
+            expect(eq(reconciled & ext, 0u))
+                << "an NV artifact must not acquire the EXT feature bit";
+        }
+    };
+
+    "spirv_optimizer_skips_trim_for_ext_and_shader_extension_capabilities"_test = [] {
+        for (auto const &expectation : capability_reconciliation_expectations) {
+            auto words = assemble_test_module(capability_only_module(
+                expectation.capability, expectation.extension));
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = 1, .preset = "lightweight"});
+            expect(report.attempted) << expectation.capability;
+            expect(report.succeeded)
+                << "optimizer rejected " << expectation.capability << ": "
+                << report.diagnostics;
+            expect(!report.capability_trim_registered)
+                << "capability trim must refuse unknown capability "
+                << expectation.capability;
+            expect(report.output_validated) << report.diagnostics;
+            expect(validates(words));
+            auto text = disassemble(words);
+            std::string declaration = "OpCapability ";
+            declaration += expectation.capability;
+            expect(text.find(declaration) != std::string::npos)
+                << "a module declaring " << expectation.capability
+                << " must not have its capability trimmed\n"
+                << text;
+        }
+    };
+
     "spirv_optimizer_unknown_preset_is_explicit"_test = [] {
         auto words = assemble_test_module();
         auto report = lc::spirv::optimize_spirv(
@@ -3705,8 +3977,790 @@ OpFunctionEnd
                 << "LUISA_SPIRV_OPT_PASS_FLAGS=--infer-alignment must register "
                    "the pass: "
                 << report.diagnostics;
+          expect(validates(words));
+          expect_aligned_16_accesses(words);
+      }
+  };
+
+  "spirv_find_msb_and_lsb_fold_to_exact_reference_values"_test = [] {
+      ScopedDefaultOptimizerEnvironment defaults;
+      struct ScalarCase {
+          uint32_t input;
+          uint32_t msb;
+          uint32_t lsb;
+      };
+      constexpr ScalarCase scalar_cases[] = {
+          {0u, 0xffffffffu, 0xffffffffu},
+          {1u, 0u, 0u},
+          {16u, 4u, 4u},
+          {0x80000000u, 31u, 31u},
+          {0xffffffffu, 31u, 0u},
+      };
+      for (auto const &test_case : scalar_cases) {
+          for (auto level : {2, 3}) {
+              auto check = [&](const char *op, uint32_t expected) {
+                  auto declarations =
+ std::string{"%arg = OpConstant %uint "} +
+                      std::to_string(test_case.input);
+                  auto body = std::string{"%result = OpExtInst %uint %glsl "} +
+                              op + " %arg\nOpStore %dst_ptr %result";
+                  auto words = assemble_test_module(
+                      uint_storage_module(body, {}, declarations));
+                  auto report = lc::spirv::optimize_spirv(
+                      words, {.level = level,
+                              .preset = level == 2 ? "compute" : "full"});
+                  expect_optimizer_report_ok(report);
+                  auto stored = stored_uint32_constant(words);
+                  expect(stored.has_value())
+                      << op << " must fold to a live constant";
+                  if (stored) {
+                      expect(eq(*stored, expected))
+                          << op << " folded input " << test_case.input
+                          << " to " << *stored << ", expected " << expected;
+                  }
+                  expect(validates(words));
+              };
+              check("FindUMsb", test_case.msb);
+              check("FindILsb", test_case.lsb);
+          }
+      }
+      constexpr std::string_view vector_prefix = R"(
+OpCapability Shader
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v4 = OpTypeVector %uint 4
+%block = OpTypeStruct %v4
+%block_ptr = OpTypePointer StorageBuffer %block
+%v4_ptr = OpTypePointer StorageBuffer %v4
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%c0 = OpConstant %uint 0
+%c1 = OpConstant %uint 1
+%chigh = OpConstant %uint 2147483648
+%call = OpConstant %uint 4294967295
+%arg = OpConstantComposite %v4 %c0 %c1 %chigh %call
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%dst = OpAccessChain %v4_ptr %out %zero
+%result = OpExtInst %v4 %glsl $op %arg
+OpStore %dst %result
+OpReturn
+OpFunctionEnd
+)";
+      for (auto level : {2, 3}) {
+          auto check_vector = [&](const char *op,
+                                  std::array<uint32_t, 4u> expected) {
+              auto module = replace_placeholder(
+                  std::string{vector_prefix}, "$op", op);
+              auto words = assemble_test_module(module);
+              auto report = lc::spirv::optimize_spirv(
+                  words, {.level = level,
+                          .preset = level == 2 ? "compute" : "full"});
+              expect_optimizer_report_ok(report);
+              auto stored = single_store_object_id(words);
+              expect(stored.has_value());
+              if (stored) {
+                  std::vector<uint32_t> constituents;
+                  collect_uint_constant_words(words, *stored, constituents);
+                  expect(eq(constituents.size(), 4u))
+                      << op << " vector result must be a constant composite";
+                  if (constituents.size() == 4u) {
+                      for (size_t lane = 0u; lane < 4u; ++lane) {
+                          expect(eq(constituents[lane], expected[lane]))
+                              << op << " lane " << lane << " folded to "
+                              << constituents[lane] << ", expected "
+                              << expected[lane];
+                      }
+                  }
+              }
+              expect(validates(words));
+          };
+          check_vector("FindUMsb", {0xffffffffu, 0u, 31u, 31u});
+          check_vector("FindILsb", {0xffffffffu, 0u, 31u, 0u});
+      }
+  };
+
+  "spirv_ldexp_folding_preserves_exact_float_bits_and_boundaries"_test = [] {
+      ScopedDefaultOptimizerEnvironment defaults;
+      struct LdexpCase {
+          const char *label;
+          uint32_t x_bits;
+          bool unsigned_exponent;
+          int64_t exponent;
+          bool should_fold;
+          uint32_t expected_bits;
+      };
+      constexpr LdexpCase cases[] = {
+          {"min normal exponent", 0x3f800000u, false, -126, true, 0x00800000u},
+          {"below min exponent", 0x3f800000u, false, -127, false, 0u},
+          {"finite 2^127", 0x3f000000u, false, 128, true, 0x7f000000u},
+          {"overflow exponent 128", 0x3f800000u, false, 128, false, 0u},
+          {"above max exponent", 0x3f800000u, false, 129, false, 0u},
+          {"unsigned exponent 4", 0x3f800000u, true, 4, true, 0x41800000u},
+          {"unsigned exponent high bit", 0x3f800000u, true, 0x80000000ll, false, 0u},
+          {"unsigned max exponent", 0x3f800000u, true, 0x7fffffffll, false, 0u},
+          {"signed INT32_MIN exponent", 0x3f800000u, false, -2147483648ll, false, 0u},
+          {"positive zero", 0x00000000u, false, 4, true, 0x00000000u},
+          {"negative zero", 0x80000000u, false, 4, true, 0x80000000u},
+          {"nan payload", 0x7fc12345u, false, 4, true, 0x7fc12345u},
+          {"negative nan payload", 0xffc01234u, false, -3, true, 0xffc01234u},
+          {"positive infinity", 0x7f800000u, false, 128, true, 0x7f800000u},
+          {"negative infinity", 0xff800000u, false, 128, true, 0xff800000u},
+          {"smallest subnormal shift", 0x00000001u, false, 1, true, 0x00000002u},
+      };
+      for (auto const &test_case : cases) {
+          for (auto level : {2, 3}) {
+ std::string declarations = "";
+              declarations += "%x = OpConstant %float ";
+              declarations += hex_float_literal(test_case.x_bits);
+              declarations += "\n";
+              if (test_case.unsigned_exponent) {
+                  declarations += "%e = OpConstant %uint ";
+                  declarations += std::to_string(
+                      static_cast<uint32_t>(test_case.exponent));
+              } else {
+                                   declarations += "%e = OpConstant %int ";
+                  declarations += std::to_string(test_case.exponent);
+              }
+              declarations += "\n";
+              auto body =
+                  std::string{"%r = OpExtInst %float %glsl Ldexp %x %e\n"
+                              "OpStore %dst_ptr %r"};
+              auto words = assemble_test_module(
+                  float_storage_module(body, {}, declarations));
+              auto report = lc::spirv::optimize_spirv(
+                  words, {.level = level,
+                          .preset = level == 2 ? "compute" : "full"});
+              expect_optimizer_report_ok(report);
+              expect(validates(words))
+                  << test_case.label << " output must validate";
+              auto stored = stored_uint32_constant(words);
+              if (test_case.should_fold) {
+                  expect(stored.has_value())
+                      << test_case.label << " must fold to a constant";
+                  if (stored) {
+                      expect(eq(*stored, test_case.expected_bits))
+                          << test_case.label << " folded to 0x" << std::hex
+                          << *stored << ", expected 0x"
+                          << test_case.expected_bits << std::dec;
+                  }
+              } else {
+                  expect(!stored.has_value())
+                      << test_case.label
+                      << " must remain unfolded but was folded to 0x"
+                      << std::hex << (stored ? *stored : 0u) << std::dec;
+                  expect(disassemble(words).find("Ldexp") !=
+                         std::string::npos)
+                      << test_case.label
+                      << " must retain the Ldexp instruction";
+              }
+          }
+      }
+      // A module declaring the float-control denormal capability suppresses
+      // floating-point folding entirely (IsFloatingPointFoldingAllowed()).
+      {
+          auto declarations = std::string{
+              "%x = OpConstant %float "} +
+              hex_float_literal(0x7fc12345u) +
+              "\n%int_4 = OpConstant %int 4";
+          auto body = std::string{
+              "%r = OpExtInst %float %glsl Ldexp %x %int_4\n"
+              "OpStore %dst_ptr %r"};
+          auto module = float_storage_module(body, {}, declarations);
+          module = replace_placeholder(
+              std::move(module), "OpCapability Shader\n",
+              "OpCapability Shader\nOpCapability DenormPreserve\n");
+          module = replace_placeholder(
+              std::move(module),
+              "OpExecutionMode %main LocalSize 1 1 1\n",
+              "OpExecutionMode %main LocalSize 1 1 1\n"
+              "OpExecutionMode %main DenormPreserve 32\n");
+          auto words = assemble_test_module(module);
+          auto report = lc::spirv::optimize_spirv(
+              words, {.level = 2, .preset = "compute"});
+          expect_optimizer_report_ok(report);
+          expect(!stored_uint32_constant(words).has_value())
+              << "DenormPreserve must disable floating-point folding";
+          expect(disassemble(words).find("Ldexp") != std::string::npos);
+          expect(validates(words));
+      }
+  };
+
+  "spirv_round_even_folding_preserves_exact_ieee_bits"_test = [] {
+      ScopedDefaultOptimizerEnvironment defaults;
+      struct RoundCase {
+          const char *label;
+          uint32_t input_bits;
+          uint32_t expected_bits;
+      };
+      constexpr RoundCase cases[] = {
+          {"+0.5", 0x3f000000u, 0x00000000u},
+          {"-0.5", 0xbf000000u, 0x80000000u},
+          {"+1.5", 0x3fc00000u, 0x40000000u},
+          {"-1.5", 0xbfc00000u, 0xc0000000u},
+          {"+2.5", 0x40200000u, 0x40000000u},
+          {"-2.5", 0xc0200000u, 0xc0000000u},
+          {"+3.5", 0x40600000u, 0x40800000u},
+          {"-3.5", 0xc0600000u, 0xc0800000u},
+          {"+0.0", 0x00000000u, 0x00000000u},
+          {"-0.0", 0x80000000u, 0x80000000u},
+          {"8388608.0", 0x4b000000u, 0x4b000000u},
+          {"1e20", 0x60ad78ecu, 0x60ad78ecu},
+          {"positive infinity", 0x7f800000u, 0x7f800000u},
+          {"negative infinity", 0xff800000u, 0xff800000u},
+          {"nan payload", 0x7fc12345u, 0x7fc12345u},
+          {"negative nan payload", 0xffc01234u, 0xffc01234u},
+      };
+      for (auto const &test_case : cases) {
+          for (auto level : {2, 3}) {
+              auto declarations = std::string{
+                  "%x = OpConstant %float "} +
+                  hex_float_literal(test_case.input_bits);
+              auto body = std::string{
+                  "%r = OpExtInst %float %glsl RoundEven %x\n"
+                  "OpStore %dst_ptr %r"};
+              auto words = assemble_test_module(
+                  float_storage_module(body, {}, declarations));
+              auto report = lc::spirv::optimize_spirv(
+                  words, {.level = level,
+                          .preset = level == 2 ? "compute" : "full"});
+              expect_optimizer_report_ok(report);
+              expect(validates(words))
+                  << test_case.label << " output must validate";
+              auto stored = stored_uint32_constant(words);
+              expect(stored.has_value())
+                  << test_case.label << " must fold to a constant";
+              if (stored) {
+                  expect(eq(*stored, test_case.expected_bits))
+                      << test_case.label << " folded to 0x" << std::hex
+                      << *stored << ", expected 0x"
+                      << test_case.expected_bits << std::dec;
+              }
+          }
+      }
+      // NoContraction must veto the RoundEven fold.
+      {
+          auto declarations = std::string{
+              "%x = OpConstant %float "} +
+              hex_float_literal(0x7fc12345u);
+          auto body = std::string{
+              "%r = OpExtInst %float %glsl RoundEven %x\n"
+              "OpStore %dst_ptr %r"};
+          auto words = assemble_test_module(
+              float_storage_module(body, "OpDecorate %r NoContraction",
+                                   declarations));
+          auto report = lc::spirv::optimize_spirv(
+              words, {.level = 2, .preset = "compute"});
+          expect_optimizer_report_ok(report);
+            expect(!stored_uint32_constant(words).has_value())
+                << "NoContraction must prevent floating-point folding";
+            expect(disassemble(words).find("RoundEven") !=
+                   std::string::npos);
             expect(validates(words));
-            expect_aligned_16_accesses(words);
+        }
+    };
+
+    "spirv_narrow_and_64bit_integer_conversions_fold_from_type_width"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        constexpr std::string_view conversion_template = R"(
+OpCapability Shader
+  OpCapability Int8
+  OpCapability Int16
+  OpCapability Int64
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%u64 = OpTypeInt 64 0
+%s64 = OpTypeInt 64 1
+%u8 = OpTypeInt 8 0
+%s8 = OpTypeInt 8 1
+%u16 = OpTypeInt 16 0
+%s16 = OpTypeInt 16 1
+%block = OpTypeStruct $result_type
+%block_ptr = OpTypePointer StorageBuffer %block
+%result_ptr = OpTypePointer StorageBuffer $result_type
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+$extra_constants
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%dst = OpAccessChain %result_ptr %out %zero
+  $expression
+  OpStore %dst %result
+OpReturn
+OpFunctionEnd
+)";
+        struct ConversionCase {
+            const char *label;
+            const char *result_type;
+            const char *extra_constants;
+            const char *expression;
+            bool is_64bit;
+            uint64_t expected;
+        };
+constexpr ConversionCase cases[] = {
+ {"u8 zero extension", "%uint",
+  "%v = OpConstant %u8 255",
+  "%result = OpUConvert %uint %v", false, 255u},
+ {"s8 unsigned interpretation", "%uint",
+  "%v = OpConstant %s8 -1",
+  "%result = OpUConvert %uint %v", false, 255u},
+ {"s8 sign extension", "%int",
+  "%v = OpConstant %s8 -128",
+  "%result = OpSConvert %int %v", false, 0xffffff80u},
+ {"u16 zero extension", "%uint",
+  "%v = OpConstant %u16 65535",
+  "%result = OpUConvert %uint %v", false, 0x0000ffffu},
+ {"s16 sign extension", "%int",
+  "%v = OpConstant %s16 -32768",
+  "%result = OpSConvert %int %v", false, 0xffff8000u},
+ {"s16 unsigned interpretation", "%uint",
+  "%v = OpConstant %s16 -1",
+  "%result = OpUConvert %uint %v", false, 0x0000ffffu},
+ {"s16 to u64 zero extends width", "%u64",
+  "%v = OpConstant %s16 -1",
+  "%result = OpUConvert %u64 %v", true, 0x000000000000ffffull},
+ {"s16 to s64 sign extends width", "%s64",
+  "%v = OpConstant %s16 -32768",
+  "%result = OpSConvert %s64 %v", true, 0xffffffffffff8000ull},
+ {"u16 to s64 sign extends width", "%s64",
+  "%v = OpConstant %u16 65535",
+  "%result = OpSConvert %s64 %v", true, 0xffffffffffffffffull},
+ {"s8 to u64 zero extends width", "%u64",
+  "%v = OpConstant %s8 -1",
+  "%result = OpUConvert %u64 %v", true, 0x00000000000000ffull},
+ };
+        auto replace_all = [](std::string text,
+                              luisa::string_view placeholder,
+                              luisa::string_view replacement) {
+            auto offset = size_t{0u};
+            while ((offset = text.find(placeholder.data(), offset,
+                                       placeholder.size())) != std::string::npos) {
+                text.replace(offset, placeholder.size(), replacement.data(),
+                             replacement.size());
+                offset += replacement.size();
+            }
+            return text;
+        };
+        for (auto const &test_case : cases) {
+            auto module = replace_all(
+                std::string{conversion_template}, "$result_type",
+                test_case.result_type);
+            module = replace_placeholder(
+                std::move(module), "$extra_constants",
+                test_case.extra_constants);
+            module = replace_placeholder(
+                std::move(module), "$expression", test_case.expression);
+            for (auto level : {2, 3}) {
+                auto words = assemble_test_module(module);
+                auto report = lc::spirv::optimize_spirv(
+                    words, {.level = level,
+                            .preset = level == 2 ? "compute" : "full"});
+                expect_optimizer_report_ok(report);
+                expect(validates(words));
+                if (test_case.is_64bit) {
+                    auto stored = stored_uint64_constant(words);
+                    expect(stored.has_value())
+                        << test_case.label << " must fold to a 64-bit constant";
+                    if (stored) {
+                        expect(eq(*stored, test_case.expected))
+                            << test_case.label << " folded to 0x" << std::hex
+                            << *stored << ", expected 0x" << test_case.expected
+                            << std::dec;
+                    }
+                } else {
+                    auto stored = stored_uint32_constant(words);
+                    expect(stored.has_value())
+                        << test_case.label << " must fold to a 32-bit constant";
+                    if (stored) {
+                        expect(eq(static_cast<uint64_t>(*stored),
+                                  test_case.expected))
+                            << test_case.label << " folded to 0x" << std::hex
+                            << *stored << ", expected 0x" << test_case.expected
+                            << std::dec;
+                    }
+                }
+            }
+        }
+    };
+
+    "spirv_composite_extract_invalid_index_is_rejected_and_safe"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto declarations = std::string{
+            "%fone = OpConstant %float 1\n"
+            "%vec = OpConstantComposite %v2float %fone %fone"};
+        auto body = std::string{
+            "%r = OpCompositeExtract %float %vec 4294967295\n"
+            "OpStore %dst_ptr %r"};
+ auto words = std::vector<uint32_t>{};
+ {
+ spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+ std::string diagnostics;
+ tools.SetMessageConsumer(
+              [&diagnostics](spv_message_level_t, const char *,
+                             const spv_position_t &, const char *message) {
+                  if (message != nullptr) {
+                      if (!diagnostics.empty()) { diagnostics.push_back('\n'); }
+                      diagnostics.append(message);
+                  }
+              });
+ expect(tools.Assemble(float_storage_module(body, {}, declarations),
+ &words))
+ << "failed to assemble invalid composite extract fixture: "
+ << diagnostics;
+ }
+        auto validation = lc::spirv::validate_spirv(words.data(), words.size());
+        expect(!validation.valid)
+            << "an out-of-range (negative wrapped) composite extract index may "
+               "not validate";
+        expect(validation.diagnostics.find("index") !=
+               luisa::string::npos ||
+               validation.diagnostics.find("Index") != luisa::string::npos)
+            << validation.diagnostics.c_str();
+        // Optimizing an already-invalid module must fail transactionally
+        // rather than crash inside ScalarReplacementPass.
+        auto original = words;
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 2, .preset = "compute"});
+        expect(!report.succeeded || !report.output_validated ||
+               !validates(words));
+        if (!report.succeeded) {
+            expect(words == original)
+                << "a failed optimization must retain the input byte exactly";
+        }
+    };
+
+    "spirv_bitwise_vector_folding_handles_null_components"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        constexpr std::string_view module_template = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%v2 = OpTypeVector %uint 2
+%block = OpTypeStruct %v2
+%block_ptr = OpTypePointer StorageBuffer %block
+%v2_ptr = OpTypePointer StorageBuffer %v2
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%null = OpConstantNull %uint
+%c11 = OpConstant %uint 11
+%c7 = OpConstant %uint 7
+%v_null_component = OpConstantComposite %v2 %one %null
+%v_other = OpConstantComposite %v2 %c11 %c7
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%dst = OpAccessChain %v2_ptr %out %zero
+%result = $operation
+OpStore %dst %result
+OpReturn
+OpFunctionEnd
+)";
+        struct VectorFoldCase {
+            const char *operation;
+            uint32_t expected_lane0;
+        };
+        constexpr VectorFoldCase vector_cases[] = {
+            {"OpBitwiseOr %v2 %v_null_component %v_other", 11u},
+            {"OpBitwiseXor %v2 %v_other %v_null_component", 10u}};
+        for (auto const &test_case : vector_cases) {
+            auto module = replace_placeholder(
+                std::string{module_template}, "$operation", test_case.operation);
+            for (auto level : {2, 3}) {
+                auto words = assemble_test_module(module);
+                auto report = lc::spirv::optimize_spirv(
+                    words, {.level = level,
+                            .preset = level == 2 ? "compute" : "full"});
+                expect_optimizer_report_ok(report);
+                expect(validates(words));
+                auto stored = single_store_object_id(words);
+                expect(stored.has_value());
+                if (stored) {
+                    std::vector<uint32_t> words_out;
+                    collect_uint_constant_words(words, *stored, words_out);
+                    expect(eq(words_out.size(), 2u))
+                        << "vector null-component folding must yield a "
+                           "constant composite:"
+                        << disassemble(words);
+                    if (words_out.size() == 2u) {
+                        expect(eq(words_out[0], test_case.expected_lane0))
+                            << test_case.operation;
+                        expect(eq(words_out[1], 7u)) << test_case.operation;
+                    }
+                }
+            }
+        }
+    };
+
+    "spirv_half_fdiv_with_negate_is_not_rewritten"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        constexpr std::string_view half_module = R"(
+OpCapability Shader
+OpCapability Float16
+OpCapability StorageBuffer16BitAccess
+OpExtension "SPV_KHR_16bit_storage"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %block Block
+OpMemberDecorate %block 0 Offset 0
+OpMemberDecorate %block 1 Offset 2
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%half = OpTypeFloat 16
+%block = OpTypeStruct %half %half
+%block_ptr = OpTypePointer StorageBuffer %block
+%half_ptr = OpTypePointer StorageBuffer %half
+%out = OpVariable %block_ptr StorageBuffer
+%zero = OpConstant %uint 0
+%one = OpConstant %uint 1
+%two = OpConstant %half 0x1p+1
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%src = OpAccessChain %half_ptr %out %zero
+%dst = OpAccessChain %half_ptr %out %one
+%x = OpLoad %half %src
+%neg = OpFNegate %half %x
+%div = OpFDiv %half %two %neg
+OpStore %dst %div
+OpReturn
+OpFunctionEnd
+)";
+        for (auto level : {2, 3}) {
+            auto words = assemble_test_module(half_module);
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = level,
+                        .preset = level == 2 ? "compute" : "full"});
+            expect_optimizer_report_ok(report);
+            expect(validates(words));
+            auto text = disassemble(words);
+            expect(text.find("OpFNegate %half") != std::string::npos)
+                << "16-bit OpFDiv must not be rewritten through its negate:\n"
+                << text;
+            expect(text.find("OpFDiv %half") != std::string::npos) << text;
+        }
+    };
+
+    "spirv_local_size_dimension_boundaries_validate_individually"_test = [] {
+        auto assemble_local_size = [](const char *x, const char *y,
+                                      const char *z) {
+            auto assembly = std::string{
+                "OpCapability Shader\n"
+                "OpMemoryModel Logical GLSL450\n"
+                "OpEntryPoint GLCompute %main \"main\"\n"
+                "OpExecutionMode %main LocalSize "} +
+                x + " " + y + " " + z +
+                "\n%void = OpTypeVoid\n"
+                "%fn = OpTypeFunction %void\n"
+                "%main = OpFunction %void None %fn\n"
+                "%entry = OpLabel\n"
+                "OpReturn\n"
+                "OpFunctionEnd\n";
+            spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+            std::vector<uint32_t> words;
+            expect(tools.Assemble(assembly, &words))
+                << "failed to assemble LocalSize fixture: " << assembly;
+            return words;
+        };
+        for (auto zero_case : {std::array{"0", "1", "1"},
+                               std::array{"1", "0", "1"},
+                               std::array{"1", "1", "0"}}) {
+            auto words = assemble_local_size(
+                zero_case[0], zero_case[1], zero_case[2]);
+            auto validation = lc::spirv::validate_spirv(words.data(), words.size());
+            expect(!validation.valid)
+                << "LocalSize with a zero dimension must be rejected: "
+                << zero_case[0] << " " << zero_case[1] << " " << zero_case[2]
+                << "\n" << validation.diagnostics.c_str();
+        }
+        // 65536 * 65536 wraps to zero in 32 bits, but every dimension is
+        // non-zero, so the validator must accept it (5a794526).
+        {
+            auto words = assemble_local_size("65536", "65536", "1");
+            auto validation = lc::spirv::validate_spirv(words.data(), words.size());
+            expect(validation.valid)
+                << "non-zero LocalSize dimensions must validate even when the "
+                   "32-bit product wraps: "
+                << validation.diagnostics.c_str();
+        }
+    };
+
+    "spirv_loop_unroll_with_continue_after_merge_stays_valid"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        ScopedEnvironmentVariable loop_hints{"LUISA_SPIRV_LOOP_HINTS", "1"};
+        auto module = replace_placeholder(
+            std::string{uint_storage_module_prefix}, "$extra_decorations", "");
+        module = replace_placeholder(
+            std::move(module), "$extra_declarations", "");
+        module += R"(
+  OpBranch %header
+  %header = OpLabel
+  %i = OpPhi %uint %zero %entry %next %continue
+  %cond = OpULessThan %bool %i %four
+  OpLoopMerge %merge %continue Unroll
+  OpBranchConditional %cond %continue %merge
+  %merge = OpLabel
+  OpStore %dst_ptr %i
+  OpReturn
+  %continue = OpLabel
+  %next = OpIAdd %uint %i %one
+  OpStore %dst_ptr %next
+  OpBranch %header
+  OpFunctionEnd
+)";
+        for (auto level : {2, 3}) {
+            auto words = assemble_test_module(module);
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = level,
+                        .preset = level == 2 ? "compute" : "full"});
+            expect_optimizer_report_ok(report);
+            expect(report.loop_unroll_registered)
+                << "explicit Unroll must register loop-unroll";
+            expect(count_instructions(words, spv::Op::OpLoopMerge) == 0u)
+                << "the continue-after-merge loop must fully unroll: "
+                << disassemble(words);
+            expect(validates(words))
+                << "unrolling a continue-after-merge loop must validate: "
+                << disassemble(words);
+        }
+    };
+
+    "spirv_loop_unroll_with_selection_header_condition_stays_valid"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        ScopedEnvironmentVariable loop_hints{"LUISA_SPIRV_LOOP_HINTS", "1"};
+        auto module = replace_placeholder(
+            std::string{uint_storage_module_prefix}, "$extra_decorations", "");
+        module = replace_placeholder(
+            std::move(module), "$extra_declarations", "");
+        module += R"(
+  OpBranch %header
+  %header = OpLabel
+  %i = OpPhi %uint %zero %entry %next %continue
+  OpLoopMerge %merge %continue Unroll
+  OpBranch %cond_block
+  %cond_block = OpLabel
+  %cond = OpULessThan %bool %i %four
+  OpSelectionMerge %sel_merge None
+  OpBranchConditional %cond %body %merge
+  %body = OpLabel
+  %next_body = OpIAdd %uint %i %one
+  OpStore %dst_ptr %next_body
+  OpBranch %work
+  %work = OpLabel
+  OpBranch %sel_merge
+  %sel_merge = OpLabel
+  OpBranch %continue
+  %continue = OpLabel
+  %next = OpIAdd %uint %i %one
+  OpBranch %header
+  %merge = OpLabel
+  OpReturn
+  OpFunctionEnd
+)";
+        for (auto level : {2, 3}) {
+            auto words = assemble_test_module(module);
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = level,
+                        .preset = level == 2 ? "compute" : "full"});
+            expect_optimizer_report_ok(report);
+            expect(report.loop_unroll_registered)
+                << "explicit Unroll must register loop-unroll";
+            expect(count_instructions(words, spv::Op::OpLoopMerge) == 0u)
+                << "the selection-header condition loop must fully unroll: "
+                << disassemble(words);
+            expect(count_instructions(words, spv::Op::OpSelectionMerge) == 0u)
+                << "folding the unroll condition must remove the leftover "
+                   "OpSelectionMerge: "
+                << disassemble(words);
+            expect(validates(words))
+                << "unrolling a selection-header condition loop must validate: "
+                << disassemble(words);
+        }
+    };
+
+    "spirv_fast_math_folding_preserves_nan_payload_and_signed_zero"_test = [] {
+        ScopedDefaultOptimizerEnvironment defaults;
+        auto run = [](const std::string &body,
+                      const std::string &declarations,
+                      bool fast_math, int level) {
+            auto words = assemble_test_module(
+                float_storage_module(body, {}, declarations));
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = level,
+                        .preset = level == 2 ? "compute" : "full",
+                        .enable_fast_math = fast_math});
+            expect_optimizer_report_ok(report);
+            expect(validates(words));
+            return words;
+        };
+        for (auto fast : {false, true}) {
+            for (auto level : {2, 3}) {
+                // Ldexp with NaN payload must not canonicalize the payload.
+                {
+                    auto declarations = std::string{"%x = OpConstant %float "} +
+                                        hex_float_literal(0x7fc12345u) +
+                                        "\n%int_4 = OpConstant %int 4";
+                    auto words = run(
+                        "%r = OpExtInst %float %glsl Ldexp %x %int_4\n"
+                        "OpStore %dst_ptr %r",
+                        declarations, fast, level);
+                    auto stored = stored_uint32_constant(words);
+                    expect(stored.has_value());
+                    if (stored) {
+                        expect(eq(*stored, 0x7fc12345u))
+                            << "fast_math=" << fast << " level=" << level
+                            << " Ldexp NaN payload changed to 0x" << std::hex
+                            << *stored << std::dec;
+                    }
+                }
+                // RoundEven with negative NaN payload and -0.5 -> -0.0.
+                for (auto test_case : {std::pair{0x7fc12345u, 0x7fc12345u},
+                                       std::pair{0xffc01234u, 0xffc01234u},
+                                       std::pair{0xbf000000u, 0x80000000u}}) {
+                    auto declarations = std::string{"%x = OpConstant %float "} +
+                                        hex_float_literal(test_case.first);
+                    auto words = run(
+                        "%r = OpExtInst %float %glsl RoundEven %x\n"
+                        "OpStore %dst_ptr %r",
+                        declarations, fast, level);
+                    auto stored = stored_uint32_constant(words);
+                    expect(stored.has_value());
+                    if (stored) {
+                        expect(eq(*stored, test_case.second))
+                            << "fast_math=" << fast << " level=" << level
+                            << " RoundEven(0x" << std::hex << test_case.first
+                            << ") changed to 0x" << *stored << std::dec;
+                    }
+                }
+            }
         }
     };
 }

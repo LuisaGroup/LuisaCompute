@@ -219,7 +219,15 @@ private:
     bool _runtime_target_plan_installed{false};
     SpirvTargetFeatureMask _required_target_features{};
     bool _uses_float8{false};
- bool _uses_cooperative_vector{false};
+    bool _uses_cooperative_vector{false};
+    // VK_NV_cooperative_vector and VK_EXT_cooperative_vector have different
+    // SPIR-V encodings. When both bits are enabled NV keeps precedence so the
+    // existing NV artifact path stays byte-identical; EXT is selected only when
+    // EXT is enabled and NV is not.
+    [[nodiscard]] bool _use_ext_cooperative_vector() const noexcept {
+        return !_target_features.cooperative_vector &&
+                _target_features.cooperative_vector_ext;
+    }
     bool _uses_8bit_storage_buffer{false};
     bool _uses_8bit_uniform_storage{false};
     bool _uses_8bit_push_constant{false};
@@ -444,9 +452,14 @@ private:
     void _emit_ray_query_traversal_to_completion(
         spv::Id ray_query) noexcept;
     void _emit_resource_query_inst(const xir::ResourceQueryInst *inst) noexcept;
- void _emit_resource_read_inst(const xir::ResourceReadInst *inst) noexcept;
- void _emit_resource_write_inst(const xir::ResourceWriteInst *inst) noexcept;
- [[nodiscard]] spv::Id _emit_cooperative_array_pointer(spv::Id buffer) noexcept;
+    void _emit_resource_read_inst(const xir::ResourceReadInst *inst) noexcept;
+    void _emit_resource_write_inst(const xir::ResourceWriteInst *inst) noexcept;
+    [[nodiscard]] spv::Id _emit_cooperative_array_pointer(spv::Id buffer) noexcept;
+    // Returns a pointer to one scalar element of the Buffer/BindlessBuffer
+    // StorageBuffer block at the given byte offset for SPV_EXT_cooperative_vector
+    // matrix instructions, which require a pointer to scalar/vector storage rather
+    // than the runtime-array pointer accepted by NV cooperative-vector opcodes.
+    [[nodiscard]] spv::Id _emit_cooperative_element_pointer_ext(spv::Id buffer, spv::Id byte_offset) noexcept;
     [[nodiscard]] bool _bindless_index_is_nonuniform(
         const xir::Value *index,
         xir::BindlessResourceAccess access) const noexcept;

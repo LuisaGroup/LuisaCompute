@@ -631,9 +631,20 @@ public:
       // VK_KHR_pipeline_executable_properties (optional, Tier-2 cost stats).
       // Enabled on owned devices when exposed; never required for compilation.
       bool pipeline_executable_properties_enabled : 1 {false};
-    // Number of VkCooperativeVectorPropertiesNV entries the driver enumerated,
-    // including the packed/quantized ones the Info log's sanity guard hides.
-    uint32_t cooperative_vector_config_count{0u};
+      // Number of VkCooperativeVectorPropertiesNV entries the driver enumerated,
+      // including the packed/quantized ones the Info log's sanity guard hides.
+      uint32_t cooperative_vector_config_count{0u};
+      // VK_EXT_cooperative_vector negotiation. NV and EXT are mutually exclusive;
+      // `cooperative_vector_extension` records which (if any) was selected and
+      // enabled on the logical device.
+      const char *cooperative_vector_extension{nullptr};
+      bool cooperative_vector_ext_enabled : 1 {false};
+      bool cooperative_vector_ext_physical_support : 1 {false};
+      bool cooperative_vector_ext_training_enabled : 1 {false};
+      bool cooperative_vector_ext_long_vector_enabled : 1 {false};
+      bool cooperative_vector_ext_fp32_enabled : 1 {false};
+      uint32_t cooperative_vector_ext_max_components{0u};
+      uint32_t cooperative_vector_ext_config_count{0u};
     // Cooperative matrix: the extension name the backend passed to vkCreateDevice
     // (nullptr when none was enabled) and whether VK_NV_cooperative_matrix2's
     // workgroup scope feature was enabled on top of VK_KHR_cooperative_matrix.

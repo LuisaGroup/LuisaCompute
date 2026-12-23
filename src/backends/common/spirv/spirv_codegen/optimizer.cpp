@@ -582,6 +582,14 @@ void register_post_convergence_fma_passes(spvtools::Optimizer &optimizer,
 // in target_feature_from_capability() below. That lets artifact validation
 // detect an omitted bit without treating capability absence as proof that a
 // semantic or descriptor-layout requirement disappeared.
+//
+// NOTE: shader_64bit_indexing is deliberately NOT capability-owned.
+// VK_EXT_shader_64bit_indexing also requires Vulkan pipeline/shader creation
+// flags and the Shader64BitIndexingEXT execution mode, so its requirement is
+// not fully described by OpCapability alone. target_feature_from_capability()
+// still maps Shader64BitIndexingEXT to shader_64bit_indexing so a present
+// declaration always recovers an omitted bit, while removing the declaration
+// is not proof that the runtime requirement disappeared.
 constexpr auto capability_owned_target_features =
     target_feature::sampled_image_array_dynamic_indexing |
     target_feature::sampled_image_array_non_uniform_indexing |
@@ -608,7 +616,21 @@ constexpr auto capability_owned_target_features =
     target_feature::storage_buffer_array_dynamic_indexing |
     target_feature::shader_device_clock |
     target_feature::cooperative_vector |
+    // VK_EXT_cooperative_vector is its own Vulkan feature with its own
+    // capability set, so it owns its bit independently of the NV extension.
+    target_feature::cooperative_vector_ext |
     target_feature::shader_fma_float32 |
+    // The optional shader capability extensions below own their artifacts
+    // solely through their OpCapability declarations. The vendored
+    // trim-capabilities pass does not list any of them, so
+    // can_safely_trim_capabilities() keeps every declaration of a module that
+    // uses one; reconciliation therefore never observes a trimmed live
+    // extension.
+    target_feature::shader_long_vector |
+    target_feature::shader_subgroup_partitioned |
+    target_feature::shader_ocp_microscaling_types |
+    target_feature::shader_constant_data |
+    target_feature::shader_abort |
     target_feature::shader_mixed_float_dot_product_float16_acc_float32 |
     target_feature::shader_split_barrier |
     target_feature::shader_replicated_composites |
@@ -688,6 +710,34 @@ target_feature_from_capability(spv::Capability capability) noexcept {
         case spv::Capability::CooperativeVectorNV:
         case spv::Capability::CooperativeVectorTrainingNV:
             return target_feature::cooperative_vector;
+        case spv::Capability::CooperativeVectorEXT:
+        case spv::Capability::CooperativeVectorTrainingEXT:
+            // SPV_EXT_cooperative_vector is a distinct Vulkan feature and
+            // SPIR-V encoding from the NV prototype, so it never collapses
+            // onto target_feature::cooperative_vector.
+            return target_feature::cooperative_vector_ext;
+        case spv::Capability::LongVectorEXT:
+            return target_feature::shader_long_vector;
+        case spv::Capability::Shader64BitIndexingEXT:
+            // Runtime-owned (see the note above): the capability maps to the
+            // bit so an omitted artifact requirement is recovered, but
+            // capability absence does not drop it.
+            return target_feature::shader_64bit_indexing;
+        case spv::Capability::GroupNonUniformPartitionedEXT:
+            return target_feature::shader_subgroup_partitioned;
+        case spv::Capability::Float4EXT:
+        case spv::Capability::Float6EXT:
+        case spv::Capability::Float8UnsignedE8M0EXT:
+        case spv::Capability::MXInt8EXT:
+        case spv::Capability::BitcastExtractEXT:
+            // SPV_EXT_ocp_microscaling_types: one capability per scalar type
+            // plus the bitcast/extract form, all behind the single negotiated
+            // shader capability feature bit.
+            return target_feature::shader_ocp_microscaling_types;
+        case spv::Capability::ConstantDataKHR:
+            return target_feature::shader_constant_data;
+        case spv::Capability::AbortKHR:
+            return target_feature::shader_abort;
         case spv::Capability::FMAKHR:
             return target_feature::shader_fma_float32;
         case spv::Capability::DotProductFloat16AccFloat32VALVE:
@@ -962,12 +1012,19 @@ SpirvOptimizerReport optimize_spirv(
     // exact bytes that would replace the artifact. Intermediate iterations are
     // not validated, matching DXC.
     auto original = words;
-    // SPIRV-Tools omits "SPV_KHR_fma", "SPV_EXT_replicated_composites", and
-    // "SPV_KHR_expect_assume" from the extension allowlists of AggressiveDCEPass,
-    // LocalAccessChainConvertPass, LocalSingleBlockLoadStoreElimPass, and
-    // LocalSingleStoreElimPass. Temporarily lower them across spirv-opt (and
-    // post-convergence FMA contraction) so all passes run cleanly, then restore
-    // them before commit validation.
+    // `"SPV_KHR_fma"` and `"SPV_KHR_expect_assume"` are still omitted from the
+    // extension allowlists of AggressiveDCEPass, LocalAccessChainConvertPass,
+    // LocalSingleBlockLoadStoreElimPass, and LocalSingleStoreElimPass, so their
+    // demote/promote workarounds remain required. Temporarily lower them across
+    // spirv-opt (and post-convergence FMA contraction) so all passes run cleanly,
+    // then restore them before commit validation.
+    //
+    // `"SPV_EXT_replicated_composites"` is allowed by all four passes since
+    // SPIRV-Tools 893d515f, but its optimization passes (InsertExtractElimPass,
+    // folding rules, VectorDCE, ...) still do not optimize
+    // `OpCompositeConstructReplicateEXT`. Demote/re-promote it around spirv-opt
+    // purely as an optimization normalization so composite/vector passes can
+    // fold and eliminate the ordinary composite form.
     const bool demoted_fma_khr =
         luisa::compute::detail::demote_op_fma_khr_for_spirv_opt(words);
     const bool demoted_replicated_composites =

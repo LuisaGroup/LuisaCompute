@@ -1447,6 +1447,9 @@ void SpirvCodegenEntry::_emit_kernel(
     _deferred_entry_point_interface_ids.clear();
     if (!_raster) {
         auto bs = _kernel_block_size;
+        LUISA_ASSERT(bs.x != 0u && bs.y != 0u && bs.z != 0u,
+                     "SPIR-V LocalSize requires a non-zero compute block size, got ({}, {}, {}).",
+                     bs.x, bs.y, bs.z);
         _builder.addExecutionMode(func, spv::ExecutionMode::LocalSize,
                                   static_cast<int32_t>(bs.x), static_cast<int32_t>(bs.y), static_cast<int32_t>(bs.z));
     }

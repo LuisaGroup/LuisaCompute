@@ -240,19 +240,38 @@ spv::Id SpirvCodegenEntry::_convert_type(const Type *type, Usage usage) noexcept
             id = _builder.makeUintType(8);
             break;
         case Type::Tag::COOPERATIVE_VECTOR: {
-            _require_target_feature(target_feature::cooperative_vector,
-                                    _target_features.cooperative_vector);
             _uses_cooperative_vector = true;
             _builder.setMemoryModel(spv::AddressingModel::Logical,
                                     spv::MemoryModel::Vulkan);
             _builder.addExtension(spv::E_SPV_KHR_vulkan_memory_model);
             _builder.addCapability(spv::Capability::VulkanMemoryModel);
             _builder.addCapability(spv::Capability::VulkanMemoryModelDeviceScope);
-            _builder.addExtension(spv::E_SPV_NV_cooperative_vector);
-            _builder.addCapability(spv::Capability::CooperativeVectorNV);
-            auto component = _convert_type(type->element(), usage);
-            auto count = _builder.makeUintConstant(static_cast<uint32_t>(type->dimension()));
-            id = _builder.makeCooperativeVectorTypeNV(component, count);
+            if (_use_ext_cooperative_vector()) {
+                _require_target_feature(target_feature::cooperative_vector_ext,
+                                        _target_features.cooperative_vector_ext);
+                _builder.addExtension(spv::E_SPV_EXT_cooperative_vector);
+                _builder.addCapability(spv::Capability::CooperativeVectorEXT);
+                auto dimension = type->dimension();
+                // Literal OpTypeVector component counts 2-4 need no extra
+                // capability; every other count (including >4 long vectors) is
+                // only legal with VK_EXT_shader_long_vector.
+                if (dimension < 2u || dimension > 4u) {
+                    _require_target_feature(target_feature::shader_long_vector,
+                                            _target_features.shader_long_vector);
+                    _builder.addExtension(spv::E_SPV_EXT_long_vector);
+                    _builder.addCapability(spv::Capability::LongVectorEXT);
+                }
+                auto component = _convert_type(type->element(), usage);
+                id = _builder.makeVectorType(component, static_cast<int32_t>(dimension));
+            } else {
+                _require_target_feature(target_feature::cooperative_vector,
+                                        _target_features.cooperative_vector);
+                _builder.addExtension(spv::E_SPV_NV_cooperative_vector);
+                _builder.addCapability(spv::Capability::CooperativeVectorNV);
+                auto component = _convert_type(type->element(), usage);
+                auto count = _builder.makeUintConstant(static_cast<uint32_t>(type->dimension()));
+                id = _builder.makeCooperativeVectorTypeNV(component, count);
+            }
             break;
         }
         case Type::Tag::CUSTOM: {

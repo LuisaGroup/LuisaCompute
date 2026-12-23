@@ -5277,7 +5277,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
 
     // Composite values are always decomposed first. Their ABI is defined by
     // Type::size()/alignment(), not by the number of 32-bit backing words.
-    if (elem_type->is_vector()) {
+    if (elem_type->is_vector() || elem_type->is_cooperative_vector()) {
         auto component_type = elem_type->element();
         std::vector<spv::Id> components;
         components.reserve(elem_type->dimension());
@@ -5604,7 +5604,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
         return std::gcd(base_alignment, offset);
     };
 
-    if (elem_type->is_vector()) {
+    if (elem_type->is_vector() || elem_type->is_cooperative_vector()) {
         auto component_type = elem_type->element();
         auto component_spv_type = _convert_type(component_type, Usage::READ);
         for (auto i = 0u; i < elem_type->dimension(); ++i) {
@@ -5869,14 +5869,20 @@ void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::I
 
 namespace {
 
-[[nodiscard]] uint32_t spirv_cooperative_component_byte_size(
+[[nodiscard]] CoopRefVecType spirv_cooperative_interpretation(
     const xir::Value *interp) noexcept {
     uint64_t raw = 0u;
     LUISA_ASSERT(
         interp != nullptr &&
-            xir::try_decode_constant_nonnegative_integer(interp, raw),
-        "SPIR-V cooperative-vector interpretation must be a constant.");
-    switch (static_cast<CoopRefVecType>(raw)) {
+            xir::try_decode_constant_nonnegative_integer(interp, raw) &&
+            raw <= std::numeric_limits<uint32_t>::max(),
+        "SPIR-V cooperative-vector interpretation must be a uint32 constant.");
+    return static_cast<CoopRefVecType>(raw);
+}
+
+[[nodiscard]] uint32_t spirv_cooperative_component_byte_size(
+    const xir::Value *interp) noexcept {
+    switch (spirv_cooperative_interpretation(interp)) {
         case CoopRefVecType::UINT8:
         case CoopRefVecType::INT8:
         case CoopRefVecType::FLOAT8_E4M3:
@@ -5891,23 +5897,33 @@ namespace {
 
 [[nodiscard]] spv::Id spirv_cooperative_component_type_constant(
     spv::Builder &builder, const xir::Value *interp) noexcept {
-    uint64_t raw = 0u;
-    LUISA_ASSERT(
-        interp != nullptr &&
-            xir::try_decode_constant_nonnegative_integer(interp, raw),
-        "SPIR-V cooperative-vector interpretation must be a constant.");
     uint32_t component = 0u;
-    switch (static_cast<CoopRefVecType>(raw)) {
-        case CoopRefVecType::UINT8: component = 7u; break;      // UnsignedInt8NV
-        case CoopRefVecType::INT8: component = 3u; break;       // SignedInt8NV
-        case CoopRefVecType::UINT32: component = 9u; break;     // UnsignedInt32NV
-        case CoopRefVecType::INT32: component = 5u; break;      // SignedInt32NV
-        case CoopRefVecType::FLOAT16: component = 0u; break;    // Float16NV
-        case CoopRefVecType::FLOAT32: component = 1u; break;    // Float32NV
+    switch (spirv_cooperative_interpretation(interp)) {
+        case CoopRefVecType::UINT8: component = 7u; break;
+        case CoopRefVecType::INT8: component = 3u; break;
+        case CoopRefVecType::UINT32: component = 9u; break;
+        case CoopRefVecType::INT32: component = 5u; break;
+        case CoopRefVecType::FLOAT16: component = 0u; break;
+        case CoopRefVecType::FLOAT32: component = 1u; break;
         case CoopRefVecType::FLOAT8_E4M3: component = 1000491002u; break;
         case CoopRefVecType::FLOAT8_E5M2: component = 1000491003u; break;
     }
     return builder.makeIntConstant(static_cast<int32_t>(component));
+}
+
+[[nodiscard]] const Type *spirv_cooperative_ref_element_type(
+    const xir::Value *interp) noexcept {
+    switch (spirv_cooperative_interpretation(interp)) {
+        case CoopRefVecType::UINT8: return Type::of<uint8_t>();
+        case CoopRefVecType::INT8: return Type::of<int8_t>();
+        case CoopRefVecType::UINT32: return Type::of<uint32_t>();
+        case CoopRefVecType::INT32: return Type::of<int32_t>();
+        case CoopRefVecType::FLOAT16: return Type::of<half>();
+        case CoopRefVecType::FLOAT32: return Type::of<float>();
+        case CoopRefVecType::FLOAT8_E4M3: return Type::from("float8e4m3");
+        case CoopRefVecType::FLOAT8_E5M2: return Type::from("float8e5m2");
+    }
+    return Type::of<float>();
 }
 
 [[nodiscard]] spv::Id spirv_cooperative_scalar_component_constant(
@@ -5925,6 +5941,8 @@ namespace {
         case Type::Tag::UINT16: component = 8u; break;
         case Type::Tag::UINT32: component = 9u; break;
         case Type::Tag::UINT64: component = 10u; break;
+        case Type::Tag::FLOAT8_E4M3: component = 1000491002u; break;
+        case Type::Tag::FLOAT8_E5M2: component = 1000491003u; break;
         default:
             LUISA_ERROR_WITH_LOCATION(
                 "SPIR-V cooperative-vector input component type {} is not "
@@ -5932,6 +5950,19 @@ namespace {
                 type == nullptr ? "<null>" : type->description());
     }
     return builder.makeIntConstant(static_cast<int32_t>(component));
+}
+
+[[nodiscard]] spv::Id spirv_cooperative_matrix_type_ext(
+    spv::Builder &builder, const xir::Value *interpretation,
+    uint32_t rows, uint32_t columns,
+    spv::CooperativeMatrixUse use) noexcept {
+    auto component = spirv_cooperative_component_type_constant(
+        builder, interpretation);
+    auto rows_id = builder.makeIntConstant(static_cast<int32_t>(rows));
+    auto columns_id = builder.makeIntConstant(static_cast<int32_t>(columns));
+    auto use_id = builder.makeIntConstant(static_cast<int32_t>(use));
+    return builder.makeCooperativeVectorMatrixTypeEXT(
+        component, rows_id, columns_id, use_id);
 }
 
 }// namespace
@@ -6081,6 +6112,38 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_LOAD:
         case xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD: {
             auto bindless = inst->op() == xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD;
+            if (_use_ext_cooperative_vector()) {
+                spv::Id buffer;
+                spv::Id byte_offset;
+                size_t byte_alignment = 1u;
+                if (bindless) {
+                    auto bindless_array = _emit_value(inst->operand(0));
+                    auto binding = _load_bindless_buffer_binding(
+                        bindless_array, inst->operand(1), inst->bindless_access());
+                    buffer = binding.buffer;
+                    byte_offset = _ensure_type(
+                        _emit_value(inst->operand(2)), uint_type);
+                    byte_offset = _add_bindless_buffer_bias(
+                        bindless_array, binding.slot_index, byte_offset,
+                        inst->bindless_access());
+                } else {
+                    buffer = _emit_value(inst->operand(0));
+                    byte_offset = _ensure_type(
+                        _emit_value(inst->operand(1)), uint_type);
+                    byte_alignment = std::gcd(
+                        xir::integer_value_guaranteed_alignment(
+                            inst->operand(1), spirv_max_aligned_access),
+                        _direct_buffer_bias_alignment(inst->operand(0)));
+                }
+                // SPV_EXT_cooperative_vector has no native cooperative-vector
+                // buffer load; lower the byte-addressed vector component-wise
+                // into an ordinary OpTypeVector value.
+                id = _emit_buffer_read(
+                    buffer, byte_offset, inst->type(), nullptr,
+                    BufferIndexUnit::BYTE,
+                    spv::MemoryAccessMask::MaskNone, byte_alignment);
+                break;
+            }
             spv::Id pointer;
             spv::Id offset;
             if (bindless) {
@@ -6150,20 +6213,125 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
         case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL:
         case xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD: {
             auto bindless = inst->op() == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL ||
-                            inst->op() == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD;
+                        inst->op() == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD;
             auto mul_add = inst->op() == xir::ResourceReadOp::COOPERATIVE_MUL_ADD ||
-                           inst->op() == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD;
+                       inst->op() == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD;
             // canonical operand layout (see ast2xir):
-            //   plain:   (matrix_buffer, matrix_offset, [bias_buffer, bias_offset,] input, matrix_interp[, bias_interp])
+            //   plain:    (matrix_buffer, matrix_offset, [bias_buffer, bias_offset,] input, matrix_interp[, bias_interp])
             //   bindless: (bindless, matrix_slot, matrix_offset, [bias_slot, bias_offset,] input, matrix_interp[, bias_interp])
             auto input_index = bindless ? (mul_add ? 5u : 3u) : (mul_add ? 4u : 2u);
             auto interp_index = input_index + 1u;
-            auto input = _emit_value(inst->operand(input_index));
+            auto input_value = inst->operand(input_index);
+            auto input = _emit_value(input_value);
+            if (_use_ext_cooperative_vector()) {
+                auto matrix_interpretation = inst->operand(interp_index);
+                auto interpretation = spirv_cooperative_interpretation(matrix_interpretation);
+                if (interpretation == CoopRefVecType::FLOAT8_E4M3 ||
+                             interpretation == CoopRefVecType::FLOAT8_E5M2) {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "SPV_EXT_cooperative_vector matrix load cannot use the "
+                        "canonical row-major layout with an FP8 matrix component "
+                        "(Vulkan requires InferencingOptimalEXT/TrainingOptimalEXT).");
+                }
+                spv::Id matrix_buffer;
+                spv::Id matrix_byte_offset;
+                if (bindless) {
+                    auto bindless_array = _emit_value(inst->operand(0));
+                    auto binding = _load_bindless_buffer_binding(
+                        bindless_array, inst->operand(1), inst->bindless_access());
+                    matrix_buffer = binding.buffer;
+                    matrix_byte_offset = _ensure_type(_emit_value(inst->operand(2)), uint_type);
+                    matrix_byte_offset = _add_bindless_buffer_bias(
+                        bindless_array, binding.slot_index, matrix_byte_offset,
+                        inst->bindless_access());
+                } else {
+                    matrix_buffer = _emit_value(inst->operand(0));
+                    matrix_byte_offset = _ensure_type(_emit_value(inst->operand(1)), uint_type);
+                    matrix_byte_offset = _add_direct_buffer_bias(
+                        matrix_buffer, matrix_byte_offset);
+                }
+                _builder.addExtension(spv::E_SPV_EXT_cooperative_vector);
+                _builder.addCapability(spv::Capability::CooperativeVectorEXT);
+                auto m_dim = static_cast<uint32_t>(inst->type()->dimension());
+                auto k_dim = static_cast<uint32_t>(input_value->type()->dimension());
+                auto matrix_type = spirv_cooperative_matrix_type_ext(
+                    _builder, matrix_interpretation, m_dim, k_dim,
+                    spv::CooperativeMatrixUse::MatrixAKHR);
+                auto matrix_pointer = _emit_cooperative_element_pointer_ext(
+                    matrix_buffer, matrix_byte_offset);
+                auto layout = _builder.makeIntConstant(static_cast<int32_t>(
+                    spv::CooperativeVectorMatrixLayout::RowMajorEXT));
+                auto transpose = _builder.makeBoolConstant(false);
+                auto mat_elem_bytes = spirv_cooperative_component_byte_size(matrix_interpretation);
+                auto stride = _builder.makeIntConstant(static_cast<int32_t>(k_dim * mat_elem_bytes));
+                auto matrix = _builder.createOp(
+                    spv::Op::OpCooperativeVectorMatrixLoadEXT, matrix_type,
+                    std::vector<spv::Id>{matrix_pointer, layout, transpose, stride});
+                spv::Id bias = spv::NoResult;
+                const Type *bias_elem_type = nullptr;
+                if (mul_add) {
+                    auto bias_interpretation = inst->operand(interp_index + 1u);
+                    bias_elem_type = spirv_cooperative_ref_element_type(bias_interpretation);
+                    auto bias_type = Type::cooperative_vector(bias_elem_type, m_dim);
+                    spv::Id bias_buffer;
+                    spv::Id bias_byte_offset;
+                    size_t bias_byte_alignment = 1u;
+                    if (bindless) {
+                        auto bindless_array = _emit_value(inst->operand(0));
+                        auto binding = _load_bindless_buffer_binding(
+                            bindless_array, inst->operand(3), inst->bindless_access());
+                        bias_buffer = binding.buffer;
+                        bias_byte_offset = _ensure_type(_emit_value(inst->operand(4)), uint_type);
+                        bias_byte_offset = _add_bindless_buffer_bias(
+                            bindless_array, binding.slot_index, bias_byte_offset,
+                            inst->bindless_access());
+                    } else {
+                        bias_buffer = _emit_value(inst->operand(2));
+                        bias_byte_offset = _ensure_type(_emit_value(inst->operand(3)), uint_type);
+                        bias_byte_alignment = std::gcd(
+                            xir::integer_value_guaranteed_alignment(
+                                inst->operand(3), spirv_max_aligned_access),
+                            _direct_buffer_bias_alignment(inst->operand(2)));
+                    }
+                    bias = _emit_buffer_read(
+                        bias_buffer, bias_byte_offset, bias_type, nullptr,
+                        BufferIndexUnit::BYTE,
+                        spv::MemoryAccessMask::MaskNone, bias_byte_alignment);
+                }
+                auto input_interpretation = spirv_cooperative_scalar_component_constant(
+                    _builder, input_value->type()->element());
+                uint32_t matrix_operands = 0u;
+                if (input_value->type()->element()->is_int()) {
+                    matrix_operands |= static_cast<uint32_t>(
+                        spv::CooperativeMatrixOperandsMask::MatrixBSignedComponentsKHR);
+                }
+                if (mul_add && bias_elem_type->is_int()) {
+                    matrix_operands |= static_cast<uint32_t>(
+                        spv::CooperativeMatrixOperandsMask::MatrixCSignedComponentsKHR);
+                }
+                if (inst->type()->element()->is_int()) {
+                    matrix_operands |= static_cast<uint32_t>(
+                        spv::CooperativeMatrixOperandsMask::MatrixResultSignedComponentsKHR);
+                }
+                std::vector<spv::IdImmediate> operands;
+                operands.emplace_back(true, matrix);
+                operands.emplace_back(true, input);
+                operands.emplace_back(true, input_interpretation);
+                if (mul_add) { operands.emplace_back(true, bias); }
+                if (matrix_operands != 0u) {
+                    operands.emplace_back(false, matrix_operands);
+                }
+                id = _builder.createOp(
+                    mul_add ? spv::Op::OpCooperativeVectorMatrixMulAddEXT :
+                    spv::Op::OpCooperativeVectorMatrixMulEXT,
+                    type, operands);
+                break;
+            }
             std::vector<spv::IdImmediate> operands;
             operands.emplace_back(true, input);
             operands.emplace_back(
                 true, spirv_cooperative_scalar_component_constant(
-                          _builder, inst->operand(input_index)->type()->element()));
+                            _builder, input_value->type()->element()));
             spv::Id matrix_pointer;
             spv::Id matrix_offset;
             if (bindless) {
@@ -6183,7 +6351,7 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
             operands.emplace_back(true, matrix_offset);
             operands.emplace_back(
                 true, spirv_cooperative_component_type_constant(
-                          _builder, inst->operand(interp_index)));
+                            _builder, inst->operand(interp_index)));
             if (mul_add) {
                 spv::Id bias_pointer;
                 spv::Id bias_offset;
@@ -6204,10 +6372,10 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                 operands.emplace_back(true, bias_offset);
                 operands.emplace_back(
                     true, spirv_cooperative_component_type_constant(
-                              _builder, inst->operand(interp_index + 1u)));
+                                _builder, inst->operand(interp_index + 1u)));
             }
             auto m_dim = static_cast<uint32_t>(inst->type()->dimension());
-            auto k_dim = static_cast<uint32_t>(inst->operand(input_index)->type()->dimension());
+            auto k_dim = static_cast<uint32_t>(input_value->type()->dimension());
             auto mat_elem_bytes = spirv_cooperative_component_byte_size(inst->operand(interp_index));
             operands.emplace_back(
                 true, _builder.makeIntConstant(static_cast<int32_t>(m_dim)));// M
@@ -6220,16 +6388,54 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                 true, _builder.makeUintConstant(k_dim * mat_elem_bytes));// MatrixStride (bytes)
             id = _builder.createOp(
                 mul_add ? spv::Op::OpCooperativeVectorMatrixMulAddNV :
-                          spv::Op::OpCooperativeVectorMatrixMulNV,
+                             spv::Op::OpCooperativeVectorMatrixMulNV,
                 type, operands);
             break;
         }
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_WORKGROUP_LOAD: {
+            auto pointer = _emit_value(inst->operand(0));
+            auto offset = _ensure_type(_emit_value(inst->operand(1)), uint_type);
+            if (_use_ext_cooperative_vector()) {
+                // SPV_EXT_cooperative_vector has no workgroup load opcode. The
+                // shared allocation is an OpTypeArray<component, N>; read each
+                // component at index + i into an ordinary OpTypeVector value.
+                auto component_type = _convert_type(inst->type()->element(), Usage::READ);
+                auto pointer_type = _builder.getTypeId(pointer);
+                LUISA_ASSERT(_builder.isPointerType(pointer_type),
+                            "SPIR-V cooperative-vector workgroup load requires a pointer.");
+                auto pointee_type = _builder.getContainedTypeId(pointer_type);
+                LUISA_ASSERT(_builder.isArrayType(pointee_type),
+                            "SPIR-V cooperative-vector workgroup load pointer must point to an array.");
+                auto storage_element_type = _builder.getContainedTypeId(pointee_type);
+                auto storage_class = _builder.getStorageClass(pointer);
+                if (_builder.getScalarTypeWidth(storage_element_type) !=
+                    _builder.getScalarTypeWidth(component_type)) {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "SPIR-V cooperative-vector workgroup load storage element width "
+                        "does not match component width.");
+                }
+                auto n = static_cast<uint32_t>(inst->type()->dimension());
+                std::vector<spv::Id> constituents;
+                constituents.reserve(n);
+                for (auto i = 0u; i < n; ++i) {
+                    auto index = _builder.createBinOp(
+                        spv::Op::OpIAdd, uint_type, offset,
+                        _builder.makeUintConstant(i));
+                    auto element_pointer = _create_access_chain(
+                        storage_class, pointer, {index});
+                    auto loaded = _builder.createLoad(element_pointer, spv::NoPrecision);
+                    if (_builder.getTypeId(loaded) != component_type) {
+                        loaded = _builder.createUnaryOp(
+                            spv::Op::OpBitcast, component_type, loaded);
+                    }
+                    constituents.emplace_back(loaded);
+                }
+                id = _builder.createCompositeConstruct(type, constituents);
+                break;
+            }
             // OpCooperativeVectorLoadNV accepts Workgroup pointers (the shared
             // allocation is already an OpTypeArray), so a cooperative-vector
             // workgroup load lowers to the same NV load instruction.
-            auto pointer = _emit_value(inst->operand(0));
-            auto offset = _ensure_type(_emit_value(inst->operand(1)), uint_type);
             std::vector<spv::IdImmediate> operands;
             operands.emplace_back(true, pointer);
             operands.emplace_back(true, offset);
@@ -6297,10 +6503,57 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
 }
 
 spv::Id SpirvCodegenEntry::_emit_cooperative_array_pointer(spv::Id buffer) noexcept {
-    // Cooperative-vector memory instructions take a pointer to the scalar
+    // Cooperative-vector NV instructions take a pointer to the scalar
     // array inside the buffer block struct (member 0).
     return _create_access_chain(_builder.getStorageClass(buffer), buffer,
-                                {_builder.makeUintConstant(0u)});
+                                    {_builder.makeUintConstant(0u)});
+}
+
+spv::Id SpirvCodegenEntry::_emit_cooperative_element_pointer_ext(spv::Id buffer, spv::Id byte_offset) noexcept {
+    auto storage_class = _builder.getStorageClass(buffer);
+    auto offset_type = _builder.getTypeId(byte_offset);
+    LUISA_ASSERT(_builder.isIntType(offset_type) || _builder.isUintType(offset_type),
+                    "SPIR-V cooperative-vector byte offset must be an integer scalar.");
+    auto address_type = _builder.getScalarTypeWidth(offset_type) > 32 ?
+                            _builder.makeUintType(64) :
+                            _builder.makeUintType(32);
+    byte_offset = _ensure_type(byte_offset, address_type);
+    auto buffer_type = _builder.getTypeId(buffer);
+    LUISA_ASSERT(_builder.isPointerType(buffer_type),
+                    "SPIR-V cooperative-vector buffer operand must be a pointer.");
+    auto block_type = _builder.getContainedTypeId(buffer_type);
+    LUISA_ASSERT(_builder.isStructType(block_type),
+                    "SPIR-V cooperative-vector buffer must point to a Block struct.");
+    auto array_type = _builder.getContainedTypeId(block_type, 0);
+    LUISA_ASSERT(_builder.getTypeClass(array_type) == spv::Op::OpTypeRuntimeArray,
+                    "SPIR-V cooperative-vector buffer member 0 must be a runtime array.");
+    auto element_type = _builder.getContainedTypeId(array_type);
+    uint32_t element_bytes = 0u;
+    if (_builder.isIntType(element_type) || _builder.isUintType(element_type) ||
+                _builder.isFloatType(element_type)) {
+        element_bytes = static_cast<uint32_t>(_builder.getScalarTypeWidth(element_type)) / 8u;
+    } else if (_builder.isVectorType(element_type)) {
+        auto count = _builder.getNumTypeConstituents(element_type);
+        // Luisa's StorageBuffer ArrayStride pads 3-component vectors to 4 scalars.
+        auto stride_count = count == 3u ? 4u : count;
+        element_bytes = stride_count *
+                        (static_cast<uint32_t>(_builder.getScalarTypeWidth(element_type)) / 8u);
+    }
+    if (element_bytes == 0u) {
+        LUISA_ERROR_WITH_LOCATION(
+            "SPIR-V cooperative-vector buffer element type is not a supported scalar or vector.");
+    }
+    spv::Id element_index = byte_offset;
+    if (element_bytes > 1u) {
+        auto divisor = address_type == _builder.makeUintType(32) ?
+                        _builder.makeUintConstant(element_bytes) :
+                        _builder.makeUint64Constant(static_cast<uint64_t>(element_bytes));
+        element_index = _builder.createBinOp(
+            spv::Op::OpUDiv, address_type, byte_offset, divisor);
+    }
+    return _create_access_chain(
+        storage_class, buffer,
+        {_builder.makeUintConstant(0u), element_index});
 }
 
 void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *inst) noexcept {
@@ -6429,6 +6682,43 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
         case xir::ResourceWriteOp::COOPERATIVE_VECTOR_STORE:
         case xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE: {
             auto bindless = inst->op() == xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE;
+            if (_use_ext_cooperative_vector()) {
+                spv::Id buffer;
+                spv::Id byte_offset;
+                spv::Id object;
+                const Type *object_type;
+                size_t byte_alignment = 1u;
+                if (bindless) {
+                    auto bindless_array = _emit_value(inst->operand(0));
+                    auto binding = _load_bindless_buffer_binding(
+                        bindless_array, inst->operand(1), inst->bindless_access());
+                    buffer = binding.buffer;
+                    byte_offset = _ensure_type(
+                        _emit_value(inst->operand(2)), uint_type);
+                    byte_offset = _add_bindless_buffer_bias(
+                        bindless_array, binding.slot_index, byte_offset,
+                        inst->bindless_access());
+                    object = _emit_value(inst->operand(3));
+                    object_type = inst->operand(3)->type();
+                } else {
+                    buffer = _emit_value(inst->operand(0));
+                    byte_offset = _ensure_type(
+                        _emit_value(inst->operand(1)), uint_type);
+                    byte_alignment = std::gcd(
+                        xir::integer_value_guaranteed_alignment(
+                            inst->operand(1), spirv_max_aligned_access),
+                        _direct_buffer_bias_alignment(inst->operand(0)));
+                    object = _emit_value(inst->operand(2));
+                    object_type = inst->operand(2)->type();
+                }
+                // SPV_EXT_cooperative_vector has no native cooperative-vector
+                // buffer store; lower the byte-addressed vector component-wise.
+                _emit_buffer_write(
+                    buffer, byte_offset, object, object_type, nullptr,
+                    BufferIndexUnit::BYTE,
+                    spv::MemoryAccessMask::MaskNone, byte_alignment);
+                break;
+            }
             spv::Id pointer;
             spv::Id offset;
             spv::Id object;
@@ -6455,6 +6745,14 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
             break;
         }
         case xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE: {
+            if (_use_ext_cooperative_vector()) {
+                // SPV_EXT_cooperative_vector has no reduce-sum-accumulate
+                // instruction; never emit the NV form under the EXT capability.
+                LUISA_ERROR_WITH_LOCATION(
+                    "SPV_EXT_cooperative_vector lowering does not support "
+                    "cooperative_vector_accumulate (no EXT reduce-sum-accumulate "
+                    "instruction).");
+            }
             _builder.addCapability(spv::Capability::CooperativeVectorTrainingNV);
             auto pointer = _emit_cooperative_array_pointer(_emit_value(inst->operand(0)));
             auto offset = _ensure_type(_emit_value(inst->operand(1)), uint_type);
@@ -6468,11 +6766,48 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
             break;
         }
         case xir::ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE: {
-            // OpCooperativeVectorStoreNV accepts Workgroup pointers, so a
-            // cooperative-vector workgroup store lowers to the same NV store.
             auto pointer = _emit_value(inst->operand(0));
             auto offset = _ensure_type(_emit_value(inst->operand(1)), uint_type);
             auto object = _emit_value(inst->operand(2));
+            if (_use_ext_cooperative_vector()) {
+                // SPV_EXT_cooperative_vector has no workgroup store opcode. The
+                // shared allocation is an OpTypeArray<component, N>; store each
+                // extracted component at index + i.
+                auto object_type = inst->operand(2)->type();
+                auto component_type = _convert_type(object_type->element(), Usage::READ);
+                auto pointer_type = _builder.getTypeId(pointer);
+                LUISA_ASSERT(_builder.isPointerType(pointer_type),
+                            "SPIR-V cooperative-vector workgroup store requires a pointer.");
+                auto pointee_type = _builder.getContainedTypeId(pointer_type);
+                LUISA_ASSERT(_builder.isArrayType(pointee_type),
+                            "SPIR-V cooperative-vector workgroup store pointer must point to an array.");
+                auto storage_element_type = _builder.getContainedTypeId(pointee_type);
+                auto storage_class = _builder.getStorageClass(pointer);
+                if (_builder.getScalarTypeWidth(storage_element_type) !=
+                    _builder.getScalarTypeWidth(component_type)) {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "SPIR-V cooperative-vector workgroup store storage element width "
+                        "does not match component width.");
+                }
+                auto n = static_cast<uint32_t>(object_type->dimension());
+                for (auto i = 0u; i < n; ++i) {
+                    auto component = _builder.createCompositeExtract(
+                        object, component_type, std::vector<unsigned>{i});
+                    if (_builder.getTypeId(component) != storage_element_type) {
+                        component = _builder.createUnaryOp(
+                            spv::Op::OpBitcast, storage_element_type, component);
+                    }
+                    auto index = _builder.createBinOp(
+                        spv::Op::OpIAdd, uint_type, offset,
+                        _builder.makeUintConstant(i));
+                    auto element_pointer = _create_access_chain(
+                        storage_class, pointer, {index});
+                    _builder.createStore(component, element_pointer);
+                }
+                break;
+            }
+            // OpCooperativeVectorStoreNV accepts Workgroup pointers, so a
+            // cooperative-vector workgroup store lowers to the same NV store.
             std::vector<spv::IdImmediate> operands;
             operands.emplace_back(true, pointer);
             operands.emplace_back(true, offset);
@@ -6481,13 +6816,49 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
             break;
         }
         case xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE: {
+            auto matrix_buffer = _emit_value(inst->operand(0));
+            auto matrix_byte_offset = _ensure_type(_emit_value(inst->operand(1)), uint_type);
+            auto a_value = inst->operand(2);
+            auto b_value = inst->operand(3);
+            auto a = _emit_value(a_value);
+            auto b = _emit_value(b_value);
+            if (_use_ext_cooperative_vector()) {
+                auto matrix_interpretation = inst->operand(4);
+                auto matrix_kind = spirv_cooperative_interpretation(matrix_interpretation);
+                if (!a_value->type()->element()->is_float16() ||
+                    !b_value->type()->element()->is_float16() ||
+                    (matrix_kind != CoopRefVecType::FLOAT16 &&
+                    matrix_kind != CoopRefVecType::FLOAT32)) {
+                    LUISA_ERROR_WITH_LOCATION(
+                        "SPV_EXT_cooperative_vector outer product requires Float16 A/B "
+                        "vectors and a Float16/Float32 accumulator matrix.");
+                }
+                matrix_byte_offset = _add_direct_buffer_bias(
+                    matrix_buffer, matrix_byte_offset);
+                _builder.addExtension(spv::E_SPV_EXT_cooperative_vector);
+                _builder.addCapability(spv::Capability::CooperativeVectorEXT);
+                _builder.addCapability(spv::Capability::CooperativeVectorTrainingEXT);
+                auto rows = static_cast<uint32_t>(a_value->type()->dimension());
+                auto columns = static_cast<uint32_t>(b_value->type()->dimension());
+                auto matrix_type = spirv_cooperative_matrix_type_ext(
+                    _builder, matrix_interpretation, rows, columns,
+                    spv::CooperativeMatrixUse::MatrixAccumulatorKHR);
+                auto outer = _builder.createOp(
+                    spv::Op::OpCooperativeVectorOuterProductEXT, matrix_type,
+                    std::vector<spv::Id>{a, b});
+                auto pointer = _emit_cooperative_element_pointer_ext(
+                    matrix_buffer, matrix_byte_offset);
+                auto layout = _builder.makeIntConstant(static_cast<int32_t>(
+                    spv::CooperativeVectorMatrixLayout::TrainingOptimalEXT));
+                _builder.createNoResultOp(
+                    spv::Op::OpCooperativeVectorMatrixAccumulateEXT,
+                    std::vector<spv::Id>{pointer, outer, layout});
+                break;
+            }
             // ResultMatrix += A * transpose(B); training-only NV instruction.
             _builder.addCapability(spv::Capability::CooperativeVectorTrainingNV);
-            auto pointer = _emit_cooperative_array_pointer(
-                _emit_value(inst->operand(0)));
-            auto offset = _ensure_type(_emit_value(inst->operand(1)), uint_type);
-            auto a = _emit_value(inst->operand(2));
-            auto b = _emit_value(inst->operand(3));
+            auto pointer = _emit_cooperative_array_pointer(matrix_buffer);
+            auto offset = matrix_byte_offset;
             std::vector<spv::IdImmediate> operands;
             operands.emplace_back(true, pointer);
             operands.emplace_back(true, offset);
@@ -6495,13 +6866,13 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
             operands.emplace_back(true, b);
             // RowMajorNV (0) with explicit byte stride = N * elem_size so weights
             // and gradients share canonical row-major layout with Adam/CUDA/DX.
-            auto n_dim = static_cast<uint32_t>(inst->operand(3)->type()->dimension());
+            auto n_dim = static_cast<uint32_t>(b_value->type()->dimension());
             auto mat_elem_bytes = spirv_cooperative_component_byte_size(inst->operand(4));
             operands.emplace_back(
                 true, _builder.makeIntConstant(0));// RowMajorNV
             operands.emplace_back(
                 true, spirv_cooperative_component_type_constant(
-                          _builder, inst->operand(4)));
+                            _builder, inst->operand(4)));
             operands.emplace_back(
                 true, _builder.makeUintConstant(n_dim * mat_elem_bytes));// MatrixStride (bytes)
             _builder.createNoResultOp(

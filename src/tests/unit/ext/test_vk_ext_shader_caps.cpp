@@ -15,6 +15,7 @@
 #include <cstdint>
 
 #include "vk_shader_capabilities.h"
+#include "vk_cooperative_vector_plan.h"
 
 using namespace boost::ut;
 using namespace boost::ut::literals;
@@ -251,10 +252,10 @@ int main(int argc, char *argv[]) {
       // `known_mask` covers every bit above plus the ray tracing opacity
         // micromap, replicated-composite, expect/assume, denormal-mode,
         // integer-dot-product, cooperative-matrix and float64-atomic bits, i.e.
-        // bits 0..61 of the persistent ABI. Keep this literal exact: a bit that
+        // bits 0..62 of the persistent ABI. Keep this literal exact: a bit that
         // disappears from `known_mask` makes an artifact requirement unknowable at
         // load time (the reflection path fails closed instead of loading).
-        expect(eq(lc::spirv::target_feature::known_mask, 0x3fffffffffffffffull));
+        expect(eq(lc::spirv::target_feature::known_mask, 0x7fffffffffffffffull));
         expect(eq(lc::spirv::target_feature::known_mask & seen, seen));
         // The newest bits are a contiguous run above shader_expect_assume; the
         // names below are the diagnostic spelling `spirv_target_feature_name`
@@ -265,6 +266,7 @@ int main(int argc, char *argv[]) {
         expect(eq(lc::spirv::target_feature::cooperative_matrix, 0x0800000000000000ull));
         expect(eq(lc::spirv::target_feature::shader_buffer_float64_atomics, 0x1000000000000000ull));
         expect(eq(lc::spirv::target_feature::shader_buffer_float64_atomic_add, 0x2000000000000000ull));
+        expect(eq(lc::spirv::target_feature::cooperative_vector_ext, 0x4000000000000000ull));
         expect(lc::spirv::spirv_target_feature_name(
                    lc::spirv::target_feature::denorm_preserve_float32) ==
                luisa::string_view{"shaderDenormPreserveFloat32"});
@@ -283,6 +285,9 @@ int main(int argc, char *argv[]) {
         expect(lc::spirv::spirv_target_feature_name(
                    lc::spirv::target_feature::shader_buffer_float64_atomic_add) ==
                luisa::string_view{"shaderBufferFloat64AtomicAdd"});
+        expect(lc::spirv::spirv_target_feature_name(
+                   lc::spirv::target_feature::cooperative_vector_ext) ==
+               luisa::string_view{"cooperativeVectorEXT"});
     };
 
     "vk_shader_capability_declarations_map_to_the_negotiated_extensions"_test = [] {
@@ -472,5 +477,169 @@ int main(int argc, char *argv[]) {
         static_assert((features & ~lc::spirv::target_feature::known_mask) == 0u);
         expect(eq(features & ~lc::spirv::target_feature::known_mask, 0u));
         expect(eq(features, 0x00aff80000000000ull));
+    };
+    "vk_cooperative_vector_plan_selects_nv_ext_and_clears_imported_devices"_test = [] {
+        constexpr CooperativeVectorPlanInput all_supported{
+            .is_imported_device = false,
+            .nv_extension_supported = true,
+            .nv_feature_supported = true,
+            .nv_compute_stage_supported = true,
+            .ext_extension_supported = true,
+            .ext_feature_supported = true,
+            .ext_compute_stage_supported = true,
+            .vulkan_memory_model_supported = true,
+            .replicated_composites_enabled = true,
+            .shader_long_vector_enabled = true,
+            .ext_training_supported = true,
+            .ext_max_components = 16u,
+        };
+        // Neither supported.
+        {
+            constexpr auto plan = plan_cooperative_vector({});
+            expect(plan.selected_extension == CooperativeVectorExtension::None);
+            expect(plan.selected_extension_name() == nullptr);
+            expect(!plan.nv_physical_support && !plan.nv_enabled);
+            expect(!plan.ext_physical_support && !plan.ext_enabled);
+            expect(!plan.ext_training_enabled && !plan.ext_long_vector_enabled);
+            expect(eq(plan.ext_max_components, 0u));
+            expect(!plan.any_enabled());
+        }
+        // NV-only.
+        {
+            auto input = all_supported;
+            input.nv_extension_supported = true;
+            input.ext_extension_supported = false;
+            input.ext_feature_supported = false;
+            input.ext_compute_stage_supported = false;
+            const auto plan = plan_cooperative_vector(input);
+            expect(plan.selected_extension == CooperativeVectorExtension::NV);
+            expect(plan.selected_extension_name() ==
+                   luisa::string_view{"VK_NV_cooperative_vector"});
+            expect(plan.nv_physical_support && plan.nv_enabled);
+            expect(!plan.ext_physical_support && !plan.ext_enabled);
+            expect(!plan.ext_training_enabled && !plan.ext_long_vector_enabled);
+            expect(eq(plan.ext_max_components, 0u));
+        }
+        // EXT-only, with and without LONG_VECTOR.
+        {
+            auto input = all_supported;
+            input.nv_extension_supported = false;
+            input.nv_feature_supported = false;
+            input.nv_compute_stage_supported = false;
+            input.shader_long_vector_enabled = false;
+            const auto plan = plan_cooperative_vector(input);
+            expect(plan.selected_extension == CooperativeVectorExtension::EXT);
+            expect(plan.selected_extension_name() ==
+                   luisa::string_view{"VK_EXT_cooperative_vector"});
+            expect(!plan.nv_physical_support && !plan.nv_enabled);
+            expect(plan.ext_physical_support && plan.ext_enabled);
+            expect(plan.ext_training_enabled);
+            expect(!plan.ext_long_vector_enabled);
+            expect(eq(plan.ext_max_components, 16u));
+        }
+        {
+            auto input = all_supported;
+            input.nv_extension_supported = false;
+            input.nv_feature_supported = false;
+            input.nv_compute_stage_supported = false;
+            input.shader_long_vector_enabled = true;
+            const auto plan = plan_cooperative_vector(input);
+            expect(plan.selected_extension == CooperativeVectorExtension::EXT);
+            expect(plan.ext_enabled && plan.ext_long_vector_enabled);
+        }
+        // Both supported: NV wins deterministically, and EXT is not enabled.
+        {
+            constexpr auto plan = plan_cooperative_vector(all_supported);
+            expect(plan.selected_extension == CooperativeVectorExtension::NV);
+            expect(plan.nv_enabled && plan.nv_physical_support);
+            expect(plan.ext_physical_support && !plan.ext_enabled);
+            expect(!plan.ext_training_enabled && !plan.ext_long_vector_enabled);
+            expect(eq(plan.ext_max_components, 16u));
+            expect(plan.any_enabled());
+        }
+        // Missing prerequisites.
+        for (auto clear = 0; clear < 2; ++clear) {
+            auto input = all_supported;
+            if (clear == 0) {
+                input.vulkan_memory_model_supported = false;
+            } else {
+                input.replicated_composites_enabled = false;
+            }
+            const auto plan = plan_cooperative_vector(input);
+            expect(plan.selected_extension == CooperativeVectorExtension::None);
+            expect(!plan.nv_enabled && !plan.ext_enabled);
+            expect(plan.nv_physical_support && plan.ext_physical_support);
+            expect(!plan.any_enabled());
+        }
+        // Missing compute-stage support removes physical support for each twin.
+        {
+            auto input = all_supported;
+            input.nv_compute_stage_supported = false;
+            input.ext_compute_stage_supported = false;
+            const auto plan = plan_cooperative_vector(input);
+            expect(plan.selected_extension == CooperativeVectorExtension::None);
+            expect(!plan.nv_physical_support && !plan.ext_physical_support);
+            expect(eq(plan.ext_max_components, 0u));
+        }
+        // Imported logical devices clear every answer and never select.
+        {
+            auto input = all_supported;
+            input.is_imported_device = true;
+            const auto plan = plan_cooperative_vector(input);
+            expect(plan.selected_extension == CooperativeVectorExtension::None);
+            expect(plan.selected_extension_name() == nullptr);
+            expect(!plan.nv_physical_support && !plan.nv_enabled);
+            expect(!plan.ext_physical_support && !plan.ext_enabled);
+            expect(!plan.ext_training_enabled && !plan.ext_long_vector_enabled);
+            expect(eq(plan.ext_max_components, 0u));
+            expect(!plan.any_enabled());
+        }
+    };
+
+    "vk_cooperative_name_answer_reports_nv_and_ext_twins"_test = [] {
+        CooperativeNameQuery query{
+            .matrix_extension = "VK_KHR_cooperative_matrix",
+            .matrix_workgroup_scope = false,
+            .vector_nv_physical_support = true,
+            .vector_nv_enabled = true,
+            .vector_ext_physical_support = true,
+            .vector_ext_enabled = false,
+        };
+        auto nv = cooperative_name_answer(
+            luisa::string_view{"VK_NV_cooperative_vector"}, query);
+        expect(nv.known && nv.supported && nv.enabled && nv.active);
+        auto ext = cooperative_name_answer(
+            luisa::string_view{"VK_EXT_cooperative_vector"}, query);
+        expect(ext.known && ext.supported && !ext.enabled && !ext.active);
+        auto khr_matrix = cooperative_name_answer(
+            luisa::string_view{"VK_KHR_cooperative_matrix"}, query);
+        expect(khr_matrix.known && khr_matrix.supported && khr_matrix.enabled);
+        expect(!khr_matrix.active);
+        auto nv_matrix = cooperative_name_answer(
+            luisa::string_view{"VK_NV_cooperative_matrix"}, query);
+        expect(nv_matrix.known && !nv_matrix.supported && !nv_matrix.enabled);
+        auto nv2_matrix = cooperative_name_answer(
+            luisa::string_view{"VK_NV_cooperative_matrix2"}, query);
+        expect(nv2_matrix.known && !nv2_matrix.supported && !nv2_matrix.enabled);
+        query.matrix_workgroup_scope = true;
+        nv2_matrix = cooperative_name_answer(
+            luisa::string_view{"VK_NV_cooperative_matrix2"}, query);
+        expect(nv2_matrix.known && nv2_matrix.supported && nv2_matrix.enabled);
+        // EXT-selected device: EXT is active, NV is not enabled.
+        query.vector_nv_enabled = false;
+        query.vector_ext_enabled = true;
+        auto ext_selected = cooperative_name_answer(
+            luisa::string_view{"VK_EXT_cooperative_vector"}, query);
+        expect(ext_selected.known && ext_selected.supported &&
+               ext_selected.enabled && ext_selected.active);
+        auto nv_unselected = cooperative_name_answer(
+            luisa::string_view{"VK_NV_cooperative_vector"}, query);
+        expect(nv_unselected.known && nv_unselected.supported &&
+               !nv_unselected.enabled && !nv_unselected.active);
+        // Unknown names fall back to the registry.
+        auto unknown = cooperative_name_answer(
+            luisa::string_view{"VK_EXT_shader_long_vector"}, query);
+        expect(!unknown.known && !unknown.supported &&
+               !unknown.enabled && !unknown.active);
     };
 }

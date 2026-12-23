@@ -28,10 +28,12 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "source/opt/aggressive_dead_code_elim_pass.h"
 #include "source/opt/bit_tracking_dce_pass.h"
 #include "source/opt/build_module.h"
 #include "source/opt/constants.h"
@@ -43,6 +45,9 @@
 #include "source/opt/ir_context.h"
 #include "source/opt/load_cse_pass.h"
 #include "source/opt/load_store_motion_pass.h"
+#include "source/opt/local_access_chain_convert_pass.h"
+#include "source/opt/local_single_block_elim_pass.h"
+#include "source/opt/local_single_store_elim_pass.h"
 #include "source/opt/mem_dependence_util.h"
 #include "source/opt/pass.h"
 #include "source/opt/propagate_no_contraction_pass.h"
@@ -52,6 +57,9 @@
 #include <spirv-tools/libspirv.hpp>
 #include <spirv-tools/optimizer.hpp>
 #include <spirv/unified1/spirv.hpp11>
+
+#include "spirv_codegen/optimizer.h"
+#include "spirv_codegen/spirv_opt_ext_rewrite.h"
 
 using namespace boost::ut;
 using namespace boost::ut::literals;
@@ -91,6 +99,40 @@ void append_message(std::string &out, const char *message) noexcept {
     out.append(message);
     out.push_back('\n');
 }
+
+void set_environment_variable(const char *name, const char *value) noexcept {
+#ifdef _WIN32
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
+
+class ScopedEnvironmentVariable {
+private:
+    const char *_name;
+    bool _had_previous{false};
+    std::string _previous;
+
+public:
+    ScopedEnvironmentVariable(const char *name, const char *value) noexcept
+        : _name{name} {
+        if (auto previous = std::getenv(name)) {
+            _previous = previous;
+            _had_previous = true;
+        }
+        set_environment_variable(name, value);
+    }
+    ~ScopedEnvironmentVariable() noexcept {
+        set_environment_variable(_name, _had_previous ? _previous.c_str() : nullptr);
+    }
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable &) = delete;
+    ScopedEnvironmentVariable &operator=(const ScopedEnvironmentVariable &) = delete;
+};
 
 [[nodiscard]] std::vector<uint32_t> assemble_words(std::string_view assembly,
                                                    spv_target_env env) {
@@ -1486,6 +1528,70 @@ $extra_functions
         expect(fresh.words == first.words)
             << label << ": two fresh runs must produce byte-identical words";
     }
+
+    // A valid module that declares both SPV_EXT_long_vector (an 8-component
+    // vector) and SPV_EXT_replicated_composites. It contains a dead arithmetic
+    // instruction, an unused replicated construct, a Function-scope
+    // store/load pair, and a Function-scope access chain so all four previously
+    // blocking passes have something to optimize.
+    constexpr std::string_view long_vector_replicated_composites_module = R"(
+OpCapability Shader
+OpCapability LongVectorEXT
+OpCapability ReplicatedCompositesEXT
+OpExtension "SPV_EXT_long_vector"
+OpExtension "SPV_EXT_replicated_composites"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %out_block Block
+OpMemberDecorate %out_block 0 Offset 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%c0 = OpConstant %uint 0
+%one = OpConstant %float 1
+%v8 = OpTypeVector %float 8
+%out_block = OpTypeStruct %v8
+%out_block_ptr = OpTypePointer StorageBuffer %out_block
+%out_vec_ptr = OpTypePointer StorageBuffer %v8
+%v8_fn_ptr = OpTypePointer Function %v8
+%float_fn_ptr = OpTypePointer Function %float
+%splat = OpConstantCompositeReplicateEXT %v8 %one
+%out = OpVariable %out_block_ptr StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%single_local = OpVariable %v8_fn_ptr Function
+%chain_local = OpVariable %v8_fn_ptr Function
+OpStore %single_local %splat
+%loaded = OpLoad %v8 %single_local
+OpStore %chain_local %splat
+%elem_ptr = OpAccessChain %float_fn_ptr %chain_local %c0
+%elem = OpLoad %float %elem_ptr
+%dead = OpFAdd %float %elem %elem
+%unused_construct = OpCompositeConstructReplicateEXT %v8 %one
+%out_ptr = OpAccessChain %out_vec_ptr %out %c0
+OpStore %out_ptr %loaded
+OpReturn
+OpFunctionEnd
+)";
+
+    constexpr std::string_view ext_cooperative_vector_capability_module = R"(
+OpCapability Shader
+OpCapability CooperativeVectorEXT
+OpExtension "SPV_EXT_cooperative_vector"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)";
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -5031,6 +5137,313 @@ OpFunctionEnd
             expect_preserved_contract(outcome);
             expect(outcome.words == input)
                 << "release/acquire split barriers must invalidate cached loads";
+        }
+    };
+
+    "long_vector_and_replicated_composites_core_passes_do_not_noop"_test = [] {
+        auto input = assemble_words(
+            long_vector_replicated_composites_module, vulkan_env);
+        expect_fixture_valid(input, vulkan_env);
+        std::string diagnostics;
+        {
+            auto outcome =
+                run_pass<spvtools::opt::LocalAccessChainConvertPass>(
+                    long_vector_replicated_composites_module, vulkan_env);
+            expect_status(
+                outcome, Pass::Status::SuccessWithChange,
+                "LocalAccessChainConvertPass must not no-op with "
+                "SPV_EXT_long_vector and SPV_EXT_replicated_composites");
+            expect_preserved_contract(outcome);
+            expect(outcome.words != input);
+        }
+        {
+            auto outcome =
+                run_pass<spvtools::opt::LocalSingleBlockLoadStoreElimPass>(
+                    long_vector_replicated_composites_module, vulkan_env);
+            expect_status(
+                outcome, Pass::Status::SuccessWithChange,
+                "LocalSingleBlockLoadStoreElimPass must not no-op with "
+                "SPV_EXT_long_vector and SPV_EXT_replicated_composites");
+            expect_preserved_contract(outcome);
+            expect(outcome.words != input);
+        }
+        {
+            auto outcome =
+                run_pass<spvtools::opt::LocalSingleStoreElimPass>(
+                    long_vector_replicated_composites_module, vulkan_env);
+            expect_status(
+                outcome, Pass::Status::SuccessWithChange,
+                "LocalSingleStoreElimPass must not no-op with "
+                "SPV_EXT_long_vector and SPV_EXT_replicated_composites");
+            expect_preserved_contract(outcome);
+            expect(outcome.words != input);
+        }
+        {
+            auto outcome = run_pass<spvtools::opt::AggressiveDCEPass>(
+                long_vector_replicated_composites_module, vulkan_env);
+            expect_status(
+                outcome, Pass::Status::SuccessWithChange,
+                "AggressiveDCEPass must not no-op with SPV_EXT_long_vector "
+                "and SPV_EXT_replicated_composites");
+            expect_preserved_contract(outcome);
+            expect(outcome.words != input);
+        }
+
+        // The same four passes in one spvtools::Optimizer run, without Luisa's
+        // replicated-composite demotion, mirroring hlsl_spirv_opt.cpp.
+        std::vector<uint32_t> optimized;
+        {
+            spvtools::Optimizer optimizer{vulkan_env};
+            std::string optimizer_diagnostics;
+            optimizer.SetMessageConsumer(
+                [&optimizer_diagnostics](spv_message_level_t, const char *,
+                                          const spv_position_t &,
+                                          const char *message) {
+                    append_message(optimizer_diagnostics, message);
+                });
+            optimizer.RegisterPass(
+                spvtools::CreateLocalAccessChainConvertPass());
+            optimizer.RegisterPass(
+                spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+            optimizer.RegisterPass(
+                spvtools::CreateLocalSingleStoreElimPass());
+            optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
+            expect(optimizer.Run(input.data(), input.size(), &optimized))
+                << "the four previously blocking passes must accept the "
+                   "long-vector/replicated-composite module: "
+                << optimizer_diagnostics;
+        }
+        expect(validates(optimized, vulkan_env, &diagnostics))
+            << "the four-pass output must validate: " << diagnostics;
+        expect(optimized != input);
+        auto before_ir = normalize_ir(disassemble(input, vulkan_env));
+        auto after_ir = normalize_ir(disassemble(optimized, vulkan_env));
+        expect(count_lines_containing(after_ir, "OpFAdd") == 0u)
+            << "the dead arithmetic must be eliminated:\n" << after_ir;
+        expect(count_lines_containing(before_ir, "OpVariable") >
+               count_lines_containing(after_ir, "OpVariable"))
+            << "the Function-scope local variables must be eliminated:\n"
+            << after_ir;
+        expect(count_lines_containing(after_ir, "OpAccessChain") <
+               count_lines_containing(before_ir, "OpAccessChain"))
+            << "the Function-scope access chain must be eliminated:\n"
+            << after_ir;
+        expect(after_ir.find("OpCapability LongVectorEXT") !=
+               std::string::npos)
+            << after_ir;
+        expect(after_ir.find("OpCapability ReplicatedCompositesEXT") !=
+               std::string::npos)
+            << after_ir;
+    };
+
+    "long_vector_and_replicated_composites_native_optimizer_levels"_test = [] {
+        auto input = assemble_words(
+            long_vector_replicated_composites_module, vulkan_env);
+        expect_fixture_valid(input, vulkan_env);
+        ScopedEnvironmentVariable no_pass_flags{
+            "LUISA_SPIRV_OPT_PASS_FLAGS", nullptr};
+        for (auto level : {0, 1, 2, 3}) {
+            auto words = input;
+            lc::spirv::SpirvOptimizerOptions options;
+            options.level = level;
+            auto report = lc::spirv::optimize_spirv(words, options);
+            std::string diagnostics;
+            expect(validates(words, vulkan_env, &diagnostics))
+                << "level " << level << " output must validate: "
+                << diagnostics;
+            if (level == 0) {
+                expect(!report.attempted);
+                expect(report.effective_preset == "none");
+                expect(words == input);
+                continue;
+            }
+            expect(report.attempted);
+            expect(report.succeeded)
+                << "level " << level << ": " << report.diagnostics.c_str();
+            expect(report.output_validated)
+                << "level " << level << ": " << report.diagnostics.c_str();
+            expect(report.changed)
+                << "level " << level << " must change the module";
+            expect(!report.capability_trim_registered)
+                << "level " << level
+                << " must not register trim-capabilities";
+            auto ir = normalize_ir(disassemble(words, vulkan_env));
+            expect(count_lines_containing(ir, "OpCapability LongVectorEXT") == 1u)
+                << "level " << level << " must retain LongVectorEXT:\n"
+                << ir;
+            expect(count_lines_containing(
+                       ir, "OpCapability ReplicatedCompositesEXT") == 1u)
+                << "level " << level
+                << " must retain ReplicatedCompositesEXT:\n"
+                << ir;
+            expect(ir.find("SPV_EXT_long_vector") != std::string::npos)
+                << "level " << level << " must retain SPV_EXT_long_vector:\n"
+                << ir;
+            expect(ir.find("SPV_EXT_replicated_composites") !=
+                   std::string::npos)
+                << "level " << level
+                << " must retain SPV_EXT_replicated_composites:\n"
+                << ir;
+            expect(count_lines_containing(ir, "OpFAdd") == 0u)
+                << "level " << level << " must eliminate the dead OpFAdd:\n"
+                << ir;
+        }
+        // A custom pass flag must remain accepted and preserve the contract.
+        {
+            ScopedEnvironmentVariable custom_flags{
+                "LUISA_SPIRV_OPT_PASS_FLAGS",
+                "--eliminate-dead-code-aggressive"};
+            auto words = input;
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = 2, .preset = "compute"});
+            expect(report.attempted);
+            expect(report.succeeded) << report.diagnostics.c_str();
+            expect(report.output_validated) << report.diagnostics.c_str();
+            expect(!report.capability_trim_registered);
+            auto custom_registered = false;
+            for (auto const &pass : report.registered_passes) {
+                if (pass.find("custom-pass-flags") != luisa::string::npos) {
+                    custom_registered = true;
+                }
+            }
+            expect(custom_registered)
+                << "LUISA_SPIRV_OPT_PASS_FLAGS must register its custom pass";
+            std::string diagnostics;
+            expect(validates(words, vulkan_env, &diagnostics)) << diagnostics;
+            auto ir = normalize_ir(disassemble(words, vulkan_env));
+            expect(count_lines_containing(ir, "OpFAdd") == 0u) << ir;
+        }
+    };
+
+    "replicated_composite_rewrite_leaves_ext_cooperative_types_untouched"_test = [] {
+        constexpr std::string_view vector_id_fixture = R"(
+OpCapability Shader
+OpCapability LongVectorEXT
+OpCapability CooperativeVectorEXT
+OpCapability ReplicatedCompositesEXT
+OpExtension "SPV_EXT_long_vector"
+OpExtension "SPV_EXT_cooperative_vector"
+OpExtension "SPV_EXT_replicated_composites"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u4 = OpConstant %uint 4
+%u8 = OpConstant %uint 8
+%one = OpConstant %float 1
+%v_id = OpTypeVectorIdEXT %float %u8
+%mat = OpTypeCooperativeVectorMatrixEXT %u1 %u4 %u8 %u0
+%rep_const = OpConstantCompositeReplicateEXT %v_id %one
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%vec_id_construct = OpCompositeConstruct %v_id %one %one %one %one %one %one %one %one
+%rep_construct = OpCompositeConstructReplicateEXT %v_id %one
+OpReturn
+OpFunctionEnd
+)";
+        auto words = assemble_words(vector_id_fixture, vulkan_env);
+        expect_fixture_valid(words, vulkan_env);
+        auto original = words;
+        expect(!luisa::compute::detail::demote_replicated_composites_for_spirv_opt(
+            words))
+            << "demotion must be skipped when EXT cooperative-vector types "
+               "(including OpTypeVectorIdEXT at opcode 5288) are present";
+        expect(words == original);
+        expect(eq(luisa::compute::detail::
+                      promote_replicated_composites_after_spirv_opt(words),
+                  0u))
+            << "promotion must not rewrite EXT cooperative-vector types";
+        expect(words == original);
+
+        // OpTypeCooperativeVectorMatrixEXT (5387) alone must also make
+        // demotion conservative even when an otherwise rewritable long-vector
+        // replicated composite is present.
+        constexpr std::string_view matrix_fixture = R"(
+OpCapability Shader
+OpCapability LongVectorEXT
+OpCapability CooperativeVectorEXT
+OpCapability ReplicatedCompositesEXT
+OpExtension "SPV_EXT_long_vector"
+OpExtension "SPV_EXT_cooperative_vector"
+OpExtension "SPV_EXT_replicated_composites"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%float = OpTypeFloat 32
+%u0 = OpConstant %uint 0
+%u1 = OpConstant %uint 1
+%u4 = OpConstant %uint 4
+%u8 = OpConstant %uint 8
+%one = OpConstant %float 1
+%v8 = OpTypeVector %float 8
+%mat = OpTypeCooperativeVectorMatrixEXT %u1 %u4 %u8 %u0
+%rep_const = OpConstantCompositeReplicateEXT %v8 %one
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%rep_construct = OpCompositeConstructReplicateEXT %v8 %one
+OpReturn
+OpFunctionEnd
+)";
+        auto matrix_words = assemble_words(matrix_fixture, vulkan_env);
+        expect_fixture_valid(matrix_words, vulkan_env);
+        auto matrix_original = matrix_words;
+        expect(!luisa::compute::detail::demote_replicated_composites_for_spirv_opt(
+            matrix_words))
+            << "an OpTypeCooperativeVectorMatrixEXT declaration must keep "
+               "demotion conservative";
+        expect(matrix_words == matrix_original);
+    };
+
+    "capability_trim_refuses_long_vector_replicated_composites_and_ext_coop_vector"_test = [] {
+        for (auto level : {1, 2, 3}) {
+            auto words = assemble_words(
+                long_vector_replicated_composites_module, vulkan_env);
+            expect_fixture_valid(words, vulkan_env);
+            lc::spirv::SpirvOptimizerOptions options;
+            options.level = level;
+            auto report = lc::spirv::optimize_spirv(words, options);
+            expect(report.attempted);
+            expect(report.succeeded) << report.diagnostics.c_str();
+            expect(!report.capability_trim_registered)
+                << "trim-capabilities must remain unregistered for "
+                   "LongVectorEXT/ReplicatedCompositesEXT at level "
+                << level;
+            std::string diagnostics;
+            expect(validates(words, vulkan_env, &diagnostics))
+                << diagnostics;
+            auto ir = normalize_ir(disassemble(words, vulkan_env));
+            expect(ir.find("OpCapability LongVectorEXT") != std::string::npos)
+                << ir;
+            expect(ir.find("OpCapability ReplicatedCompositesEXT") !=
+                   std::string::npos)
+                << ir;
+        }
+        {
+            auto words = assemble_words(
+                ext_cooperative_vector_capability_module, vulkan_env);
+            expect_fixture_valid(words, vulkan_env);
+            auto report = lc::spirv::optimize_spirv(
+                words, {.level = 1, .preset = "lightweight"});
+            expect(report.attempted);
+            expect(report.succeeded) << report.diagnostics.c_str();
+            expect(!report.capability_trim_registered)
+                << "trim-capabilities must remain unregistered for "
+                   "CooperativeVectorEXT";
+            std::string diagnostics;
+            expect(validates(words, vulkan_env, &diagnostics))
+                << diagnostics;
+            auto ir = normalize_ir(disassemble(words, vulkan_env));
+            expect(ir.find("OpCapability CooperativeVectorEXT") !=
+                   std::string::npos)
+                << ir;
         }
     };
 }

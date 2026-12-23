@@ -7,6 +7,7 @@
 #include <luisa/core/stl/format.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/instruction.h>
+#include <luisa/xir/constant.h>
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/thread_group.h>
 
@@ -16,6 +17,37 @@ using namespace luisa;
 using namespace luisa::compute;
 
 namespace {
+
+[[nodiscard]] bool spirv_type_requires_long_vector_ext(const Type *type) noexcept {
+    if (type == nullptr) { return false; }
+    switch (type->tag()) {
+        case Type::Tag::COOPERATIVE_VECTOR:
+            return type->dimension() < 2u || type->dimension() > 4u;
+        case Type::Tag::VECTOR:
+        case Type::Tag::MATRIX:
+        case Type::Tag::ARRAY:
+        case Type::Tag::BUFFER:
+            return spirv_type_requires_long_vector_ext(type->element());
+        case Type::Tag::STRUCTURE:
+            for (auto *member : type->members()) {
+                if (spirv_type_requires_long_vector_ext(member)) { return true; }
+            }
+            return false;
+        default: return false;
+    }
+}
+
+[[nodiscard]] bool spirv_decode_cooperative_interpretation(
+    const xir::Value *value, CoopRefVecType &kind) noexcept {
+    uint64_t raw = 0u;
+    if (value == nullptr ||
+                !xir::try_decode_constant_nonnegative_integer(value, raw) ||
+                raw > static_cast<uint64_t>(CoopRefVecType::FLOAT8_E5M2)) {
+        return false;
+    }
+    kind = static_cast<CoopRefVecType>(raw);
+    return true;
+}
 
 [[nodiscard]] bool thread_group_op_uses_value_type(
     xir::ThreadGroupOp op) noexcept {
@@ -67,12 +99,110 @@ SpirvRuntimeTargetPlanResult plan_spirv_runtime_target_contract(
     const xir::Instruction *clock_instruction = nullptr;
     const xir::Function *device_address_function = nullptr;
     const xir::Instruction *device_address_instruction = nullptr;
+    const bool uses_ext_cooperative_vector =
+        !features.cooperative_vector && features.cooperative_vector_ext;
+    const xir::Function *long_vector_function = nullptr;
+    const xir::Instruction *long_vector_instruction = nullptr;
     for (auto *function : functions) {
         if (function == nullptr || !function->is_definition()) { continue; }
+        if (uses_ext_cooperative_vector) {
+            for (auto *argument : function->arguments()) {
+                if (argument != nullptr &&
+                    spirv_type_requires_long_vector_ext(argument->type())) {
+                    result.plan.required_features |=
+                        target_feature::shader_long_vector;
+                    if (long_vector_function == nullptr) {
+                        long_vector_function = function;
+                    }
+                }
+            }
+        }
         traverse_spirv_codegen_structural_instructions(
             function->definition(),
             [&](const xir::Instruction *instruction) noexcept {
                 if (instruction == nullptr) { return; }
+                if (uses_ext_cooperative_vector) {
+                    auto inspect_long_vector_type =
+                        [&](const Type *type) noexcept {
+                            if (!spirv_type_requires_long_vector_ext(type)) {
+                                return;
+                            }
+                            result.plan.required_features |=
+                                target_feature::shader_long_vector;
+                            if (long_vector_function == nullptr) {
+                                long_vector_function = function;
+                                long_vector_instruction = instruction;
+                            }
+                        };
+                    inspect_long_vector_type(instruction->type());
+                    for (auto i = size_t{0u}; i < instruction->operand_count(); ++i) {
+                        if (auto *operand = instruction->operand(i)) {
+                            inspect_long_vector_type(operand->type());
+                        }
+                    }
+                    if (instruction->isa<xir::ResourceReadInst>()) {
+                        auto *read = static_cast<const xir::ResourceReadInst *>(instruction);
+                        auto op = read->op();
+                        auto bindless = op == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL ||
+                                    op == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD;
+                        auto mul_add = op == xir::ResourceReadOp::COOPERATIVE_MUL_ADD ||
+                                   op == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD;
+                        auto mul = op == xir::ResourceReadOp::COOPERATIVE_MUL ||
+                                 op == xir::ResourceReadOp::BINDLESS_COOPERATIVE_MUL ||
+                                 mul_add;
+                        if (mul) {
+                            auto input_index = bindless ? (mul_add ? 5u : 3u) : (mul_add ? 4u : 2u);
+                            auto interp_index = input_index + 1u;
+                            CoopRefVecType kind{};
+                            if (read->operand_count() > interp_index &&
+                                spirv_decode_cooperative_interpretation(read->operand(interp_index), kind) &&
+                                (kind == CoopRefVecType::FLOAT8_E4M3 ||
+                                kind == CoopRefVecType::FLOAT8_E5M2)) {
+                                result.diagnostics.emplace_back(SpirvRuntimeTargetDiagnostic{
+                                    .function = function,
+                                    .instruction = instruction,
+                                    .feature = 0u,
+                                    .message = "SPV_EXT_cooperative_vector matrix multiply with an "
+                                                "FP8 matrix interpretation cannot use the canonical RowMajorEXT "
+                                                "(Vulkan requires InferencingOptimalEXT or TrainingOptimalEXT)."});
+                            }
+                        }
+                    }
+                    if (instruction->isa<xir::ResourceWriteInst>()) {
+                        auto *write = static_cast<const xir::ResourceWriteInst *>(instruction);
+                        if (write->op() == xir::ResourceWriteOp::COOPERATIVE_VECTOR_ACCUMULATE) {
+                            result.diagnostics.emplace_back(SpirvRuntimeTargetDiagnostic{
+                                .function = function,
+                                .instruction = instruction,
+                                .feature = 0u,
+                                .message = "SPV_EXT_cooperative_vector lowering does not support "
+                                            "cooperative_vector_accumulate (there is no EXT reduce-sum-accumulate "
+                                            "instruction)."});
+                        } else if (write->op() == xir::ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE &&
+                                             write->operand_count() == 5u) {
+                            auto *a = write->operand(2);
+                            auto *b = write->operand(3);
+                            auto is_float16_vector = [](const xir::Value *value) noexcept {
+                                return value != nullptr && value->type() != nullptr &&
+                                        value->type()->is_cooperative_vector() &&
+                                        value->type()->element() != nullptr &&
+                                        value->type()->element()->is_float16();
+                            };
+                            CoopRefVecType kind{};
+                            auto matrix_kind_ok =
+                                spirv_decode_cooperative_interpretation(write->operand(4), kind) &&
+                                (kind == CoopRefVecType::FLOAT16 || kind == CoopRefVecType::FLOAT32);
+                            if (!is_float16_vector(a) || !is_float16_vector(b) || !matrix_kind_ok) {
+                                result.diagnostics.emplace_back(SpirvRuntimeTargetDiagnostic{
+                                    .function = function,
+                                    .instruction = instruction,
+                                    .feature = 0u,
+                                    .message = "SPV_EXT_cooperative_vector outer product requires Float16 "
+                                                "A/B vectors and a Float16 or Float32 accumulator matrix."});
+                            }
+                        }
+                    }
+                }
                 if (!result.plan.uses_semantic_ray_query) {
                     auto tag = instruction->derived_instruction_tag();
                     auto is_ray_query_instruction =
@@ -176,17 +306,21 @@ SpirvRuntimeTargetPlanResult plan_spirv_runtime_target_contract(
             feature.bit == target_feature::buffer_device_address ||
             (feature.bit == target_feature::shader_int64 &&
              result.plan.uses_buffer_device_address);
+        auto long_vector =
+            feature.bit == target_feature::shader_long_vector;
         result.diagnostics.emplace_back(
             SpirvRuntimeTargetDiagnostic{
-                .function = semantic_ray      ? ray_function :
+                .function = semantic_ray ? ray_function :
                             subgroup_extended ? subgroup_function :
-                            shader_clock      ? clock_function :
-                            device_address    ? device_address_function :
+                            shader_clock ? clock_function :
+                            device_address ? device_address_function :
+                            long_vector ? long_vector_function :
                                                 nullptr,
-                .instruction = semantic_ray      ? ray_instruction :
+                .instruction = semantic_ray ? ray_instruction :
                                subgroup_extended ? subgroup_instruction :
-                               shader_clock      ? clock_instruction :
-                               device_address    ? device_address_instruction :
+                               shader_clock ? clock_instruction :
+                               device_address ? device_address_instruction :
+                               long_vector ? long_vector_instruction :
                                                    nullptr,
                 .feature = feature.bit,
                 .message = luisa::format(

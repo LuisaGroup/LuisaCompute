@@ -2,13 +2,19 @@
 """Clone or update every submodule (recursively) to the latest commit of its branch.
 
 Each submodule is handled manually with plain git commands (no `git submodule
-update`), so we always end up on the tip of the tracked branch instead of a
+update`), so we normally end up on the tip of the tracked branch instead of a
 detached recorded SHA:
 
   * missing / empty directory  -> ``git clone``
   * existing repo              -> ``git fetch`` + checkout branch + ``reset --hard origin/<branch>``
 
-Branch resolution order:
+Pin files:
+  If ``<submodule_path>.pin`` exists next to the submodule directory (e.g.
+  ``src/ext/spirv-headers.pin`` for ``src/ext/spirv-headers``), its first
+  non-comment hex commit line is the target revision. The submodule is synced
+  to that commit (detached HEAD) instead of the branch tip.
+
+Branch resolution order (ignored when a pin file is present):
   1. ``branch =`` entry in the containing ``.gitmodules``
   2. the submodule's current local branch (if not detached)
   3. the remote's default HEAD branch
@@ -21,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -227,6 +234,49 @@ def head_commit(sm_path: Path, log: list[str]) -> str:
     return git(["log", "--oneline", "-1"], cwd=sm_path, log=log).stdout.strip()
 
 
+_PIN_LINE_RE = re.compile(r"^[ \t]*([0-9a-fA-F]{4,40})\b")
+
+
+def read_pin_commit(sm_path: Path) -> str | None:
+    """Return the target commit from `<submodule_path>.pin`, or None if absent.
+
+    Matches the CMake parser in src/ext/CMakeLists.txt: '#' comment lines and
+    blank lines are skipped, and the first hex token is the revision. A pin file
+    that exists but has no valid revision raises GitError rather than silently
+    updating to the branch tip.
+    """
+    pin_file = sm_path.parent / (sm_path.name + ".pin")
+    if not pin_file.is_file():
+        return None
+    for line in pin_file.read_text(encoding="utf-8-sig").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = _PIN_LINE_RE.match(line)
+        if m:
+            return m.group(1)
+    raise GitError(f"pin file {pin_file} contains no commit revision")
+
+
+def sync_to_pin(sm_path: Path, pin: str, log: list[str]) -> None:
+    """Fetch (if needed) and hard-checkout the pinned commit (detached HEAD)."""
+    have = git(["cat-file", "-e", f"{pin}^{{commit}}"], cwd=sm_path, log=log,
+               check=False)
+    if have.returncode != 0:
+        log.append("  pin commit not present locally; fetching from origin")
+        git(["fetch", "origin", pin], cwd=sm_path, log=log, check=False)
+        # Fallback for servers refusing raw SHA wants: fetch all branches/tags.
+        have = git(["cat-file", "-e", f"{pin}^{{commit}}"], cwd=sm_path, log=log,
+                   check=False)
+        if have.returncode != 0:
+            git(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*",
+                 "--tags"], cwd=sm_path, log=log)
+    full_sha = git(["rev-parse", "--verify", f"{pin}^{{commit}}"],
+                   cwd=sm_path, log=log).stdout.strip()
+    git(["checkout", "--detach", full_sha], cwd=sm_path, log=log)
+    git(["reset", "--hard", full_sha], cwd=sm_path, log=log)
+
+
 # ---------------------------------------------------------------------------
 # Per-submodule processing
 # ---------------------------------------------------------------------------
@@ -257,13 +307,17 @@ def update_submodule(sm: Submodule, repo_root: Path, max_workers: int,
                     raise GitError(f"{sm_path} exists and is not empty but is not a git "
                                    "repo; remove it manually")
             log.append(f"{indent}  {blue('[clone]')}")
+            pin = read_pin_commit(sm_path)
             clone_cmd = ["clone"]
-            if sm.branch:
+            if sm.branch and not pin:
                 clone_cmd += ["--branch", sm.branch]
             git(clone_cmd + [sm.url, str(sm_path)], cwd=repo_root, log=log)
             # Fresh clone: make sure URL matches .gitmodules (it does), branch checked out.
+            if pin:
+                log.append(f"{indent}  {blue('[pin]')} syncing to pinned commit {pin}")
+                sync_to_pin(sm_path, pin, log)
         else:
-            # --- Existing repo: fetch + move to branch tip -----------------
+            # --- Existing repo: fetch + move to pin or branch tip ----------
             # Point origin at the .gitmodules URL (create it if missing).
             cur_url = git(["remote", "get-url", "origin"], cwd=sm_path, log=log,
                           check=False).stdout.strip()
@@ -274,25 +328,32 @@ def update_submodule(sm: Submodule, repo_root: Path, max_workers: int,
                 log.append(f"{indent}  {yellow('[url]')} adding missing origin -> {sm.url}")
                 git(["remote", "add", "origin", sm.url], cwd=sm_path, log=log)
 
-            branch = resolve_branch(sm, sm_path, log)
-            log.append(f"{indent}  {blue('[fetch]')} origin/{branch}")
-            # Fetch with an explicit refspec. `git fetch origin <branch>` only
-            # updates `origin/<branch>` when the configured `remote.origin.fetch`
-            # refspec happens to cover that branch. Single-branch clones (the
-            # common case for submodules) map exactly one branch, so fetching a
-            # *different* branch would land in FETCH_HEAD only and the checkout
-            # below would fail with "'origin/<branch>' is not a commit".
-            git(["fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
-                cwd=sm_path, log=log)
+            pin = read_pin_commit(sm_path)
+            if pin:
+                log.append(f"{indent}  {blue('[pin]')} syncing to pinned commit {pin} "
+                           f"(skipping branch tip)")
+                git(["fetch", "origin"], cwd=sm_path, log=log)
+                sync_to_pin(sm_path, pin, log)
+            else:
+                branch = resolve_branch(sm, sm_path, log)
+                log.append(f"{indent}  {blue('[fetch]')} origin/{branch}")
+                # Fetch with an explicit refspec. `git fetch origin <branch>` only
+                # updates `origin/<branch>` when the configured `remote.origin.fetch`
+                # refspec happens to cover that branch. Single-branch clones (the
+                # common case for submodules) map exactly one branch, so fetching a
+                # *different* branch would land in FETCH_HEAD only and the checkout
+                # below would fail with "'origin/<branch>' is not a commit".
+                git(["fetch", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}"],
+                    cwd=sm_path, log=log)
 
-            # Checkout the branch, creating/resetting a local tracking branch if needed.
-            cur = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=sm_path,
-                      log=log).stdout.strip()
-            if cur != branch:
-                git(["checkout", "-B", branch, f"origin/{branch}"], cwd=sm_path, log=log)
+                # Checkout the branch, creating/resetting a local tracking branch if needed.
+                cur = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=sm_path,
+                          log=log).stdout.strip()
+                if cur != branch:
+                    git(["checkout", "-B", branch, f"origin/{branch}"], cwd=sm_path, log=log)
 
-            # Hard-sync to the remote tip (discards any local drift).
-            git(["reset", "--hard", f"origin/{branch}"], cwd=sm_path, log=log)
+                # Hard-sync to the remote tip (discards any local drift).
+                git(["reset", "--hard", f"origin/{branch}"], cwd=sm_path, log=log)
 
         head = head_commit(sm_path, log)
         log.append(f"{indent}  {green('[ ok ]')} {head}")

@@ -92,6 +92,10 @@ struct SpirvTargetFeatures {
     bool buffer_device_address{false};
     bool shader_untyped_pointers{false};
     bool cooperative_vector{false};
+    // VK_EXT_cooperative_vector: independent from the NV extension above; an
+    // EXT module must never be validated against an NV-only device mask or vice
+    // versa.
+    bool cooperative_vector_ext{false};
     // Optional shader capability extensions (VK_KHR/EXT_shader_*). Codegen may
     // only emit their instructions and OpCapability declarations when the
     // matching bit is true; see vk/vk_shader_capabilities.h for the negotiated
@@ -222,6 +226,8 @@ struct SpirvTargetFeatures {
                target_feature::shader_untyped_pointers);
         enable(cooperative_vector,
                target_feature::cooperative_vector);
+        enable(cooperative_vector_ext,
+               target_feature::cooperative_vector_ext);
         enable(shader_fma_float32,
                target_feature::shader_fma_float32);
         enable(shader_64bit_indexing,
@@ -349,6 +355,8 @@ struct SpirvTargetFeatures {
                 has(target_feature::shader_untyped_pointers),
             .cooperative_vector =
                 has(target_feature::cooperative_vector),
+            .cooperative_vector_ext =
+                has(target_feature::cooperative_vector_ext),
             .shader_fma_float32 =
                 has(target_feature::shader_fma_float32),
             .shader_64bit_indexing =

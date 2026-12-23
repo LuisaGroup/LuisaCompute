@@ -161,6 +161,158 @@ public:
     return false;
 }
 
+[[nodiscard]] bool has_spirv_capability(
+    const std::vector<uint32_t> &words, spv::Capability capability) {
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { return false; }
+        if (static_cast<spv::Op>(words[offset] & 0xffffu) == spv::Op::OpCapability &&
+            word_count == 2u &&
+            words[offset + 1u] == static_cast<uint32_t>(capability)) {
+            return true;
+        }
+        offset += word_count;
+    }
+    return false;
+}
+
+[[nodiscard]] bool has_spirv_extension(
+    const std::vector<uint32_t> &words, std::string_view name) {
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { return false; }
+        if (static_cast<spv::Op>(words[offset] & 0xffffu) == spv::Op::OpExtension &&
+            word_count >= 2u &&
+            decode_spirv_literal_string(words, offset + 1u, offset + word_count) == name) {
+            return true;
+        }
+        offset += word_count;
+    }
+    return false;
+}
+
+[[nodiscard]] bool has_spirv_vector_component_count(
+    const std::vector<uint32_t> &words, uint32_t component_count) {
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { return false; }
+        if (static_cast<spv::Op>(words[offset] & 0xffffu) == spv::Op::OpTypeVector &&
+            word_count == 4u && words[offset + 3u] == component_count) {
+            return true;
+        }
+        offset += word_count;
+    }
+    return false;
+}
+
+[[nodiscard]] bool validates_spirv_vulkan_1_2(
+    const std::vector<uint32_t> &words, std::string &diagnostics) {
+    spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+    diagnostics.clear();
+    tools.SetMessageConsumer(
+        [&diagnostics](spv_message_level_t, const char *, const spv_position_t &,
+                        const char *message) {
+            if (!diagnostics.empty()) { diagnostics.push_back('\n'); }
+            diagnostics.append(message);
+        });
+    return tools.Validate(words.data(), words.size());
+}
+
+[[nodiscard]] std::optional<uint32_t> resolve_spirv_int32_constant(
+    const std::vector<uint32_t> &words, uint32_t id) {
+    std::unordered_set<uint32_t> int32_types;
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { return std::nullopt; }
+        auto op = static_cast<spv::Op>(words[offset] & 0xffffu);
+        if (op == spv::Op::OpTypeInt && word_count == 4u && words[offset + 2u] == 32u) {
+            int32_types.emplace(words[offset + 1u]);
+        }
+        offset += word_count;
+    }
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { return std::nullopt; }
+        auto op = static_cast<spv::Op>(words[offset] & 0xffffu);
+        if (op == spv::Op::OpConstant && word_count == 4u &&
+            int32_types.contains(words[offset + 1u]) && words[offset + 2u] == id) {
+            return words[offset + 3u];
+        }
+        offset += word_count;
+    }
+    return std::nullopt;
+}
+
+struct CoopVectorMatrixMulMaskFacts {
+    bool found{false};
+    bool valid_shape{false};
+    uint32_t mask{0u};
+};
+
+[[nodiscard]] CoopVectorMatrixMulMaskFacts inspect_coop_vector_matrix_mul_mask(
+    const std::vector<uint32_t> &words, spv::Op opcode) {
+    CoopVectorMatrixMulMaskFacts facts;
+    auto mul_add = opcode == spv::Op::OpCooperativeVectorMatrixMulAddEXT;
+    auto base_words = mul_add ? size_t{7u} : size_t{6u};
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { break; }
+        if (static_cast<spv::Op>(words[offset] & 0xffffu) == opcode) {
+            facts.found = true;
+            if (word_count == base_words) {
+                facts.valid_shape = true;
+                facts.mask = 0u;
+            } else if (word_count == base_words + 1u) {
+                facts.valid_shape = true;
+                facts.mask = words[offset + base_words];
+            }
+            break;
+        }
+        offset += word_count;
+    }
+    return facts;
+}
+
+struct CoopVectorAccumulateFacts {
+    bool found{false};
+    size_t word_count{0u};
+    std::optional<uint32_t> layout_constant;
+};
+
+[[nodiscard]] CoopVectorAccumulateFacts inspect_coop_vector_accumulate_ext(
+    const std::vector<uint32_t> &words) {
+    CoopVectorAccumulateFacts facts;
+    for (auto offset = size_t{5u}; offset < words.size();) {
+        auto word_count = static_cast<size_t>(words[offset] >> 16u);
+        if (word_count == 0u || word_count > words.size() - offset) { break; }
+        if (static_cast<spv::Op>(words[offset] & 0xffffu) ==
+            spv::Op::OpCooperativeVectorMatrixAccumulateEXT) {
+            facts.found = true;
+            facts.word_count = word_count;
+            if (word_count >= 4u) {
+                facts.layout_constant = resolve_spirv_int32_constant(words, words[offset + 3u]);
+            }
+            break;
+        }
+        offset += word_count;
+    }
+    return facts;
+}
+
+void expect_no_nv_cooperative_vector(
+    const std::vector<uint32_t> &words) {
+    expect(!has_spirv_opcode(words, spv::Op::OpTypeCooperativeVectorNV));
+    expect(!has_spirv_opcode(words, spv::Op::OpCooperativeVectorLoadNV));
+    expect(!has_spirv_opcode(words, spv::Op::OpCooperativeVectorStoreNV));
+    expect(!has_spirv_opcode(words, spv::Op::OpCooperativeVectorMatrixMulNV));
+    expect(!has_spirv_opcode(words, spv::Op::OpCooperativeVectorMatrixMulAddNV));
+    expect(!has_spirv_opcode(words, spv::Op::OpCooperativeVectorOuterProductAccumulateNV));
+    expect(!has_spirv_opcode(words, spv::Op::OpCooperativeVectorReduceSumAccumulateNV));
+    expect(!has_spirv_capability(words, spv::Capability::CooperativeVectorNV));
+    expect(!has_spirv_capability(words, spv::Capability::CooperativeVectorTrainingNV));
+    expect(!has_spirv_extension(words, "SPV_NV_cooperative_vector"));
+}
+
 [[nodiscard]] lc::spirv::SpirvAtomicBufferModulePlan
 plan_atomic_buffers(
     const Module &module,
@@ -1223,5 +1375,549 @@ int main(int argc, char *argv[]) {
             << "sincos_2pi must assemble a float2 {sin, cos}";
     };
 
+    "spirv_ext_cooperative_vector_buffer_load_store_is_exact"_test = [] {
+        ScopedEnvironmentVariable disable_spirv_optimization{"LUISA_SPIRV_OPT_LEVEL", "0"};
+        ScopedEnvironmentVariable clear_spirv_pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+        constexpr auto bindless_features =
+            lc::spirv::target_feature::descriptor_indexing |
+            lc::spirv::target_feature::runtime_descriptor_array |
+            lc::spirv::target_feature::descriptor_binding_partially_bound |
+            lc::spirv::target_feature::descriptor_binding_storage_buffer_update_after_bind |
+            lc::spirv::target_feature::storage_buffer_array_dynamic_indexing;
+        struct Case {
+            bool bindless;
+            uint32_t n;
+            bool long_vector;
+        };
+        constexpr std::array cases{
+            Case{false, 4u, false},
+            Case{false, 8u, true},
+            Case{true, 4u, false},
+            Case{true, 8u, true}};
+        auto compile_and_validate = [&](xir::KernelFunction *kernel, const Module &module,
+                                        auto &&ast_kernel,
+                                        const lc::spirv::SpirvTargetFeatures &features) {
+            kernel->set_block_size(ast_kernel.function()->function().block_size());
+            auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                ast_kernel.function()->function(), &module,
+                ShaderOption{.enable_cache = false}, features);
+            std::string diagnostics;
+            expect(validates_spirv_vulkan_1_2(compiled.spv_bin, diagnostics))
+                << diagnostics;
+            return compiled;
+        };
+        for (auto test_case : cases) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            xir::ResourceArgument *resource = nullptr;
+            if (test_case.bindless) {
+                resource = kernel->create_resource_argument(Type::of<BindlessArray>());
+            } else {
+                resource = kernel->create_resource_argument(Type::buffer(Type::of<void>()));
+            }
+            XIRBuilder builder;
+            builder.set_insertion_point(kernel->create_body_block());
+            const float one = 1.0f;
+            auto *one_constant = module.create_constant(Type::of<float>(), &one);
+            auto *value = builder.call(
+                Type::cooperative_vector(Type::of<float>(), test_case.n),
+                ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {one_constant});
+            auto *offset = module.create_constant_zero(Type::of<uint32_t>());
+            auto *slot = module.create_constant_zero(Type::of<uint32_t>());
+            if (test_case.bindless) {
+                builder.call(ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE,
+                            {resource, slot, offset, value});
+                auto *loaded = builder.call(
+                    Type::cooperative_vector(Type::of<float>(), test_case.n),
+                    ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD,
+                    {resource, slot, offset});
+                static_cast<void>(loaded);
+            } else {
+                builder.call(ResourceWriteOp::COOPERATIVE_VECTOR_STORE,
+                            {resource, offset, value});
+                auto *loaded = builder.call(
+                    Type::cooperative_vector(Type::of<float>(), test_case.n),
+                    ResourceReadOp::COOPERATIVE_VECTOR_LOAD,
+                    {resource, offset});
+                static_cast<void>(loaded);
+            }
+            builder.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            expect(lc::spirv::validate_spirv_xir_codegen_dialect(&module).succeeded());
+            lc::spirv::SpirvTargetFeatures features{};
+            features.cooperative_vector_ext = true;
+            features.shader_long_vector = test_case.long_vector;
+            if (test_case.bindless) {
+                features.descriptor_indexing = true;
+                features.runtime_descriptor_array = true;
+                features.descriptor_binding_partially_bound = true;
+                features.descriptor_binding_storage_buffer_update_after_bind = true;
+                features.storage_buffer_array_dynamic_indexing = true;
+            }
+            auto compiled = [&]() -> lc::spirv::SpirvResult {
+                if (test_case.bindless) {
+                    Kernel1D ast_kernel = [](BindlessVar) noexcept {};
+                    return compile_and_validate(kernel, module, ast_kernel, features);
+                }
+                Kernel1D ast_kernel = [](ByteBufferVar) noexcept {};
+                return compile_and_validate(kernel, module, ast_kernel, features);
+            }();
+            auto words = compiled.spv_bin;
+            auto expected = lc::spirv::target_feature::cooperative_vector_ext;
+            if (test_case.long_vector) {
+                expected |= lc::spirv::target_feature::shader_long_vector;
+            }
+            if (test_case.bindless) { expected |= bindless_features; }
+            expect(eq(compiled.required_target_features, expected));
+            expect(has_spirv_capability(words, spv::Capability::CooperativeVectorEXT));
+            expect(has_spirv_extension(words, "SPV_EXT_cooperative_vector"));
+            expect(eq(has_spirv_capability(words, spv::Capability::LongVectorEXT),
+                        test_case.long_vector));
+            expect(eq(has_spirv_extension(words, "SPV_EXT_long_vector"),
+                        test_case.long_vector));
+            expect(has_spirv_vector_component_count(words, test_case.n));
+            expect(!has_spirv_capability(words, spv::Capability::ReplicatedCompositesEXT));
+            expect_no_nv_cooperative_vector(words);
+        }
+    };
+    "spirv_ext_cooperative_vector_workgroup_load_store_is_exact"_test = [] {
+        ScopedEnvironmentVariable disable_spirv_optimization{"LUISA_SPIRV_OPT_LEVEL", "0"};
+        ScopedEnvironmentVariable clear_spirv_pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+        Module module;
+        auto *kernel = module.create_kernel();
+        XIRBuilder builder;
+        builder.set_insertion_point(kernel->create_body_block());
+        constexpr auto n = 8u;
+        auto *shared = builder.alloca_shared(Type::array(Type::of<float>(), n));
+        auto *index = module.create_constant_zero(Type::of<uint32_t>());
+        const float one = 1.0f;
+        auto *one_constant = module.create_constant(Type::of<float>(), &one);
+        auto *splat = builder.call(
+            Type::cooperative_vector(Type::of<float>(), n),
+            ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {one_constant});
+        builder.call(ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE, {shared, index, splat});
+        auto *loaded = builder.call(
+            Type::cooperative_vector(Type::of<float>(), n),
+            ResourceReadOp::COOPERATIVE_VECTOR_WORKGROUP_LOAD, {shared, index});
+        builder.return_void();
+        expect(xir_verify_module(&module).succeeded());
+        expect(lc::spirv::validate_spirv_xir_codegen_dialect(&module).succeeded());
+        Kernel1D ast_kernel = []() noexcept {};
+        kernel->set_block_size(ast_kernel.function()->function().block_size());
+        auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+            ast_kernel.function()->function(), &module,
+            ShaderOption{.enable_cache = false},
+            {.cooperative_vector_ext = true, .shader_long_vector = true});
+        std::string diagnostics;
+        expect(validates_spirv_vulkan_1_2(compiled.spv_bin, diagnostics)) << diagnostics;
+        expect(eq(compiled.required_target_features,
+            lc::spirv::target_feature::cooperative_vector_ext |
+            lc::spirv::target_feature::shader_long_vector));
+        expect(has_spirv_capability(compiled.spv_bin, spv::Capability::CooperativeVectorEXT));
+        expect(has_spirv_capability(compiled.spv_bin, spv::Capability::LongVectorEXT));
+        expect(has_spirv_extension(compiled.spv_bin, "SPV_EXT_cooperative_vector"));
+        expect(has_spirv_extension(compiled.spv_bin, "SPV_EXT_long_vector"));
+        expect_no_nv_cooperative_vector(compiled.spv_bin);
+        expect(loaded != nullptr && splat != nullptr);
+    };
+    "spirv_ext_cooperative_vector_splat_and_cast_is_exact"_test = [] {
+        ScopedEnvironmentVariable disable_spirv_optimization{"LUISA_SPIRV_OPT_LEVEL", "0"};
+        ScopedEnvironmentVariable clear_spirv_pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+        struct Case {
+            uint32_t n;
+            bool long_vector;
+            bool replicated;
+        };
+        constexpr std::array cases{
+            Case{4u, false, false},
+            Case{4u, false, true},
+            Case{8u, true, false},
+            Case{8u, true, true}};
+        for (auto test_case : cases) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            XIRBuilder builder;
+            builder.set_insertion_point(kernel->create_body_block());
+            const float one = 1.0f;
+            auto *one_constant = module.create_constant(Type::of<float>(), &one);
+            auto *splat = builder.call(
+                Type::cooperative_vector(Type::of<float>(), test_case.n),
+                ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {one_constant});
+            auto *cast = builder.call(
+                Type::cooperative_vector(Type::of<int32_t>(), test_case.n),
+                ResourceReadOp::COOPERATIVE_VECTOR_CAST, {splat});
+            builder.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            expect(lc::spirv::validate_spirv_xir_codegen_dialect(&module).succeeded());
+            Kernel1D ast_kernel = []() noexcept {};
+            kernel->set_block_size(ast_kernel.function()->function().block_size());
+            lc::spirv::SpirvTargetFeatures features{};
+            features.cooperative_vector_ext = true;
+            features.shader_long_vector = test_case.long_vector;
+            features.shader_replicated_composites = test_case.replicated;
+            auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                ast_kernel.function()->function(), &module,
+                ShaderOption{.enable_cache = false}, features);
+            std::string diagnostics;
+            expect(validates_spirv_vulkan_1_2(compiled.spv_bin, diagnostics)) << diagnostics;
+            auto expected = lc::spirv::target_feature::cooperative_vector_ext;
+            if (test_case.long_vector) { expected |= lc::spirv::target_feature::shader_long_vector; }
+            if (test_case.replicated) { expected |= lc::spirv::target_feature::shader_replicated_composites; }
+            expect(eq(compiled.required_target_features, expected));
+            expect(has_spirv_capability(compiled.spv_bin, spv::Capability::CooperativeVectorEXT));
+            expect(has_spirv_extension(compiled.spv_bin, "SPV_EXT_cooperative_vector"));
+            expect(eq(has_spirv_capability(compiled.spv_bin, spv::Capability::LongVectorEXT), test_case.long_vector));
+            expect(eq(has_spirv_extension(compiled.spv_bin, "SPV_EXT_long_vector"), test_case.long_vector));
+            expect(eq(has_spirv_capability(compiled.spv_bin, spv::Capability::ReplicatedCompositesEXT), test_case.replicated));
+            expect(eq(has_spirv_extension(compiled.spv_bin, "SPV_EXT_replicated_composites"), test_case.replicated));
+            expect(eq(has_spirv_opcode(compiled.spv_bin, spv::Op::OpCompositeConstructReplicateEXT), test_case.replicated));
+            expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpConvertFToS));
+            expect(has_spirv_vector_component_count(compiled.spv_bin, test_case.n));
+            expect_no_nv_cooperative_vector(compiled.spv_bin);
+            expect(cast != nullptr && splat != nullptr);
+        }
+    };
+    "spirv_ext_cooperative_matrix_mul_and_mul_add_are_exact"_test = [] {
+        ScopedEnvironmentVariable disable_spirv_optimization{"LUISA_SPIRV_OPT_LEVEL", "0"};
+        ScopedEnvironmentVariable clear_spirv_pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+        constexpr auto bindless_features =
+            lc::spirv::target_feature::descriptor_indexing |
+            lc::spirv::target_feature::runtime_descriptor_array |
+            lc::spirv::target_feature::descriptor_binding_partially_bound |
+            lc::spirv::target_feature::descriptor_binding_storage_buffer_update_after_bind |
+            lc::spirv::target_feature::storage_buffer_array_dynamic_indexing;
+        struct Case {
+            bool bindless;
+            bool mul_add;
+            bool signed_int;
+            uint32_t expected_mask;
+        };
+        constexpr auto signed_mul_mask =
+            static_cast<uint32_t>(spv::CooperativeMatrixOperandsMask::MatrixBSignedComponentsKHR) |
+            static_cast<uint32_t>(spv::CooperativeMatrixOperandsMask::MatrixResultSignedComponentsKHR);
+        constexpr auto signed_mul_add_mask =
+            signed_mul_mask |
+            static_cast<uint32_t>(spv::CooperativeMatrixOperandsMask::MatrixCSignedComponentsKHR);
+        constexpr std::array cases{
+            Case{false, false, false, 0u},
+            Case{true, false, false, 0u},
+            Case{false, true, false, 0u},
+            Case{true, true, false, 0u},
+            Case{false, false, true, signed_mul_mask},
+            Case{true, false, true, signed_mul_mask},
+            Case{false, true, true, signed_mul_add_mask},
+            Case{true, true, true, signed_mul_add_mask}};
+        for (auto test_case : cases) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *matrix_resource = test_case.bindless ?
+                kernel->create_resource_argument(Type::of<BindlessArray>()) :
+                kernel->create_resource_argument(Type::buffer(Type::of<void>()));
+            auto *bias_resource = (!test_case.bindless && test_case.mul_add) ?
+                kernel->create_resource_argument(Type::buffer(Type::of<void>())) : nullptr;
+            XIRBuilder builder;
+            builder.set_insertion_point(kernel->create_body_block());
+            constexpr auto n = 4u;
+            const float float_one = 1.0f;
+            const int32_t int_one = 1;
+            auto *scalar_constant = test_case.signed_int ?
+                module.create_constant(Type::of<int32_t>(), &int_one) :
+                module.create_constant(Type::of<float>(), &float_one);
+            auto *element_type = test_case.signed_int ? Type::of<int32_t>() : Type::of<float>();
+            auto *coop_type = Type::cooperative_vector(element_type, n);
+            auto *input = builder.call(
+                coop_type, ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {scalar_constant});
+            auto *offset = module.create_constant_zero(Type::of<uint32_t>());
+            const uint32_t one_u32 = 1u;
+            auto *slot_one = module.create_constant(Type::of<uint32_t>(), &one_u32);
+            const uint32_t interp_raw = static_cast<uint32_t>(
+                test_case.signed_int ? CoopRefVecType::INT32 : CoopRefVecType::FLOAT32);
+            auto *interp = module.create_constant(Type::of<uint32_t>(), &interp_raw);
+            xir::ResourceReadInst *mul = nullptr;
+            if (test_case.bindless) {
+                if (test_case.mul_add) {
+                    mul = builder.call(coop_type, ResourceReadOp::BINDLESS_COOPERATIVE_MUL_ADD,
+                                    {matrix_resource, offset, offset, slot_one, offset, input, interp, interp});
+                } else {
+                    mul = builder.call(coop_type, ResourceReadOp::BINDLESS_COOPERATIVE_MUL,
+                                    {matrix_resource, offset, offset, input, interp});
+                }
+            } else if (test_case.mul_add) {
+                mul = builder.call(coop_type, ResourceReadOp::COOPERATIVE_MUL_ADD,
+                                {matrix_resource, offset, bias_resource, offset, input, interp, interp});
+            } else {
+                mul = builder.call(coop_type, ResourceReadOp::COOPERATIVE_MUL,
+                                {matrix_resource, offset, input, interp});
+            }
+            builder.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            expect(lc::spirv::validate_spirv_xir_codegen_dialect(&module).succeeded());
+            lc::spirv::SpirvTargetFeatures features{};
+            features.cooperative_vector_ext = true;
+            if (test_case.bindless) {
+                features.descriptor_indexing = true;
+                features.runtime_descriptor_array = true;
+                features.descriptor_binding_partially_bound = true;
+                features.descriptor_binding_storage_buffer_update_after_bind = true;
+                features.storage_buffer_array_dynamic_indexing = true;
+            }
+            auto compiled = [&]() -> lc::spirv::SpirvResult {
+                if (test_case.bindless) {
+                    Kernel1D ast_kernel = [](BindlessVar) noexcept {};
+                    kernel->set_block_size(ast_kernel.function()->function().block_size());
+                    return lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                        ast_kernel.function()->function(), &module,
+                        ShaderOption{.enable_cache = false}, features);
+                }
+                if (test_case.mul_add) {
+                    Kernel1D ast_kernel = [](ByteBufferVar, ByteBufferVar) noexcept {};
+                    kernel->set_block_size(ast_kernel.function()->function().block_size());
+                    return lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                        ast_kernel.function()->function(), &module,
+                        ShaderOption{.enable_cache = false}, features);
+                }
+                Kernel1D ast_kernel = [](ByteBufferVar) noexcept {};
+                kernel->set_block_size(ast_kernel.function()->function().block_size());
+                return lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                    ast_kernel.function()->function(), &module,
+                    ShaderOption{.enable_cache = false}, features);
+            }();
+            std::string diagnostics;
+            expect(validates_spirv_vulkan_1_2(compiled.spv_bin, diagnostics)) << diagnostics;
+            auto expected = lc::spirv::target_feature::cooperative_vector_ext;
+            if (test_case.bindless) { expected |= bindless_features; }
+            expect(eq(compiled.required_target_features, expected));
+            expect(has_spirv_capability(compiled.spv_bin, spv::Capability::CooperativeVectorEXT));
+            expect(has_spirv_extension(compiled.spv_bin, "SPV_EXT_cooperative_vector"));
+            expect(!has_spirv_capability(compiled.spv_bin, spv::Capability::CooperativeVectorTrainingEXT));
+            expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpTypeCooperativeVectorMatrixEXT));
+            expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpCooperativeVectorMatrixLoadEXT));
+            auto expected_opcode = test_case.mul_add ?
+                spv::Op::OpCooperativeVectorMatrixMulAddEXT :
+                spv::Op::OpCooperativeVectorMatrixMulEXT;
+            auto other_opcode = test_case.mul_add ?
+                spv::Op::OpCooperativeVectorMatrixMulEXT :
+                spv::Op::OpCooperativeVectorMatrixMulAddEXT;
+            expect(has_spirv_opcode(compiled.spv_bin, expected_opcode));
+            expect(!has_spirv_opcode(compiled.spv_bin, other_opcode));
+            auto mask_facts = inspect_coop_vector_matrix_mul_mask(compiled.spv_bin, expected_opcode);
+            expect(mask_facts.found);
+            expect(mask_facts.valid_shape);
+            expect(eq(mask_facts.mask, test_case.expected_mask));
+            expect_no_nv_cooperative_vector(compiled.spv_bin);
+            expect(mul != nullptr);
+        }
+    };
+    "spirv_ext_cooperative_outer_product_accumulate_is_exact"_test = [] {
+        ScopedEnvironmentVariable disable_spirv_optimization{"LUISA_SPIRV_OPT_LEVEL", "0"};
+        ScopedEnvironmentVariable clear_spirv_pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+        for (auto accumulator : {CoopRefVecType::FLOAT16, CoopRefVecType::FLOAT32}) {
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *matrix_buffer = kernel->create_resource_argument(Type::buffer(Type::of<void>()));
+            XIRBuilder builder;
+            builder.set_insertion_point(kernel->create_body_block());
+            const uint16_t half_one_bits = 0x3c00u;
+            auto *half_one = module.create_constant(Type::of<half>(), &half_one_bits);
+            auto *a = builder.call(Type::cooperative_vector(Type::of<half>(), 4u),
+                            ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {half_one});
+            auto *b = builder.call(Type::cooperative_vector(Type::of<half>(), 8u),
+                            ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {half_one});
+            auto *offset = module.create_constant_zero(Type::of<uint32_t>());
+            const uint32_t interp_raw = static_cast<uint32_t>(accumulator);
+            auto *interp = module.create_constant(Type::of<uint32_t>(), &interp_raw);
+            builder.call(ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE,
+                            {matrix_buffer, offset, a, b, interp});
+            builder.return_void();
+            expect(xir_verify_module(&module).succeeded());
+            expect(lc::spirv::validate_spirv_xir_codegen_dialect(&module).succeeded());
+            Kernel1D ast_kernel = [](ByteBufferVar) noexcept {};
+            kernel->set_block_size(ast_kernel.function()->function().block_size());
+            lc::spirv::SpirvTargetFeatures features{};
+            features.cooperative_vector_ext = true;
+            features.shader_long_vector = true;
+            features.shader_float16 = true;
+            auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                ast_kernel.function()->function(), &module,
+                ShaderOption{.enable_cache = false}, features);
+            std::string diagnostics;
+            expect(validates_spirv_vulkan_1_2(compiled.spv_bin, diagnostics)) << diagnostics;
+            expect(eq(compiled.required_target_features,
+                lc::spirv::target_feature::cooperative_vector_ext |
+                lc::spirv::target_feature::shader_long_vector |
+                lc::spirv::target_feature::shader_float16));
+            expect(has_spirv_capability(compiled.spv_bin, spv::Capability::CooperativeVectorEXT));
+            expect(has_spirv_capability(compiled.spv_bin, spv::Capability::CooperativeVectorTrainingEXT));
+            expect(has_spirv_extension(compiled.spv_bin, "SPV_EXT_cooperative_vector"));
+            expect(has_spirv_capability(compiled.spv_bin, spv::Capability::LongVectorEXT));
+            expect(has_spirv_extension(compiled.spv_bin, "SPV_EXT_long_vector"));
+            expect(has_spirv_vector_component_count(compiled.spv_bin, 8u));
+            expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpTypeCooperativeVectorMatrixEXT));
+            expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpCooperativeVectorOuterProductEXT));
+            expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpCooperativeVectorMatrixAccumulateEXT));
+            auto accumulate_facts = inspect_coop_vector_accumulate_ext(compiled.spv_bin);
+            expect(accumulate_facts.found);
+            expect(eq(accumulate_facts.word_count, 4u));
+            expect(accumulate_facts.layout_constant.has_value());
+            if (accumulate_facts.layout_constant) {
+                expect(eq(*accumulate_facts.layout_constant,
+                            static_cast<uint32_t>(spv::CooperativeVectorMatrixLayout::TrainingOptimalEXT)));
+            }
+            expect_no_nv_cooperative_vector(compiled.spv_bin);
+        }
+    };
+    "spirv_cooperative_vector_nv_takes_precedence_over_ext"_test = [] {
+        ScopedEnvironmentVariable disable_spirv_optimization{"LUISA_SPIRV_OPT_LEVEL", "0"};
+        ScopedEnvironmentVariable clear_spirv_pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+        Module module;
+        auto *kernel = module.create_kernel();
+        XIRBuilder builder;
+        builder.set_insertion_point(kernel->create_body_block());
+        constexpr auto n = 8u;
+        auto *shared = builder.alloca_shared(Type::array(Type::of<float>(), n));
+        auto *index = module.create_constant_zero(Type::of<uint32_t>());
+        const float one = 1.0f;
+        auto *one_constant = module.create_constant(Type::of<float>(), &one);
+        auto *splat = builder.call(
+            Type::cooperative_vector(Type::of<float>(), n),
+            ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {one_constant});
+        builder.call(ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE, {shared, index, splat});
+        auto *loaded = builder.call(
+            Type::cooperative_vector(Type::of<float>(), n),
+            ResourceReadOp::COOPERATIVE_VECTOR_WORKGROUP_LOAD, {shared, index});
+        builder.return_void();
+        expect(xir_verify_module(&module).succeeded());
+        expect(lc::spirv::validate_spirv_xir_codegen_dialect(&module).succeeded());
+        Kernel1D ast_kernel = []() noexcept {};
+        kernel->set_block_size(ast_kernel.function()->function().block_size());
+        lc::spirv::SpirvTargetFeatures features{};
+        features.cooperative_vector = true;
+        features.cooperative_vector_ext = true;
+        features.shader_replicated_composites = true;
+        auto compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+            ast_kernel.function()->function(), &module,
+            ShaderOption{.enable_cache = false}, features);
+        std::string diagnostics;
+        expect(validates_spirv_vulkan_1_2(compiled.spv_bin, diagnostics)) << diagnostics;
+        expect(eq(compiled.required_target_features,
+            lc::spirv::target_feature::cooperative_vector |
+            lc::spirv::target_feature::shader_replicated_composites));
+        expect(has_spirv_capability(compiled.spv_bin, spv::Capability::CooperativeVectorNV));
+        expect(has_spirv_extension(compiled.spv_bin, "SPV_NV_cooperative_vector"));
+        expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpTypeCooperativeVectorNV));
+        expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpCooperativeVectorLoadNV));
+        expect(has_spirv_opcode(compiled.spv_bin, spv::Op::OpCooperativeVectorStoreNV));
+        expect(!has_spirv_capability(compiled.spv_bin, spv::Capability::CooperativeVectorEXT));
+        expect(!has_spirv_extension(compiled.spv_bin, "SPV_EXT_cooperative_vector"));
+        expect(!has_spirv_extension(compiled.spv_bin, "SPV_EXT_long_vector"));
+        expect(!has_spirv_capability(compiled.spv_bin, spv::Capability::LongVectorEXT));
+        expect(!has_spirv_opcode(compiled.spv_bin, spv::Op::OpTypeCooperativeVectorMatrixEXT));
+        expect(!has_spirv_opcode(compiled.spv_bin, spv::Op::OpCooperativeVectorMatrixLoadEXT));
+        expect(loaded != nullptr && splat != nullptr);
+    };
+    "spirv_ext_cooperative_vector_survives_spirv_opt_levels_0_to_3"_test = [] {
+        // Build live side-effecting EXT cooperative-vector kernels once, then
+        // compile them through every spirv-opt preset. Direct load -> mul_add ->
+        // store and splat -> cast -> store force DCE to keep the EXT matrix and
+        // replicated-composite lowering paths alive.
+        Module mul_module;
+        auto *mul_kernel = mul_module.create_kernel();
+        auto *matrix_buffer = mul_kernel->create_resource_argument(Type::buffer(Type::of<void>()));
+        auto *bias_buffer = mul_kernel->create_resource_argument(Type::buffer(Type::of<void>()));
+        auto *input_buffer = mul_kernel->create_resource_argument(Type::buffer(Type::of<void>()));
+        auto *output_buffer = mul_kernel->create_resource_argument(Type::buffer(Type::of<void>()));
+        XIRBuilder mul_builder;
+        mul_builder.set_insertion_point(mul_kernel->create_body_block());
+        constexpr auto n = 8u;
+        auto *float_coop = Type::cooperative_vector(Type::of<float>(), n);
+        auto *int_coop = Type::cooperative_vector(Type::of<int32_t>(), n);
+        auto *offset = mul_module.create_constant_zero(Type::of<uint32_t>());
+        const uint32_t offset64_raw = 64u;
+        auto *offset64 = mul_module.create_constant(Type::of<uint32_t>(), &offset64_raw);
+        const uint32_t interp_raw = static_cast<uint32_t>(CoopRefVecType::FLOAT32);
+        auto *interp = mul_module.create_constant(Type::of<uint32_t>(), &interp_raw);
+        auto *loaded = mul_builder.call(float_coop, ResourceReadOp::COOPERATIVE_VECTOR_LOAD, {input_buffer, offset});
+        auto *mul_add = mul_builder.call(float_coop, ResourceReadOp::COOPERATIVE_MUL_ADD,
+                            {matrix_buffer, offset, bias_buffer, offset, loaded, interp, interp});
+        mul_builder.call(ResourceWriteOp::COOPERATIVE_VECTOR_STORE, {output_buffer, offset, mul_add});
+        const float one = 1.0f;
+        auto *one_constant = mul_module.create_constant(Type::of<float>(), &one);
+        auto *splat = mul_builder.call(float_coop, ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {one_constant});
+        auto *cast = mul_builder.call(int_coop, ResourceReadOp::COOPERATIVE_VECTOR_CAST, {splat});
+        mul_builder.call(ResourceWriteOp::COOPERATIVE_VECTOR_STORE, {output_buffer, offset64, cast});
+        mul_builder.return_void();
+        expect(xir_verify_module(&mul_module).succeeded());
+        expect(lc::spirv::validate_spirv_xir_codegen_dialect(&mul_module).succeeded());
+        Kernel1D mul_ast_kernel = [](ByteBufferVar, ByteBufferVar, ByteBufferVar, ByteBufferVar) noexcept {};
+        mul_kernel->set_block_size(mul_ast_kernel.function()->function().block_size());
+        Module outer_module;
+        auto *outer_kernel = outer_module.create_kernel();
+        auto *outer_matrix_buffer = outer_kernel->create_resource_argument(Type::buffer(Type::of<void>()));
+        XIRBuilder outer_builder;
+        outer_builder.set_insertion_point(outer_kernel->create_body_block());
+        const uint16_t half_one_bits = 0x3c00u;
+        auto *half_one = outer_module.create_constant(Type::of<half>(), &half_one_bits);
+        auto *half_coop = Type::cooperative_vector(Type::of<half>(), n);
+        auto *a = outer_builder.call(half_coop, ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {half_one});
+        auto *b = outer_builder.call(half_coop, ResourceReadOp::COOPERATIVE_VECTOR_SPLAT, {half_one});
+        auto *outer_offset = outer_module.create_constant_zero(Type::of<uint32_t>());
+        auto *outer_interp = outer_module.create_constant(Type::of<uint32_t>(), &interp_raw);
+        outer_builder.call(ResourceWriteOp::COOPERATIVE_OUTER_PRODUCT_ACCUMULATE, {outer_matrix_buffer, outer_offset, a, b, outer_interp});
+        outer_builder.return_void();
+        expect(xir_verify_module(&outer_module).succeeded());
+        expect(lc::spirv::validate_spirv_xir_codegen_dialect(&outer_module).succeeded());
+        Kernel1D outer_ast_kernel = [](ByteBufferVar) noexcept {};
+        outer_kernel->set_block_size(outer_ast_kernel.function()->function().block_size());
+        for (auto level : {"0", "1", "2", "3"}) {
+            ScopedEnvironmentVariable optimization_level{"LUISA_SPIRV_OPT_LEVEL", level};
+            ScopedEnvironmentVariable clear_spirv_pass_override{"LUISA_SPIRV_OPT_PASSES", nullptr};
+            lc::spirv::SpirvTargetFeatures features{};
+            features.cooperative_vector_ext = true;
+            features.shader_long_vector = true;
+            features.shader_replicated_composites = true;
+            auto mul_compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                mul_ast_kernel.function()->function(), &mul_module,
+                ShaderOption{.enable_cache = false}, features);
+            std::string mul_diagnostics;
+            expect(validates_spirv_vulkan_1_2(mul_compiled.spv_bin, mul_diagnostics))
+                << "opt level " << level << ": " << mul_diagnostics;
+            expect(has_spirv_capability(mul_compiled.spv_bin, spv::Capability::CooperativeVectorEXT))
+                << "opt level " << level;
+            expect(has_spirv_capability(mul_compiled.spv_bin, spv::Capability::LongVectorEXT))
+                << "opt level " << level;
+            expect(has_spirv_extension(mul_compiled.spv_bin, "SPV_EXT_cooperative_vector"))
+                << "opt level " << level;
+            expect(has_spirv_extension(mul_compiled.spv_bin, "SPV_EXT_long_vector"))
+                << "opt level " << level;
+            expect(has_spirv_opcode(mul_compiled.spv_bin, spv::Op::OpTypeCooperativeVectorMatrixEXT))
+                << "opt level " << level;
+            expect(has_spirv_opcode(mul_compiled.spv_bin, spv::Op::OpCooperativeVectorMatrixLoadEXT))
+                << "opt level " << level;
+            expect(has_spirv_opcode(mul_compiled.spv_bin, spv::Op::OpCooperativeVectorMatrixMulAddEXT))
+                << "opt level " << level;
+            expect_no_nv_cooperative_vector(mul_compiled.spv_bin);
+            features.shader_float16 = true;
+            auto outer_compiled = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+                outer_ast_kernel.function()->function(), &outer_module,
+                ShaderOption{.enable_cache = false}, features);
+            std::string outer_diagnostics;
+            expect(validates_spirv_vulkan_1_2(outer_compiled.spv_bin, outer_diagnostics))
+                << "opt level " << level << ": " << outer_diagnostics;
+            expect(has_spirv_capability(outer_compiled.spv_bin, spv::Capability::CooperativeVectorEXT))
+                << "opt level " << level;
+            expect(has_spirv_capability(outer_compiled.spv_bin, spv::Capability::CooperativeVectorTrainingEXT))
+                << "opt level " << level;
+            expect(has_spirv_capability(outer_compiled.spv_bin, spv::Capability::LongVectorEXT))
+                << "opt level " << level;
+            expect(has_spirv_opcode(outer_compiled.spv_bin, spv::Op::OpTypeCooperativeVectorMatrixEXT))
+                << "opt level " << level;
+            expect(has_spirv_opcode(outer_compiled.spv_bin, spv::Op::OpCooperativeVectorOuterProductEXT))
+                << "opt level " << level;
+            expect(has_spirv_opcode(outer_compiled.spv_bin, spv::Op::OpCooperativeVectorMatrixAccumulateEXT))
+                << "opt level " << level;
+            expect_no_nv_cooperative_vector(outer_compiled.spv_bin);
+        }
+        expect(loaded != nullptr && mul_add != nullptr && splat != nullptr && cast != nullptr && a != nullptr && b != nullptr);
+    };
     return 0;
 }

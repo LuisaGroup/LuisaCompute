@@ -2,6 +2,7 @@
 #include <luisa/runtime/rhi/cuda_capabilities.h>
 #include "device.h"
 #include "device_feature_plan.h"
+#include "vk_cooperative_vector_plan.h"
 #include "float_atomic_policy.h"
 #include "sampler_anisotropy.h"
 #include "user_compute_codegen_route.h"
@@ -2685,12 +2686,29 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
     // vulkanMemoryModel/vulkanMemoryModelDeviceScope were probed once above
     // (`vulkan_memory_model_supported`); this flag records whether they end up
     // requested on the logical device for either cooperative path.
-    bool enable_vulkan_memory_model = false;
     VkPhysicalDeviceCooperativeVectorFeaturesNV cooperative_vector_features_nv{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
         .pNext = nullptr,
         .cooperativeVector = VK_FALSE};
-    if (supported_ext.find(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME) != supported_ext.end()) {
+    VkPhysicalDeviceCooperativeVectorFeaturesEXT cooperative_vector_features_ext{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_EXT,
+        .pNext = nullptr,
+        .cooperativeVector = VK_FALSE,
+        .cooperativeVectorTraining = VK_FALSE,
+        .cooperativeVectorRobustBufferAccess = VK_FALSE};
+    bool nv_extension_supported =
+        supported_ext.find(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME) != supported_ext.end();
+    bool nv_feature_supported = false;
+    bool nv_compute_stage_supported = false;
+    bool ext_extension_supported =
+        supported_ext.find(VK_EXT_COOPERATIVE_VECTOR_EXTENSION_NAME) != supported_ext.end();
+    bool ext_feature_supported = false;
+    bool ext_compute_stage_supported = false;
+    bool ext_training_supported = false;
+    uint32_t ext_max_components_probed = 0u;
+    bool ext_fp32_enabled = false;
+    uint32_t ext_config_count = 0u;
+    if (nv_extension_supported) {
         VkPhysicalDeviceFeatures2 features2{
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
             .pNext = &cooperative_vector_features_nv};
@@ -2702,9 +2720,12 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
             .pNext = &cooperative_vector_properties_nv};
         vkGetPhysicalDeviceProperties2(physical_device, &properties2);
-        if (cooperative_vector_features_nv.cooperativeVector == VK_TRUE &&
-            (cooperative_vector_properties_nv.cooperativeVectorSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) {
-            enable_vulkan_memory_model = vulkan_memory_model_supported;
+        nv_feature_supported =
+            cooperative_vector_features_nv.cooperativeVector == VK_TRUE;
+        nv_compute_stage_supported =
+            (cooperative_vector_properties_nv.cooperativeVectorSupportedStages &
+             VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
+        if (nv_feature_supported && nv_compute_stage_supported) {
             // The replicated-composites prerequisite is the standalone probe
             // above; do not re-probe or re-enable the extension here.
             // Query the list of supported cooperative-vector configurations.
@@ -2779,22 +2800,149 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
                     }
                 }
             }
-          // Enable the extension if the hardware supports it.
-          cooperative_vector_enabled = enable_vulkan_memory_model && enable_replicated_composites;
-          // Recorded for VulkanExtensionStatusExt::cooperative_status(): the
-          // feature bit and compute-stage support already passed above, and the
-          // two SPIR-V prerequisites are exactly the values just probed.
-          cooperative_vector_physical_support = true;
-          cooperative_vector_memory_model = enable_vulkan_memory_model;
-          cooperative_vector_replicated_composites = enable_replicated_composites;
-          if (cooperative_vector_enabled) {
-              enable_device_extension(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME);
-              enable_device_extension(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME);
-              LUISA_INFO("VK_NV_cooperative_vector extension enabled on device.");
-          } else {
-              LUISA_INFO("VK_NV_cooperative_vector disabled: vulkanMemoryModel or shaderReplicatedComposites is unavailable.");
-          }
+            // Selection is finalized by the deterministic planner after the
+            // EXT twin has been probed below.
         }
+    }
+    // Probe VK_EXT_cooperative_vector (cross-vendor). It is a distinct Vulkan
+    // feature with its own feature/property structs and never shares the NV
+    // feature chain.
+    if (ext_extension_supported) {
+        VkPhysicalDeviceFeatures2 ext_features2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &cooperative_vector_features_ext};
+        vkGetPhysicalDeviceFeatures2(physical_device, &ext_features2);
+        ext_feature_supported =
+            cooperative_vector_features_ext.cooperativeVector == VK_TRUE;
+        ext_training_supported =
+            cooperative_vector_features_ext.cooperativeVectorTraining == VK_TRUE;
+        VkPhysicalDeviceCooperativeVectorPropertiesEXT cooperative_vector_properties_ext{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_PROPERTIES_EXT,
+            .pNext = nullptr};
+        VkPhysicalDeviceProperties2 properties2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &cooperative_vector_properties_ext};
+        vkGetPhysicalDeviceProperties2(physical_device, &properties2);
+        ext_compute_stage_supported =
+            (cooperative_vector_properties_ext.cooperativeVectorSupportedStages &
+             VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
+        ext_max_components_probed =
+            cooperative_vector_properties_ext.maxCooperativeVectorComponents;
+        if (ext_feature_supported && ext_compute_stage_supported &&
+            vkGetPhysicalDeviceCooperativeVectorPropertiesEXT != nullptr) {
+            uint32_t prop_count = 0u;
+            VkResult cv_result = vkGetPhysicalDeviceCooperativeVectorPropertiesEXT(
+                physical_device, &prop_count, nullptr);
+            if (cv_result == VK_SUCCESS && prop_count > 0u) {
+                vstd::vector<VkCooperativeVectorPropertiesEXT> cv_props(prop_count);
+                uint32_t query_count = prop_count;
+                for (uint32_t i = 0; i < query_count; ++i) {
+                    cv_props[i] = VkCooperativeVectorPropertiesEXT{};
+                    cv_props[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_VECTOR_PROPERTIES_EXT;
+                }
+                cv_result = vkGetPhysicalDeviceCooperativeVectorPropertiesEXT(
+                    physical_device, &query_count, cv_props.data());
+                if (cv_result == VK_INCOMPLETE || cv_result == VK_SUCCESS) {
+                    constexpr uint32_t max_reasonable = 0x20000000u;
+                    auto actual_count = query_count;
+                    ext_config_count = actual_count;
+                    for (uint32_t i = 0; i < actual_count; ++i) {
+                        auto const &p = cv_props[i];
+                        if (static_cast<uint32_t>(p.inputType) >= max_reasonable ||
+                            static_cast<uint32_t>(p.inputInterpretation) >= max_reasonable ||
+                            static_cast<uint32_t>(p.matrixInterpretation) >= max_reasonable ||
+                            static_cast<uint32_t>(p.biasInterpretation) >= max_reasonable ||
+                            static_cast<uint32_t>(p.resultType) >= max_reasonable) {
+                            LUISA_VERBOSE(
+                                "  CooperativeVectorEXT config[{}]: SKIPPED (corrupted entry)", i);
+                            continue;
+                        }
+                        LUISA_INFO("  CooperativeVectorEXT config[{}]: inputType={}, inputInterp={}, matrixInterp={}, biasInterp={}, resultType={}, transpose={}",
+                                   i,
+                                   static_cast<int>(p.inputType),
+                                   static_cast<int>(p.inputInterpretation),
+                                   static_cast<int>(p.matrixInterpretation),
+                                   static_cast<int>(p.biasInterpretation),
+                                   static_cast<int>(p.resultType),
+                                   static_cast<int>(p.transpose));
+                    }
+                    bool has_fp32_float_config = false;
+                    for (uint32_t i = 0; i < actual_count; ++i) {
+                        auto const &p = cv_props[i];
+                        if (static_cast<uint32_t>(p.inputType) >= max_reasonable) { continue; }
+                        if (p.inputType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                            p.inputInterpretation == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                            p.matrixInterpretation == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                            p.resultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
+                            p.transpose == VK_FALSE) {
+                            has_fp32_float_config = true;
+                            break;
+                        }
+                    }
+                    if (has_fp32_float_config) {
+                        ext_fp32_enabled = true;
+                        LUISA_INFO("VK_EXT_cooperative_vector: FP32 float config supported.");
+                    } else {
+                        LUISA_INFO("VK_EXT_cooperative_vector: FP32 float config NOT supported (quantized configs only).");
+                    }
+                }
+            }
+        }
+    }
+    // Deterministic NV-vs-EXT selection (NV wins when both are usable), with
+    // imported logical devices cleared. SHADER_LONG_VECTOR resolves later in
+    // _init_device, where ext_long_vector_enabled is finalized.
+    auto cooperative_vector_plan = detail::plan_cooperative_vector({
+        .is_imported_device = external_device != VK_NULL_HANDLE,
+        .nv_extension_supported = nv_extension_supported,
+        .nv_feature_supported = nv_feature_supported,
+        .nv_compute_stage_supported = nv_compute_stage_supported,
+        .ext_extension_supported = ext_extension_supported,
+        .ext_feature_supported = ext_feature_supported,
+        .ext_compute_stage_supported = ext_compute_stage_supported,
+        .vulkan_memory_model_supported = vulkan_memory_model_supported,
+        .replicated_composites_enabled = enable_replicated_composites,
+        .shader_long_vector_enabled = false,
+        .ext_training_supported = ext_training_supported,
+        .ext_max_components = ext_max_components_probed,
+    });
+    cooperative_vector_extension = cooperative_vector_plan.selected_extension_name();
+    cooperative_vector_enabled = cooperative_vector_plan.nv_enabled;
+    cooperative_vector_ext_enabled = cooperative_vector_plan.ext_enabled;
+    cooperative_vector_physical_support = cooperative_vector_plan.nv_physical_support;
+    cooperative_vector_ext_physical_support = cooperative_vector_plan.ext_physical_support;
+    cooperative_vector_ext_training_enabled = cooperative_vector_plan.ext_training_enabled;
+    cooperative_vector_ext_long_vector_enabled = cooperative_vector_plan.ext_long_vector_enabled;
+    cooperative_vector_ext_max_components = cooperative_vector_plan.ext_max_components;
+    cooperative_vector_ext_fp32_enabled = ext_fp32_enabled;
+    cooperative_vector_ext_config_count = ext_config_count;
+    const auto any_coop_vec_physical_support =
+        cooperative_vector_plan.nv_physical_support ||
+        cooperative_vector_plan.ext_physical_support;
+    cooperative_vector_memory_model =
+        any_coop_vec_physical_support && vulkan_memory_model_supported;
+    cooperative_vector_replicated_composites =
+        any_coop_vec_physical_support && enable_replicated_composites;
+    cooperative_vector_features_ext.cooperativeVector =
+        cooperative_vector_ext_enabled ? VK_TRUE : VK_FALSE;
+    cooperative_vector_features_ext.cooperativeVectorTraining =
+        cooperative_vector_ext_training_enabled ? VK_TRUE : VK_FALSE;
+    cooperative_vector_features_ext.cooperativeVectorRobustBufferAccess = VK_FALSE;
+    if (cooperative_vector_plan.nv_enabled) {
+        enable_device_extension(VK_NV_COOPERATIVE_VECTOR_EXTENSION_NAME);
+        enable_device_extension(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME);
+        LUISA_INFO("VK_NV_cooperative_vector extension enabled on device.");
+    } else if (cooperative_vector_plan.ext_enabled) {
+        enable_device_extension(VK_EXT_COOPERATIVE_VECTOR_EXTENSION_NAME);
+        enable_device_extension(VK_EXT_SHADER_REPLICATED_COMPOSITES_EXTENSION_NAME);
+        LUISA_INFO("VK_EXT_cooperative_vector extension enabled on device "
+                   "(training={}, maxComponents={}).",
+                   static_cast<int>(cooperative_vector_ext_training_enabled),
+                   cooperative_vector_ext_max_components);
+    } else if (cooperative_vector_plan.nv_physical_support) {
+        LUISA_INFO("VK_NV_cooperative_vector disabled: vulkanMemoryModel or shaderReplicatedComposites is unavailable.");
+    } else if (cooperative_vector_plan.ext_physical_support) {
+        LUISA_INFO("VK_EXT_cooperative_vector disabled: vulkanMemoryModel or shaderReplicatedComposites is unavailable.");
     }
     {
         VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features{
@@ -3179,6 +3327,14 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
           cooperative_vector_replicated_composites = false;
           shader_replicated_composites_enabled = false;
           cooperative_vector_config_count = 0u;
+          cooperative_vector_extension = nullptr;
+          cooperative_vector_ext_enabled = false;
+          cooperative_vector_ext_physical_support = false;
+          cooperative_vector_ext_training_enabled = false;
+          cooperative_vector_ext_long_vector_enabled = false;
+          cooperative_vector_ext_fp32_enabled = false;
+          cooperative_vector_ext_max_components = 0u;
+          cooperative_vector_ext_config_count = 0u;
           // The integer-dot-product and cooperative-matrix answers are
           // republished from the physical-device probes below only for an
           // owned logical device, so clear them here first.
@@ -3422,6 +3578,12 @@ if (_optional_extensions.requested(
             VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
     _optional_extensions.resolve();
+    // SHADER_LONG_VECTOR is resolved here; finalize the EXT long-vector
+    // capability exactly against the extension actually enabled on the
+    // logical device.
+    cooperative_vector_ext_long_vector_enabled =
+        cooperative_vector_ext_enabled &&
+        optional_extension_enabled(detail::OptionalExtension::SHADER_LONG_VECTOR);
     _frame_boundary_enabled = optional_extension_enabled(detail::OptionalExtension::FRAME_BOUNDARY);
     for (auto name : _optional_extensions.enabled_extension_names()) {
         enable_device_extension(name);
@@ -3659,6 +3821,9 @@ if (_optional_extensions.requested(
     if (cooperative_vector_enabled) {
         cooperative_vector_features_nv.pNext = feature_next;
         feature_next = &cooperative_vector_features_nv;
+    } else if (cooperative_vector_ext_enabled) {
+        cooperative_vector_features_ext.pNext = feature_next;
+        feature_next = &cooperative_vector_features_ext;
     }
     // The replicated-composite feature is enabled for every reason that needs
     // it: the standalone splat-composite optimization and the cooperative
@@ -3711,7 +3876,7 @@ if (_optional_extensions.requested(
     // [[vk::ext_reference]]). Only enable the device feature when a
     // cooperative-matrix/vector extension is active.
     bool enable_variable_pointers_storage_buffer = false;
-    if (enabled_cooperative_matrix_ext != CooperativeMatrixExt::None || cooperative_vector_enabled) {
+    if (enabled_cooperative_matrix_ext != CooperativeMatrixExt::None || cooperative_vector_enabled || cooperative_vector_ext_enabled) {
         VkPhysicalDeviceVulkan11Features vk11_vp_features{
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
             .pNext = nullptr};
@@ -3781,20 +3946,20 @@ if (_optional_extensions.requested(
         // workgroup-scope forms, so either path enables it -- but only when the
         // physical device really reported both feature bits.
         .vulkanMemoryModel =
-            (cooperative_vector_enabled ||
+            (cooperative_vector_enabled || cooperative_vector_ext_enabled ||
              enabled_cooperative_matrix_ext != CooperativeMatrixExt::None) &&
                     vulkan_memory_model_supported ?
                 VK_TRUE :
                 VK_FALSE,
         .vulkanMemoryModelDeviceScope =
-            (cooperative_vector_enabled ||
+            (cooperative_vector_enabled || cooperative_vector_ext_enabled ||
              enabled_cooperative_matrix_ext != CooperativeMatrixExt::None) &&
                     vulkan_memory_model_supported ?
                 VK_TRUE :
                 VK_FALSE};
     vulkan_memory_model_enabled =
         !external_device &&
-        (cooperative_vector_enabled ||
+        (cooperative_vector_enabled || cooperative_vector_ext_enabled ||
          enabled_cooperative_matrix_ext != CooperativeMatrixExt::None) &&
         vulkan_memory_model_supported;
     // Publish the two cooperative-matrix component-type negotiations. An
@@ -5325,6 +5490,8 @@ uint64_t Device::enabled_spirv_artifact_features() const noexcept {
            target_feature::shader_untyped_pointers);
     enable(owned_logical_device && cooperative_vector_enabled,
            target_feature::cooperative_vector);
+    enable(owned_logical_device && cooperative_vector_ext_enabled,
+           target_feature::cooperative_vector_ext);
     // VK_KHR_shader_integer_dot_product: the logical device enabled
     // shaderIntegerDotProduct, so an artifact may declare DotProductKHR /
     // DotProductInput4x8BitPackedKHR and emit OpSDot/OpUDot/OpSUDot. Without
@@ -6992,65 +7159,6 @@ void Device::set_stream_log_callback(uint64_t stream_handle,
     }
     reinterpret_cast<Stream *>(stream_handle)->logger = callback;
 }
-namespace {
-// Per-name answer for the two cooperative families, which the backend negotiates
-// outside the optional-extension registry (see VulkanCooperativeStatus).
-// `known == false` means the name is neither of them and the caller must fall
-// back to the registry lookup.
-//
-// Semantics, deliberately narrower than the registry's:
-//   supported/enabled -> this exact extension name is the one the backend
-//                        enabled, i.e. one the physical device attested. A twin
-//                        the backend did not pick reports false (not attested),
-//                        never "the device lacks it" -- cooperative_status()
-//                        reports which twin was picked.
-//   active            -> the backend routes work through it. False for every
-//                        cooperative-matrix name on purpose: nothing in this tree
-//                        lowers to a cooperative-matrix instruction.
-struct CooperativeNameAnswer {
-    bool known{false};
-    bool supported{false};
-    bool enabled{false};
-    bool active{false};
-};
-
-[[nodiscard]] CooperativeNameAnswer cooperative_name_answer(
-    luisa::string_view name,
-    const char *matrix_extension /* nullptr = none */,
-    bool matrix_workgroup_scope,
-    bool vector_physical_support,
-    bool vector_enabled) noexcept {
-    CooperativeNameAnswer answer{.known = true};
-    if (name == luisa::string_view{"VK_NV_cooperative_vector"}) {
-        answer.supported = vector_physical_support;
-        answer.enabled = vector_enabled;
-        // The SPIR-V target feature is enabled exactly when the extension is,
-        // so the codegen does route cooperative-vector operations to it.
-        answer.active = vector_enabled;
-        return answer;
-    }
-    if (name == luisa::string_view{"VK_NV_cooperative_matrix"}) {
-        answer.supported = matrix_extension != nullptr &&
-                           luisa::string_view{matrix_extension} ==
-                               luisa::string_view{"VK_NV_cooperative_matrix"};
-        answer.enabled = answer.supported;
-        return answer;
-    }
-    if (name == luisa::string_view{"VK_KHR_cooperative_matrix"}) {
-        // The KHR spelling is also what carries the NV2 workgroup-scope feature.
-        answer.supported = matrix_extension != nullptr;
-        answer.enabled = answer.supported;
-        return answer;
-    }
-    if (name == luisa::string_view{"VK_NV_cooperative_matrix2"}) {
-        answer.supported = matrix_extension != nullptr && matrix_workgroup_scope;
-        answer.enabled = answer.supported;
-        return answer;
-    }
-    answer.known = false;
-    return answer;
-}
-}// namespace
 
 void Device::VulkanExtensionStatusExtImpl::build() noexcept {
     if (!_cache.empty()) { return; }
@@ -7081,11 +7189,15 @@ bool Device::VulkanExtensionStatusExtImpl::is_supported(
     luisa::string_view extension) const noexcept {
     // The cooperative families are negotiated outside the registry; answer for
     // them from the recorded negotiation instead of reporting "unknown name".
-    auto cooperative = cooperative_name_answer(
-        extension, _device->cooperative_matrix_extension,
-        _device->cooperative_matrix_workgroup_scope,
-        _device->cooperative_vector_physical_support,
-        _device->cooperative_vector_enabled);
+    auto cooperative = detail::cooperative_name_answer(
+        extension,
+        detail::CooperativeNameQuery{
+            .matrix_extension = _device->cooperative_matrix_extension,
+            .matrix_workgroup_scope = _device->cooperative_matrix_workgroup_scope,
+            .vector_nv_physical_support = _device->cooperative_vector_physical_support,
+            .vector_nv_enabled = _device->cooperative_vector_enabled,
+            .vector_ext_physical_support = _device->cooperative_vector_ext_physical_support,
+            .vector_ext_enabled = _device->cooperative_vector_ext_enabled});
     if (cooperative.known) { return cooperative.supported; }
     auto id = detail::optional_extension_from_name(extension);
     return id != detail::OptionalExtension::COUNT &&
@@ -7094,11 +7206,15 @@ bool Device::VulkanExtensionStatusExtImpl::is_supported(
 
 bool Device::VulkanExtensionStatusExtImpl::is_enabled(
     luisa::string_view extension) const noexcept {
-    auto cooperative = cooperative_name_answer(
-        extension, _device->cooperative_matrix_extension,
-        _device->cooperative_matrix_workgroup_scope,
-        _device->cooperative_vector_physical_support,
-        _device->cooperative_vector_enabled);
+    auto cooperative = detail::cooperative_name_answer(
+        extension,
+        detail::CooperativeNameQuery{
+            .matrix_extension = _device->cooperative_matrix_extension,
+            .matrix_workgroup_scope = _device->cooperative_matrix_workgroup_scope,
+            .vector_nv_physical_support = _device->cooperative_vector_physical_support,
+            .vector_nv_enabled = _device->cooperative_vector_enabled,
+            .vector_ext_physical_support = _device->cooperative_vector_ext_physical_support,
+            .vector_ext_enabled = _device->cooperative_vector_ext_enabled});
     if (cooperative.known) { return cooperative.enabled; }
     auto id = detail::optional_extension_from_name(extension);
     return id != detail::OptionalExtension::COUNT &&
@@ -7107,11 +7223,15 @@ bool Device::VulkanExtensionStatusExtImpl::is_enabled(
 
 bool Device::VulkanExtensionStatusExtImpl::is_active(
     luisa::string_view extension) const noexcept {
-    auto cooperative = cooperative_name_answer(
-        extension, _device->cooperative_matrix_extension,
-        _device->cooperative_matrix_workgroup_scope,
-        _device->cooperative_vector_physical_support,
-        _device->cooperative_vector_enabled);
+    auto cooperative = detail::cooperative_name_answer(
+        extension,
+        detail::CooperativeNameQuery{
+            .matrix_extension = _device->cooperative_matrix_extension,
+            .matrix_workgroup_scope = _device->cooperative_matrix_workgroup_scope,
+            .vector_nv_physical_support = _device->cooperative_vector_physical_support,
+            .vector_nv_enabled = _device->cooperative_vector_enabled,
+            .vector_ext_physical_support = _device->cooperative_vector_ext_physical_support,
+            .vector_ext_enabled = _device->cooperative_vector_ext_enabled});
     if (cooperative.known) { return cooperative.active; }
     auto id = detail::optional_extension_from_name(extension);
     return id != detail::OptionalExtension::COUNT &&
@@ -7135,6 +7255,22 @@ Device::VulkanExtensionStatusExtImpl::cooperative_status() const noexcept {
     status.vector_enabled = device.cooperative_vector_enabled;
     status.vector_fp32_config = device.cooperative_vector_fp32_enabled;
     status.vector_config_count = device.cooperative_vector_config_count;
+    status.vector_extension =
+        device.cooperative_vector_extension != nullptr ?
+            luisa::string{device.cooperative_vector_extension} :
+            luisa::string{};
+    status.vector_ext_physical_support =
+        device.cooperative_vector_ext_physical_support;
+    status.vector_ext_enabled = device.cooperative_vector_ext_enabled;
+    status.vector_ext_training_enabled =
+        device.cooperative_vector_ext_training_enabled;
+    status.vector_ext_long_vector_enabled =
+        device.cooperative_vector_ext_long_vector_enabled;
+    status.vector_ext_max_components =
+        device.cooperative_vector_ext_max_components;
+    status.vector_ext_fp32_config = device.cooperative_vector_ext_fp32_enabled;
+    status.vector_ext_config_count =
+        device.cooperative_vector_ext_config_count;
     // Enumerated cooperative-matrix configurations, verbatim from the
     // negotiation so a run log can state which shapes this device really
     // offers (P0-2 step 3 / P1-1 gate on these, never on `matrix_enabled`).

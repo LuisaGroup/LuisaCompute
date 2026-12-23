@@ -13,16 +13,28 @@
 
 namespace luisa::compute::detail {
 
-// Workarounds for vendored SPIRV-Tools omitting `"SPV_EXT_replicated_composites"`
-// and `"SPV_KHR_expect_assume"` from the extension allowlists of
-// AggressiveDCEPass, LocalAccessChainConvertPass,
-// LocalSingleBlockLoadStoreElimPass, and LocalSingleStoreElimPass (and lacking
-// optimization support for `OpCompositeConstructReplicateEXT`).
+// Workarounds for vendored SPIRV-Tools extension allowlists and composite
+// optimization gaps.
 //
-// Following the same pattern as `spirv_fma_rewrite.h`, we temporarily lower
-// those two extensions before `spirv-opt` so all legalization/optimization passes
-// run at full effectiveness, and re-promote them immediately before the final
+// `"SPV_KHR_expect_assume"` is still omitted from the extension allowlists of
+// AggressiveDCEPass, LocalAccessChainConvertPass,
+// LocalSingleBlockLoadStoreElimPass, and LocalSingleStoreElimPass, so its
+// demote/promote workaround remains required. `"SPV_KHR_fma"` in
+// `spirv_fma_rewrite.h` is still in the same state. Following the same pattern
+// as `spirv_fma_rewrite.h`, we temporarily lower the extension before
+// `spirv-opt` so all legalization/optimization passes run at full
+// effectiveness, and re-promote it immediately before the final
 // `validate_and_commit_spirv_transform` validation pass.
+//
+// Vendored SPIRV-Tools (since commit 893d515f) now allows
+// `"SPV_EXT_replicated_composites"`, `"SPV_EXT_long_vector"`, and
+// `"SPV_EXT_cooperative_vector"` in all four passes. The replicated-composite
+// demotion below is therefore retained strictly as an optimization
+// normalization, not as a pass-allowlist workaround: SPIRV-Tools passes such as
+// `InsertExtractElimPass`, the folding rules, and `VectorDCE` still do not
+// optimize `OpCompositeConstructReplicateEXT`, so lowering it to
+// `OpCompositeConstruct` before `spirv-opt` and re-promoting afterwards keeps
+// those passes effective.
 
 namespace spirv_opt_ext_detail {
 
@@ -161,7 +173,14 @@ struct ReplicatedTypeTable {
                 if (all_same) {
                     composites[words[i + 1u]] = {.count = member_count, .uniform = true};
                 }
-            } else if (op == spv::Op::OpTypeCooperativeVectorNV && wc >= 2u) {
+            } else if (wc >= 2u &&
+                       (op == spv::Op::OpTypeCooperativeVectorNV ||
+                        op == spv::Op::OpTypeCooperativeVectorMatrixEXT)) {
+                // `OpTypeVectorIdEXT` (SPV_EXT_long_vector) shares the exact
+                // opcode value 5288 with `OpTypeCooperativeVectorNV`, so this
+                // arm conservatively marks both type forms. Also exclude
+                // `OpTypeCooperativeVectorMatrixEXT` (5387) from the
+                // replicated-composite demote/promote rewrite.
                 coop_vector_types.insert(words[i + 1u]);
             } else if (op == spv::Op::OpSpecConstantCompositeReplicateEXT) {
                 has_spec_replicate = true;
@@ -198,7 +217,8 @@ struct ReplicatedTypeTable {
 // `OpCapability ReplicatedCompositesEXT` and
 // `OpExtension "SPV_EXT_replicated_composites"` before `spirv-opt`.
 // Returns true if the module declared/used replicated composites and was
-// safely rewritten. Leaves cooperative-vector or spec-constant uses untouched
+// safely rewritten. Leaves cooperative-vector, vector-id and
+// cooperative-vector-matrix types or spec-constant uses untouched
 // (conservatively returning false).
 [[nodiscard]] inline bool demote_replicated_composites_for_spirv_opt(
     std::vector<uint32_t> &words) {

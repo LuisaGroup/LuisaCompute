@@ -23,7 +23,7 @@ int main(int argc, char *argv[]) {
         argc, const_cast<const char **>(argv));
 
     "spirv_target_feature_mask_has_stable_named_values"_test = [] {
-        constexpr std::array<uint64_t, 62u> expected_bits{
+        constexpr std::array<uint64_t, 63u> expected_bits{
             0x0000000000000001ull,
             0x0000000000000002ull,
             0x0000000000000004ull,
@@ -85,8 +85,9 @@ int main(int argc, char *argv[]) {
         0x0400000000000000ull,
         0x0800000000000000ull,
         0x1000000000000000ull,
-        0x2000000000000000ull};
-        constexpr std::array<luisa::string_view, 62u> expected_names{
+        0x2000000000000000ull,
+        0x4000000000000000ull};
+        constexpr std::array<luisa::string_view, 63u> expected_names{
             "shaderSampledImageArrayDynamicIndexing",
             "shaderSampledImageArrayNonUniformIndexing",
             "shaderResourceMinLod",
@@ -148,7 +149,8 @@ int main(int argc, char *argv[]) {
         "shaderIntegerDotProduct",
         "cooperativeMatrix",
         "shaderBufferFloat64Atomics",
-        "shaderBufferFloat64AtomicAdd"};
+        "shaderBufferFloat64AtomicAdd",
+        "cooperativeVectorEXT"};
 
         constexpr auto &features =
             lc::spirv::spirv_target_feature_descriptions;
@@ -162,7 +164,7 @@ int main(int argc, char *argv[]) {
                    expected_names[i]);
         }
 expect(eq(lc::spirv::target_feature::known_mask,
-                     0x3fffffffffffffffull));
+                     0x7fffffffffffffffull));
         expect(lc::spirv::spirv_target_feature_name(0u).empty());
         expect(lc::spirv::spirv_target_feature_name(
                    expected_bits[0] | expected_bits[1])

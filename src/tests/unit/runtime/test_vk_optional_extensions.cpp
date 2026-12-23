@@ -267,6 +267,41 @@ void check_status_consistency(Device &device, bool expect_none_enabled) {
         expect(capabilities.descriptor_heap.requested)
             << "the default configuration requests VK_EXT_descriptor_heap";
     }
+    // Cooperative vector NV/EXT are negotiated outside the registry and
+    // reported through cooperative_status(); the per-name queries must agree
+    // with it and the two twins must never be enabled simultaneously.
+    auto cooperative = ext->cooperative_status();
+    constexpr auto nv_vector_name = "VK_NV_cooperative_vector";
+    constexpr auto ext_vector_name = "VK_EXT_cooperative_vector";
+    expect(cooperative.vector_enabled == ext->is_enabled(nv_vector_name));
+    expect(cooperative.vector_physical_support ==
+           ext->is_supported(nv_vector_name));
+    expect(cooperative.vector_enabled == ext->is_active(nv_vector_name));
+    expect(cooperative.vector_ext_enabled == ext->is_enabled(ext_vector_name));
+    expect(cooperative.vector_ext_physical_support ==
+           ext->is_supported(ext_vector_name));
+    expect(cooperative.vector_ext_enabled == ext->is_active(ext_vector_name));
+    expect(!(cooperative.vector_enabled && cooperative.vector_ext_enabled))
+        << "NV and EXT cooperative vector must never both be enabled";
+    auto expected_extension = cooperative.vector_enabled ?
+        luisa::string_view{nv_vector_name} :
+        (cooperative.vector_ext_enabled ?
+             luisa::string_view{ext_vector_name} :
+             luisa::string_view{});
+    expect(luisa::string_view{cooperative.vector_extension} == expected_extension)
+        << "vector_extension must name the enabled twin or be empty";
+    expect(!cooperative.vector_ext_training_enabled ||
+           cooperative.vector_ext_enabled);
+    expect(!cooperative.vector_ext_long_vector_enabled ||
+           cooperative.vector_ext_enabled);
+    if (expect_none_enabled) {
+        // Cooperative vector is negotiated outside the optional-extension
+        // registry (so the all-disabled config still leaves the NV/EXT
+        // choice to the device), but its EXT long-vector companion must
+        // never be reported on a device with every registry switch off.
+        expect(!cooperative.vector_ext_long_vector_enabled)
+            << "AllDisabledVkConfig must keep ext long-vector off";
+    }
     // Plan P6.2: the SM count is never a device attribute. Neither device of
     // this test supplies a calibration input, so both must report unknown and
     // must not answer a number.

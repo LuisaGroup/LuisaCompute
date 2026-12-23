@@ -1,0 +1,15 @@
+# Pinned revision of the src/ext/spirv-headers submodule.
+#
+# src/ext/spirv-headers and src/ext/SPIRV-Tools are a pinned pair:
+# SPIRV-Tools synthesises its operand and instruction tables from the SPIR-V
+# grammar in spirv-headers, so a newer grammar can emit SPV_OPERAND_TYPE_*
+# enumerants that the vendored SPIRV-Tools does not know.
+#
+# The expected revision lives here rather than in src/ext/SPIRV-Tools/DEPS
+# because the build never reads DEPS (it only feeds Chromium's gclient) and
+# every upstream "roll deps" merge rewrites spirv_headers_revision there,
+# which would silently move this guard and make unrelated submodule bumps fail
+# Keep this value equal to the current spirv-headers HEAD
+# when moving both submodules together. scripts/update_submodule.py
+# checks out this revision (detached HEAD) instead of the branch tip.
+ce4f29cd5a7b810166292fcf2bb0f7fb9918c60e

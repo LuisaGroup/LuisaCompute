@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -159,6 +160,115 @@ template<typename Kernel>
 [[nodiscard]] bool contains(luisa::string_view text,
                             luisa::string_view needle) noexcept {
     return text.find(needle) != luisa::string_view::npos;
+}
+
+// Collects scalar float32/uint32 constant literal words from a constant result
+// tree (scalar constant, null constant, or composite of constants).
+void collect_scalar_constant_words(
+    const std::vector<uint32_t> &words, uint32_t id,
+    std::unordered_map<uint32_t, uint32_t> &constants,
+    std::vector<uint32_t> &out, uint32_t depth = 0u) {
+    if (depth > 8u) { return; }
+    auto it = constants.find(id);
+    if (it != constants.end()) {
+        out.push_back(it->second);
+        return;
+    }
+    for (size_t off = 5u; off < words.size();) {
+        auto wc = static_cast<size_t>(words[off] >> 16u);
+        if (wc == 0u || wc > words.size() - off) { break; }
+        auto op = static_cast<spv::Op>(words[off] & 0xffffu);
+        if (op == spv::Op::OpConstantComposite &&
+            wc >= 3u && words[off + 2u] == id) {
+            for (size_t k = 3u; k < wc; ++k) {
+                collect_scalar_constant_words(
+                    words, words[off + k], constants, out, depth + 1u);
+            }
+            return;
+        }
+        off += wc;
+    }
+}
+
+// Returns the literal words of every stored scalar uint32/float32 constant in
+// instruction order.
+[[nodiscard]] std::vector<uint32_t> stored_scalar_constants(
+    const std::vector<uint32_t> &words, bool want_float) {
+    std::unordered_map<uint32_t, bool> matching_types;
+    std::unordered_map<uint32_t, uint32_t> constants;
+    std::vector<uint32_t> stored;
+    for (size_t off = 5u; off < words.size();) {
+        auto wc = static_cast<size_t>(words[off] >> 16u);
+        if (wc == 0u || wc > words.size() - off) { break; }
+        auto op = static_cast<spv::Op>(words[off] & 0xffffu);
+        if (op == spv::Op::OpTypeFloat && wc >= 3u) {
+            if (want_float && words[off + 2u] == 32u) {
+                matching_types[words[off + 1u]] = true;
+            }
+        } else if (op == spv::Op::OpTypeInt && wc >= 4u) {
+            if (!want_float && words[off + 2u] == 32u &&
+                words[off + 3u] == 0u) {
+                matching_types[words[off + 1u]] = true;
+            }
+        } else if (op == spv::Op::OpConstant && wc >= 4u) {
+            if (matching_types.contains(words[off + 1u])) {
+                constants[words[off + 2u]] = words[off + 3u];
+            }
+        } else if (op == spv::Op::OpConstantNull && wc >= 3u) {
+            if (matching_types.contains(words[off + 1u])) {
+                constants[words[off + 2u]] = 0u;
+            }
+        } else if (op == spv::Op::OpStore && wc >= 3u) {
+            collect_scalar_constant_words(
+                words, words[off + 2u], constants, stored);
+        }
+        off += wc;
+    }
+    return stored;
+}
+
+// A minimal valid compute module that only declares one optional capability
+// (and its SPIR-V extension, when the capability needs one).
+[[nodiscard]] std::vector<uint32_t> assemble_capability_module(
+    std::string_view capability, std::string_view extension) {
+    std::string assembly = "OpCapability Shader\n";
+    if (!capability.empty()) {
+        assembly += "OpCapability ";
+        assembly += capability;
+        assembly += "\n";
+    }
+    if (!extension.empty()) {
+        assembly += "OpExtension \"";
+        assembly += extension;
+        assembly += "\"\n";
+    }
+    assembly += R"(
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%function = OpTypeFunction %void
+%main = OpFunction %void None %function
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+    spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+    std::vector<uint32_t> words;
+    std::string diagnostics;
+    tools.SetMessageConsumer(
+        [&diagnostics](spv_message_level_t, const char *,
+                       const spv_position_t &, const char *message) {
+            if (!diagnostics.empty()) { diagnostics.push_back('\n'); }
+            diagnostics.append(message);
+        });
+    expect(tools.Assemble(assembly, &words))
+        << "failed to assemble the capability fixture: " << diagnostics
+        << "\n" << assembly;
+    expect(tools.Validate(words))
+        << "capability fixture must validate: " << diagnostics
+        << "\n" << assembly;
+    return words;
 }
 
 [[nodiscard]] size_t count_occurrences(luisa::string_view text,
@@ -2854,10 +2964,17 @@ int main(int argc, char *argv[]) {
             << "a volatile access must never carry a sub-word alignment";
     };
 
-    // 4C: SPV_KHR_expect_assume and SPV_EXT_replicated_composites must not make
-    // SPIRV-Tools' ADCE / LocalAccessChain / LocalSingleStore /
-    // LocalSingleBlockLoadStore passes silently no-op, and sub-vector
-    // composites must never be mis-promoted to OpCompositeConstructReplicateEXT.
+    // 4C: SPV_KHR_expect_assume is still omitted from the extension allowlists
+    // of SPIRV-Tools' ADCE / LocalAccessChain / LocalSingleStore /
+    // LocalSingleBlockLoadStore passes, while SPV_EXT_replicated_composites is
+    // allowed by all four passes since SPIRV-Tools 893d515f. The replicated
+    // composite demotion/re-promotion remains an optimization normalization
+    // because passes such as InsertExtractElimPass and VectorDCE still do not
+    // optimize OpCompositeConstructReplicateEXT, and sub-vector composites must
+    // must never be mis-promoted to it. Every optimizer level must keep the
+    // module valid and the requirements exact: levels 1-3 still shrink the
+    // module and eliminate any Function-scope scratch variable, while level 0
+    // preserves the unoptimized bytes exactly.
     "spirv_expect_assume_and_replicated_composites_do_not_disable_spirv_opt"_test = [] {
         constexpr auto enabled =
             lc::spirv::target_feature::shader_expect_assume |
@@ -2882,13 +2999,6 @@ int main(int argc, char *argv[]) {
             return compile_spirv_fixture(
                 kernel, lc::spirv::SpirvTargetFeatures{});
         }();
-        auto opt_on = compile_spirv_fixture(kernel, features);
-        auto opt_off = compile_spirv_fixture(
-            kernel, lc::spirv::SpirvTargetFeatures{});
-        expect(eq(opt_on.required_features, enabled));
-        expect(contains(opt_on.text, "OpExpectKHR"));
-        expect(contains(opt_on.text, "OpConstantCompositeReplicateEXT"));
-        expect(contains(opt_on.text, "OpCompositeConstructReplicateEXT"));
         auto count_function_variables = [](luisa::span<const uint32_t> words) noexcept {
             size_t count = 0u;
             for (size_t off = 5u; off < words.size();) {
@@ -2904,34 +3014,274 @@ int main(int argc, char *argv[]) {
             }
             return count;
         };
-        expect(eq(count_function_variables(opt_on.words), 0u))
-            << "Function-scope local scratch variable must be eliminated by "
-               "spirv-opt even with ExpectAssumeKHR and ReplicatedCompositesEXT:\n"
-            << opt_on.text;
-        expect(opt_on.words.size() < unopt.words.size())
-            << "optimized module with extensions (" << opt_on.words.size()
-            << ") must shrink vs unoptimized (" << unopt.words.size() << ")";
-        expect(opt_off.words.size() < unopt_off.words.size())
-            << "baseline optimized module (" << opt_off.words.size()
-            << ") must shrink vs baseline unoptimized ("
-            << unopt_off.words.size() << ")";
-        const auto saved_on =
-            static_cast<ptrdiff_t>(unopt.words.size()) -
-            static_cast<ptrdiff_t>(opt_on.words.size());
-        const auto saved_off =
-            static_cast<ptrdiff_t>(unopt_off.words.size()) -
-            static_cast<ptrdiff_t>(opt_off.words.size());
-        const auto ext_overhead =
-            static_cast<ptrdiff_t>(unopt.words.size()) -
-            static_cast<ptrdiff_t>(unopt_off.words.size());
-        expect(saved_on >= saved_off)
-            << "extension opt savings (" << saved_on
-            << ") must match or exceed baseline opt savings (" << saved_off
-            << ")";
-        expect(static_cast<ptrdiff_t>(opt_on.words.size()) <=
-               static_cast<ptrdiff_t>(opt_off.words.size()) + ext_overhead)
-            << "extension opt size (" << opt_on.words.size()
-            << ") exceeds baseline opt (" << opt_off.words.size()
-            << ") + static extension overhead (" << ext_overhead << ")";
+        for (auto level_text : {"0", "1", "2", "3"}) {
+            const auto level = std::atoi(level_text);
+            ScopedEnvironmentVariable opt_level{
+                "LUISA_SPIRV_OPT_LEVEL", level_text};
+            auto opt_on = compile_spirv_fixture(kernel, features);
+            auto opt_off = compile_spirv_fixture(
+                kernel, lc::spirv::SpirvTargetFeatures{});
+            expect(eq(opt_on.required_features, enabled));
+            expect(contains(opt_on.text, "OpExpectKHR"));
+            expect(contains(opt_on.text, "OpConstantCompositeReplicateEXT"));
+            expect(contains(opt_on.text, "OpCompositeConstructReplicateEXT"));
+            if (level == 0) {
+                expect(opt_on.words == unopt.words)
+                    << "optimizer level 0 must preserve the unoptimized module";
+                expect(opt_off.words == unopt_off.words)
+                    << "optimizer level 0 must preserve the baseline module";
+                continue;
+            }
+            expect(eq(count_function_variables(opt_on.words), 0u))
+                << "Function-scope local scratch variable must be eliminated by "
+                   "spirv-opt at level "
+                << level << ":\n"
+                << opt_on.text;
+            expect(opt_on.words.size() < unopt.words.size())
+                << "optimized module with extensions (" << opt_on.words.size()
+                << ") must shrink vs unoptimized (" << unopt.words.size()
+                << ") at level " << level;
+            expect(opt_off.words.size() < unopt_off.words.size())
+                << "baseline optimized module (" << opt_off.words.size()
+                << ") must shrink vs baseline unoptimized ("
+                << unopt_off.words.size() << ") at level " << level;
+            const auto saved_on =
+                static_cast<ptrdiff_t>(unopt.words.size()) -
+                static_cast<ptrdiff_t>(opt_on.words.size());
+            const auto saved_off =
+                static_cast<ptrdiff_t>(unopt_off.words.size()) -
+                static_cast<ptrdiff_t>(opt_off.words.size());
+            const auto ext_overhead =
+                static_cast<ptrdiff_t>(unopt.words.size()) -
+                static_cast<ptrdiff_t>(unopt_off.words.size());
+            expect(saved_on >= saved_off)
+                << "extension opt savings (" << saved_on
+                << ") must match or exceed baseline opt savings (" << saved_off
+                << ") at level " << level;
+            expect(static_cast<ptrdiff_t>(opt_on.words.size()) <=
+                   static_cast<ptrdiff_t>(opt_off.words.size()) + ext_overhead)
+                << "extension opt size (" << opt_on.words.size()
+                << ") exceeds baseline opt (" << opt_off.words.size()
+                << ") + static extension overhead (" << ext_overhead
+                << ") at level " << level;
+        }
+    };
+
+    "spirv_xir_clz_ctz_constant_folding_is_exact_across_opt_levels"_test = [] {
+        Kernel1D kernel = [](BufferUInt out) noexcept {
+            out.write(0u, clz(def(0u)));
+            out.write(1u, clz(def(1u)));
+            out.write(2u, clz(def(16u)));
+            out.write(3u, clz(def(0x80000000u)));
+            out.write(4u, clz(def(0xffffffffu)));
+            out.write(5u, ctz(def(0u)));
+            out.write(6u, ctz(def(1u)));
+            out.write(7u, ctz(def(16u)));
+            out.write(8u, ctz(def(0x80000000u)));
+            out.write(9u, ctz(def(0xffffffffu)));
+        };
+        std::vector<uint32_t> expected{
+            32u, 31u, 27u, 0u, 0u,
+            32u, 0u, 4u, 31u, 0u};
+        std::sort(expected.begin(), expected.end());
+        for (auto level : {"2", "3"}) {
+            ScopedEnvironmentVariable opt_level{"LUISA_SPIRV_OPT_LEVEL", level};
+            auto compiled = compile_spirv_fixture(kernel);
+            expect(eq(compiled.required_features, 0u));
+            expect(!contains(compiled.text, "FindUMsb"))
+                << "CLZ constant folding must remove FindUMsb:\n"
+                << compiled.text;
+            expect(!contains(compiled.text, "FindILsb"))
+                << "CTZ constant folding must remove FindILsb:\n"
+                << compiled.text;
+            auto stored = stored_scalar_constants(compiled.words, false);
+            std::sort(stored.begin(), stored.end());
+            expect(stored == expected)
+                << "optimizer level " << level
+                << " must fold CLZ/CTZ to the exact reference constants";
+        }
+    };
+
+    "spirv_xir_rint_constant_folding_is_exact_across_opt_levels"_test = [] {
+        Kernel1D kernel = [](BufferFloat out) noexcept {
+            out.write(0u, rint(def(0.5f)));
+            out.write(1u, rint(def(-0.5f)));
+            out.write(2u, rint(def(1.5f)));
+            out.write(3u, rint(def(-1.5f)));
+            out.write(4u, rint(def(2.5f)));
+            out.write(5u, rint(def(-2.5f)));
+            out.write(6u, rint(def(3.5f)));
+            out.write(7u, rint(def(-3.5f)));
+            out.write(8u, rint(def(0.0f)));
+            out.write(9u, rint(def(-0.0f)));
+        };
+        std::vector<uint32_t> expected{
+            0x00000000u, 0x80000000u,
+            0x40000000u, 0xc0000000u,
+            0x40000000u, 0xc0000000u,
+            0x40800000u, 0xc0800000u,
+            0x00000000u, 0x80000000u};
+        std::sort(expected.begin(), expected.end());
+        for (auto level : {"2", "3"}) {
+            ScopedEnvironmentVariable opt_level{"LUISA_SPIRV_OPT_LEVEL", level};
+            auto compiled = compile_spirv_fixture(kernel);
+            expect(eq(compiled.required_features, 0u));
+            expect(!contains(compiled.text, "RoundEven"))
+                << "RINT constant folding must remove RoundEven:\n"
+                << compiled.text;
+            auto stored = stored_scalar_constants(compiled.words, true);
+            std::sort(stored.begin(), stored.end());
+            expect(stored == expected)
+                << "optimizer level " << level
+                << " must fold RINT to the exact IEEE-754 bit patterns";
+        }
+    };
+
+    "spirv_xir_ldexp_constant_folding_and_clamp_is_exact_across_opt_levels"_test = [] {
+        Kernel1D scalar_kernel = [](BufferFloat out) noexcept {
+            out.write(0u, ldexp(def(1.0f), def(4)));
+            out.write(1u, ldexp(def(0.5f), def(128)));
+            out.write(2u, ldexp(def(-0.0f), def(4)));
+            out.write(3u, ldexp(def(1.0f), def(0x80000000u)));
+            out.write(4u, ldexp(def(1.0f), def(static_cast<int64_t>(5000000000LL))));
+            out.write(5u, ldexp(def(1.0f), def(static_cast<int64_t>(-5000000000LL))));
+        };
+        Kernel1D vector_kernel = [](BufferFloat4 out) noexcept {
+            auto values = ldexp(make_float4(1.0f, 0.5f, -0.0f, 2.0f), def(4));
+            out.write(0u, values);
+        };
+        constexpr std::array<uint32_t, 3u> folded_scalar{
+            0x41800000u, 0x7f000000u, 0x80000000u};
+        for (auto level : {"2", "3"}) {
+            ScopedEnvironmentVariable opt_level{"LUISA_SPIRV_OPT_LEVEL", level};
+            auto compiled = compile_spirv_fixture(scalar_kernel);
+            expect(eq(compiled.required_features, 0u));
+            auto stored = stored_scalar_constants(compiled.words, true);
+            for (auto bits : folded_scalar) {
+                expect(std::find(stored.begin(), stored.end(), bits) != stored.end())
+                    << "optimizer level " << level
+                    << " must fold scalar LDEXP to the exact bits 0x"
+                    << std::hex << bits << std::dec;
+            }
+            // Out-of-range exponents clamped by the emitter must stay
+            // unfolded and valid.
+            expect(contains(compiled.text, "Ldexp"))
+                << "clamped out-of-range LDEXP exponents must remain: "
+                << compiled.text;
+            expect(contains(compiled.text, "2147483647"))
+                << "uint32 exponent must clamp to INT32_MAX: "
+                << compiled.text;
+            expect(contains(compiled.text, "-2147483648"))
+                << "int64 exponent must clamp to INT32_MIN: "
+                << compiled.text;
+
+            auto vector_compiled = compile_spirv_fixture(
+                vector_kernel, all_target_features);
+            expect(eq(vector_compiled.required_features, 0u));
+            expect(!contains(vector_compiled.text, "Ldexp"))
+                << "scalar-broadcast vector LDEXP must fold:\n"
+                << vector_compiled.text;
+            // Collect the single stored vector composite's scalar float words.
+            std::vector<uint32_t> stored_vector;
+            std::unordered_map<uint32_t, uint32_t> constants;
+            for (size_t off = 5u; off < vector_compiled.words.size();) {
+                auto wc = static_cast<size_t>(vector_compiled.words[off] >> 16u);
+                if (wc == 0u || wc > vector_compiled.words.size() - off) { break; }
+                if (static_cast<spv::Op>(vector_compiled.words[off] & 0xffffu) ==
+                        spv::Op::OpConstant &&
+                    wc >= 4u) {
+                    constants[vector_compiled.words[off + 2u]] =
+                        vector_compiled.words[off + 3u];
+                }
+                off += wc;
+            }
+            for (size_t off = 5u; off < vector_compiled.words.size();) {
+                auto wc = static_cast<size_t>(vector_compiled.words[off] >> 16u);
+                if (wc == 0u || wc > vector_compiled.words.size() - off) { break; }
+                if (static_cast<spv::Op>(vector_compiled.words[off] & 0xffffu) ==
+                        spv::Op::OpStore &&
+                    wc >= 3u) {
+                    collect_scalar_constant_words(
+                        vector_compiled.words, vector_compiled.words[off + 2u],
+                        constants, stored_vector);
+                }
+                off += wc;
+            }
+            const std::vector<uint32_t> expected_vector{
+                0x41800000u, 0x41000000u, 0x80000000u, 0x42000000u};
+            expect(stored_vector == expected_vector)
+                << "vector broadcast LDEXP must fold lane-exactly";
+        }
+    };
+
+    "spirv_cooperative_vector_nv_and_ext_are_independent_features"_test = [] {
+        using namespace lc::spirv;
+        constexpr auto nv = target_feature::cooperative_vector;
+        constexpr auto ext = target_feature::cooperative_vector_ext;
+        expect(eq(nv, 0x0000020000000000ull));
+        expect(eq(ext, 0x4000000000000000ull));
+        expect(eq(nv & ext, 0u));
+        expect(eq(target_feature::known_mask & ext, ext));
+        expect(spirv_target_feature_name(ext) ==
+               luisa::string_view{"cooperativeVectorEXT"});
+
+        auto ext_module = assemble_capability_module(
+            "CooperativeVectorEXT", "SPV_EXT_cooperative_vector");
+        auto ext_training_module = assemble_capability_module(
+            "CooperativeVectorTrainingEXT", "SPV_EXT_cooperative_vector");
+        auto nv_module = assemble_capability_module(
+            "CooperativeVectorNV", "SPV_NV_cooperative_vector");
+        auto plain_module = assemble_capability_module({}, {});
+
+        expect(spirv_target_feature_is_capability_owned(nv));
+        expect(spirv_target_feature_is_capability_owned(ext));
+        expect(eq(reconcile_spirv_target_features(
+                      ext_module.data(), ext_module.size(), 0u),
+                  ext));
+        expect(eq(reconcile_spirv_target_features(
+                      ext_training_module.data(), ext_training_module.size(), 0u),
+                  ext));
+        expect(eq(reconcile_spirv_target_features(
+                      nv_module.data(), nv_module.size(), 0u),
+                  nv));
+
+        // The device masks are independent: enabling one never enables the
+        // other, and a module built for one fails closed on the other.
+        constexpr auto nv_only =
+            SpirvTargetFeatures::from_enabled_mask(nv).enabled_mask();
+        constexpr auto ext_only =
+            SpirvTargetFeatures::from_enabled_mask(ext).enabled_mask();
+        expect(eq(nv_only, nv));
+        expect(eq(ext_only, ext));
+        constexpr auto ext_against_nv =
+            check_spirv_target_feature_requirements(ext, nv_only);
+        expect(!static_cast<bool>(ext_against_nv));
+        expect(eq(ext_against_nv.missing_required_bits, ext));
+        expect(eq(ext_against_nv.unknown_required_bits, 0u));
+        constexpr auto nv_against_ext =
+            check_spirv_target_feature_requirements(nv, ext_only);
+        expect(!static_cast<bool>(nv_against_ext));
+        expect(eq(nv_against_ext.missing_required_bits, nv));
+        expect(eq(nv_against_ext.unknown_required_bits, 0u));
+        constexpr auto both =
+            SpirvTargetFeatures::from_enabled_mask(nv | ext).enabled_mask();
+        expect(eq(both, nv | ext));
+        expect(static_cast<bool>(
+            check_spirv_target_feature_requirements(ext, both)));
+
+        // Reconciliation never collapses one extension onto the other, and the
+        // capability-owned EXT bit is dropped when the declaration is absent.
+        expect(eq(reconcile_spirv_target_features(
+                      ext_module.data(), ext_module.size(), nv),
+                  ext));
+        expect(eq(reconcile_spirv_target_features(
+                      nv_module.data(), nv_module.size(), ext),
+                  nv));
+        expect(eq(reconcile_spirv_target_features(
+                      plain_module.data(), plain_module.size(), ext),
+                  0u));
+        expect(eq(reconcile_spirv_target_features(
+                      plain_module.data(), plain_module.size(), nv),
+                  0u));
     };
 }

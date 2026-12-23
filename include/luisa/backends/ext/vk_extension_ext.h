@@ -104,6 +104,30 @@ struct VulkanCooperativeStatus {
     // packed/quantized ones the backend's corruption guard hides from its Info
     // log (those carry VkComponentTypeKHR values above the sanity bound).
     uint32_t vector_config_count{0u};
+    // ---- VK_EXT_cooperative_vector -------------------------------------------
+    // The cooperative-vector extension actually selected on the logical device:
+    // "VK_NV_cooperative_vector", "VK_EXT_cooperative_vector", or empty when
+    // neither was enabled. NV and EXT are mutually exclusive; NV wins
+    // deterministically when both are usable.
+    luisa::string vector_extension;
+    // The physical device exposes VK_EXT_cooperative_vector with the
+    // cooperativeVector feature bit and compute-stage support.
+    bool vector_ext_physical_support{false};
+    // The EXT extension and its feature bit were enabled on the logical device.
+    bool vector_ext_enabled{false};
+    // cooperativeVectorTraining was enabled with the EXT extension.
+    bool vector_ext_training_enabled{false};
+    // EXT was enabled together with VK_EXT_shader_long_vector, so EXT
+    // cooperative-vector types with more than four components are usable.
+    bool vector_ext_long_vector_enabled{false};
+    // VkPhysicalDeviceCooperativeVectorPropertiesEXT::maxCooperativeVectorComponents,
+    // reported only when the EXT extension is physically usable (0 otherwise).
+    uint32_t vector_ext_max_components{0u};
+    // VkCooperativeVectorPropertiesEXT has a FLOAT32/FLOAT32/FLOAT32/FLOAT32
+    // non-transposed configuration, matching the NV FP32 check.
+    bool vector_ext_fp32_config{false};
+    // Number of VkCooperativeVectorPropertiesEXT entries the driver enumerated.
+    uint32_t vector_ext_config_count{0u};
 };
 
 // Where the reported SM (shader-multiprocessor / compute-unit) count came from.

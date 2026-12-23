@@ -14,8 +14,9 @@ namespace lc::spirv {
 // values from its bool-field order.
 using SpirvTargetFeatureMask = uint64_t;
 
-// The shared 64-bit ABI has only two unused bits and is also part of
-// compute cache identities. Graphics stages extend it in the raster section.
+// The shared 64-bit ABI has only one unused bit left (bit 63, reserved as the
+// unknown-bit sentinel) and is also part of compute cache identities. Graphics
+// stages extend it in the raster section.
 using SpirvRasterFeatureMask = uint32_t;
 namespace raster_feature {
 inline constexpr SpirvRasterFeatureMask kFragmentShaderBarycentric = 1u << 0u;
@@ -162,6 +163,13 @@ inline constexpr SpirvTargetFeatureMask cooperative_matrix = 0x0800000000000000u
 // closed at emission.
 inline constexpr SpirvTargetFeatureMask shader_buffer_float64_atomics = 0x1000000000000000ull;
 inline constexpr SpirvTargetFeatureMask shader_buffer_float64_atomic_add = 0x2000000000000000ull;
+// VK_EXT_cooperative_vector (cross-vendor): CooperativeVectorEXT /
+// CooperativeVectorTrainingEXT with SPV_EXT_cooperative_vector. Kept separate
+// from cooperative_vector (VK_NV_cooperative_vector) because the two
+// extensions are distinct Vulkan features with different SPIR-V encodings and
+// instructions; an EXT artifact must not load on an NV-only device and vice
+// versa.
+inline constexpr SpirvTargetFeatureMask cooperative_vector_ext = 0x4000000000000000ull;
 
 inline constexpr SpirvTargetFeatureMask known_mask =
     0x000000ffffffffffull | shader_untyped_pointers | cooperative_vector |
@@ -175,7 +183,8 @@ inline constexpr SpirvTargetFeatureMask known_mask =
   denorm_preserve_float32 | denorm_flush_float32 |
   shader_integer_dot_product | cooperative_matrix |
   shader_buffer_float64_atomics |
-  shader_buffer_float64_atomic_add;
+  shader_buffer_float64_atomic_add |
+  cooperative_vector_ext;
 }// namespace target_feature
 
 struct SpirvTargetFeatureDescription {
@@ -245,7 +254,8 @@ inline constexpr std::array spirv_target_feature_descriptions{
       SpirvTargetFeatureDescription{target_feature::shader_integer_dot_product, "shaderIntegerDotProduct"},
       SpirvTargetFeatureDescription{target_feature::cooperative_matrix, "cooperativeMatrix"},
  SpirvTargetFeatureDescription{target_feature::shader_buffer_float64_atomics, "shaderBufferFloat64Atomics"},
- SpirvTargetFeatureDescription{target_feature::shader_buffer_float64_atomic_add, "shaderBufferFloat64AtomicAdd"},};
+ SpirvTargetFeatureDescription{target_feature::shader_buffer_float64_atomic_add, "shaderBufferFloat64AtomicAdd"},
+ SpirvTargetFeatureDescription{target_feature::cooperative_vector_ext, "cooperativeVectorEXT"},};
 
 [[nodiscard]] constexpr luisa::string_view spirv_target_feature_name(
     SpirvTargetFeatureMask bit) noexcept {
