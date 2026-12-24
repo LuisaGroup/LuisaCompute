@@ -1,4 +1,3 @@
-#include <luisa/core/stl/format.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/instructions/phi.h>
@@ -12,8 +11,6 @@
 #include <luisa/xir/passes/reg2mem.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/passes/dom_tree.h>
-
-#include <atomic>
 
 #include "helpers.h"
 
@@ -126,9 +123,8 @@ static void lower_cross_block_uses_in_function(FunctionDefinition *def, Reg2MemI
         slot->create_metadata<Reg2MemSpillMD>()->set_kind(
             Reg2MemSpillKind::CROSS_BLOCK);
         slot->add_comment("alloca to lower cross-block value");
-        static std::atomic_uint64_t xblock_counter{0u};
-        auto xblock_id = xblock_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        slot->set_name(luisa::format("_xblock_{}", xblock_id));
+        // As for phi spills, the instruction ID and spill metadata
+        // identify this slot without process-global state.
         b.set_insertion_point(inst);
         b.store(slot, inst);
         luisa::vector<Use *> cross_block_uses;
@@ -191,6 +187,16 @@ static void run_reg2mem_pass_on_function(Function *function, Reg2MemInfo &info) 
 }
 
 }// namespace detail
+
+Reg2MemInfo reg2mem_pass_lower_phi_nodes_on_function(Function *function) noexcept {
+    Reg2MemInfo info;
+    if (function != nullptr) {
+        if (auto def = function->definition(); def != nullptr && def->body_block() != nullptr) {
+            detail::lower_phi_nodes_in_function(def, info);
+        }
+    }
+    return info;
+}
 
 Reg2MemInfo reg2mem_pass_run_on_function(Function *function) noexcept {
     Reg2MemInfo info;

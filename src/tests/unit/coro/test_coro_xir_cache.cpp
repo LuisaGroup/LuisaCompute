@@ -97,6 +97,41 @@ public:
 }// namespace
 
 int main(int argc, char *argv[]) {
+    "coro_suspend_free_branch_merges_survive_distillation"_test = [&] {
+        Coroutine<void(Buffer<uint>)> coroutine{[](BufferUInt out) {
+            UInt tid = dispatch_x();
+            UInt result = 0u;
+            $if ((tid & 1u) == 0u) {
+                result = (tid + 7u) * (tid + 3u);
+            } $else {
+                result = (tid + 9u) ^ tid;
+            };
+            out.write(tid, result);
+        }};
+        expect(coroutine.subroutine_count() == 1_u) << fatal;
+        Kernel1D scheduler = [&](BufferUInt out) {
+            auto frame = coroutine.instantiate(dispatch_id(), dispatch_size());
+            coroutine.entry()(frame, out);
+        };
+        auto ir = xir::ast_to_xir_translate(scheduler.function()->function(), {});
+        expect(xir::xir_verify_module(ir.get()).succeeded());
+        if (argc > 1) {
+            Context context{argv[0]};
+            auto device = context.create_device(argv[1]);
+            auto stream = device.create_stream();
+            constexpr uint count = 32u;
+            auto output = device.create_buffer<uint>(count);
+            std::array<uint, count> values{};
+            auto shader = device.compile(scheduler, {.enable_cache = false});
+            stream << shader(output).dispatch(count)
+                   << output.copy_to(values.data()) << synchronize();
+            for (uint i = 0u; i < count; i++) {
+                auto expected = (i & 1u) == 0u ? (i + 7u) * (i + 3u) : ((i + 9u) ^ i);
+                expect(values[i] == expected);
+            }
+        }
+    };
+
     "coro_pipeline_imports_continuations_into_fresh_scheduler_xir"_test = [&] {
         // Construction runs the actual coroutine compiler, including splitting,
         // materializing and caching its transformed continuations.
@@ -261,7 +296,15 @@ int main(int argc, char *argv[]) {
             return Coroutine<void(Buffer<uint>)>{[](BufferUInt output) {
                 UInt v = dispatch_x() ^ 0x1357u;
                 $suspend("split_a");
-                v += 11u;
+                // Ensure the continuation needs phi lowering. Process-wide
+                // spill IDs must not affect the retained XIR fingerprint.
+                $for(i, 2u) {
+                    $if((v & 1u) != 0u) {
+                        v += i + 11u;
+                    } $else {
+                        v ^= i + 3u;
+                    };
+                };
                 output.write(dispatch_x(), v);
                 $suspend("split_b");
                 output.write(dispatch_x(), v * 5u);
@@ -318,12 +361,20 @@ int main(int argc, char *argv[]) {
             ScopedEnvVar env_dir{"LUISA_CORO_COMPILE_CACHE_DIR", cache_dir_str.c_str()};
             ScopedEnvVar env_max{"LUISA_CORO_COMPILE_CACHE_XIR_MAX_INSTS", "16384"};
 
+            auto uncached = [&] {
+                ScopedEnvVar disable{"LUISA_CORO_COMPILE_CACHE", "0"};
+                return make_coro();
+            }();
             auto cold = make_coro();
             auto warm = make_coro();
-            expect(cold.subroutine_count() == 3_u && warm.subroutine_count() == 3_u) << fatal;
+            expect(uncached.subroutine_count() == 3_u && cold.subroutine_count() == 3_u && warm.subroutine_count() == 3_u) << fatal;
             for (size_t i = 0u; i < 3u; ++i) {
+                auto u = continuation_of(uncached, i);
                 auto c = continuation_of(cold, i);
                 auto w = continuation_of(warm, i);
+                expect(u->xir_cache_hash() == c->xir_cache_hash());
+                expect(u->hash() == c->hash());
+                expect(uncached[i].function().hash() == cold[i].function().hash());
                 expect(c->has_xir_cache() && c->xir_cache_hash() != 0_u64 && c->resolve_xir_cache() != nullptr);
                 expect(w->has_xir_cache() && w->xir_cache_hash() == c->xir_cache_hash() && w->resolve_xir_cache() != nullptr);
                 expect(c->hash() == w->hash());

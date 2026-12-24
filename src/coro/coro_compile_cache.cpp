@@ -45,6 +45,10 @@ constexpr std::array<std::byte, 8u> kCacheMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'C'}, std::byte{'O'},
     std::byte{'R'}, std::byte{'O'}, std::byte{'C'}, std::byte{0u}};
 constexpr uint32_t kCacheFormatVersion = 1u;
+// Also key on lowering semantics. The file format did not change, but
+// cached subroutines may still contain the old process-dependent spill
+// names. Do not reuse those AST/XIR pairs after normalizing merge phis.
+constexpr uint32_t kCoroLoweringRevision = 1u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
@@ -418,6 +422,7 @@ public:
     const FunctionBuilder &source, uint64_t &out_hi, uint64_t &out_lo) noexcept {
     KeyHasher hasher;
     hasher.add_u64(kCacheFormatVersion);
+    hasher.add_u64(kCoroLoweringRevision);
     hasher.add_u64(static_cast<uint64_t>(LUISA_COMPUTE_VERSION));
     hasher.add_u64(static_cast<uint64_t>(sizeof(size_t)));
     hasher.add_u64(static_cast<uint64_t>(sizeof(void *)));

@@ -9,8 +9,6 @@
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/metadata/reg2mem_spill.h>
 
-#include <atomic>
-
 #include "helpers.h"
 
 namespace luisa::compute::xir {
@@ -615,9 +613,8 @@ void lower_phi_node_to_local_variable(PhiInst *phi) noexcept {
         auto phi_alloca = b.alloca_local(phi->type());
         static_cast<void>(phi_alloca->create_metadata<Reg2MemSpillMD>());
         phi_alloca->add_comment("alloca to lower phi node");
-        static std::atomic_uint64_t phi_counter{0u};
-        auto phi_id = phi_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
-        phi_alloca->set_name(luisa::format("_phi_{}", phi_id));
+        // The IR already assigns a local value ID. A process-global name
+        // leaks compilation order into serialized XIR and coroutine hashes.
         if (auto m = f->parent_module()) {
             auto undef = m->create_undefined(phi->type());
             b.store(phi_alloca, undef);

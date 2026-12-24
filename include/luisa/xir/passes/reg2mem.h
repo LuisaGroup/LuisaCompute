@@ -37,6 +37,9 @@ struct Reg2MemSpillAuditInfo {
     }
 };
 
+/// Lower merge values without spilling other SSA values or moving allocas.
+/// Intended for consumers that require phi-free input before liveness analysis.
+[[nodiscard]] LUISA_XIR_API Reg2MemInfo reg2mem_pass_lower_phi_nodes_on_function(Function *function) noexcept;
 [[nodiscard]] LUISA_XIR_API Reg2MemInfo reg2mem_pass_run_on_function(Function *function) noexcept;
 [[nodiscard]] LUISA_XIR_API Reg2MemInfo reg2mem_pass_run_on_module(Module *module, PassReport *report = nullptr) noexcept;
 [[nodiscard]] LUISA_XIR_API Reg2MemInfo reg2mem_pass_repair_cross_block_rvalue_uses_on_function(Function *function) noexcept;

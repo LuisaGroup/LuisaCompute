@@ -556,6 +556,15 @@ void verify_coro_xir_or_error(
                     i.dead_code_worklist_pop_count);
               return i.changed();
           });
+    // Common-tail sinking and load PRE can reintroduce phis, e.g. when
+    // no suspend survives specialization. Distillation requires phi-free
+    // input. Materialize only those merges before computing local lifetimes.
+    p.add("lower-merge-phis",
+          [coroutine](xir::Module *, xir::PassReport &r) {
+              auto i = xir::reg2mem_pass_lower_phi_nodes_on_function(coroutine);
+              r.set("lowered_phi", i.lowered_phi_count);
+              return i.changed();
+          });
     // Keep this last: SROA and its cleanup create the final local-allocation
     // set consumed by coroutine liveness. After proving definite
     // initialization, moving a lifetime start to the nearest augmented-CFG
