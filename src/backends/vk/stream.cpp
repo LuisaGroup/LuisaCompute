@@ -2466,7 +2466,9 @@ Stream::Stream(Device *device, StreamTag tag)
       reorder({}),
       _retire_spin_iterations(pause_iterations_from_us(
           "LUISA_VK_RETIRE_SPIN_US",
-          device->properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 5000u : 200u)),
+          detail::default_spin_budgets(
+              device->properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
+              .retire_us)),
       _thd([this]() {
           temp_buffer::DeferredStagingFrees deferred_staging_frees;
           // Phase 3B (opt C): command buffers whose host-visible half already ran but
@@ -2567,9 +2569,11 @@ Stream::Stream(Device *device, StreamTag tag)
           while (_enabled.load(std::memory_order_acquire)) {
               auto const epoch_before = _work_epoch.load(std::memory_order_acquire);
               loop_cmd();
-              // Poll briefly (default LUISA_VK_RETIRE_SPIN_US = 200 us) so the
-              // microsecond-scale handoff of a finished batch never pays a kernel
-              // transition, then block.
+                // Poll briefly so the microsecond-scale handoff of a finished
+                // batch never pays a kernel transition, then block. The budget
+                // is `detail::default_spin_budgets(...).retire_us` (200 us on
+                // Windows, 5 ms on discrete GPUs elsewhere), overridable with
+                // `LUISA_VK_RETIRE_SPIN_US`.
               for (auto i = 0u; i < _retire_spin_iterations; ++i) {
                   if (_work_epoch.load(std::memory_order_acquire) != epoch_before ||
                       !_enabled.load(std::memory_order_acquire)) {

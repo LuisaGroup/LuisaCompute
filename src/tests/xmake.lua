@@ -625,9 +625,15 @@ test_proj("benchmark_dstorage", "benchmark/benchmark_dstorage.cpp")
 -- normal build gets the plain host submission benchmark. That macro is intentionally
 -- not an xmake option/define: it is a private source/compiler opt-in for a
 -- throw-away measurement build, not a supported build configuration.
-test_proj("benchmark_command_reorder_host", "benchmark/benchmark_command_reorder_host.cpp", false, function()
-    add_deps("lc-volk")
-end)
+  test_proj("benchmark_command_reorder_host", "benchmark/benchmark_command_reorder_host.cpp", false, function()
+      add_deps("lc-volk")
+  end)
+  -- Host/device synchronization benchmark: handoff, back-to-back submit and
+  -- long-kernel waits, reported as wall time plus process CPU time so the
+  -- timeline-semaphore spin budgets (LUISA_VK_WAIT_SPIN_US,
+  -- LUISA_VK_SYNC_SPIN_US, LUISA_VK_RETIRE_SPIN_US) can be A/B measured.
+  -- Run with `xmake run benchmark_sync_wait vk [mode] [iters] [rounds] [inner]`.
+  test_proj("benchmark_sync_wait", "benchmark/benchmark_sync_wait.cpp")
 
 -- Plan P5.1: cold/warm create benchmark for ordered parallel shader compilation;
 -- run with `xmake run benchmark_vk_shader_compile vk --workers 4 --warm`.

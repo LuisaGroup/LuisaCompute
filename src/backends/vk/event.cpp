@@ -12,15 +12,10 @@
 #include <optional>
 namespace lc::vk {
 namespace {
-// Phase 3B (opt C): default host-wait and sync polling budgets.
-// Integrated / power-shared GPUs keep 0 us by default so CPU spinning does not
-// steal package power budget from the GPU. Discrete GPUs have independent CPU
-// and GPU power envelopes, so short userspace polling avoids kernel futex/DRM
-// interrupt latency and CPU C-state/P-state drops across frequent wavefront
-// readbacks while still falling back to blocking waits on long kernels.
-inline constexpr uint64_t kDiscreteDefaultSyncSpinUs = 5000ull;
-inline constexpr uint64_t kDiscreteDefaultWaitSpinUs = 5000ull;
-
+// Phase 3B (opt C): the host-wait and sync polling budgets come from
+// `detail::default_spin_budgets` (see in_flight_depth.h), which keeps the
+// discrete-GPU polling defaults off on Windows; the environment variables
+// `LUISA_VK_SYNC_SPIN_US` and `LUISA_VK_WAIT_SPIN_US` still override them.
 [[nodiscard]] bool is_discrete_gpu(Device const *device) noexcept {
     return device != nullptr &&
            device->properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
@@ -30,10 +25,10 @@ Event::Event(Device *device)
     : Resource(device),
       _sync_spin_iterations(detail::parse_spin_pause_iterations(
           std::getenv("LUISA_VK_SYNC_SPIN_US"),
-          is_discrete_gpu(device) ? kDiscreteDefaultSyncSpinUs : 0ull)),
+          detail::default_spin_budgets(is_discrete_gpu(device)).event_sync_us)),
       _wait_spin_us(detail::parse_spin_budget_us(
           std::getenv("LUISA_VK_WAIT_SPIN_US"),
-          is_discrete_gpu(device) ? kDiscreteDefaultWaitSpinUs : 0ull)),
+          detail::default_spin_budgets(is_discrete_gpu(device)).host_wait_us)),
       _wait_token(std::make_shared<EventWaitToken>()) {
     _wait_token->evt = this;
     VkSemaphoreTypeCreateInfo timelineCreateInfo;

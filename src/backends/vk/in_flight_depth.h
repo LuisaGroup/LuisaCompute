@@ -165,6 +165,46 @@ inline constexpr uint64_t kPausesPerUs = 100ull;
         default_us);
 }
 
+// Default polling budgets per wait site. Each is a latency/power trade-off:
+// `Event::sync` spins waiting for the stream retirement thread to publish
+// completion, `Event::_host_wait` polls the timeline semaphore, and the stream
+// retirement thread spins after each batch for the next handoff.
+struct SpinBudgetDefaults {
+    uint64_t event_sync_us;
+    uint64_t host_wait_us;
+    uint64_t retire_us;
+};
+
+// Integrated / power-shared GPUs keep 0 us by default so CPU spinning does not
+// steal package power budget from the GPU. Discrete GPUs have independent CPU
+// and GPU power envelopes, so short userspace polling avoids the Linux kernel
+// futex/DRM interrupt latency and CPU C-state/P-state drops across frequent
+// wavefront readbacks while still falling back to blocking waits on long
+// kernels.
+//
+// Windows keeps the blocking defaults (0 / 0 / 200 us, i.e. the historical
+// values) and leaves the spin budgets opt-in through the environment variables:
+// there the completion path is WDDM's rather than Linux DRM's interrupt wait,
+// and `benchmark_sync_wait` (src/tests/benchmark) on an RTX 4060 measured the
+// discrete-GPU defaults costing 2-3x the process CPU for the per-command
+// handoff loop and, once the process is limited to a single core, the
+// `Event::sync` spinner starving the retirement thread that publishes
+// completion (5-20 ms/iter against ~0.1 ms/iter blocking).
+[[nodiscard]] constexpr SpinBudgetDefaults
+default_spin_budgets(bool discrete_gpu) noexcept {
+#if defined(_WIN32)
+    (void)discrete_gpu;
+    return {.event_sync_us = 0ull, .host_wait_us = 0ull, .retire_us = 200ull};
+#else
+    return discrete_gpu ? SpinBudgetDefaults{.event_sync_us = 5'000ull,
+                                             .host_wait_us = 5'000ull,
+                                             .retire_us = 5'000ull}
+                        : SpinBudgetDefaults{.event_sync_us = 0ull,
+                                             .host_wait_us = 0ull,
+                                             .retire_us = 200ull};
+#endif
+}
+
 // A cached descriptor-set bucket whose layout was destroyed still owns native
 // sets in the state's pools; once this many of them piled up, rewinding the pool
 // cursors is no longer equivalent to a reset and the pools must really be reset.

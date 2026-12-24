@@ -328,6 +328,42 @@ void reg_spin_pause_budget_parsing() {
 }
 
 // ---------------------------------------------------------------------------
+// Default polling budgets per wait site
+// ---------------------------------------------------------------------------
+void reg_spin_budget_defaults() {
+    "vk_spin_budget_defaults_by_platform"_test = [] {
+        // Discrete-GPU defaults: polling only outside Windows.
+        auto discrete = vk_detail::default_spin_budgets(true);
+        auto integrated = vk_detail::default_spin_budgets(false);
+#if defined(_WIN32)
+        expect(eq(discrete.event_sync_us, uint64_t{0u}))
+            << "Windows must keep Event::sync blocking by default";
+        expect(eq(discrete.host_wait_us, uint64_t{0u}))
+            << "Windows must keep Event::_host_wait blocking by default";
+        expect(eq(discrete.retire_us, uint64_t{200u}))
+            << "Windows keeps the historical 200 us retirement handoff spin";
+        expect(eq(discrete.event_sync_us, integrated.event_sync_us));
+        expect(eq(discrete.host_wait_us, integrated.host_wait_us));
+        expect(eq(discrete.retire_us, integrated.retire_us));
+#else
+        expect(eq(discrete.event_sync_us, uint64_t{5'000u}));
+        expect(eq(discrete.host_wait_us, uint64_t{5'000u}));
+        expect(eq(discrete.retire_us, uint64_t{5'000u}));
+        expect(eq(integrated.event_sync_us, uint64_t{0u}));
+        expect(eq(integrated.host_wait_us, uint64_t{0u}));
+        expect(eq(integrated.retire_us, uint64_t{200u}));
+#endif
+        // Every default must stay inside the parsing envelope, so the
+        // environment override and the default take the same path.
+        for (auto budgets : {discrete, integrated}) {
+            expect(budgets.event_sync_us <= vk_detail::kMaxSpinBudgetUs);
+            expect(budgets.host_wait_us <= vk_detail::kMaxSpinBudgetUs);
+            expect(budgets.retire_us <= vk_detail::kMaxSpinBudgetUs);
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // When the orphaned descriptor sets force a descriptor-pool reset
 // ---------------------------------------------------------------------------
 void reg_descriptor_pool_orphan_reset_policy() {
@@ -370,6 +406,7 @@ int main(int argc, char *argv[]) {
     reg_targets_are_well_formed();
     reg_present_path_shares_the_engine();
     reg_spin_pause_budget_parsing();
+    reg_spin_budget_defaults();
     reg_descriptor_pool_orphan_reset_policy();
     return 0;
 }

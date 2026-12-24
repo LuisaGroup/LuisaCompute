@@ -568,7 +568,13 @@ luisa_compute_add_test(benchmark_command_reorder_host benchmark/benchmark_comman
 # Plan P2.2: the benchmark includes VulkanDeviceConfigExt for its
 # `--descriptor-update-template` A/B switch, so it needs the vendored Vulkan
 # headers from Volk (no system SDK).
-target_link_libraries(benchmark_command_reorder_host PRIVATE luisa-compute-ext-volk)
+  target_link_libraries(benchmark_command_reorder_host PRIVATE luisa-compute-ext-volk)
+  # Host/device synchronization benchmark: handoff, back-to-back submit and
+  # long-kernel waits, reported as wall time plus process CPU time so the
+  # timeline-semaphore spin budgets (LUISA_VK_WAIT_SPIN_US,
+  # LUISA_VK_SYNC_SPIN_US, LUISA_VK_RETIRE_SPIN_US) can be A/B measured.
+  # Needs a GPU device, so it is not CTest-registered.
+  luisa_compute_add_test(benchmark_sync_wait benchmark/benchmark_sync_wait.cpp)
 # Verification benchmark for the lc_optimize SKILL.md Part II claims
 # (roofline, vectorization, cp.async pipelining, launch overhead):
 # benchmark_part2_verify <backend> [--csv f.csv]
