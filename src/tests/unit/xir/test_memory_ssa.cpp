@@ -672,6 +672,9 @@ static void reg_memory_early_cse() {
         b.return_void();
 
         expect_verify(m);
+        // Removing an instruction releases its list ownership. Hold it until
+        // the post-pass linkage checks have finished.
+        [[maybe_unused]] auto r2_lock = r2->lock();
         auto info = early_cse_pass_run_on_function(k);
         expect(info.eliminated_inst_count == 1u);
         expect(pair->operand(0u) == r1);
@@ -697,6 +700,7 @@ static void reg_memory_early_cse() {
         b.return_void();
 
         expect_verify(m);
+        [[maybe_unused]] auto read_lock = read->lock();
         auto info = early_cse_pass_run_on_function(k);
         expect(info.eliminated_inst_count == 1u);
         expect(!read->is_linked());
@@ -724,6 +728,7 @@ static void reg_memory_early_cse() {
             b.return_void();
 
             expect_verify(m);
+            [[maybe_unused]] auto read_lock = read->lock();
             auto info = early_cse_pass_run_on_function(k);
             expect(info.eliminated_inst_count == 1u);
             expect(!read->is_linked());
@@ -745,6 +750,7 @@ static void reg_memory_early_cse() {
             b.return_void();
 
             expect_verify(m);
+            [[maybe_unused]] auto load_lock = load->lock();
             auto info = early_cse_pass_run_on_function(k);
             expect(info.eliminated_inst_count == 1u);
             expect(!load->is_linked());
@@ -955,6 +961,7 @@ static void reg_memory_gvn() {
             b.return_void();
 
             expect_verify(m);
+            [[maybe_unused]] auto r2_lock = r2->lock();
             auto info = gvn_pass_run_on_function(k);
             expect(info.replaced_inst_count == 1u);
             expect(pair->operand(0u) == r1);
@@ -983,6 +990,7 @@ static void reg_memory_gvn() {
             b.return_void();
 
             expect_verify(m);
+            [[maybe_unused]] auto r2_lock = r2->lock();
             auto info = gvn_pass_run_on_function(k);
             expect(info.replaced_inst_count == 1u);
             expect(pair->operand(0u) == r1);
@@ -1137,6 +1145,7 @@ static void reg_memory_gvn() {
         b.return_void();
 
         expect_verify(m);
+        [[maybe_unused]] auto load_lock = load->lock();
         auto info = gvn_pass_run_on_function(k);
         expect(info.replaced_inst_count >= 1u);
         expect(!load->is_linked());
@@ -1452,6 +1461,8 @@ static void reg_memory_licm() {
         b.return_(result);
 
         expect_verify(m);
+        [[maybe_unused]] auto load_lock = load->lock();
+        [[maybe_unused]] auto store_lock = store->lock();
         auto info = licm_pass_run_on_function(def);
         expect(info.promoted_scalar_count == 1u);
         expect(!load->is_linked());
@@ -1613,6 +1624,7 @@ static void reg_memory_dse() {
         b.return_void();
 
         expect_verify(m);
+        [[maybe_unused]] auto first_lock = first->lock();
         auto info = dead_store_elimination_pass_run_on_function(k);
         expect(info.eliminated_store_count == 1u);
         expect(!first->is_linked());
@@ -1651,6 +1663,8 @@ static void reg_memory_dse() {
         b.return_void();
 
         expect_verify(m);
+        [[maybe_unused]] auto write_true_lock = write_true->lock();
+        [[maybe_unused]] auto write_false_lock = write_false->lock();
         auto info = dead_store_elimination_pass_run_on_function(k);
         expect(info.eliminated_store_count == 2u);
         expect(!write_true->is_linked());
@@ -1791,6 +1805,7 @@ static void reg_memory_dse() {
             b.return_void();
 
             expect_verify(m);
+            [[maybe_unused]] auto store_lock = store->lock();
             auto info = dead_store_elimination_pass_run_on_function(k);
             expect(info.eliminated_store_count == 1u);
             expect(!store->is_linked());
