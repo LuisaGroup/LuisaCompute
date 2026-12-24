@@ -115,20 +115,20 @@ inline constexpr uint64_t kMaxSpinBudgetUs = 100'000ull;
 // counter.
 inline constexpr uint64_t kPausesPerUs = 100ull;
 
-// Parses an optional microsecond spin budget from an environment variable value
-// into a `LUISA_INTRIN_PAUSE` iteration count. Accepts strict non-empty ASCII
-// unsigned decimal digits (including "0" to disable spinning); rejects negative
-// values, whitespace, and trailing garbage by falling back to `default_us`.
-[[nodiscard]] constexpr uint32_t parse_spin_pause_iterations(
+// Parses an optional microsecond spin budget from an environment variable value,
+// clamped to `kMaxSpinBudgetUs`. Accepts strict non-empty ASCII unsigned decimal
+// digits (including "0" to disable spinning); rejects negative values,
+// whitespace, and trailing garbage by falling back to `default_us`.
+[[nodiscard]] constexpr uint64_t parse_spin_budget_us(
     std::string_view env_value, uint64_t default_us) noexcept {
     auto clamped_default = std::min(default_us, kMaxSpinBudgetUs);
     if (env_value.empty()) {
-        return static_cast<uint32_t>(clamped_default * kPausesPerUs);
+        return clamped_default;
     }
     uint64_t parsed = 0u;
     for (char ch : env_value) {
         if (ch < '0' || ch > '9') {
-            return static_cast<uint32_t>(clamped_default * kPausesPerUs);
+            return clamped_default;
         }
         auto digit = static_cast<uint64_t>(ch - '0');
         if (parsed <= kMaxSpinBudgetUs) {
@@ -138,7 +138,24 @@ inline constexpr uint64_t kPausesPerUs = 100ull;
             }
         }
     }
-    return static_cast<uint32_t>(parsed * kPausesPerUs);
+    return parsed;
+}
+
+[[nodiscard]] constexpr uint64_t parse_spin_budget_us(
+    const char *env_value, uint64_t default_us) noexcept {
+    return parse_spin_budget_us(
+        env_value == nullptr ? std::string_view{} : std::string_view{env_value},
+        default_us);
+}
+
+// Parses an optional microsecond spin budget from an environment variable value
+// into a `LUISA_INTRIN_PAUSE` iteration count. Accepts strict non-empty ASCII
+// unsigned decimal digits (including "0" to disable spinning); rejects negative
+// values, whitespace, and trailing garbage by falling back to `default_us`.
+[[nodiscard]] constexpr uint32_t parse_spin_pause_iterations(
+    std::string_view env_value, uint64_t default_us) noexcept {
+    return static_cast<uint32_t>(
+        parse_spin_budget_us(env_value, default_us) * kPausesPerUs);
 }
 
 [[nodiscard]] constexpr uint32_t parse_spin_pause_iterations(

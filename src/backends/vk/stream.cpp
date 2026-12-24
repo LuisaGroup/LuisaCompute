@@ -2464,8 +2464,9 @@ Stream::Stream(Device *device, StreamTag tag)
           LUISA_INFO("[DEVICE] {}", str);
       }),
       reorder({}),
-      _retire_spin_iterations(
-          pause_iterations_from_us("LUISA_VK_RETIRE_SPIN_US", 200u)),
+      _retire_spin_iterations(pause_iterations_from_us(
+          "LUISA_VK_RETIRE_SPIN_US",
+          device->properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 5000u : 200u)),
       _thd([this]() {
           temp_buffer::DeferredStagingFrees deferred_staging_frees;
           // Phase 3B (opt C): command buffers whose host-visible half already ran but

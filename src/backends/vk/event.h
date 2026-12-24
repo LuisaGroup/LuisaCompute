@@ -49,6 +49,8 @@ class Event : public Resource {
     mutable std::mutex _submission_mtx;
     mutable luisa::spin_mutex _event_mtx;
     mutable std::atomic_uint64_t _last_fence = 0;
+    uint32_t _sync_spin_iterations{0u};
+    uint64_t _wait_spin_us{0u};
     std::shared_ptr<EventWaitToken> _wait_token;
     /// \brief Fences of the wait-only submissions that still refer to the timeline.
     /// \details A submission that only *waits* on this timeline refers to the semaphore

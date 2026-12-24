@@ -312,6 +312,18 @@ void reg_spin_pause_budget_parsing() {
                   max_pauses));
         expect(eq(vk_detail::parse_spin_pause_iterations("junk", 1'000'000u),
                   max_pauses));
+
+        // Direct microsecond helper (`LUISA_VK_WAIT_SPIN_US`) shares the same
+        // strict parsing and clamping contract.
+        expect(eq(vk_detail::parse_spin_budget_us(nullptr, 5'000u), 5'000ull));
+        expect(eq(vk_detail::parse_spin_budget_us("", 5'000u), 5'000ull));
+        expect(eq(vk_detail::parse_spin_budget_us("0", 5'000u), 0ull));
+        expect(eq(vk_detail::parse_spin_budget_us("250", 5'000u), 250ull));
+        expect(eq(vk_detail::parse_spin_budget_us("999999", 5'000u),
+                  vk_detail::kMaxSpinBudgetUs));
+        expect(eq(vk_detail::parse_spin_budget_us("-1", 5'000u), 5'000ull));
+        expect(eq(vk_detail::parse_spin_budget_us(nullptr, 1'000'000u),
+                  vk_detail::kMaxSpinBudgetUs));
     };
 }
 

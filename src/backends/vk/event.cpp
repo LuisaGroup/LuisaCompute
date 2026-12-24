@@ -7,28 +7,33 @@
 #include "in_flight_depth.h"
 #include "log.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <optional>
 namespace lc::vk {
 namespace {
-// Phase 3B (opt C): how long `Event::sync` polls before it blocks on the counter.
-// A microsecond budget converted into a `LUISA_INTRIN_PAUSE` loop bound (~100
-// pauses per microsecond on this class of CPU). The value is a latency knob, never
-// a correctness one: the loop exits on the counter in both phases, and a value that
-// changed before the blocking wait returns from it immediately.
-[[nodiscard]] uint32_t sync_pause_iterations() noexcept {
-    static auto const iterations = [] {
-        // Blocking on the timeline semaphore/WaitOnAddress frees CPU power
-        // headroom on power-shared GPUs instead of busy-spinning for 20 ms,
-        // while still honoring `LUISA_VK_SYNC_SPIN_US` when polling is wanted.
-        return detail::parse_spin_pause_iterations(
-            std::getenv("LUISA_VK_SYNC_SPIN_US"), 0u);
-    }();
-    return iterations;
+// Phase 3B (opt C): default host-wait and sync polling budgets.
+// Integrated / power-shared GPUs keep 0 us by default so CPU spinning does not
+// steal package power budget from the GPU. Discrete GPUs have independent CPU
+// and GPU power envelopes, so short userspace polling avoids kernel futex/DRM
+// interrupt latency and CPU C-state/P-state drops across frequent wavefront
+// readbacks while still falling back to blocking waits on long kernels.
+inline constexpr uint64_t kDiscreteDefaultSyncSpinUs = 5000ull;
+inline constexpr uint64_t kDiscreteDefaultWaitSpinUs = 5000ull;
+
+[[nodiscard]] bool is_discrete_gpu(Device const *device) noexcept {
+    return device != nullptr &&
+           device->properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
 }
 }// namespace
 Event::Event(Device *device)
     : Resource(device),
+      _sync_spin_iterations(detail::parse_spin_pause_iterations(
+          std::getenv("LUISA_VK_SYNC_SPIN_US"),
+          is_discrete_gpu(device) ? kDiscreteDefaultSyncSpinUs : 0ull)),
+      _wait_spin_us(detail::parse_spin_budget_us(
+          std::getenv("LUISA_VK_WAIT_SPIN_US"),
+          is_discrete_gpu(device) ? kDiscreteDefaultWaitSpinUs : 0ull)),
       _wait_token(std::make_shared<EventWaitToken>()) {
     _wait_token->evt = this;
     VkSemaphoreTypeCreateInfo timelineCreateInfo;
@@ -498,6 +503,29 @@ void Event::_host_wait(uint64_t value) {
         _mark_gpu_completion(value);
         return;
     }
+    if (known_completed_gpu_fence() >= value) {
+        return;
+    }
+    if (_wait_spin_us != 0u) {
+        if (current_gpu_value() >= value) {
+            return;
+        }
+        auto const deadline = std::chrono::steady_clock::now() +
+                              std::chrono::microseconds(_wait_spin_us);
+        uint32_t polls = 0u;
+        while (true) {
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                LUISA_INTRIN_PAUSE();
+            }
+            if (current_gpu_value() >= value) {
+                return;
+            }
+            if ((++polls & 7u) == 0u &&
+                std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+        }
+    }
     VkSemaphoreWaitInfo info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
         .semaphoreCount = 1,
@@ -524,8 +552,7 @@ void Event::sync(uint64_t value) {
     // spinning a whole core through a multi-millisecond GPU wait. `yield()` in a loop
     // neither slept nor helped: it kept the caller and the retirement thread both
     // runnable while the host argmax/encode had work to do.
-    auto const spin = sync_pause_iterations();
-    for (auto i = 0u; i < spin; ++i) {
+    for (auto i = 0u; i < _sync_spin_iterations; ++i) {
         if (_finished_event.load(std::memory_order_acquire) >= value) { return; }
         LUISA_INTRIN_PAUSE();
     }
