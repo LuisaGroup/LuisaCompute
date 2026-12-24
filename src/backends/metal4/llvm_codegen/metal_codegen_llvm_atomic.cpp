@@ -27,12 +27,10 @@ llvm::Value *MetalCodegenLLVMImpl::_translate_atomic(
                      address_space == air_address_space_threadgroup,
                  "Metal AIR atomics require device or threadgroup memory.");
     auto is_threadgroup = address_space == air_address_space_threadgroup;
-    auto is_dynamic_integer_device =
-        !is_threadgroup && (!has_constant_buffer_index || !indices.empty()) &&
-        (element_type->is_int() || element_type->is_uint());
-    if (is_threadgroup || is_dynamic_integer_device) {
+    auto is_dynamic_device = !is_threadgroup && (!has_constant_buffer_index || !indices.empty());
+    if (is_threadgroup || is_dynamic_device) {
         // Keep each lane's address after divergent control-flow/loop exits for
-        // threadgroup and dynamic integer device bucket atomics. Apple's AIR
+        // threadgroup and dynamic device bucket atomics. Apple's AIR
         // compiler can otherwise mis-classify a multi-phi GEP on a uniform base
         // buffer as a uniform atomic pointer and update lane 0's bucket for all
         // active lanes despite correct per-lane values in ordinary stores.

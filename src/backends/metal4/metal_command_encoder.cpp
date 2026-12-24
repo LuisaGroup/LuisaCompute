@@ -20,6 +20,24 @@
 
 namespace luisa::compute::metal {
 
+namespace {
+
+void copy_buffer(MTL4::ComputeCommandEncoder *encoder, MTL::Buffer *source, size_t source_offset,
+                 MTL::Buffer *destination, size_t destination_offset, size_t size) noexcept {
+    // A Metal4 buffer blit can truncate byte counts above 32 bits. Keep each
+    // copy comfortably below that limit while retaining full-width offsets.
+    constexpr auto max_copy_size = size_t{1u} << 30u;
+    while (size != 0u) {
+        auto chunk_size = std::min(size, max_copy_size);
+        encoder->copyFromBuffer(source, source_offset, destination, destination_offset, chunk_size);
+        source_offset += chunk_size;
+        destination_offset += chunk_size;
+        size -= chunk_size;
+    }
+}
+
+}// namespace
+
 class UserCallbackContext : public MetalCallbackContext {
 
 public:
@@ -526,9 +544,7 @@ void MetalCommandEncoder::visit(BufferUploadCommand *command) noexcept {
         auto encoder = coalesced_compute_encoder(MTL::StageBlit);
         use_stage_allocation(upload_buffer);
         use_device_resource(buffer);
-        encoder->copyFromBuffer(upload_buffer->buffer(),
-                                upload_buffer->offset(),
-                                buffer, offset, size);
+        copy_buffer(encoder, upload_buffer->buffer(), upload_buffer->offset(), buffer, offset, size);
     });
 }
 
@@ -552,9 +568,7 @@ void MetalCommandEncoder::visit(BufferDownloadCommand *command) noexcept {
         auto encoder = coalesced_download_blit_encoder();
         use_device_resource(buffer);
         use_stage_allocation(download_buffer);
-        encoder->copyFromBuffer(buffer, offset,
-                                download_buffer->buffer(),
-                                download_buffer->offset(), size);
+        copy_buffer(encoder, buffer, offset, download_buffer->buffer(), download_buffer->offset(), size);
         // copy from download buffer to user buffer
         add_callback(FunctionCallbackContext::create([download_buffer, data, size] {
             std::memcpy(data, download_buffer->data(), size);
@@ -572,7 +586,7 @@ void MetalCommandEncoder::visit(BufferCopyCommand *command) noexcept {
     auto encoder = coalesced_compute_encoder(MTL::StageBlit);
     use_device_resource(src_buffer);
     use_device_resource(dst_buffer);
-    encoder->copyFromBuffer(src_buffer, src_offset, dst_buffer, dst_offset, size);
+    copy_buffer(encoder, src_buffer, src_offset, dst_buffer, dst_offset, size);
 }
 
 void MetalCommandEncoder::visit(BufferToTextureCopyCommand *command) noexcept {
