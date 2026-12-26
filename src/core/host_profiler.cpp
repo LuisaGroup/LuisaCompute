@@ -3,6 +3,7 @@
 #include <luisa/core/dynamic_module.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/platform.h>
+#include <luisa/core/stl/deque.h>
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/unordered_map.h>
@@ -115,18 +116,9 @@ struct TraceThread {
     luisa::vector<TraceMessage> messages;
 };
 
-struct SrclocRecord {
-    luisa::string name;
-    std::uint64_t srcloc{0u};
-};
-
-struct SrclocCacheEntry {
-    const char *name{nullptr};
-    std::uint64_t srcloc{0u};
-};
-
+using SourceLocation = ___tracy_source_location_data;
 constexpr std::size_t hp_srcloc_cache_size = 256u;
-thread_local SrclocCacheEntry hp_srcloc_cache[hp_srcloc_cache_size]{};
+thread_local const SourceLocation *hp_srcloc_cache[hp_srcloc_cache_size]{};
 thread_local TraceThread *hp_current_thread = nullptr;
 
 [[nodiscard]] std::size_t hp_srcloc_cache_index(const char *name) noexcept {
@@ -144,8 +136,7 @@ class HostProfilerContext {
 
 private:
 #if LUISA_ENABLE_TRACY
-    using alloc_srcloc_name_fn = decltype(::___tracy_alloc_srcloc_name);
-    using emit_zone_begin_alloc_fn = decltype(::___tracy_emit_zone_begin_alloc);
+    using emit_zone_begin_fn = decltype(::___tracy_emit_zone_begin);
     using emit_zone_end_fn = decltype(::___tracy_emit_zone_end);
     using emit_frame_mark_fn = decltype(::___tracy_emit_frame_mark);
     using emit_plot_fn = decltype(::___tracy_emit_plot);
@@ -162,8 +153,7 @@ public:
 private:
     DynamicModule _module;
 #if LUISA_ENABLE_TRACY
-    alloc_srcloc_name_fn *_alloc_srcloc_name{nullptr};
-    emit_zone_begin_alloc_fn *_emit_zone_begin_alloc{nullptr};
+    emit_zone_begin_fn *_emit_zone_begin{nullptr};
     emit_zone_end_fn *_emit_zone_end{nullptr};
     emit_frame_mark_fn *_emit_frame_mark{nullptr};
     emit_plot_fn *_emit_plot{nullptr};
@@ -174,7 +164,9 @@ private:
 #endif
 
     std::mutex _srcloc_mutex;
-    luisa::vector<SrclocRecord> _srclocs;
+    // Tracy consumes and frees each *_begin_alloc payload. Use its
+    // static-location API instead and keep addresses stable as labels grow.
+    luisa::deque<SourceLocation> _srclocs;
 
     std::mutex _thread_mutex;
     std::mutex _store_mutex;
@@ -271,8 +263,7 @@ private:
             tracy_available_flag = false;
             return;
         }
-        _alloc_srcloc_name = _module.function<alloc_srcloc_name_fn>("___tracy_alloc_srcloc_name");
-        _emit_zone_begin_alloc = _module.function<emit_zone_begin_alloc_fn>("___tracy_emit_zone_begin_alloc");
+        _emit_zone_begin = _module.function<emit_zone_begin_fn>("___tracy_emit_zone_begin");
         _emit_zone_end = _module.function<emit_zone_end_fn>("___tracy_emit_zone_end");
         _emit_frame_mark = _module.function<emit_frame_mark_fn>("___tracy_emit_frame_mark");
         _emit_plot = _module.function<emit_plot_fn>("___tracy_emit_plot");
@@ -280,8 +271,7 @@ private:
         _set_thread_name = _module.function<set_thread_name_fn>("___tracy_set_thread_name");
         _emit_log_string = _module.function<emit_log_string_fn>("___tracy_emit_logStringL");
         _connected = _module.function<connected_fn>("___tracy_connected");
-        if (_alloc_srcloc_name == nullptr ||
-            _emit_zone_begin_alloc == nullptr ||
+        if (_emit_zone_begin == nullptr ||
             _emit_zone_end == nullptr) {
             LUISA_WARNING_WITH_LOCATION(
                 "luisa-tracy is missing required Tracy C API symbols; host "
@@ -293,33 +283,23 @@ private:
     }
 
 public:
-    [[nodiscard]] std::uint64_t srcloc_for(const char *name) noexcept {
-        if (name == nullptr) { name = "luisa.unnamed"; }
-        auto index = hp_srcloc_cache_index(name);
-        auto &cached = hp_srcloc_cache[index];
-        if (cached.srcloc != 0u) {
-            if (cached.name == name) { return cached.srcloc; }
-            if (cached.name != nullptr && std::strcmp(cached.name, name) == 0) {
-                return cached.srcloc;
-            }
+    [[nodiscard]] const SourceLocation *srcloc_for(const char *name) noexcept {
+        auto &cached = hp_srcloc_cache[hp_srcloc_cache_index(name)];
+        if (cached != nullptr &&
+            (cached->name == name || std::strcmp(cached->name, name) == 0)) {
+            return cached;
         }
         std::lock_guard lock{_srcloc_mutex};
         for (auto &record : _srclocs) {
-            if (record.name == name) {
-                cached.name = name;
-                cached.srcloc = record.srcloc;
-                return record.srcloc;
+            if (std::strcmp(record.name, name) == 0) {
+                cached = &record;
+                return cached;
             }
         }
-        std::uint64_t id = 0u;
-        if (tracy_available_flag && _alloc_srcloc_name != nullptr) {
-            auto length = std::strlen(name);
-            id = _alloc_srcloc_name(0u, "luisa", 5u, name, length, name, length, 0u);
-        }
-        _srclocs.push_back(SrclocRecord{luisa::string{name}, id});
-        cached.name = name;
-        cached.srcloc = id;
-        return id;
+        // zone() requires a static-storage name.
+        _srclocs.push_back(SourceLocation{name, name, "luisa", 0u, 0u});
+        cached = &_srclocs.back();
+        return cached;
     }
 
     [[nodiscard]] TraceThread *thread_record() noexcept {
@@ -353,7 +333,7 @@ public:
     bool finalize_and_write(const char *path) noexcept;
 
 #if LUISA_ENABLE_TRACY
-    [[nodiscard]] emit_zone_begin_alloc_fn *zone_begin_alloc() const noexcept { return _emit_zone_begin_alloc; }
+    [[nodiscard]] emit_zone_begin_fn *zone_begin() const noexcept { return _emit_zone_begin; }
     [[nodiscard]] emit_zone_end_fn *zone_end() const noexcept { return _emit_zone_end; }
     [[nodiscard]] emit_frame_mark_fn *frame_mark_fn() const noexcept { return _emit_frame_mark; }
     [[nodiscard]] emit_plot_fn *plot_fn() const noexcept { return _emit_plot; }
@@ -452,7 +432,7 @@ bool HostProfilerContext::finalize_and_write(const char *path) noexcept {
     // Serialize concurrent store() calls so snapshots and file writes cannot
     // interleave on the same shared context.
     std::lock_guard store_lock{_store_mutex};
-    recording.store(false, std::memory_order_acq_rel);
+    recording.store(false, std::memory_order_release);
 
     luisa::vector<ThreadSnapshot> snapshots;
     {
@@ -681,7 +661,7 @@ void hp_append_event(TraceThread *thread, const TraceEvent &event) noexcept {
     token.start_ns = hp_now_ns();
     token.active = true;
     if (ctx.tracy_available()) {
-        if (auto emit_begin = ctx.zone_begin_alloc(); emit_begin != nullptr) {
+        if (auto emit_begin = ctx.zone_begin(); emit_begin != nullptr) {
             auto srcloc = ctx.srcloc_for(name);
             TracyCZoneCtx zone_ctx = emit_begin(srcloc, 1);
             static_assert(sizeof(TracyCZoneCtx) <= sizeof(std::uint64_t) * 2u);

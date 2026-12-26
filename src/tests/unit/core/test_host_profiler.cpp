@@ -8,6 +8,7 @@
 #include "ut/ut.hpp"
 #include <luisa/core/host_profiler.h>
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdint>
@@ -56,7 +57,23 @@ void unit_early_return_scope(bool early) {
     return true;
 }
 
-[[nodiscard]] bool report_is_valid_json(const std::string &text) {
+// Reuse one label across threads while new locations are added. A live
+// Tracy client may read any of the queued locations after this returns.
+void exercise_repeated_zones() {
+    static const auto labels = [] {
+        std::array<std::array<char, 32u>, 300u> names{};
+        for (auto i = 0u; i < names.size(); ++i) {
+            std::snprintf(names[i].data(), names[i].size(), "luisa.unit.label.%u", i);
+        }
+        return names;
+    }();
+    for (auto &&label : labels) {
+        auto outer = luisa::host_profiler::zone("luisa.unit.repeated");
+        auto inner = luisa::host_profiler::zone(label.data());
+    }
+}
+
+[[nodiscard]] bool report_is_complete(const std::string &text) {
     auto *doc = yyjson_read(text.data(), text.size(), 0);
     if (doc == nullptr) { return false; }
     auto *root = yyjson_doc_get_root(doc);
@@ -64,12 +81,15 @@ void unit_early_return_scope(bool early) {
     auto *events = yyjson_is_obj(root) ? yyjson_obj_get(root, "traceEvents") : nullptr;
     auto *threads = yyjson_is_obj(root) ? yyjson_obj_get(root, "threads") : nullptr;
     auto *summary = yyjson_is_obj(root) ? yyjson_obj_get(root, "summary") : nullptr;
+    auto *zones = yyjson_obj_get(summary, "zones");
+    auto *repeated = yyjson_obj_get(zones, "luisa.unit.repeated");
     auto ok = yyjson_is_obj(root) &&
               yyjson_is_str(schema) &&
               std::strcmp(yyjson_get_str(schema), "luisa-host-profiler-report") == 0 &&
               yyjson_is_arr(events) && yyjson_arr_size(events) > 0u &&
               yyjson_is_arr(threads) && yyjson_arr_size(threads) > 0u &&
-              yyjson_is_obj(summary);
+              yyjson_is_obj(summary) &&
+              yyjson_get_uint(yyjson_obj_get(repeated, "count")) == 600u;
     yyjson_doc_free(doc);
     return ok;
 }
@@ -121,13 +141,15 @@ static auto test_host_profiler_registration = [] {
                 using namespace luisa::host_profiler;
                 set_thread_name("luisa-unit-worker");
                 auto _hp_worker = zone("luisa.unit.worker");
+                exercise_repeated_zones();
             });
+            exercise_repeated_zones();
             worker.join();
 
             expect(static_cast<bool>(store(k_report_path)));
             auto text = read_file_text(k_report_path);
             expect(!text.empty()) << "report file must be non-empty";
-            expect(report_is_valid_json(text)) << "report file must be valid JSON";
+            expect(report_is_complete(text)) << "report must contain all repeated zones";
             expect(text.find("\"schema\": \"luisa-host-profiler-report\"") != std::string::npos)
                 << "report schema marker missing";
             expect(text.find("\"schema_version\": 1") != std::string::npos);
@@ -155,7 +177,7 @@ static auto test_host_profiler_registration = [] {
             // still write a valid report from the same snapshot.
             expect(static_cast<bool>(store(k_report_path_2)));
             auto text_2 = read_file_text(k_report_path_2);
-            expect(report_is_valid_json(text_2)) << "second report file must be valid JSON";
+            expect(report_is_complete(text_2)) << "second report must contain all repeated zones";
             expect(text_2.find("\"schema\": \"luisa-host-profiler-report\"") != std::string::npos);
             expect(text_2.find("\"traceEvents\"") != std::string::npos);
 
