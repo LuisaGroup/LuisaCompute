@@ -1168,6 +1168,7 @@ bool SpirvCodegenEntry::_emit_block(const xir::BasicBlock *bb) noexcept {
                  entry->getId());
     auto *saved_xir_block = _current_xir_block;
     _current_xir_block = bb;
+    _clear_block_bindless_cache();
     _builder.setBuildPoint(tail);
     if (_control_flow_plan->block(bb).physically_pruned) {
         auto first = bb->instructions().begin();
@@ -1180,6 +1181,7 @@ bool SpirvCodegenEntry::_emit_block(const xir::BasicBlock *bb) noexcept {
             "SPIR-V physically pruned block is not an empty loop-boundary "
             "proxy.");
         _builder.createNoResultOp(spv::Op::OpUnreachable);
+        _clear_block_bindless_cache();
         _current_xir_block = saved_xir_block;
         return true;
     }
@@ -1220,8 +1222,16 @@ bool SpirvCodegenEntry::_emit_block(const xir::BasicBlock *bb) noexcept {
         _block_tail[bb] = _builder.getBuildPoint();
     }
     _preemitted_loop_merge_prepare = nullptr;
+    _clear_block_bindless_cache();
     _current_xir_block = saved_xir_block;
     return true;
+}
+
+void SpirvCodegenEntry::_clear_block_bindless_cache() noexcept {
+    _block_bindless_buffer_bindings.clear();
+    _block_bindless_heap_access_chains.clear();
+    _block_bindless_buffer_slot_words.clear();
+    _block_bindless_buffer_metadata.clear();
 }
 
 bool SpirvCodegenEntry::_is_ray_query_type(const Type *type) noexcept {
@@ -1277,6 +1287,7 @@ void SpirvCodegenEntry::_reset_function_codegen_state() noexcept {
     _hoist_block = nullptr;
     _cached_direct_buffer_metadata.clear();
     _cached_direct_buffer_element_bias.clear();
+    _clear_block_bindless_cache();
     _dispatch_metadata = {};
 }
 

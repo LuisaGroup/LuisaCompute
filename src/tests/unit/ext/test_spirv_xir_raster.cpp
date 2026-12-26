@@ -22,6 +22,20 @@ struct VulkanVaryings {
 };
 LUISA_STRUCT(VulkanVaryings, position, uv, instance) {};
 
+struct SpirvTerrainVertex {
+    float4 pos_uv;
+    uint4 offsets;
+};
+LUISA_STRUCT(SpirvTerrainVertex, pos_uv, offsets) {};
+
+struct SpirvTerrainVarying {
+    float4 position;
+    uint slot;
+    uint hash;
+    LUISA_RASTER_VARYING_INTERPOLATION(FLAT, FLAT)
+};
+LUISA_STRUCT(SpirvTerrainVarying, position, slot, hash) {};
+
 namespace {
 
 struct Program {
@@ -632,5 +646,161 @@ int main(int argc, char **argv) {
             expect(implicit.depth() == lc::raster::Depth::none && plan.colors.empty());
             expect(pixel.count(spv::Op::OpExecutionMode, 2u, static_cast<uint32_t>(spv::ExecutionMode::DepthReplacing)) == 0u);
         });
+    };
+    "spirv_raster_bindless_uint4_alignment_cse_and_dominance"_test = [] {
+        MeshFormat terrain_mesh;
+        terrain_mesh.emplace_vertex_stream(std::array{
+            VertexAttribute{VertexAttributeType::Position, PixelFormat::RGBA32F},
+            VertexAttribute{VertexAttributeType::Normal, PixelFormat::RGBA32UInt}});
+        RasterStageKernel vs = [](Var<SpirvTerrainVertex> v, BindlessVar pages) noexcept {
+            UInt slot = v.offsets.z;
+            UInt base = v.offsets.x;
+            auto buf = pages.buffer<uint4>(slot);
+            auto a = buf.read(base);
+            auto b = buf.read(base + 1u);
+            auto c = buf.read(base + 2u);
+            auto d = buf.read(base + 3u);
+            UInt4 sum = a + b + c + d;
+            Var<SpirvTerrainVarying> out;
+            out.position = make_float4(v.pos_uv.xy(), 0.5f, 1.f);
+            out.slot = slot;
+            out.hash = sum.x + sum.y + sum.z + sum.w;
+            return out;
+        };
+        RasterStageKernel ps = [](Var<SpirvTerrainVarying> v, BindlessVar pages) noexcept {
+            UInt slot = v.slot;
+            UInt base = v.hash & 255u;
+            UInt4 acc = make_uint4(0u);
+            $if (v.position.x > 0.5f) {
+                acc = pages.buffer<uint4>(slot).read(base);
+            } $else {
+                acc = pages.buffer<uint4>(slot).read(base + 1u);
+            };
+            $if (v.position.y > 0.5f) {
+                acc = acc + pages.buffer<uint4>(slot).read(base + 2u);
+            };
+            auto tail = pages.buffer<uint4>(slot).read(base + 3u);
+            UInt4 total = acc + tail;
+            return make_float4(cast<float>(total.x), cast<float>(total.y),
+                               cast<float>(total.z), cast<float>(total.w));
+        };
+        RasterKernel<decltype(vs), decltype(ps)> kernel{vs, ps};
+        auto plan = lc::raster::make_plan(terrain_mesh, kernel.vert(), kernel.pixel(), {});
+        expect(plan.diagnostic.empty()) << plan.diagnostic;
+        auto target = SpirvTargetFeatures::from_enabled_mask(
+            target_feature::known_mask, raster_feature::kKnownMask);
+        struct ScopedOptLevel {
+            std::string saved;
+            bool had_saved{false};
+            explicit ScopedOptLevel(const char *level) {
+                if (auto *cur = std::getenv("LUISA_SPIRV_OPT_LEVEL")) {
+                    had_saved = true;
+                    saved = cur;
+                }
+#ifdef _WIN32
+                _putenv_s("LUISA_SPIRV_OPT_LEVEL", level);
+#else
+                setenv("LUISA_SPIRV_OPT_LEVEL", level, 1);
+#endif
+            }
+            ~ScopedOptLevel() {
+#ifdef _WIN32
+                _putenv_s("LUISA_SPIRV_OPT_LEVEL", had_saved ? saved.c_str() : "");
+#else
+                if (had_saved) {
+                    setenv("LUISA_SPIRV_OPT_LEVEL", saved.c_str(), 1);
+                } else {
+                    unsetenv("LUISA_SPIRV_OPT_LEVEL");
+                }
+#endif
+            }
+        };
+
+        for (const char *opt_level : {"0", "2"}) {
+            ScopedOptLevel set_opt{opt_level};
+            auto pair = SpirvCodegenEntry::compile_raster(plan, {}, target);
+            if (!check_pair(pair)) { return; }
+            expect((pair.required_raster_features() &
+                    (raster_feature::kVertexPipelineStoresAndAtomics |
+                     raster_feature::kFragmentStoresAndAtomics)) == 0u)
+                << "read-only companion bdls_u4 heaps must preserve NonWritable";
+            size_t srv_buffer_heaps = 0u;
+            for (const auto &prop : pair.vertex().properties) {
+                if (prop.type == lc::spirv::ShaderVariableType::SRVBufferHeap) { ++srv_buffer_heaps; }
+            }
+            expect(srv_buffer_heaps == 1u) << srv_buffer_heaps;
+
+            const auto &words = pair.vertex().spv_bin;
+            Program vertex{words};
+            expect(vertex.count(spv::Op::OpUGreaterThan) == 0u);
+            expect(vertex.count(spv::Op::OpSelect) == 0u);
+            expect(vertex.count(spv::Op::OpBitwiseOr) == 0u);
+            expect(vertex.count(spv::Op::OpShiftRightLogical) == 4u);
+            expect(vertex.count(spv::Op::OpAtomicCompareExchange) == 0u);
+
+            luisa::unordered_set<uint32_t> bdmeta_vars, bdmeta_ptrs, heap_vars, heap_ptrs, const_ids;
+            uint32_t u32_type = 0u, v4u32_type = 0u;
+            size_t aligned_16_loads = 0u, heap_loads = 0u, v4uint_loads = 0u,
+                   bdmeta_loads = 0u, dynamic_shift_left = 0u;
+            auto decode_name = [](const uint32_t *w, uint32_t n) noexcept {
+                std::string out;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        auto ch = static_cast<char>((w[i] >> (b * 8u)) & 0xffu);
+                        if (ch == '\0') { return out; }
+                        out.push_back(ch);
+                    }
+                }
+                return out;
+            };
+            for (size_t i = 5u; i < words.size(); i += words[i] >> 16u) {
+                auto op = static_cast<spv::Op>(words[i] & 0xffffu);
+                auto wc = words[i] >> 16u;
+                if (op == spv::Op::OpName && wc >= 3u) {
+                    if (decode_name(&words[i + 2u], wc - 2u).starts_with("_bdmeta_")) {
+                        bdmeta_vars.insert(words[i + 1u]);
+                    }
+                } else if (op == spv::Op::OpDecorate && wc >= 4u &&
+                           static_cast<spv::Decoration>(words[i + 2u]) == spv::Decoration::DescriptorSet &&
+                           words[i + 3u] >= 2u) {
+                    heap_vars.insert(words[i + 1u]);
+                } else if (op == spv::Op::OpTypeInt && wc == 4u && words[i + 2u] == 32u && words[i + 3u] == 0u) {
+                    u32_type = words[i + 1u];
+                } else if (op == spv::Op::OpTypeVector && wc == 4u && words[i + 2u] == u32_type && words[i + 3u] == 4u) {
+                    v4u32_type = words[i + 1u];
+                } else if (op == spv::Op::OpConstant && wc >= 3u) {
+                    const_ids.insert(words[i + 2u]);
+                }
+            }
+            for (size_t i = 5u; i < words.size(); i += words[i] >> 16u) {
+                auto op = static_cast<spv::Op>(words[i] & 0xffffu);
+                auto wc = words[i] >> 16u;
+                if ((op == spv::Op::OpAccessChain || op == spv::Op::OpInBoundsAccessChain) && wc >= 4u) {
+                    if (bdmeta_vars.contains(words[i + 3u]) || bdmeta_ptrs.contains(words[i + 3u])) {
+                        bdmeta_ptrs.insert(words[i + 2u]);
+                    }
+                    if (heap_vars.contains(words[i + 3u]) || heap_ptrs.contains(words[i + 3u])) {
+                        heap_ptrs.insert(words[i + 2u]);
+                    }
+                } else if (op == spv::Op::OpShiftLeftLogical && wc >= 5u) {
+                    if (!const_ids.contains(words[i + 4u])) { ++dynamic_shift_left; }
+                } else if (op == spv::Op::OpLoad) {
+                    if (wc >= 4u && bdmeta_ptrs.contains(words[i + 3u])) { ++bdmeta_loads; }
+                    if (wc >= 4u && heap_ptrs.contains(words[i + 3u])) {
+                        ++heap_loads;
+                        if (words[i + 1u] == v4u32_type && v4u32_type != 0u) { ++v4uint_loads; }
+                        if (wc >= 6u && (words[i + 4u] & static_cast<uint32_t>(spv::MemoryAccessMask::Aligned)) != 0u &&
+                            words[i + 5u] == 16u) {
+                            ++aligned_16_loads;
+                        }
+                    }
+                }
+            }
+            expect(dynamic_shift_left == 0u) << dynamic_shift_left;
+            expect(v4uint_loads == 4u) << v4uint_loads;
+            expect(aligned_16_loads == 4u) << aligned_16_loads;
+            expect(heap_loads == 4u) << heap_loads;
+            expect(bdmeta_loads == 2u) << bdmeta_loads;
+        }
     };
 }

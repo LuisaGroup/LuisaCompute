@@ -1048,6 +1048,146 @@ void check_accel_archive_checksum_builtin() noexcept {
     expect(!rejected.diagnostics.empty());
 }
 
+// ---------------------------------------------------------------------------
+// 6 - bindless buffer alignment proofs, per-BB CSE, and branch dominance
+// ---------------------------------------------------------------------------
+[[nodiscard]] size_t count_dxil_lines_containing(luisa::string_view text,
+                                                 luisa::string_view needle,
+                                                 luisa::string_view also_required = {}) noexcept {
+    size_t count = 0u;
+    bool in_function = false;
+    size_t pos = 0u;
+    while (pos < text.size()) {
+        auto nl = text.find('\n', pos);
+        auto end = nl == luisa::string_view::npos ? text.size() : nl;
+        auto line = text.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') { line.remove_suffix(1u); }
+        pos = nl == luisa::string_view::npos ? text.size() : nl + 1u;
+        if (line.starts_with("define ")) { in_function = true; continue; }
+        if (in_function && line == "}") { in_function = false; continue; }
+        if (!in_function) { continue; }
+        if (line.find(needle) != luisa::string_view::npos &&
+            (also_required.empty() || line.find(also_required) != luisa::string_view::npos)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void check_bindless_buffer_alignment_and_cse() noexcept {
+    Kernel1D typed_uint4_kernel = [](BindlessVar pages, BufferUInt4 out) noexcept {
+        set_block_size(64u);
+        UInt tid = dispatch_id().x;
+        UInt slot = (tid >> 6u) & 255u;
+        UInt base = tid * 4u;
+        auto buf = pages.buffer<uint4>(slot);
+        auto a = buf.read(base);
+        auto b = buf.read(base + 1u);
+        auto c = buf.read(base + 2u);
+        auto d = buf.read(base + 3u);
+        out.write(tid, (a ^ b) + (c ^ d));
+    };
+    Kernel1D byte_aligned16_kernel = [](BindlessVar pages, BufferUInt4 out) noexcept {
+        set_block_size(64u);
+        UInt tid = dispatch_id().x;
+        UInt slot = (tid >> 6u) & 255u;
+        UInt base = tid * 4u;
+        auto bb = pages.byte_buffer(slot);
+        auto a = bb.read<uint4>(base * 16u);
+        auto b = bb.read<uint4>((base + 1u) * 16u);
+        auto c = bb.read<uint4>((base + 2u) * 16u);
+        auto d = bb.read<uint4>((base + 3u) * 16u);
+        out.write(tid, (a ^ b) + (c ^ d));
+    };
+
+    for (auto kernel_fn : {typed_uint4_kernel.function()->function(),
+                           byte_aligned16_kernel.function()->function()}) {
+        for (auto sm : {5u, 6u}) {
+            for (auto optimize : {false, true}) {
+                auto target = make_default_test_target(sm);
+                target.enable_bindless = true;
+                ShaderOption opt{.enable_cache = false, .enable_driver_optimization = optimize};
+                auto result = compile_dxil(kernel_fn, opt, target);
+                expect(result.succeeded()) << result.format_diagnostics();
+                if (!result) { continue; }
+                auto bytes = luisa::span<const std::byte>{
+                    result.dxil_container.data(), result.dxil_container.size()};
+                luisa::string error;
+                expect(validate_dxil_container(bytes, &error)) << error;
+                auto text = disassemble_dxil_container(bytes, &error);
+                expect(!text.empty()) << error;
+
+                // All 4 uint4 reads must carry 16-byte alignment (no i32 1 degradation).
+                auto raw_loads = count_dxil_lines_containing(text, "@dx.op.rawBufferLoad");
+                auto raw_align16 = count_dxil_lines_containing(text, "@dx.op.rawBufferLoad", "i8 15, i32 16)");
+                auto raw_align1 = count_dxil_lines_containing(text, "@dx.op.rawBufferLoad", "i32 1)");
+                expect(raw_loads == 4u) << "sm=6." << sm << " opt=" << optimize << " raw_loads=" << raw_loads << "\n" << text;
+                expect(raw_align16 == 4u) << "sm=6." << sm << " opt=" << optimize << " raw_align16=" << raw_align16 << "\n" << text;
+                expect(raw_align1 == 0u) << "sm=6." << sm << " opt=" << optimize << " raw_align1=" << raw_align1 << "\n" << text;
+
+                // Same-block CSE: 4 consecutive accesses to the same (array, slot) must emit
+                // exactly 1 bdls_table bufferLoad and 1 non-uniform createHandle*.
+                auto table_loads = count_dxil_lines_containing(text, "@dx.op.bufferLoad");
+                auto non_uniform_handles = count_dxil_lines_containing(text, "@dx.op.createHandle", "i1 true)");
+                expect(table_loads == 1u) << "sm=6." << sm << " opt=" << optimize << " table_loads=" << table_loads << "\n" << text;
+                expect(non_uniform_handles == 1u) << "sm=6." << sm << " opt=" << optimize << " non_uniform_handles=" << non_uniform_handles << "\n" << text;
+            }
+        }
+    }
+}
+
+void check_bindless_buffer_branch_dominance() noexcept {
+    Kernel1D if_else_merge = [](BindlessVar pages, BufferUInt4 out) noexcept {
+        set_block_size(64u);
+        UInt tid = dispatch_id().x;
+        UInt slot = (tid >> 4u) & 255u;
+        UInt base = tid * 4u;
+        UInt4 acc = make_uint4(0u);
+        $if ((tid & 1u) == 0u) {
+            acc = pages.buffer<uint4>(slot).read(base);
+        } $else {
+            acc = pages.buffer<uint4>(slot).read(base + 1u);
+        };
+        auto tail = pages.buffer<uint4>(slot).read(base + 2u);
+        out.write(tid, acc + tail);
+    };
+    Kernel1D if_only_merge = [](BindlessVar pages, BufferUInt4 out) noexcept {
+        set_block_size(64u);
+        UInt tid = dispatch_id().x;
+        UInt slot = (tid >> 4u) & 255u;
+        UInt base = tid * 4u;
+        UInt4 acc = make_uint4(7u);
+        $if ((tid & 3u) != 0u) {
+            acc = pages.buffer<uint4>(slot).read(base);
+        };
+        auto tail = pages.buffer<uint4>(slot).read(base + 1u);
+        out.write(tid, acc ^ tail);
+    };
+
+    for (auto kernel_fn : {if_else_merge.function()->function(),
+                           if_only_merge.function()->function()}) {
+        for (auto sm : {5u, 6u}) {
+            for (auto optimize : {false, true}) {
+                auto target = make_default_test_target(sm);
+                target.enable_bindless = true;
+                ShaderOption opt{.enable_cache = false, .enable_driver_optimization = optimize};
+                auto result = compile_dxil(kernel_fn, opt, target);
+                expect(result.succeeded()) << "sm=6." << sm << " opt=" << optimize << "\n"
+                                           << result.format_diagnostics();
+                if (!result) { continue; }
+                auto bytes = luisa::span<const std::byte>{
+                    result.dxil_container.data(), result.dxil_container.size()};
+                luisa::string error;
+                expect(validate_dxil_container(bytes, &error))
+                    << "dominance validation failed for sm=6." << sm << " opt=" << optimize << ": " << error;
+                auto text = disassemble_dxil_container(bytes, &error);
+                expect(!text.empty()) << error;
+                expect(count_dxil_lines_containing(text, "@dx.op.rawBufferLoad", "i32 1)") == 0u) << text;
+            }
+        }
+    }
+}
+
 }// namespace
 
 int main() {
@@ -1075,6 +1215,12 @@ int main() {
     "dxil_native_builtin_cluster_build_info"_test = [] { check_cluster_build_info_builtin(); };
     "dxil_native_builtin_accel_archive_checksum"_test = [] {
         check_accel_archive_checksum_builtin();
+    };
+    "dxil_xir_bindless_buffer_alignment_and_cse"_test = [] {
+        check_bindless_buffer_alignment_and_cse();
+    };
+    "dxil_xir_bindless_buffer_branch_dominance"_test = [] {
+        check_bindless_buffer_branch_dominance();
     };
     return 0;
 }

@@ -235,6 +235,12 @@ private:
     bool _uses_16bit_uniform_storage{false};
     bool _uses_16bit_push_constant{false};
     spv::Id _buffer_heap_id{spv::NoResult};
+    spv::Id _buffer_heap_u2_id{spv::NoResult};
+    spv::Id _buffer_heap_u4_id{spv::NoResult};
+    uint32_t _buffer_heap_space_index{0u};
+    uint32_t _buffer_heap_register_index{0u};
+    uint32_t _buffer_heap_array_size{0u};
+    bool _buffer_heap_non_writable{false};
     spv::Id _tex2d_heap_id{spv::NoResult};
     spv::Id _tex3d_heap_id{spv::NoResult};
     spv::Id _glsl450{spv::NoResult};
@@ -298,10 +304,50 @@ private:
         BYTE
     };
 
-    struct BindlessBufferBinding {
-        spv::Id buffer{spv::NoResult};
-        spv::Id slot_index{spv::NoResult};
+    enum class BindlessHeapWidth : uint8_t {
+        U1 = 1u,
+        U2 = 2u,
+        U4 = 4u
     };
+
+    struct BindlessBufferBinding {
+        spv::Id slot_index{spv::NoResult};
+        spv::Id descriptor_index{spv::NoResult};
+        bool nonuniform{false};
+    };
+
+    // Per-XIR-basic-block cache of resolved bindless buffer descriptors and
+    // metadata loads. Cleared at every `_emit_block` boundary and function
+    // reset so SSA IDs never cross basic blocks or violate dominance.
+    struct BindlessBufferBindingCacheEntry {
+        spv::Id bindless_array{spv::NoResult};
+        const xir::Value *slot{nullptr};
+        bool nonuniform{false};
+        BindlessBufferBinding binding{};
+    };
+    struct BindlessHeapAccessChainCacheEntry {
+        spv::Id descriptor_index{spv::NoResult};
+        BindlessHeapWidth width{BindlessHeapWidth::U1};
+        bool nonuniform{false};
+        spv::Id buffer{spv::NoResult};
+    };
+    struct BindlessBufferSlotWordCacheEntry {
+        spv::Id bindless_array{spv::NoResult};
+        spv::Id slot_index{spv::NoResult};
+        spv::Id base_word{spv::NoResult};
+    };
+    struct BindlessBufferMetadataCacheEntry {
+        spv::Id bindless_array{spv::NoResult};
+        spv::Id slot_index{spv::NoResult};
+        uint32_t field{0u};
+        uint32_t target_width{0u};
+        spv::Id value{spv::NoResult};
+    };
+    luisa::vector<BindlessBufferBindingCacheEntry> _block_bindless_buffer_bindings;
+    luisa::vector<BindlessHeapAccessChainCacheEntry> _block_bindless_heap_access_chains;
+    luisa::vector<BindlessBufferSlotWordCacheEntry> _block_bindless_buffer_slot_words;
+    luisa::vector<BindlessBufferMetadataCacheEntry> _block_bindless_buffer_metadata;
+    void _clear_block_bindless_cache() noexcept;
 
     struct BindlessTextureBinding {
         spv::Id image{spv::NoResult};
@@ -467,17 +513,22 @@ private:
         spv::Id bindless_array, spv::Id slot_index,
         uint32_t stride_words, uint32_t field_word,
         bool nonuniform) noexcept;
+    [[nodiscard]] spv::Id _ensure_buffer_heap_u2() noexcept;
+    [[nodiscard]] spv::Id _ensure_buffer_heap_u4() noexcept;
+    [[nodiscard]] spv::Id _resolve_bindless_heap_buffer(
+        const BindlessBufferBinding &binding,
+        BindlessHeapWidth width = BindlessHeapWidth::U1) noexcept;
     [[nodiscard]] BindlessBufferBinding _load_bindless_buffer_binding(
         spv::Id bindless_array, const xir::Value *slot,
         xir::BindlessResourceAccess access) noexcept;
     [[nodiscard]] BindlessTextureBinding _load_bindless_texture_binding(
         spv::Id bindless_array, const xir::Value *slot,
         bool is_2d, xir::BindlessResourceAccess access) noexcept;
-    spv::Id _emit_buffer_read(spv::Id buffer, spv::Id index, const Type *read_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access = spv::MemoryAccessMask::MaskNone, size_t byte_index_alignment = 1u) noexcept;
-    spv::Id _emit_buffer_read_impl(spv::Id buffer, spv::Id byte_offset, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access = spv::MemoryAccessMask::MaskNone) noexcept;
-    void _emit_buffer_write(spv::Id buffer, spv::Id index, spv::Id value, const Type *value_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access = spv::MemoryAccessMask::MaskNone, size_t byte_index_alignment = 1u) noexcept;
-    void _emit_buffer_write_impl(spv::Id buffer, spv::Id byte_offset, spv::Id value, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access = spv::MemoryAccessMask::MaskNone) noexcept;
-    void _emit_buffer_write_word_masked(spv::Id buffer, spv::Id word_index, spv::Id value, spv::Id mask) noexcept;
+    spv::Id _emit_buffer_read(spv::Id buffer, spv::Id index, const Type *read_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access = spv::MemoryAccessMask::MaskNone, size_t byte_index_alignment = 1u, const BindlessBufferBinding *bindless_binding = nullptr) noexcept;
+    spv::Id _emit_buffer_read_impl(spv::Id buffer, spv::Id byte_offset, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access = spv::MemoryAccessMask::MaskNone, const BindlessBufferBinding *bindless_binding = nullptr) noexcept;
+    void _emit_buffer_write(spv::Id buffer, spv::Id index, spv::Id value, const Type *value_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access = spv::MemoryAccessMask::MaskNone, size_t byte_index_alignment = 1u, const BindlessBufferBinding *bindless_binding = nullptr) noexcept;
+    void _emit_buffer_write_impl(spv::Id buffer, spv::Id byte_offset, spv::Id value, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access = spv::MemoryAccessMask::MaskNone, const BindlessBufferBinding *bindless_binding = nullptr) noexcept;
+    void _emit_buffer_write_word_masked(spv::Id buffer, spv::Id word_index, spv::Id value, spv::Id mask, bool nonuniform = false) noexcept;
     [[nodiscard]] spv::Id _load_direct_buffer_metadata(
         spv::Id buffer, StorageBufferMetadataField field,
         spv::Id target_type) noexcept;

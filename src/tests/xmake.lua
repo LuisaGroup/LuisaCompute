@@ -656,6 +656,26 @@ if not (has_config("lc_vk_backend") and
         add_deps("lc-yyjson")
     end)
 end
+-- Paired GPU benchmark + static SPIR-V / DXIL IR telemetry suite for Bindless
+-- Buffer code generation; run with `xmake run benchmark_bindless_buffer_codegen <dx|vk>`.
+test_proj("benchmark_bindless_buffer_codegen", "benchmark/benchmark_bindless_buffer_codegen.cpp", false, function()
+    add_deps("lc-yyjson")
+    if has_config("lc_enable_xir") then
+        add_deps("lc-shader-abi")
+        add_defines("LUISA_BENCHMARK_HAS_SHADER_ABI=1")
+    end
+    if has_config("lc_vk_backend") and
+       (has_config("lc_vk_backend_use_xir_spirv") or
+        has_config("lc_vk_backend_use_ast_llvm_spirv")) then
+        add_deps("lc-spirv")
+        add_defines("LUISA_BENCHMARK_HAS_SPIRV_CODEGEN=1")
+    end
+    if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
+        add_deps("lc-dxil-codegen", "lc-dxil-builder")
+        add_defines("LUISA_BENCHMARK_HAS_DXIL_CODEGEN=1")
+    end
+    add_cxxflags("/bigobj", {tools = "cl"})
+end)
 -- `benchmark_procedural_ray_query <dx|cuda|vk> [--rounds N] [--width W] [--height H]
   --  [--workload zoo|many|shadow|bounce]` reports ms and Mray/s per workload.
   test_proj("benchmark_procedural_ray_query", "benchmark/benchmark_procedural_ray_query.cpp")
