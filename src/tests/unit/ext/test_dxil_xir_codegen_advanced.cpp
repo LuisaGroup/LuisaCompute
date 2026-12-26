@@ -630,6 +630,27 @@ int main(int argc, char *argv[]) {
             << text;
     };
 
+    "dxil_bit_cast_half_lanes_and_floating_scalars"_test = [] {
+        auto check = [](const Type *from, const Type *to, bool supported) {
+            Case c;
+            make_case(c, argument_list(from, {Type::buffer(to)}));
+            auto *index = dispatch_index(c);
+            auto *value = c.builder.call(from, xir::ResourceReadOp::BUFFER_READ,
+                                         {c.arguments[0], index});
+            c.builder.call(xir::ResourceWriteOp::BUFFER_WRITE,
+                           {c.arguments[1], index, c.builder.bit_cast_(to, value)});
+            c.builder.return_void();
+            auto outcome = compile(c);
+            expect(outcome.succeeded == supported) << outcome.diagnostics;
+            if (!supported) { expect(!outcome.diagnostics.empty()); }
+        };
+        check(Type::of<half2>(), Type::of<float>(), true);
+        check(Type::of<float>(), Type::of<half2>(), true);
+        check(Type::of<half4>(), Type::of<double>(), true);
+        check(Type::of<double>(), Type::of<half4>(), true);
+        check(Type::of<half4>(), Type::of<float>(), false);
+    };
+
     "dxil_atomic_buffer_struct_member"_test = [] {
         // A 32-bit member of a 4-byte-multiple element keeps its exact in-element
         // offset in the structured coordinate (`index, element_offset`).

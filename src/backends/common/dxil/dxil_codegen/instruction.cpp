@@ -1972,7 +1972,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_cast(
         }
         // M4d-2: the exact 16-bit lane image. `bfloat16`, `ushort`, `int16` and `half`
         // all occupy one 16-bit lane, so a reinterpretation between a BF16 vector and a
-        // 16/32/64-bit integer of the same total width is an exact 16-bit pack/unpack
+        // 16/32/64-bit scalar of the same total width is an exact 16-bit pack/unpack
         // (`bfloat162 <-> uint`, `bfloat164 <-> uint64_t`) rather than a bitcast of a
         // scalar/vector pair DXIL does not accept.
         auto sixteen_bit_shaped = [](const Type *type) noexcept {
@@ -2058,11 +2058,6 @@ luisa::dxil::ValueId DxilCodegenContext::emit_cast(
                                   luisa::span<const luisa::dxil::ValueId>{values.data(),
                                                                           values.size()});
         };
-        auto sixteen_bit_integer_image = [](const Type *type) noexcept {
-            return type != nullptr && type->is_scalar() &&
-                   (type->is_int16() || type->is_uint16() || type->is_int32() ||
-                    type->is_uint32() || type->is_int64() || type->is_uint64());
-        };
         if (sixteen_bit_shaped(source_type) && sixteen_bit_shaped(target_type) &&
             image_width_of(source_type) == image_width_of(target_type)) {
             auto image = pack_sixteen_bit_image(source, source_type);
@@ -2072,18 +2067,30 @@ luisa::dxil::ValueId DxilCodegenContext::emit_cast(
             }
             return unpack_sixteen_bit_image(image, target_type);
         }
-        if (sixteen_bit_shaped(source_type) && sixteen_bit_integer_image(target_type) &&
+        if (sixteen_bit_shaped(source_type) && scalar_other_side(target_type) &&
             image_width_of(source_type) == image_width_of(target_type)) {
             auto image = pack_sixteen_bit_image(source, source_type);
             if (!image) {
                 add_error_at(instruction, "failed to pack a 16-bit bit image");
                 return {};
             }
-            return image;
+            // DXIL requires an integer image between a lane vector and a
+            // floating scalar. Preserve the payload, including NaNs and -0.
+            return dxil_has_float_register(target_type) ?
+                       _builder.create_cast(luisa::dxil::CastOp::BitCast, image, target) :
+                       image;
         }
-        if (sixteen_bit_shaped(target_type) && sixteen_bit_integer_image(source_type) &&
+        if (sixteen_bit_shaped(target_type) && scalar_other_side(source_type) &&
             image_width_of(source_type) == image_width_of(target_type)) {
-            return unpack_sixteen_bit_image(source, target_type);
+            auto image = dxil_has_float_register(source_type) ?
+                             _builder.create_cast(luisa::dxil::CastOp::BitCast, source,
+                                                  _builder.make_int_type(image_width_of(source_type))) :
+                             source;
+            if (!image) {
+                add_error_at(instruction, "failed to reinterpret a 16-bit lane image");
+                return {};
+            }
+            return unpack_sixteen_bit_image(image, target_type);
         }
         auto source_scalar_width = source_type->is_scalar() || source_type->is_vector() ?
                                        dxil_scalar_bit_width(source_type) :
