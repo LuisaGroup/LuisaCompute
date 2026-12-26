@@ -153,15 +153,15 @@ MetalStream::MetalStream(MetalDevice *owner_device,
       _queue{max_commands == 0u ?
                  owner_device->handle()->newCommandQueue() :
                  owner_device->handle()->newCommandQueue(max_commands)} {
-    if (_owner_device != nullptr && _owner_device->residency_set() != nullptr) {
-        _queue->addResidencySet(_owner_device->residency_set());
+    if (_owner_device != nullptr && _owner_device->has_residency_sets()) {
+        _owner_device->attach_residency_sets(_queue);
         _fence = _queue->device()->newFence();
     }
 }
 
 MetalStream::~MetalStream() noexcept {
-    if (_owner_device != nullptr && _owner_device->residency_set() != nullptr) {
-        _queue->removeResidencySet(_owner_device->residency_set());
+    if (_owner_device != nullptr && _owner_device->has_residency_sets()) {
+        _owner_device->detach_residency_sets(_queue);
     }
     if (_fence != nullptr) {
         _fence->release();
@@ -455,9 +455,6 @@ void MetalStream::submit(MTL::CommandBuffer *command_buffer,
                 profiler.record_gpu(label_name, (end - begin) * 1.0e3);
             }
         });
-    }
-    if (_owner_device != nullptr) {
-        _owner_device->commit_residency_if_needed();
     }
     command_buffer->commit();
 }

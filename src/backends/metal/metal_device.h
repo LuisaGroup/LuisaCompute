@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <luisa/core/spin_mutex.h>
 #include <luisa/core/stl/unordered_map.h>
@@ -34,11 +35,27 @@ private:
     luisa::unique_ptr<DefaultBinaryIO> _default_io{nullptr};
     const BinaryIO *_io{nullptr};
     luisa::unique_ptr<MetalCompiler> _compiler{nullptr};
-    MTL::ResidencySet *_residency_set{nullptr};
+public:
+    static constexpr size_t texture_residency_shard_index = 0u;
+    static constexpr size_t buffer_residency_shard_index = 1u;
+    static constexpr size_t residency_shard_count = 2u;
+
+private:
+    struct ResidencyShard {
+        MTL::ResidencySet *set{nullptr};
+        luisa::vector<const MTL::Allocation *> pending_releases;
+        bool dirty{false};
+    };
+    struct ResidencyEntry {
+        size_t refcount{0u};
+        uint32_t shard{0u};
+    };
+
+    std::array<ResidencyShard, residency_shard_count> _residency_shards{};
+    bool _residency_enabled{false};
     spin_mutex _residency_mutex;
     std::atomic_bool _residency_dirty{false};
-    luisa::unordered_map<const MTL::Allocation *, size_t> _residency_refcounts;
-    luisa::vector<const MTL::Allocation *> _pending_residency_releases;
+    luisa::unordered_map<const MTL::Allocation *, ResidencyEntry> _residency_entries;
     bool _inqueue_buffer_limit;
 
 private:
@@ -60,9 +77,14 @@ public:
     [[nodiscard]] auto builtin_prepare_indirect_dispatches() const noexcept { return _builtin_prepare_indirect_dispatches; }
     [[nodiscard]] auto builtin_swapchain_present_ldr() const noexcept { return _builtin_swapchain_present_ldr; }
     [[nodiscard]] auto builtin_swapchain_present_hdr() const noexcept { return _builtin_swapchain_present_hdr; }
-    [[nodiscard]] auto residency_set() const noexcept { return _residency_set; }
-    void register_residency(const MTL::Allocation *allocation) noexcept;
-    void register_residency(luisa::span<const MTL::Allocation *const> allocations) noexcept;
+    [[nodiscard]] auto residency_set() const noexcept {
+        return _residency_enabled ? _residency_shards[buffer_residency_shard_index].set : nullptr;
+    }
+    [[nodiscard]] auto has_residency_sets() const noexcept { return _residency_enabled; }
+    void attach_residency_sets(MTL::CommandQueue *queue) const noexcept;
+    void detach_residency_sets(MTL::CommandQueue *queue) const noexcept;
+    void register_residency(const MTL::Allocation *allocation, bool is_texture = false) noexcept;
+    void register_residency(luisa::span<const MTL::Allocation *const> allocations, bool is_texture = false) noexcept;
     void unregister_residency(const MTL::Allocation *allocation) noexcept;
     void unregister_residency(luisa::span<const MTL::Allocation *const> allocations) noexcept;
     void commit_residency_if_needed() noexcept;

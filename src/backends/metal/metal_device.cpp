@@ -196,20 +196,39 @@ MetalDevice::MetalDevice(Context &&ctx, const DeviceConfig *config) noexcept
         return v != nullptr && v[0] != '\0' && (v[0] != '0' || v[1] != '\0');
     }();
     if (!disable_residency_set) {
-        auto residency_desc = NS::TransferPtr(
-            MTL::ResidencySetDescriptor::alloc()->init());
-        residency_desc->setInitialCapacity(256u);
-        residency_desc->setLabel(MTLSTR("LuisaCompute Metal Device ResidencySet"));
-        error = nullptr;
-        _residency_set = _handle->newResidencySet(residency_desc.get(), &error);
-        if (error != nullptr) {
-            LUISA_WARNING_WITH_LOCATION(
-                "Failed to create Metal device residency set: {}.",
-                error->localizedDescription()->utf8String());
+        auto all_ok = true;
+        for (size_t i = 0u; i < residency_shard_count; i++) {
+            auto residency_desc = NS::TransferPtr(
+                MTL::ResidencySetDescriptor::alloc()->init());
+            residency_desc->setInitialCapacity(256u);
+            residency_desc->setLabel(
+                i == texture_residency_shard_index ?
+                    MTLSTR("LuisaCompute Metal Texture ResidencySet") :
+                    MTLSTR("LuisaCompute Metal Buffer ResidencySet"));
+            error = nullptr;
+            _residency_shards[i].set = _handle->newResidencySet(residency_desc.get(), &error);
+            if (error != nullptr) {
+                LUISA_WARNING_WITH_LOCATION(
+                    "Failed to create Metal device residency set {}: {}.",
+                    i, error->localizedDescription()->utf8String());
+            }
+            if (_residency_shards[i].set == nullptr) {
+                all_ok = false;
+                break;
+            }
+            _residency_shards[i].set->requestResidency();
         }
-        if (_residency_set != nullptr) {
-            _residency_refcounts.reserve(512u);
-            _residency_set->requestResidency();
+        if (all_ok) {
+            _residency_entries.reserve(512u);
+            _residency_enabled = true;
+        } else {
+            for (auto &shard : _residency_shards) {
+                if (shard.set != nullptr) {
+                    shard.set->endResidency();
+                    shard.set->release();
+                    shard.set = nullptr;
+                }
+            }
         }
     }
 
@@ -219,25 +238,37 @@ MetalDevice::MetalDevice(Context &&ctx, const DeviceConfig *config) noexcept
 
 MetalDevice::~MetalDevice() noexcept {
     _compiler.reset();
-    if (_residency_set != nullptr) {
+    if (_residency_enabled) {
         {
             std::scoped_lock lock{_residency_mutex};
-            for (auto &[alloc, count] : _residency_refcounts) {
-                static_cast<void>(count);
-                _residency_set->removeAllocation(alloc);
-                _pending_residency_releases.emplace_back(alloc);
+            std::array<luisa::vector<const MTL::Allocation *>, residency_shard_count> to_remove;
+            for (auto &[alloc, entry] : _residency_entries) {
+                to_remove[entry.shard].emplace_back(alloc);
+                _residency_shards[entry.shard].pending_releases.emplace_back(alloc);
             }
-            _residency_refcounts.clear();
-            _residency_set->commit();
-            _residency_set->endResidency();
-            for (auto *alloc : _pending_residency_releases) {
-                const_cast<MTL::Allocation *>(alloc)->release();
+            _residency_entries.clear();
+            for (size_t i = 0u; i < residency_shard_count; i++) {
+                auto &shard = _residency_shards[i];
+                if (shard.set == nullptr) { continue; }
+                if (!to_remove[i].empty()) {
+                    shard.set->removeAllocations(to_remove[i].data(), to_remove[i].size());
+                    shard.dirty = true;
+                }
+                if (shard.dirty || !shard.pending_releases.empty()) {
+                    shard.set->commit();
+                    shard.dirty = false;
+                }
+                shard.set->endResidency();
+                for (auto *alloc : shard.pending_releases) {
+                    const_cast<MTL::Allocation *>(alloc)->release();
+                }
+                shard.pending_releases.clear();
+                shard.set->release();
+                shard.set = nullptr;
             }
-            _pending_residency_releases.clear();
+            _residency_enabled = false;
             _residency_dirty.store(false, std::memory_order_relaxed);
         }
-        _residency_set->release();
-        _residency_set = nullptr;
     }
     _builtin_update_bindless_slots->release();
     _builtin_update_accel_instances->release();
@@ -247,27 +278,55 @@ MetalDevice::~MetalDevice() noexcept {
     _handle->release();
 }
 
-void MetalDevice::register_residency(const MTL::Allocation *allocation) noexcept {
+void MetalDevice::attach_residency_sets(MTL::CommandQueue *queue) const noexcept {
+    if (!_residency_enabled || queue == nullptr) { return; }
+    for (const auto &shard : _residency_shards) {
+        if (shard.set != nullptr) {
+            queue->addResidencySet(shard.set);
+        }
+    }
+}
+
+void MetalDevice::detach_residency_sets(MTL::CommandQueue *queue) const noexcept {
+    if (!_residency_enabled || queue == nullptr) { return; }
+    for (const auto &shard : _residency_shards) {
+        if (shard.set != nullptr) {
+            queue->removeResidencySet(shard.set);
+        }
+    }
+}
+
+void MetalDevice::register_residency(const MTL::Allocation *allocation, bool is_texture) noexcept {
     if (allocation == nullptr) { return; }
-    register_residency(luisa::span{&allocation, 1u});
+    register_residency(luisa::span{&allocation, 1u}, is_texture);
 }
 
 void MetalDevice::register_residency(
-    luisa::span<const MTL::Allocation *const> allocations) noexcept {
-    if (allocations.empty() || _residency_set == nullptr) { return; }
+    luisa::span<const MTL::Allocation *const> allocations, bool is_texture) noexcept {
+    if (allocations.empty() || !_residency_enabled) { return; }
     std::scoped_lock lock{_residency_mutex};
-    luisa::fixed_vector<const MTL::Allocation *, 64u> newly_added;
+    std::array<luisa::fixed_vector<const MTL::Allocation *, 64u>, residency_shard_count> newly_added;
+    const auto default_shard = static_cast<uint32_t>(
+        is_texture ? texture_residency_shard_index : buffer_residency_shard_index);
     for (auto *allocation : allocations) {
         if (allocation == nullptr) { continue; }
-        auto [it, inserted] = _residency_refcounts.try_emplace(allocation, 0u);
+        auto [it, inserted] = _residency_entries.try_emplace(allocation, ResidencyEntry{0u, default_shard});
         static_cast<void>(inserted);
-        if (++it->second == 1u) {
+        if (++it->second.refcount == 1u) {
             const_cast<MTL::Allocation *>(allocation)->retain();
-            newly_added.emplace_back(allocation);
+            newly_added[it->second.shard].emplace_back(allocation);
         }
     }
-    if (!newly_added.empty()) {
-        _residency_set->addAllocations(newly_added.data(), newly_added.size());
+    auto any_dirty = false;
+    for (size_t i = 0u; i < residency_shard_count; i++) {
+        if (!newly_added[i].empty()) {
+            auto &shard = _residency_shards[i];
+            shard.set->addAllocations(newly_added[i].data(), newly_added[i].size());
+            shard.dirty = true;
+            any_dirty = true;
+        }
+    }
+    if (any_dirty) {
         _residency_dirty.store(true, std::memory_order_release);
     }
 }
@@ -279,44 +338,61 @@ void MetalDevice::unregister_residency(const MTL::Allocation *allocation) noexce
 
 void MetalDevice::unregister_residency(
     luisa::span<const MTL::Allocation *const> allocations) noexcept {
-    if (allocations.empty() || _residency_set == nullptr) { return; }
+    if (allocations.empty() || !_residency_enabled) { return; }
     std::scoped_lock lock{_residency_mutex};
-    luisa::fixed_vector<const MTL::Allocation *, 64u> newly_removed;
+    std::array<luisa::fixed_vector<const MTL::Allocation *, 64u>, residency_shard_count> newly_removed;
     for (auto *allocation : allocations) {
         if (allocation == nullptr) { continue; }
-        if (auto it = _residency_refcounts.find(allocation);
-            it != _residency_refcounts.end() && --it->second == 0u) {
-            _residency_refcounts.erase(it);
-            newly_removed.emplace_back(allocation);
-            _pending_residency_releases.emplace_back(allocation);
+        if (auto it = _residency_entries.find(allocation);
+            it != _residency_entries.end() && --it->second.refcount == 0u) {
+            auto shard_idx = it->second.shard;
+            _residency_entries.erase(it);
+            newly_removed[shard_idx].emplace_back(allocation);
+            _residency_shards[shard_idx].pending_releases.emplace_back(allocation);
         }
     }
-    if (!newly_removed.empty()) {
-        _residency_set->removeAllocations(newly_removed.data(), newly_removed.size());
-        if (_pending_residency_releases.size() >= 64u) {
-            _residency_set->commit();
-            for (auto *alloc : _pending_residency_releases) {
+    auto any_dirty = false;
+    for (size_t i = 0u; i < residency_shard_count; i++) {
+        if (newly_removed[i].empty()) { continue; }
+        auto &shard = _residency_shards[i];
+        shard.set->removeAllocations(newly_removed[i].data(), newly_removed[i].size());
+        constexpr size_t texture_flush_threshold = 256u;
+        constexpr size_t buffer_flush_threshold = 16384u;
+        auto threshold = (i == texture_residency_shard_index) ?
+                             texture_flush_threshold :
+                             buffer_flush_threshold;
+        if (shard.pending_releases.size() >= threshold) {
+            shard.set->commit();
+            for (auto *alloc : shard.pending_releases) {
                 const_cast<MTL::Allocation *>(alloc)->release();
             }
-            _pending_residency_releases.clear();
-            _residency_dirty.store(false, std::memory_order_release);
+            shard.pending_releases.clear();
+            shard.dirty = false;
         } else {
-            _residency_dirty.store(true, std::memory_order_release);
+            shard.dirty = true;
+            any_dirty = true;
         }
+    }
+    if (any_dirty) {
+        _residency_dirty.store(true, std::memory_order_release);
     }
 }
 
 void MetalDevice::commit_residency_if_needed() noexcept {
-    if (!_residency_dirty.load(std::memory_order_acquire) || _residency_set == nullptr) {
+    if (!_residency_dirty.load(std::memory_order_acquire) || !_residency_enabled) {
         return;
     }
     std::scoped_lock lock{_residency_mutex};
     if (!_residency_dirty.load(std::memory_order_relaxed)) { return; }
-    _residency_set->commit();
-    for (auto *alloc : _pending_residency_releases) {
-        const_cast<MTL::Allocation *>(alloc)->release();
+    for (auto &shard : _residency_shards) {
+        if (!shard.dirty) { continue; }
+        shard.set->commit();
+        for (auto *alloc : shard.pending_releases) {
+            const_cast<MTL::Allocation *>(alloc)->release();
+        }
+        shard.pending_releases.clear();
+        shard.dirty = false;
     }
-    _pending_residency_releases.clear();
     _residency_dirty.store(false, std::memory_order_release);
 }
 
@@ -426,9 +502,12 @@ ResourceCreationInfo MetalDevice::create_texture(PixelFormat format, uint dimens
             _handle, format, dimension, width, height, depth,
             mipmap_levels, allow_simultaneous_access, allow_raster_target);
         auto levels = texture->mipmap_level_count();
+        luisa::fixed_vector<const MTL::Allocation *, 16u> level_allocations;
+        level_allocations.reserve(levels);
         for (auto level = 0u; level < levels; level++) {
-            register_residency(texture->handle(level));
+            level_allocations.emplace_back(texture->handle(level));
         }
+        register_residency(level_allocations, true);
         ResourceCreationInfo info{};
         info.handle = reinterpret_cast<uint64_t>(texture);
         info.native_handle = texture->handle();
@@ -440,9 +519,12 @@ void MetalDevice::destroy_texture(uint64_t handle) noexcept {
     with_autorelease_pool([=, this] {
         auto texture = reinterpret_cast<MetalTexture *>(handle);
         auto levels = texture->mipmap_level_count();
+        luisa::fixed_vector<const MTL::Allocation *, 16u> level_allocations;
+        level_allocations.reserve(levels);
         for (auto level = 0u; level < levels; level++) {
-            unregister_residency(texture->handle(level));
+            level_allocations.emplace_back(texture->handle(level));
         }
+        unregister_residency(level_allocations);
         delete_with_allocator(texture);
     });
 }

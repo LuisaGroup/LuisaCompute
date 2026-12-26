@@ -11,6 +11,7 @@
 #include "metal_shader.h"
 #include "metal_procedural_primitive.h"
 #include "metal_bindless_array.h"
+#include "metal_device.h"
 #include "metal_command_encoder.h"
 
 namespace luisa::compute::metal {
@@ -108,12 +109,14 @@ void MetalCommandEncoder::set_command_buffer_label(NS::String *label) noexcept {
 MTL::CommandBuffer *MetalCommandEncoder::command_buffer() noexcept {
     _prepare_command_buffer();
     close_encoders();
+    _needs_residency_commit = true;
     return _command_buffer;
 }
 
 MTL::ComputeCommandEncoder *MetalCommandEncoder::compute_encoder() noexcept {
     _prepare_command_buffer();
     close_blit_encoder();
+    _needs_residency_commit = true;
     if (_open_compute_encoder == nullptr) {
         _open_compute_encoder = _command_buffer->computeCommandEncoder(MTL::DispatchTypeSerial);
         if (auto *fence = _stream->fence(); fence != nullptr && _stream->take_fence_pending()) {
@@ -245,8 +248,12 @@ MTL::CommandBuffer *MetalCommandEncoder::submit(CommandList::CallbackContainer &
     }
     auto callbacks = std::exchange(_callbacks, {});
     if (!callbacks.empty()) { _prepare_command_buffer(); }
+    auto needs_residency_commit = std::exchange(_needs_residency_commit, false);
     auto command_buffer = std::exchange(_command_buffer, nullptr);
     if (command_buffer != nullptr) {
+        if (needs_residency_commit && owner_device() != nullptr) {
+            owner_device()->commit_residency_if_needed();
+        }
         _stream->submit(command_buffer, std::move(callbacks));
     }
     return command_buffer;

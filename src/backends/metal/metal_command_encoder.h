@@ -24,6 +24,7 @@ private:
     bool _written_buffers_overflow{false};
     bool _written_textures_overflow{false};
     bool _wrote_bindless{false};
+    bool _needs_residency_commit{false};
 
 protected:
     void _prepare_command_buffer() noexcept;

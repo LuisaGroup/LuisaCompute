@@ -83,19 +83,20 @@ void MetalBindlessArray::update(MetalCommandEncoder &encoder,
     luisa::vector<DeviceBindlessSlotModification> device_mods;
     device_mods.reserve(mods.size());
     const auto use_residency = _device != nullptr && _device->residency_set() != nullptr;
-    luisa::vector<const MTL::Allocation *> added_allocations;
+    luisa::vector<const MTL::Allocation *> added_buffers;
+    luisa::vector<const MTL::Allocation *> added_textures;
     luisa::vector<const MTL::Allocation *> removed_allocations;
     auto retain_buffer = [&](MTL::Buffer *buffer) noexcept {
         auto key = reinterpret_cast<uint64_t>(buffer);
         if (use_residency && !_buffer_tracker.contains(key)) {
-            added_allocations.emplace_back(buffer);
+            added_buffers.emplace_back(buffer);
         }
         _buffer_tracker.retain(key);
     };
     auto retain_texture = [&](MTL::Texture *texture) noexcept {
         auto key = reinterpret_cast<uint64_t>(texture);
         if (use_residency && !_texture_tracker.contains(key)) {
-            added_allocations.emplace_back(texture);
+            added_textures.emplace_back(texture);
         }
         _texture_tracker.retain(key);
     };
@@ -193,8 +194,11 @@ void MetalBindlessArray::update(MetalCommandEncoder &encoder,
         }
     });
     if (use_residency) {
-        if (!added_allocations.empty()) {
-            _device->register_residency(added_allocations);
+        if (!added_buffers.empty()) {
+            _device->register_residency(added_buffers, false);
+        }
+        if (!added_textures.empty()) {
+            _device->register_residency(added_textures, true);
         }
         if (!removed_allocations.empty()) {
             encoder.add_callback(FunctionCallbackContext::create(
