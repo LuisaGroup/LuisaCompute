@@ -259,20 +259,31 @@ MTL::CommandBuffer *MetalCommandEncoder::submit(CommandList::CallbackContainer &
     return command_buffer;
 }
 
+namespace {
+// Apple Silicon Metal blit encoders silently corrupt/truncate single copyFromBuffer
+// transfers >= 2-4 GiB. Chunk large buffer uploads, downloads, and copies into
+// bounded transfers so multi-gigabyte geometry/BVH buffers stay intact.
+constexpr size_t kMetalMaxBlitCopyBytes = 256ull * 1024ull * 1024ull;
+}// namespace
+
 void MetalCommandEncoder::visit(BufferUploadCommand *command) noexcept {
     _prepare_command_buffer();
     auto buffer = reinterpret_cast<const MetalBuffer *>(command->handle())->handle();
     auto offset = command->offset();
     auto size = command->size();
-    auto data = command->data();
-    with_upload_buffer(size, [&](MetalStageBufferPool::Allocation *upload_buffer) noexcept {
-        auto p = static_cast<std::byte *>(upload_buffer->buffer()->contents()) +
-                 upload_buffer->offset();
-        std::memcpy(p, data, size);
-        blit_encoder()->copyFromBuffer(upload_buffer->buffer(),
-                                       upload_buffer->offset(),
-                                       buffer, offset, size);
-    });
+    auto data = static_cast<const std::byte *>(command->data());
+    for (size_t copied = 0u; copied < size;) {
+        auto chunk = std::min(size - copied, kMetalMaxBlitCopyBytes);
+        with_upload_buffer(chunk, [&](MetalStageBufferPool::Allocation *upload_buffer) noexcept {
+            auto p = static_cast<std::byte *>(upload_buffer->buffer()->contents()) +
+                     upload_buffer->offset();
+            std::memcpy(p, data + copied, chunk);
+            blit_encoder()->copyFromBuffer(upload_buffer->buffer(),
+                                           upload_buffer->offset(),
+                                           buffer, offset + copied, chunk);
+        });
+        copied += chunk;
+    }
 }
 
 void MetalCommandEncoder::visit(BufferDownloadCommand *command) noexcept {
@@ -280,17 +291,22 @@ void MetalCommandEncoder::visit(BufferDownloadCommand *command) noexcept {
     auto buffer = reinterpret_cast<const MetalBuffer *>(command->handle())->handle();
     auto offset = command->offset();
     auto size = command->size();
-    auto data = command->data();
-    with_download_buffer(size, [&](MetalStageBufferPool::Allocation *download_buffer) noexcept {
-        blit_encoder()->copyFromBuffer(buffer, offset,
-                                       download_buffer->buffer(),
-                                       download_buffer->offset(), size);
-        // copy from download buffer to user buffer
-        // TODO: use a better way to pass data back to CPU
-        add_callback(FunctionCallbackContext::create([download_buffer, data, size] {
-            std::memcpy(data, download_buffer->data(), size);
-        }));
-    });
+    auto data = static_cast<std::byte *>(command->data());
+    for (size_t copied = 0u; copied < size;) {
+        auto chunk = std::min(size - copied, kMetalMaxBlitCopyBytes);
+        with_download_buffer(chunk, [&](MetalStageBufferPool::Allocation *download_buffer) noexcept {
+            blit_encoder()->copyFromBuffer(buffer, offset + copied,
+                                           download_buffer->buffer(),
+                                           download_buffer->offset(), chunk);
+            // copy from download buffer to user buffer
+            // TODO: use a better way to pass data back to CPU
+            auto dst = data + copied;
+            add_callback(FunctionCallbackContext::create([download_buffer, dst, chunk] {
+                std::memcpy(dst, download_buffer->data(), chunk);
+            }));
+        });
+        copied += chunk;
+    }
 }
 
 void MetalCommandEncoder::visit(BufferCopyCommand *command) noexcept {
@@ -300,7 +316,12 @@ void MetalCommandEncoder::visit(BufferCopyCommand *command) noexcept {
     auto src_offset = command->src_offset();
     auto dst_offset = command->dst_offset();
     auto size = command->size();
-    blit_encoder()->copyFromBuffer(src_buffer, src_offset, dst_buffer, dst_offset, size);
+    for (size_t copied = 0u; copied < size;) {
+        auto chunk = std::min(size - copied, kMetalMaxBlitCopyBytes);
+        blit_encoder()->copyFromBuffer(src_buffer, src_offset + copied,
+                                       dst_buffer, dst_offset + copied, chunk);
+        copied += chunk;
+    }
 }
 
 void MetalCommandEncoder::visit(BufferToTextureCopyCommand *command) noexcept {
