@@ -50,6 +50,16 @@ void test_wrapped_device(Device device) {
     expect(implementation != nullptr) << "valid device must expose an implementation";
     expect(!backend_name.empty()) << "valid device must report its backend name";
 
+    if (backend_name == "cuda") {
+        auto info = device.query<DeviceMemoryInfo>();
+        expect(info && info->total_bytes && info->free_bytes &&
+               *info->total_bytes > 0u && *info->free_bytes <= *info->total_bytes)
+            << "CUDA must expose a consistent memory snapshot";
+        if (info && info->total_bytes) {
+            expect(device.query("total_memory") == luisa::format("{}", *info->total_bytes));
+        }
+    }
+
     Device wrapped{device.impl_shared()};
     expect(wrapped.impl() == implementation)
         << "wrapping a shared backend handle must preserve the implementation";

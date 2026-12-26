@@ -1,4 +1,8 @@
 #include <luisa/runtime/rhi/device_execution_info.h>
+#include <luisa/runtime/rhi/device_memory_info.h>
+#ifdef _WIN32
+#include "../common/device_memory_info_win32.h"
+#endif
 #include <luisa/runtime/rhi/cuda_capabilities.h>
 #include "cuda_ptx_version.h"
 #include <algorithm>
@@ -2183,21 +2187,36 @@ string CUDADevice::query(luisa::string_view property) noexcept {
         // native BF16 instruction set or toolkit headers are required.
         return "true";
     }
-    if (property == "total_memory") {
-        return with_handle([] {
-            if (size_t free_mem, total_mem; cuMemGetInfo(&free_mem, &total_mem) == CUDA_SUCCESS) {
-                return luisa::format("{}", total_mem);
+    if (property == DeviceMemoryInfo::query_name ||
+        property == "total_memory" || property == "free_memory") {
+        DeviceMemoryInfo info;
+        with_handle([&] {
+            size_t available{}, total{};
+            if (cuMemGetInfo(&available, &total) == CUDA_SUCCESS && total && available <= total) {
+                info.total_bytes = total;
+                info.free_bytes = available;
             }
-            return luisa::string{};
         });
-    }
-    if (property == "free_memory") {
-        return with_handle([] {
-            if (size_t free_mem, total_mem; cuMemGetInfo(&free_mem, &total_mem) == CUDA_SUCCESS) {
-                return luisa::format("{}", free_mem);
-            }
-            return luisa::string{};
-        });
+        if (property != DeviceMemoryInfo::query_name) {
+            auto bytes = property == "total_memory" ? info.total_bytes : info.free_bytes;
+            return bytes ? luisa::format("{}", *bytes) : luisa::string{};
+        }
+        auto device = _handle.device();
+        int mapping{}, integrated{};
+        if (cuDeviceGetAttribute(&mapping, CU_DEVICE_ATTRIBUTE_CAN_MAP_HOST_MEMORY, device) == CUDA_SUCCESS &&
+            cuDeviceGetAttribute(&integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, device) == CUDA_SUCCESS) {
+            info.discrete_host_mapping = mapping && !integrated;
+        }
+#ifdef _WIN32
+        // CUDA ordinals need not match DXGI enumeration order.
+        uint64_t luid{};
+        unsigned mask{};
+        if (cuDeviceGetLuid(reinterpret_cast<char *>(&luid), &mask, device) == CUDA_SUCCESS &&
+            luid && mask <= 1u) {
+            luisa::compute::detail::query_dxgi_memory(info, luid);
+        }
+#endif
+        return info.encode();
     }
     if (property == "compute_capability") {
         return luisa::format("{}", _handle.compute_capability());
