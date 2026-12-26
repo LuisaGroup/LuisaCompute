@@ -4244,6 +4244,44 @@ spv::Id SpirvCodegenEntry::_load_bindless_slot_word(
     return value;
 }
 
+spv::Id SpirvCodegenEntry::_resolve_bindless_heap_buffer(
+    const BindlessBufferBinding &binding,
+    BindlessHeapWidth width) noexcept {
+    LUISA_ASSERT(binding.descriptor_index != spv::NoResult,
+                 "SPIR-V bindless buffer binding has no descriptor index.");
+    if (_current_xir_block != nullptr) {
+        for (const auto &entry : _block_bindless_heap_access_chains) {
+            if (entry.descriptor_index == binding.descriptor_index &&
+                entry.width == width &&
+                entry.nonuniform == binding.nonuniform) {
+                return entry.buffer;
+            }
+        }
+    }
+    spv::Id heap = spv::NoResult;
+    switch (width) {
+        case BindlessHeapWidth::U1:
+            LUISA_ASSERT(_buffer_heap_id != spv::NoResult,
+                         "SPIR-V buffer heap not bound.");
+            heap = _buffer_heap_id;
+            break;
+        case BindlessHeapWidth::U2:
+            heap = _ensure_buffer_heap_u2();
+            break;
+        case BindlessHeapWidth::U4:
+            heap = _ensure_buffer_heap_u4();
+            break;
+    }
+    auto buffer = _create_access_chain(
+        _builder.getStorageClass(heap), heap,
+        {binding.descriptor_index}, binding.nonuniform);
+    if (_current_xir_block != nullptr) {
+        _block_bindless_heap_access_chains.push_back(
+            {binding.descriptor_index, width, binding.nonuniform, buffer});
+    }
+    return buffer;
+}
+
 SpirvCodegenEntry::BindlessBufferBinding
 SpirvCodegenEntry::_load_bindless_buffer_binding(
     spv::Id bindless_array, const xir::Value *slot,
@@ -4273,12 +4311,7 @@ SpirvCodegenEntry::_load_bindless_buffer_binding(
     if (nonuniform) {
         _builder.addDecoration(descriptor_index, spv::Decoration::NonUniformEXT);
     }
-    LUISA_ASSERT(_buffer_heap_id != spv::NoResult,
-                 "SPIR-V buffer heap not bound.");
-    auto buffer = _create_access_chain(
-        _builder.getStorageClass(_buffer_heap_id), _buffer_heap_id,
-        {descriptor_index}, nonuniform);
-    BindlessBufferBinding binding{buffer, slot_index};
+    BindlessBufferBinding binding{slot_index, descriptor_index, nonuniform};
     if (_current_xir_block != nullptr) {
         _block_bindless_buffer_bindings.push_back(
             {bindless_array, slot, nonuniform, binding});
@@ -5303,8 +5336,10 @@ spv::Id SpirvCodegenEntry::_add_bindless_buffer_bias(
         spv::Op::OpIAdd, address_type, byte_offset, bias);
 }
 
-spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_offset, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access) noexcept {
+spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_offset, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access, const BindlessBufferBinding *bindless_binding) noexcept {
     auto uint_type = _builder.makeUintType(32);
+    const bool allow_wide_bindless = bindless_binding != nullptr;
+    const bool nonuniform = bindless_binding != nullptr && bindless_binding->nonuniform;
     auto address_type = _builder.getTypeId(byte_offset);
     LUISA_ASSERT(_builder.isUintType(address_type),
                  "SPIR-V word-storage byte offsets must use an unsigned integer type.");
@@ -5325,11 +5360,50 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
     auto offset_alignment = [](size_t base_alignment, size_t offset) noexcept {
         return std::gcd(base_alignment, offset);
     };
-    // When the root byte offset is provably 4-byte aligned, compute `base_word =
-    // byte_offset >> 2` once and address word-aligned leaves via `base_word +
-    // (rel_offset / 4)`. This avoids per-lane `(byte_offset + 4*i) >> 2`
-    // modulo-2^32 wraparound semantics that prevent GPU drivers from coalescing
-    // adjacent word loads into LDG.E.128.
+    spv::Id u2_type = spv::NoResult;
+    auto get_u2_type = [&]() noexcept {
+        if (u2_type == spv::NoResult) {
+            u2_type = _builder.makeVectorType(uint_type, 2);
+        }
+        return u2_type;
+    };
+    spv::Id u4_type = spv::NoResult;
+    auto get_u4_type = [&]() noexcept {
+        if (u4_type == spv::NoResult) {
+            u4_type = _builder.makeVectorType(uint_type, 4);
+        }
+        return u4_type;
+    };
+    auto resolve_u1_buffer = [&]() noexcept -> spv::Id {
+        if (buffer == spv::NoResult) {
+            LUISA_ASSERT(bindless_binding != nullptr,
+                         "SPIR-V buffer read has neither a direct buffer nor a bindless binding.");
+            buffer = _resolve_bindless_heap_buffer(*bindless_binding, BindlessHeapWidth::U1);
+        }
+        return buffer;
+    };
+    spv::Id buffer_u2 = spv::NoResult;
+    auto resolve_u2_buffer = [&]() noexcept -> spv::Id {
+        LUISA_ASSERT(bindless_binding != nullptr,
+                     "SPIR-V 8-byte companion buffer heap requires a bindless binding.");
+        if (buffer_u2 == spv::NoResult) {
+            buffer_u2 = _resolve_bindless_heap_buffer(*bindless_binding, BindlessHeapWidth::U2);
+        }
+        return buffer_u2;
+    };
+    spv::Id buffer_u4 = spv::NoResult;
+    auto resolve_u4_buffer = [&]() noexcept -> spv::Id {
+        LUISA_ASSERT(bindless_binding != nullptr,
+                     "SPIR-V 16-byte companion buffer heap requires a bindless binding.");
+        if (buffer_u4 == spv::NoResult) {
+            buffer_u4 = _resolve_bindless_heap_buffer(*bindless_binding, BindlessHeapWidth::U4);
+        }
+        return buffer_u4;
+    };
+    // When the root byte offset is provably 4/8/16-byte aligned, compute the
+    // shifted base index once and address aligned leaves via constant element
+    // offsets. This avoids per-lane `(byte_offset + stride*i) >> shift`
+    // modulo-2^32 wraparound semantics.
     spv::Id base_word = spv::NoResult;
     auto word_index_at = [&](size_t rel_offset) noexcept -> spv::Id {
         LUISA_ASSERT((byte_alignment % 4u) == 0u && (rel_offset % 4u) == 0u,
@@ -5346,11 +5420,46 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
                        spv::Op::OpIAdd, address_type,
                        base_word, make_address_constant(word_offset));
     };
-    auto load_word = [&](spv::Id word_index,
-                         const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
+    spv::Id base_vec2 = spv::NoResult;
+    auto vec2_index_at = [&](size_t rel_offset) noexcept -> spv::Id {
+        LUISA_ASSERT((byte_alignment % 8u) == 0u && (rel_offset % 8u) == 0u,
+                     "SPIR-V 8-byte companion heap addressing requires 8-byte alignment.");
+        if (base_vec2 == spv::NoResult) {
+            base_vec2 = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, address_type,
+                byte_offset, make_address_constant(3u));
+        }
+        auto vec2_offset = rel_offset / 8u;
+        return vec2_offset == 0u ?
+                   base_vec2 :
+                   _builder.createBinOp(
+                       spv::Op::OpIAdd, address_type,
+                       base_vec2, make_address_constant(vec2_offset));
+    };
+    spv::Id base_vec4 = spv::NoResult;
+    auto vec4_index_at = [&](size_t rel_offset) noexcept -> spv::Id {
+        LUISA_ASSERT((byte_alignment % 16u) == 0u && (rel_offset % 16u) == 0u,
+                     "SPIR-V 16-byte companion heap addressing requires 16-byte alignment.");
+        if (base_vec4 == spv::NoResult) {
+            base_vec4 = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, address_type,
+                byte_offset, make_address_constant(4u));
+        }
+        auto vec4_offset = rel_offset / 16u;
+        return vec4_offset == 0u ?
+                   base_vec4 :
+                   _builder.createBinOp(
+                       spv::Op::OpIAdd, address_type,
+                       base_vec4, make_address_constant(vec4_offset));
+    };
+    auto load_from_buffer = [&](spv::Id target_buffer, spv::Id elem_index,
+                                const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
         auto ptr = _create_access_chain(
-            _builder.getStorageClass(buffer), buffer,
-            {_builder.makeUintConstant(0u), word_index});
+            _builder.getStorageClass(target_buffer), target_buffer,
+            {_builder.makeUintConstant(0u), elem_index});
+        if (nonuniform) {
+            _builder.addDecoration(ptr, spv::Decoration::NonUniformEXT);
+        }
         if (access_plan.aligned()) {
             return _builder.createLoad(
                 ptr, spv::NoPrecision, access_plan.mask,
@@ -5358,12 +5467,137 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
         }
         return _builder.createLoad(ptr, spv::NoPrecision, access_plan.mask);
     };
+    auto load_word = [&](spv::Id word_index,
+                         const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
+        return load_from_buffer(resolve_u1_buffer(), word_index, access_plan);
+    };
+    auto load_vec2 = [&](spv::Id vec2_index,
+                         const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
+        return load_from_buffer(resolve_u2_buffer(), vec2_index, access_plan);
+    };
+    auto load_vec4 = [&](spv::Id vec4_index,
+                         const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
+        return load_from_buffer(resolve_u4_buffer(), vec4_index, access_plan);
+    };
+    auto can_wide_bitcast_scalar = [&](const Type *scalar) noexcept -> bool {
+        if (scalar == nullptr || !scalar->is_scalar() || scalar->is_bool()) {
+            return false;
+        }
+        switch (scalar->tag()) {
+            case Type::Tag::INT32:
+            case Type::Tag::UINT32:
+            case Type::Tag::FLOAT32:
+            case Type::Tag::INT64:
+            case Type::Tag::UINT64:
+            case Type::Tag::FLOAT64:
+            case Type::Tag::BFLOAT16:
+                return true;
+            case Type::Tag::FLOAT16:
+                return _target_features.shader_float16;
+            case Type::Tag::INT16:
+            case Type::Tag::UINT16:
+                return _target_features.shader_int16;
+            default:
+                return false;
+        }
+    };
+    auto require_wide_bitcast_scalar = [&](const Type *scalar) noexcept {
+        if (scalar->is_float16()) {
+            _require_target_feature(target_feature::shader_float16,
+                                    _target_features.shader_float16);
+            _builder.addCapability(spv::Capability::Float16);
+        } else if (scalar->is_int16() || scalar->is_uint16()) {
+            _require_target_feature(target_feature::shader_int16,
+                                    _target_features.shader_int16);
+            _builder.addCapability(spv::Capability::Int16);
+        }
+    };
 
     auto emit_read = [&](auto &&self, const Type *cur_type, size_t rel_offset) noexcept -> spv::Id {
         auto spv_type = _convert_type(cur_type, Usage::READ);
-        // Composite values are always decomposed first. Their ABI is defined by
-        // Type::size()/alignment(), not by the number of 32-bit backing words.
-        if (cur_type->is_vector() || cur_type->is_cooperative_vector()) {
+        if (cur_type->is_vector()) {
+            auto component_type = cur_type->element();
+            auto dim = cur_type->dimension();
+            auto comp_size = component_type->size();
+            auto active_bytes = comp_size * static_cast<size_t>(dim);
+            auto cur_alignment = offset_alignment(byte_alignment, rel_offset);
+            if (allow_wide_bindless && can_wide_bitcast_scalar(component_type)) {
+                if (active_bytes == 16u) {
+                    if ((cur_alignment % 16u) == 0u) {
+                        require_wide_bitcast_scalar(component_type);
+                        auto access_plan = plan_spirv_aligned_word_access(
+                            memory_access, cur_alignment, 16u);
+                        auto raw = load_vec4(vec4_index_at(rel_offset), access_plan);
+                        auto u4 = get_u4_type();
+                        return spv_type == u4 ?
+                                   raw :
+                                   _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, raw);
+                    }
+                    if ((cur_alignment % 8u) == 0u && comp_size == 4u) {
+                        auto half_type = Type::vector(component_type, 2u);
+                        auto lo = self(self, half_type, rel_offset);
+                        auto hi = self(self, half_type, rel_offset + 8u);
+                        auto comp_spv = _convert_type(component_type, Usage::READ);
+                        return _builder.createCompositeConstruct(
+                            spv_type,
+                            {_builder.createCompositeExtract(lo, comp_spv, 0u),
+                             _builder.createCompositeExtract(lo, comp_spv, 1u),
+                             _builder.createCompositeExtract(hi, comp_spv, 0u),
+                             _builder.createCompositeExtract(hi, comp_spv, 1u)});
+                    }
+                } else if (active_bytes == 8u && (cur_alignment % 8u) == 0u) {
+                    require_wide_bitcast_scalar(component_type);
+                    auto access_plan = plan_spirv_aligned_word_access(
+                        memory_access, cur_alignment, 8u);
+                    auto raw = load_vec2(vec2_index_at(rel_offset), access_plan);
+                    auto u2 = get_u2_type();
+                    return spv_type == u2 ?
+                               raw :
+                               _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, raw);
+                } else if (dim == 3u && comp_size == 4u && (cur_alignment % 8u) == 0u) {
+                    // 12-byte active payload (`float3` / `uint3` / `int3`): load
+                    // 8B `.xy` via `bdls_u2` + 4B `.z` via `bdls` so a tight 12B
+                    // trailing slice is never over-read by 4 bytes.
+                    auto xy = self(self, Type::vector(component_type, 2u), rel_offset);
+                    auto z = self(self, component_type, rel_offset + 8u);
+                    auto comp_spv = _convert_type(component_type, Usage::READ);
+                    return _builder.createCompositeConstruct(
+                        spv_type,
+                        {_builder.createCompositeExtract(xy, comp_spv, 0u),
+                         _builder.createCompositeExtract(xy, comp_spv, 1u),
+                         z});
+                } else if (comp_size == 8u && (dim == 3u || dim == 4u) &&
+                           (cur_alignment % 16u) == 0u) {
+                    auto half_type = Type::vector(component_type, 2u);
+                    auto comp_spv = _convert_type(component_type, Usage::READ);
+                    auto lo = self(self, half_type, rel_offset);
+                    if (dim == 3u) {
+                        auto z = self(self, component_type, rel_offset + 16u);
+                        return _builder.createCompositeConstruct(
+                            spv_type,
+                            {_builder.createCompositeExtract(lo, comp_spv, 0u),
+                             _builder.createCompositeExtract(lo, comp_spv, 1u),
+                             z});
+                    }
+                    auto hi = self(self, half_type, rel_offset + 16u);
+                    return _builder.createCompositeConstruct(
+                        spv_type,
+                        {_builder.createCompositeExtract(lo, comp_spv, 0u),
+                         _builder.createCompositeExtract(lo, comp_spv, 1u),
+                         _builder.createCompositeExtract(hi, comp_spv, 0u),
+                         _builder.createCompositeExtract(hi, comp_spv, 1u)});
+                }
+            }
+            std::vector<spv::Id> components;
+            components.reserve(dim);
+            for (auto i = 0u; i < dim; ++i) {
+                components.emplace_back(self(
+                    self, component_type,
+                    rel_offset + static_cast<size_t>(i) * comp_size));
+            }
+            return _builder.createCompositeConstruct(spv_type, components);
+        }
+        if (cur_type->is_cooperative_vector()) {
             auto component_type = cur_type->element();
             std::vector<spv::Id> components;
             components.reserve(cur_type->dimension());
@@ -5503,6 +5737,13 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
             return convert_low_word(raw);
         }
 
+        if (allow_wide_bindless && (cur_alignment % 8u) == 0u) {
+            auto wide_access = plan_spirv_aligned_word_access(
+                memory_access, cur_alignment, 8u);
+            auto raw = load_vec2(vec2_index_at(rel_offset), wide_access);
+            return _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, raw);
+        }
+
         spv::Id low_word;
         spv::Id high_word;
         if (word_aligned) {
@@ -5523,7 +5764,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
     return emit_read(emit_read, elem_type, 0u);
 }
 
-spv::Id SpirvCodegenEntry::_emit_buffer_read(spv::Id buffer, spv::Id index, const Type *read_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access, size_t byte_index_alignment) noexcept {
+spv::Id SpirvCodegenEntry::_emit_buffer_read(spv::Id buffer, spv::Id index, const Type *read_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access, size_t byte_index_alignment, const BindlessBufferBinding *bindless_binding) noexcept {
     auto typed_buffer = buffer_type != nullptr && buffer_type->is_buffer() &&
                         buffer_type->element() != nullptr && !_buffer_uses_word_storage(buffer_type);
     if (typed_buffer) {
@@ -5593,7 +5834,7 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read(spv::Id buffer, spv::Id index, cons
                 _builder.makeUintConstant(static_cast<uint32_t>(read_type->size())));
         byte_alignment = std::gcd(read_type->size(), size_t{16u});
     }
-    if (_direct_buffer_metadata_indices.contains(buffer)) {
+    if (buffer != spv::NoResult && _direct_buffer_metadata_indices.contains(buffer)) {
         byte_offset = _add_direct_buffer_bias(buffer, byte_offset);
         // The Vulkan argument preprocessor validates direct typed-buffer
         // offsets and sizes as exact multiples of the logical element stride.
@@ -5603,15 +5844,18 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read(spv::Id buffer, spv::Id index, cons
         // unbound view contributes alignment one. The host separately proves
         // the padded descriptor tail needed by a cross-word access.
     }
-    return _emit_buffer_read_impl(buffer, byte_offset, read_type, byte_alignment, memory_access);
+    return _emit_buffer_read_impl(buffer, byte_offset, read_type, byte_alignment, memory_access, bindless_binding);
 }
 
-void SpirvCodegenEntry::_emit_buffer_write_word_masked(spv::Id buffer, spv::Id word_index, spv::Id value, spv::Id mask) noexcept {
+void SpirvCodegenEntry::_emit_buffer_write_word_masked(spv::Id buffer, spv::Id word_index, spv::Id value, spv::Id mask, bool nonuniform) noexcept {
     auto uint_type = _builder.makeUintType(32);
     auto bool_type = _builder.makeBoolType();
     auto ptr = _create_access_chain(
         _builder.getStorageClass(buffer), buffer,
         {_builder.makeUintConstant(0u), word_index});
+    if (nonuniform) {
+        _builder.addDecoration(ptr, spv::Decoration::NonUniformEXT);
+    }
     auto scope = _builder.makeUintConstant(static_cast<uint32_t>(spv::Scope::Device));
     auto semantics = _builder.makeUintConstant(static_cast<uint32_t>(spv::MemorySemanticsMask::MaskNone));
     auto expected_var = _builder.createVariable(
@@ -5649,8 +5893,10 @@ void SpirvCodegenEntry::_emit_buffer_write_word_masked(spv::Id buffer, spv::Id w
     _end_raster_write(active_merge);
 }
 
-void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_offset, spv::Id value, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access) noexcept {
+void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_offset, spv::Id value, const Type *elem_type, size_t byte_alignment, spv::MemoryAccessMask memory_access, const BindlessBufferBinding *bindless_binding) noexcept {
     auto uint_type = _builder.makeUintType(32);
+    const bool allow_wide_bindless = bindless_binding != nullptr;
+    const bool nonuniform = bindless_binding != nullptr && bindless_binding->nonuniform;
     auto address_type = _builder.getTypeId(byte_offset);
     LUISA_ASSERT(_builder.isUintType(address_type),
                  "SPIR-V word-storage byte offsets must use an unsigned integer type.");
@@ -5671,9 +5917,48 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
     auto offset_alignment = [](size_t base_alignment, size_t offset) noexcept {
         return std::gcd(base_alignment, offset);
     };
-    // Mirror the read path: compute `base_word = byte_offset >> 2` once when
-    // the root offset is provably 4-byte aligned so adjacent word stores use
-    // `base_word + (rel_offset / 4)` and can coalesce into STG.E.128.
+    spv::Id u2_type = spv::NoResult;
+    auto get_u2_type = [&]() noexcept {
+        if (u2_type == spv::NoResult) {
+            u2_type = _builder.makeVectorType(uint_type, 2);
+        }
+        return u2_type;
+    };
+    spv::Id u4_type = spv::NoResult;
+    auto get_u4_type = [&]() noexcept {
+        if (u4_type == spv::NoResult) {
+            u4_type = _builder.makeVectorType(uint_type, 4);
+        }
+        return u4_type;
+    };
+    auto resolve_u1_buffer = [&]() noexcept -> spv::Id {
+        if (buffer == spv::NoResult) {
+            LUISA_ASSERT(bindless_binding != nullptr,
+                         "SPIR-V buffer write has neither a direct buffer nor a bindless binding.");
+            buffer = _resolve_bindless_heap_buffer(*bindless_binding, BindlessHeapWidth::U1);
+        }
+        return buffer;
+    };
+    spv::Id buffer_u2 = spv::NoResult;
+    auto resolve_u2_buffer = [&]() noexcept -> spv::Id {
+        LUISA_ASSERT(bindless_binding != nullptr,
+                     "SPIR-V 8-byte companion buffer heap requires a bindless binding.");
+        if (buffer_u2 == spv::NoResult) {
+            buffer_u2 = _resolve_bindless_heap_buffer(*bindless_binding, BindlessHeapWidth::U2);
+        }
+        return buffer_u2;
+    };
+    spv::Id buffer_u4 = spv::NoResult;
+    auto resolve_u4_buffer = [&]() noexcept -> spv::Id {
+        LUISA_ASSERT(bindless_binding != nullptr,
+                     "SPIR-V 16-byte companion buffer heap requires a bindless binding.");
+        if (buffer_u4 == spv::NoResult) {
+            buffer_u4 = _resolve_bindless_heap_buffer(*bindless_binding, BindlessHeapWidth::U4);
+        }
+        return buffer_u4;
+    };
+    // Mirror the read path: compute the shifted base index once when the root
+    // offset is provably 4/8/16-byte aligned.
     spv::Id base_word = spv::NoResult;
     auto word_index_at = [&](size_t rel_offset) noexcept -> spv::Id {
         LUISA_ASSERT((byte_alignment % 4u) == 0u && (rel_offset % 4u) == 0u,
@@ -5690,21 +5975,182 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
                        spv::Op::OpIAdd, address_type,
                        base_word, make_address_constant(word_offset));
     };
-    auto store_word = [&](spv::Id word_index, spv::Id word,
-                          const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
+    spv::Id base_vec2 = spv::NoResult;
+    auto vec2_index_at = [&](size_t rel_offset) noexcept -> spv::Id {
+        LUISA_ASSERT((byte_alignment % 8u) == 0u && (rel_offset % 8u) == 0u,
+                     "SPIR-V 8-byte companion heap addressing requires 8-byte alignment.");
+        if (base_vec2 == spv::NoResult) {
+            base_vec2 = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, address_type,
+                byte_offset, make_address_constant(3u));
+        }
+        auto vec2_offset = rel_offset / 8u;
+        return vec2_offset == 0u ?
+                   base_vec2 :
+                   _builder.createBinOp(
+                       spv::Op::OpIAdd, address_type,
+                       base_vec2, make_address_constant(vec2_offset));
+    };
+    spv::Id base_vec4 = spv::NoResult;
+    auto vec4_index_at = [&](size_t rel_offset) noexcept -> spv::Id {
+        LUISA_ASSERT((byte_alignment % 16u) == 0u && (rel_offset % 16u) == 0u,
+                     "SPIR-V 16-byte companion heap addressing requires 16-byte alignment.");
+        if (base_vec4 == spv::NoResult) {
+            base_vec4 = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, address_type,
+                byte_offset, make_address_constant(4u));
+        }
+        auto vec4_offset = rel_offset / 16u;
+        return vec4_offset == 0u ?
+                   base_vec4 :
+                   _builder.createBinOp(
+                       spv::Op::OpIAdd, address_type,
+                       base_vec4, make_address_constant(vec4_offset));
+    };
+    auto store_to_buffer = [&](spv::Id target_buffer, spv::Id elem_index, spv::Id elem_val,
+                               const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
         auto ptr = _create_access_chain(
-            _builder.getStorageClass(buffer), buffer,
-            {_builder.makeUintConstant(0u), word_index});
+            _builder.getStorageClass(target_buffer), target_buffer,
+            {_builder.makeUintConstant(0u), elem_index});
+        if (nonuniform) {
+            _builder.addDecoration(ptr, spv::Decoration::NonUniformEXT);
+        }
         if (access_plan.aligned()) {
-            _builder.createStore(word, ptr, access_plan.mask,
+            _builder.createStore(elem_val, ptr, access_plan.mask,
                                  spv::Scope::Max, access_plan.literal);
             return;
         }
-        _builder.createStore(word, ptr, access_plan.mask);
+        _builder.createStore(elem_val, ptr, access_plan.mask);
+    };
+    auto store_word = [&](spv::Id word_index, spv::Id word,
+                          const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
+        store_to_buffer(resolve_u1_buffer(), word_index, word, access_plan);
+    };
+    auto store_vec2 = [&](spv::Id vec2_index, spv::Id vec2_val,
+                          const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
+        store_to_buffer(resolve_u2_buffer(), vec2_index, vec2_val, access_plan);
+    };
+    auto store_vec4 = [&](spv::Id vec4_index, spv::Id vec4_val,
+                          const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
+        store_to_buffer(resolve_u4_buffer(), vec4_index, vec4_val, access_plan);
+    };
+    auto can_wide_bitcast_scalar = [&](const Type *scalar) noexcept -> bool {
+        if (scalar == nullptr || !scalar->is_scalar() || scalar->is_bool()) {
+            return false;
+        }
+        switch (scalar->tag()) {
+            case Type::Tag::INT32:
+            case Type::Tag::UINT32:
+            case Type::Tag::FLOAT32:
+            case Type::Tag::INT64:
+            case Type::Tag::UINT64:
+            case Type::Tag::FLOAT64:
+            case Type::Tag::BFLOAT16:
+                return true;
+            case Type::Tag::FLOAT16:
+                return _target_features.shader_float16;
+            case Type::Tag::INT16:
+            case Type::Tag::UINT16:
+                return _target_features.shader_int16;
+            default:
+                return false;
+        }
+    };
+    auto require_wide_bitcast_scalar = [&](const Type *scalar) noexcept {
+        if (scalar->is_float16()) {
+            _require_target_feature(target_feature::shader_float16,
+                                    _target_features.shader_float16);
+            _builder.addCapability(spv::Capability::Float16);
+        } else if (scalar->is_int16() || scalar->is_uint16()) {
+            _require_target_feature(target_feature::shader_int16,
+                                    _target_features.shader_int16);
+            _builder.addCapability(spv::Capability::Int16);
+        }
     };
 
     auto emit_write = [&](auto &&self, spv::Id cur_value, const Type *cur_type, size_t rel_offset) noexcept -> void {
-        if (cur_type->is_vector() || cur_type->is_cooperative_vector()) {
+        if (cur_type->is_vector()) {
+            auto component_type = cur_type->element();
+            auto dim = cur_type->dimension();
+            auto comp_size = component_type->size();
+            auto active_bytes = comp_size * static_cast<size_t>(dim);
+            auto cur_alignment = offset_alignment(byte_alignment, rel_offset);
+            if (allow_wide_bindless && can_wide_bitcast_scalar(component_type)) {
+                if (active_bytes == 16u) {
+                    if ((cur_alignment % 16u) == 0u) {
+                        require_wide_bitcast_scalar(component_type);
+                        auto access_plan = plan_spirv_aligned_word_access(
+                            memory_access, cur_alignment, 16u);
+                        auto u4 = get_u4_type();
+                        auto raw = _builder.getTypeId(cur_value) == u4 ?
+                                       cur_value :
+                                       _builder.createUnaryOp(spv::Op::OpBitcast, u4, cur_value);
+                        store_vec4(vec4_index_at(rel_offset), raw, access_plan);
+                        return;
+                    }
+                    if ((cur_alignment % 8u) == 0u && comp_size == 4u) {
+                        auto half_type = Type::vector(component_type, 2u);
+                        auto half_spv = _convert_type(half_type, Usage::READ);
+                        self(self,
+                             _builder.createRvalueSwizzle(spv::NoPrecision, half_spv, cur_value, {0u, 1u}),
+                             half_type, rel_offset);
+                        self(self,
+                             _builder.createRvalueSwizzle(spv::NoPrecision, half_spv, cur_value, {2u, 3u}),
+                             half_type, rel_offset + 8u);
+                        return;
+                    }
+                } else if (active_bytes == 8u && (cur_alignment % 8u) == 0u) {
+                    require_wide_bitcast_scalar(component_type);
+                    auto access_plan = plan_spirv_aligned_word_access(
+                        memory_access, cur_alignment, 8u);
+                    auto u2 = get_u2_type();
+                    auto raw = _builder.getTypeId(cur_value) == u2 ?
+                                   cur_value :
+                                   _builder.createUnaryOp(spv::Op::OpBitcast, u2, cur_value);
+                    store_vec2(vec2_index_at(rel_offset), raw, access_plan);
+                    return;
+                } else if (dim == 3u && comp_size == 4u && (cur_alignment % 8u) == 0u) {
+                    // Write only the 12 active bytes (`.xy` via `bdls_u2` + `.z`
+                    // via `bdls`); never clobber the 4-byte trailing padding.
+                    auto half_type = Type::vector(component_type, 2u);
+                    auto half_spv = _convert_type(half_type, Usage::READ);
+                    auto comp_spv = _convert_type(component_type, Usage::READ);
+                    self(self,
+                         _builder.createRvalueSwizzle(spv::NoPrecision, half_spv, cur_value, {0u, 1u}),
+                         half_type, rel_offset);
+                    self(self,
+                         _builder.createCompositeExtract(cur_value, comp_spv, 2u),
+                         component_type, rel_offset + 8u);
+                    return;
+                } else if (comp_size == 8u && (dim == 3u || dim == 4u) &&
+                           (cur_alignment % 16u) == 0u) {
+                    auto half_type = Type::vector(component_type, 2u);
+                    auto half_spv = _convert_type(half_type, Usage::READ);
+                    self(self,
+                         _builder.createRvalueSwizzle(spv::NoPrecision, half_spv, cur_value, {0u, 1u}),
+                         half_type, rel_offset);
+                    if (dim == 3u) {
+                        auto comp_spv = _convert_type(component_type, Usage::READ);
+                        self(self,
+                             _builder.createCompositeExtract(cur_value, comp_spv, 2u),
+                             component_type, rel_offset + 16u);
+                    } else {
+                        self(self,
+                             _builder.createRvalueSwizzle(spv::NoPrecision, half_spv, cur_value, {2u, 3u}),
+                             half_type, rel_offset + 16u);
+                    }
+                    return;
+                }
+            }
+            auto component_spv_type = _convert_type(component_type, Usage::READ);
+            for (auto i = 0u; i < dim; ++i) {
+                auto component = _builder.createCompositeExtract(cur_value, component_spv_type, i);
+                self(self, component, component_type,
+                     rel_offset + static_cast<size_t>(i) * comp_size);
+            }
+            return;
+        }
+        if (cur_type->is_cooperative_vector()) {
             auto component_type = cur_type->element();
             auto component_spv_type = _convert_type(component_type, Usage::READ);
             for (auto i = 0u; i < cur_type->dimension(); ++i) {
@@ -5789,6 +6235,13 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
             store_word(word_index_at(rel_offset), scalar_word(), aligned_access);
             return;
         }
+        if (scalar_size == 8u && allow_wide_bindless && (cur_alignment % 8u) == 0u) {
+            auto wide_access = plan_spirv_aligned_word_access(
+                memory_access, cur_alignment, 8u);
+            auto raw = _builder.createUnaryOp(spv::Op::OpBitcast, get_u2_type(), cur_value);
+            store_vec2(vec2_index_at(rel_offset), raw, wide_access);
+            return;
+        }
         if (scalar_size == 8u && word_aligned) {
             auto raw_type = _builder.makeVectorType(uint_type, 2);
             auto raw = _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, cur_value);
@@ -5815,6 +6268,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
         auto write_word_window = [&](spv::Id address, spv::Id raw, size_t byte_count, bool can_cross_word) noexcept {
             LUISA_ASSERT(byte_count > 0u && byte_count <= 4u,
                          "SPIR-V masked word window must contain between one and four bytes.");
+            auto target_u1_buffer = resolve_u1_buffer();
             auto word_index = _builder.createBinOp(
                 spv::Op::OpShiftRightLogical, address_type, address, make_address_constant(2u));
             auto byte_in_word = _builder.createBinOp(
@@ -5830,7 +6284,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
                 spv::Op::OpShiftLeftLogical, uint_type, raw_mask, shift);
             auto first_value = _builder.createBinOp(
                 spv::Op::OpShiftLeftLogical, uint_type, raw, shift);
-            _emit_buffer_write_word_masked(buffer, word_index, first_value, first_mask);
+            _emit_buffer_write_word_masked(target_u1_buffer, word_index, first_value, first_mask, nonuniform);
             if (!can_cross_word) { return; }
 
             auto crosses = _builder.createBinOp(
@@ -5855,7 +6309,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
                 spv::Op::OpShiftRightLogical, uint_type, raw, inverse_shift);
             second_value = _builder.createTriOp(
                 spv::Op::OpSelect, uint_type, crosses, second_value, _builder.makeUintConstant(0u));
-            _emit_buffer_write_word_masked(buffer, next_word_index, second_value, second_mask);
+            _emit_buffer_write_word_masked(target_u1_buffer, next_word_index, second_value, second_mask, nonuniform);
         };
         auto cur_address = add_byte_offset(byte_offset, rel_offset);
         if (scalar_size <= 4u) {
@@ -5870,7 +6324,7 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
     emit_write(emit_write, value, elem_type, 0u);
 }
 
-void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::Id value, const Type *value_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access, size_t byte_index_alignment) noexcept {
+void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::Id value, const Type *value_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access, size_t byte_index_alignment, const BindlessBufferBinding *bindless_binding) noexcept {
     auto typed_buffer = buffer_type != nullptr && buffer_type->is_buffer() &&
                         buffer_type->element() != nullptr && !_buffer_uses_word_storage(buffer_type);
     if (typed_buffer) {
@@ -5939,13 +6393,13 @@ void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::I
                 _builder.makeUintConstant(static_cast<uint32_t>(value_type->size())));
         byte_alignment = std::gcd(value_type->size(), size_t{16u});
     }
-    if (_direct_buffer_metadata_indices.contains(buffer)) {
+    if (buffer != spv::NoResult && _direct_buffer_metadata_indices.contains(buffer)) {
         byte_offset = _add_direct_buffer_bias(buffer, byte_offset);
         // Direct typed-buffer metadata preserves the logical element-stride
         // alignment proved by storage_buffer_descriptor_range(). Byte-buffer
         // callers have already intersected the index and runtime-bias facts.
     }
-    _emit_buffer_write_impl(buffer, byte_offset, value, value_type, byte_alignment, memory_access);
+    _emit_buffer_write_impl(buffer, byte_offset, value, value_type, byte_alignment, memory_access, bindless_binding);
 }
 
 namespace {
@@ -6179,10 +6633,11 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                 bindless_array, binding.slot_index, byte_index,
                 inst->bindless_access());
             id = _emit_buffer_read(
-                binding.buffer, byte_index, inst->type(), nullptr,
+                spv::NoResult, byte_index, inst->type(), nullptr,
                 BufferIndexUnit::BYTE,
                 spv::MemoryAccessMask::MaskNone,
-                spirv_typed_bindless_byte_alignment(inst->type()));
+                spirv_typed_bindless_byte_alignment(inst->type()),
+                &binding);
             break;
         }
         case xir::ResourceReadOp::BINDLESS_BYTE_BUFFER_READ: {
@@ -6195,26 +6650,28 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                 bindless_array, binding.slot_index, byte_index,
                 inst->bindless_access());
             id = _emit_buffer_read(
-                binding.buffer, byte_index, inst->type(), nullptr,
-                BufferIndexUnit::BYTE);
+                spv::NoResult, byte_index, inst->type(), nullptr,
+                BufferIndexUnit::BYTE,
+                spv::MemoryAccessMask::MaskNone,
+                1u, &binding);
             break;
         }
         case xir::ResourceReadOp::COOPERATIVE_VECTOR_LOAD:
         case xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD: {
             auto bindless = inst->op() == xir::ResourceReadOp::BINDLESS_COOPERATIVE_VECTOR_LOAD;
             if (_use_ext_cooperative_vector()) {
-                spv::Id buffer;
+                spv::Id buffer = spv::NoResult;
                 spv::Id byte_offset;
                 size_t byte_alignment = 1u;
+                BindlessBufferBinding bindless_binding{};
                 if (bindless) {
                     auto bindless_array = _emit_value(inst->operand(0));
-                    auto binding = _load_bindless_buffer_binding(
+                    bindless_binding = _load_bindless_buffer_binding(
                         bindless_array, inst->operand(1), inst->bindless_access());
-                    buffer = binding.buffer;
                     byte_offset = _ensure_type(
                         _emit_value(inst->operand(2)), uint_type);
                     byte_offset = _add_bindless_buffer_bias(
-                        bindless_array, binding.slot_index, byte_offset,
+                        bindless_array, bindless_binding.slot_index, byte_offset,
                         inst->bindless_access());
                 } else {
                     buffer = _emit_value(inst->operand(0));
@@ -6231,7 +6688,8 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                 id = _emit_buffer_read(
                     buffer, byte_offset, inst->type(), nullptr,
                     BufferIndexUnit::BYTE,
-                    spv::MemoryAccessMask::MaskNone, byte_alignment);
+                    spv::MemoryAccessMask::MaskNone, byte_alignment,
+                    bindless ? &bindless_binding : nullptr);
                 break;
             }
             spv::Id pointer;
@@ -6240,7 +6698,8 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                 auto bindless_array = _emit_value(inst->operand(0));
                 auto binding = _load_bindless_buffer_binding(
                     bindless_array, inst->operand(1), inst->bindless_access());
-                pointer = _emit_cooperative_array_pointer(binding.buffer);
+                pointer = _emit_cooperative_array_pointer(
+                    _resolve_bindless_heap_buffer(binding));
                 offset = _ensure_type(_emit_value(inst->operand(2)), uint_type);
                 offset = _add_bindless_buffer_bias(
                     bindless_array, binding.slot_index, offset,
@@ -6329,7 +6788,7 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                     auto bindless_array = _emit_value(inst->operand(0));
                     auto binding = _load_bindless_buffer_binding(
                         bindless_array, inst->operand(1), inst->bindless_access());
-                    matrix_buffer = binding.buffer;
+                    matrix_buffer = _resolve_bindless_heap_buffer(binding);
                     matrix_byte_offset = _ensure_type(_emit_value(inst->operand(2)), uint_type);
                     matrix_byte_offset = _add_bindless_buffer_bias(
                         bindless_array, binding.slot_index, matrix_byte_offset,
@@ -6363,17 +6822,17 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                     auto bias_interpretation = inst->operand(interp_index + 1u);
                     bias_elem_type = spirv_cooperative_ref_element_type(bias_interpretation);
                     auto bias_type = Type::cooperative_vector(bias_elem_type, m_dim);
-                    spv::Id bias_buffer;
+                    spv::Id bias_buffer = spv::NoResult;
                     spv::Id bias_byte_offset;
                     size_t bias_byte_alignment = 1u;
+                    BindlessBufferBinding bias_bindless_binding{};
                     if (bindless) {
                         auto bindless_array = _emit_value(inst->operand(0));
-                        auto binding = _load_bindless_buffer_binding(
+                        bias_bindless_binding = _load_bindless_buffer_binding(
                             bindless_array, inst->operand(3), inst->bindless_access());
-                        bias_buffer = binding.buffer;
                         bias_byte_offset = _ensure_type(_emit_value(inst->operand(4)), uint_type);
                         bias_byte_offset = _add_bindless_buffer_bias(
-                            bindless_array, binding.slot_index, bias_byte_offset,
+                            bindless_array, bias_bindless_binding.slot_index, bias_byte_offset,
                             inst->bindless_access());
                     } else {
                         bias_buffer = _emit_value(inst->operand(2));
@@ -6386,7 +6845,8 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                     bias = _emit_buffer_read(
                         bias_buffer, bias_byte_offset, bias_type, nullptr,
                         BufferIndexUnit::BYTE,
-                        spv::MemoryAccessMask::MaskNone, bias_byte_alignment);
+                        spv::MemoryAccessMask::MaskNone, bias_byte_alignment,
+                        bindless ? &bias_bindless_binding : nullptr);
                 }
                 auto input_interpretation = spirv_cooperative_scalar_component_constant(
                     _builder, input_value->type()->element());
@@ -6428,7 +6888,8 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                 auto bindless_array = _emit_value(inst->operand(0));
                 auto binding = _load_bindless_buffer_binding(
                     bindless_array, inst->operand(1), inst->bindless_access());
-                matrix_pointer = _emit_cooperative_array_pointer(binding.buffer);
+                matrix_pointer = _emit_cooperative_array_pointer(
+                    _resolve_bindless_heap_buffer(binding));
                 matrix_offset = _ensure_type(_emit_value(inst->operand(2)), uint_type);
                 matrix_offset = _add_bindless_buffer_bias(
                     bindless_array, binding.slot_index, matrix_offset,
@@ -6449,7 +6910,8 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                     auto bindless_array = _emit_value(inst->operand(0));
                     auto binding = _load_bindless_buffer_binding(
                         bindless_array, inst->operand(3), inst->bindless_access());
-                    bias_pointer = _emit_cooperative_array_pointer(binding.buffer);
+                    bias_pointer = _emit_cooperative_array_pointer(
+                        _resolve_bindless_heap_buffer(binding));
                     bias_offset = _ensure_type(_emit_value(inst->operand(4)), uint_type);
                     bias_offset = _add_bindless_buffer_bias(
                         bindless_array, binding.slot_index, bias_offset,
@@ -6749,10 +7211,11 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
                 bindless_array, binding.slot_index, byte_index,
                 inst->bindless_access());
             _emit_buffer_write(
-                binding.buffer, byte_index, value, elem_type, nullptr,
+                spv::NoResult, byte_index, value, elem_type, nullptr,
                 BufferIndexUnit::BYTE,
                 spv::MemoryAccessMask::MaskNone,
-                spirv_typed_bindless_byte_alignment(elem_type));
+                spirv_typed_bindless_byte_alignment(elem_type),
+                &binding);
             break;
         }
         case xir::ResourceWriteOp::BINDLESS_BYTE_BUFFER_WRITE: {
@@ -6767,28 +7230,30 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
                 bindless_array, binding.slot_index, byte_index,
                 inst->bindless_access());
             _emit_buffer_write(
-                binding.buffer, byte_index, value, value_type, nullptr,
-                BufferIndexUnit::BYTE);
+                spv::NoResult, byte_index, value, value_type, nullptr,
+                BufferIndexUnit::BYTE,
+                spv::MemoryAccessMask::MaskNone,
+                1u, &binding);
             break;
         }
         case xir::ResourceWriteOp::COOPERATIVE_VECTOR_STORE:
         case xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE: {
             auto bindless = inst->op() == xir::ResourceWriteOp::BINDLESS_COOPERATIVE_VECTOR_STORE;
             if (_use_ext_cooperative_vector()) {
-                spv::Id buffer;
+                spv::Id buffer = spv::NoResult;
                 spv::Id byte_offset;
                 spv::Id object;
                 const Type *object_type;
                 size_t byte_alignment = 1u;
+                BindlessBufferBinding bindless_binding{};
                 if (bindless) {
                     auto bindless_array = _emit_value(inst->operand(0));
-                    auto binding = _load_bindless_buffer_binding(
+                    bindless_binding = _load_bindless_buffer_binding(
                         bindless_array, inst->operand(1), inst->bindless_access());
-                    buffer = binding.buffer;
                     byte_offset = _ensure_type(
                         _emit_value(inst->operand(2)), uint_type);
                     byte_offset = _add_bindless_buffer_bias(
-                        bindless_array, binding.slot_index, byte_offset,
+                        bindless_array, bindless_binding.slot_index, byte_offset,
                         inst->bindless_access());
                     object = _emit_value(inst->operand(3));
                     object_type = inst->operand(3)->type();
@@ -6808,7 +7273,8 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
                 _emit_buffer_write(
                     buffer, byte_offset, object, object_type, nullptr,
                     BufferIndexUnit::BYTE,
-                    spv::MemoryAccessMask::MaskNone, byte_alignment);
+                    spv::MemoryAccessMask::MaskNone, byte_alignment,
+                    bindless ? &bindless_binding : nullptr);
                 break;
             }
             spv::Id pointer;
@@ -6818,7 +7284,8 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
                 auto bindless_array = _emit_value(inst->operand(0));
                 auto binding = _load_bindless_buffer_binding(
                     bindless_array, inst->operand(1), inst->bindless_access());
-                pointer = _emit_cooperative_array_pointer(binding.buffer);
+                pointer = _emit_cooperative_array_pointer(
+                    _resolve_bindless_heap_buffer(binding));
                 offset = _ensure_type(_emit_value(inst->operand(2)), uint_type);
                 offset = _add_bindless_buffer_bias(
                     bindless_array, binding.slot_index, offset,

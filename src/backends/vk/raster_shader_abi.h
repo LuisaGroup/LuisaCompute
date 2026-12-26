@@ -5,7 +5,7 @@
 
 namespace lc::vk {
 
-inline constexpr uint32_t kRasterCodegenRevision = 14u;
+inline constexpr uint32_t kRasterCodegenRevision = 15u;
 
 struct RasterStageABI {
     raster::Interface layout{};

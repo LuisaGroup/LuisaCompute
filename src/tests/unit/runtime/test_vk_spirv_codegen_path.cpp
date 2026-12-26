@@ -108,6 +108,16 @@ struct NestedMatrixStorageRecord {
     uint32_t suffix;
 };
 LUISA_STRUCT(NestedMatrixStorageRecord, prefix, transforms, suffix) {};
+
+struct VkBindlessMixedRecord {
+    float4 v4;
+    float2 v2;
+    uint32_t tag;
+    float3 v3;
+};
+LUISA_STRUCT(VkBindlessMixedRecord, v4, v2, tag, v3) {};
+static_assert(sizeof(VkBindlessMixedRecord) == 48u);
+static_assert(alignof(VkBindlessMixedRecord) == 16u);
 static_assert(offsetof(NestedMatrixStorageRecord, transforms) == 16u);
 static_assert(offsetof(NestedMatrixStorageRecord, suffix) == 48u);
 static_assert(sizeof(NestedMatrixStorageRecord) == 64u);
@@ -4036,6 +4046,202 @@ OpName %8 "Fma"
                        "descriptor-relative bias, word-index division, final "
                        "buffer access chain, and OpLoad without narrowing";
             }
+        }
+    };
+
+    "vk_user_compute_bindless_mixed_wide_vectors_structs_and_tails"_test = [&] {
+        ScopedEnvironmentVariable require_native{
+            "LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV", "1"};
+        auto dc = luisa::test::create_device(argc, argv);
+        auto stream = dc.device.create_stream();
+
+        for (const char *opt_level : {"0", "2"}) {
+            ScopedEnvironmentVariable set_opt{"LUISA_SPIRV_OPT_LEVEL", opt_level};
+            ScopedEnvironmentVariable clear_passes{"LUISA_SPIRV_OPT_PASSES", nullptr};
+
+            auto buf_u4 = dc.device.create_buffer<uint4>(2u);
+            auto buf_f4 = dc.device.create_buffer<float4>(2u);
+            auto buf_f2 = dc.device.create_buffer<float2>(3u);
+            // Back slot 3 (`float3`) with a raw ByteBuffer so we can inspect the
+            // 4-byte trailing padding [12..16) and prove writes never clobber it.
+            auto raw_f3 = dc.device.create_byte_buffer(32u);
+            auto buf_rec = dc.device.create_buffer<VkBindlessMixedRecord>(2u);
+            // Non-16B-multiple length `Buffer<uint>` (5 words = 20 bytes).
+            auto buf_tail_u1 = dc.device.create_buffer<uint32_t>(5u);
+            // Unaligned `ByteBufferView` slice at odd offset 3, length 25.
+            auto raw_unaligned = dc.device.create_byte_buffer(32u);
+            auto out_u32 = dc.device.create_buffer<uint32_t>(12u);
+            auto out_f32 = dc.device.create_buffer<float>(16u);
+            auto heap = dc.device.create_bindless_array(8u);
+
+            Kernel1D kernel = [](BindlessVar h, BufferUInt out_u, BufferFloat out_f) noexcept {
+                UInt tid = dispatch_id().x;
+                // Dynamic slot index (`tid` == 0 at runtime, not folded to uniform literal)
+                UInt base_slot = tid;
+                auto u4 = h.buffer<uint4>(base_slot + 0u).read(0u);
+                h.buffer<uint4>(base_slot + 0u).write(1u, u4 ^ make_uint4(0x01010101u, 0x02020202u, 0x03030303u, 0x04040404u));
+
+                auto f4 = h.buffer<float4>(base_slot + 1u).read(0u);
+                h.buffer<float4>(base_slot + 1u).write(1u, f4 * 2.0f + make_float4(1.0f));
+
+                auto f2 = h.buffer<float2>(base_slot + 2u).read(1u);
+                h.buffer<float2>(base_slot + 2u).write(2u, make_float2(f2.y + 3.5f, f2.x - 1.25f));
+
+                auto f3 = h.buffer<float3>(base_slot + 3u).read(0u);
+                h.buffer<float3>(base_slot + 3u).write(1u, f3 + make_float3(10.0f, 20.0f, 30.0f));
+
+                auto rec = h.buffer<VkBindlessMixedRecord>(base_slot + 4u).read(0u);
+                Var<VkBindlessMixedRecord> rec_out;
+                rec_out.v4 = rec.v4 + f4;
+                rec_out.v2 = rec.v2 + f2;
+                rec_out.tag = rec.tag + u4.w;
+                rec_out.v3 = rec.v3 + f3;
+                h.buffer<VkBindlessMixedRecord>(base_slot + 4u).write(1u, rec_out);
+
+                // Read & write the 5th (trailing non-16B-aligned) word of Buffer<uint>(5).
+                auto u_tail = h.buffer<uint>(base_slot + 5u).read(4u);
+                h.buffer<uint>(base_slot + 5u).write(4u, u_tail + 0x1111u);
+
+                // Unaligned ByteBufferView at odd offset 3: read unaligned uint4 at +2 (physical offset 5!).
+                auto bb_u4 = h.byte_buffer(base_slot + 6u).read<uint4>(2u);
+
+                out_u.write(0u, u4.x);
+                out_u.write(1u, u4.y);
+                out_u.write(2u, u4.z);
+                out_u.write(3u, u4.w);
+                out_u.write(4u, rec.tag);
+                out_u.write(5u, u_tail);
+                out_u.write(6u, bb_u4.x);
+                out_u.write(7u, h.buffer<uint>(base_slot + 5u).size());
+                out_u.write(8u, bb_u4.y);
+                out_u.write(9u, bb_u4.z);
+                out_u.write(10u, bb_u4.w);
+
+                out_f.write(0u, f4.x);
+                out_f.write(1u, f4.y);
+                out_f.write(2u, f4.z);
+                out_f.write(3u, f4.w);
+                out_f.write(4u, f2.x);
+                out_f.write(5u, f2.y);
+                out_f.write(6u, f3.x);
+                out_f.write(7u, f3.y);
+                out_f.write(8u, f3.z);
+                out_f.write(9u, rec.v4.x + rec.v4.w);
+                out_f.write(10u, rec.v2.x + rec.v2.y);
+                out_f.write(11u, rec.v3.x + rec.v3.y + rec.v3.z);
+            };
+            auto shader = dc.device.compile(
+                kernel, ShaderOption{.enable_cache = false, .enable_fast_math = false});
+
+            std::array<uint4, 2u> host_u4{
+                make_uint4(0x10203040u, 0x50607080u, 0x90a0b0c0u, 0xd0e0f001u),
+                make_uint4(0u)};
+            std::array<float4, 2u> host_f4{
+                make_float4(1.25f, -2.5f, 3.75f, 4.5f),
+                make_float4(0.f)};
+            std::array<float2, 3u> host_f2{
+                make_float2(0.5f, 1.5f),
+                make_float2(6.25f, -3.5f),
+                make_float2(0.f)};
+            std::array<uint32_t, 8u> host_raw_f3{};
+            const float f3_init[3] = {2.0f, 4.0f, 8.0f};
+            std::memcpy(host_raw_f3.data(), f3_init, sizeof(f3_init));
+            host_raw_f3[3] = 0xcafebabeu;// canary in elem 0 padding [12..16)
+            host_raw_f3[4] = 0x11111111u;
+            host_raw_f3[5] = 0x22222222u;
+            host_raw_f3[6] = 0x33333333u;
+            host_raw_f3[7] = 0xdeadbeefu;// canary in elem 1 padding [28..32)
+
+            std::array<VkBindlessMixedRecord, 2u> host_rec{};
+            host_rec[0].v4 = make_float4(10.f, 20.f, 30.f, 40.f);
+            host_rec[0].v2 = make_float2(1.5f, 2.5f);
+            host_rec[0].tag = 77u;
+            host_rec[0].v3 = make_float3(3.f, 5.f, 7.f);
+
+            std::array<uint32_t, 5u> host_tail_u1{11u, 22u, 33u, 44u, 0x76543210u};
+            std::array<uint8_t, 32u> host_unaligned{};
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                host_unaligned[i] = static_cast<uint8_t>(0xa0u + i);
+            }
+
+            std::array<uint32_t, 11u> res_u32{};
+            std::array<float, 12u> res_f32{};
+            stream << buf_u4.copy_from(luisa::span{host_u4})
+                   << buf_f4.copy_from(luisa::span{host_f4})
+                   << buf_f2.copy_from(luisa::span{host_f2})
+                   << raw_f3.copy_from(host_raw_f3.data())
+                   << buf_rec.copy_from(luisa::span{host_rec})
+                   << buf_tail_u1.copy_from(luisa::span{host_tail_u1})
+                   << raw_unaligned.copy_from(host_unaligned.data())
+                   << heap.emplace_on_update(0u, buf_u4)
+                          .emplace_on_update(1u, buf_f4)
+                          .emplace_on_update(2u, buf_f2)
+                          .emplace_on_update(3u, raw_f3)
+                          .emplace_on_update(4u, buf_rec)
+                          .emplace_on_update(5u, buf_tail_u1)
+                          .emplace_on_update(6u, raw_unaligned.view(3u, 25u))
+                          .update()
+                   << shader(heap, out_u32, out_f32).dispatch(1u)
+                   << buf_u4.copy_to(luisa::span{host_u4})
+                   << buf_f4.copy_to(luisa::span{host_f4})
+                   << buf_f2.copy_to(luisa::span{host_f2})
+                   << raw_f3.copy_to(host_raw_f3.data())
+                   << buf_rec.copy_to(luisa::span{host_rec})
+                   << buf_tail_u1.copy_to(luisa::span{host_tail_u1})
+                   << out_u32.view(0u, 11u).copy_to(luisa::span{res_u32})
+                   << out_f32.view(0u, 12u).copy_to(luisa::span{res_f32})
+                   << synchronize();
+
+            uint4 expected_bb_u4{};
+            std::memcpy(&expected_bb_u4, host_unaligned.data() + 3u + 2u, sizeof(uint4));
+
+            expect(eq(res_u32[0], 0x10203040u));
+            expect(eq(res_u32[1], 0x50607080u));
+            expect(eq(res_u32[2], 0x90a0b0c0u));
+            expect(eq(res_u32[3], 0xd0e0f001u));
+            expect(eq(res_u32[4], 77u));
+            expect(eq(res_u32[5], 0x76543210u));
+            expect(eq(res_u32[6], expected_bb_u4.x));
+            expect(eq(res_u32[7], 5u));
+            expect(eq(res_u32[8], expected_bb_u4.y));
+            expect(eq(res_u32[9], expected_bb_u4.z));
+            expect(eq(res_u32[10], expected_bb_u4.w));
+
+            expect(eq(host_u4[1].x, 0x10203040u ^ 0x01010101u));
+            expect(eq(host_u4[1].y, 0x50607080u ^ 0x02020202u));
+            expect(eq(host_u4[1].z, 0x90a0b0c0u ^ 0x03030303u));
+            expect(eq(host_u4[1].w, 0xd0e0f001u ^ 0x04040404u));
+
+            expect(std::abs(host_f4[1].x - 3.5f) < 1e-5f);
+            expect(std::abs(host_f4[1].y - (-4.0f)) < 1e-5f);
+            expect(std::abs(host_f4[1].z - 8.5f) < 1e-5f);
+            expect(std::abs(host_f4[1].w - 10.0f) < 1e-5f);
+
+            expect(std::abs(host_f2[2].x - 0.0f) < 1e-5f);
+            expect(std::abs(host_f2[2].y - 5.0f) < 1e-5f);
+
+            float f3_written[3]{};
+            std::memcpy(f3_written, &host_raw_f3[4], sizeof(f3_written));
+            expect(std::abs(f3_written[0] - 12.0f) < 1e-5f);
+            expect(std::abs(f3_written[1] - 24.0f) < 1e-5f);
+            expect(std::abs(f3_written[2] - 38.0f) < 1e-5f);
+            expect(eq(host_raw_f3[3], 0xcafebabeu));
+            expect(eq(host_raw_f3[7], 0xdeadbeefu))
+                << "float3 bindless write must not clobber trailing 4-byte padding";
+
+            expect(std::abs(host_rec[1].v4.x - 11.25f) < 1e-5f);
+            expect(std::abs(host_rec[1].v4.w - 44.5f) < 1e-5f);
+            expect(std::abs(host_rec[1].v2.x - 7.75f) < 1e-5f);
+            expect(std::abs(host_rec[1].v2.y - (-1.0f)) < 1e-5f);
+            expect(eq(host_rec[1].tag, 77u + 0xd0e0f001u));
+            expect(std::abs(host_rec[1].v3.x - 5.0f) < 1e-5f);
+            expect(std::abs(host_rec[1].v3.y - 9.0f) < 1e-5f);
+            expect(std::abs(host_rec[1].v3.z - 15.0f) < 1e-5f);
+
+            expect(eq(host_tail_u1[4], 0x76543210u + 0x1111u));
+            expect(std::abs(res_f32[9] - 50.0f) < 1e-5f);
+            expect(std::abs(res_f32[10] - 4.0f) < 1e-5f);
+            expect(std::abs(res_f32[11] - 15.0f) < 1e-5f);
         }
     };
 

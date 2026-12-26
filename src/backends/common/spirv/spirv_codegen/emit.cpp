@@ -1229,6 +1229,7 @@ bool SpirvCodegenEntry::_emit_block(const xir::BasicBlock *bb) noexcept {
 
 void SpirvCodegenEntry::_clear_block_bindless_cache() noexcept {
     _block_bindless_buffer_bindings.clear();
+    _block_bindless_heap_access_chains.clear();
     _block_bindless_buffer_slot_words.clear();
     _block_bindless_buffer_metadata.clear();
 }

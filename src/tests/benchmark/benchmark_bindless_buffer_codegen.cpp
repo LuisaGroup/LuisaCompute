@@ -358,9 +358,13 @@ struct SpirvStaticStats {
     uint64_t total_words{0u};
     uint64_t total_insts{0u};
     uint64_t op_load{0u};
+    uint64_t op_load_v4uint{0u};
+    uint64_t op_load_v2uint{0u};
     uint64_t aligned_16_loads{0u};
     uint64_t aligned_ge4_loads{0u};
     uint64_t op_store{0u};
+    uint64_t op_store_v4uint{0u};
+    uint64_t op_store_v2uint{0u};
     uint64_t aligned_16_stores{0u};
     uint64_t aligned_ge4_stores{0u};
     uint64_t op_shift{0u};
@@ -426,8 +430,14 @@ struct DxilStaticStats {
     std::unordered_set<uint32_t> bdmeta_vars;
     std::unordered_set<uint32_t> bdmeta_ptrs;
     std::unordered_set<uint32_t> heap_vars;
+    std::unordered_set<uint32_t> heap_ptrs;
+    std::unordered_map<uint32_t, uint32_t> value_types;
+    uint32_t u32_type = 0u;
+    uint32_t v2u32_type = 0u;
+    uint32_t v4u32_type = 0u;
 
-    // Pass 1: discover variable names (`_bdmeta_*` and `bdls` heap variables).
+    // Pass 1: discover variable names (`_bdmeta_*` and `bdls*` heap variables)
+    // and integer vector types.
     for (size_t i = 5u; i < bin.size();) {
         auto inst = bin[i];
         auto op = static_cast<spv::Op>(inst & 0xffffu);
@@ -439,16 +449,24 @@ struct DxilStaticStats {
             if (name.starts_with("_bdmeta_") || name.find("bdmeta") != std::string::npos) {
                 bdmeta_vars.insert(target_id);
             }
-            if (name == "bdls" || name == "buffer_heap" || name.find("buffer_heap") != std::string::npos) {
+            if (name == "bdls" || name.starts_with("bdls_") ||
+                name == "buffer_heap" || name.find("buffer_heap") != std::string::npos) {
                 heap_vars.insert(target_id);
             }
+        } else if (op == spv::Op::OpTypeInt && wc == 4u && bin[i + 2u] == 32u && bin[i + 3u] == 0u) {
+            u32_type = bin[i + 1u];
+        } else if (op == spv::Op::OpTypeVector && wc == 4u && bin[i + 2u] == u32_type) {
+            if (bin[i + 3u] == 2u) {
+                v2u32_type = bin[i + 1u];
+            } else if (bin[i + 3u] == 4u) {
+                v4u32_type = bin[i + 1u];
+            }
         }
-        // Also detect runtime array of storage buffers decorated with DescriptorSet >= 2.
         i += wc;
     }
 
-    // Track DescriptorSet >= 2 StorageBuffer variables as fallback heap detection in case
-    // names are stripped or differ.
+    // Track DescriptorSet >= 2 StorageBuffer variables so aliased companion heaps
+    // (`bdls`, `bdls_u2`, `bdls_u4`) are always captured even if names are absent.
     std::unordered_set<uint32_t> set_ge2_vars;
     for (size_t i = 5u; i < bin.size();) {
         auto inst = bin[i];
@@ -462,8 +480,17 @@ struct DxilStaticStats {
         }
         i += wc;
     }
-    if (heap_vars.empty()) {
-        heap_vars = set_ge2_vars;
+    for (size_t i = 5u; i < bin.size();) {
+        auto inst = bin[i];
+        auto op = static_cast<spv::Op>(inst & 0xffffu);
+        auto wc = inst >> 16u;
+        if (wc == 0u || i + wc > bin.size()) { break; }
+        if (op == spv::Op::OpVariable && wc >= 4u &&
+            set_ge2_vars.contains(bin[i + 2u]) &&
+            static_cast<spv::StorageClass>(bin[i + 3u]) == spv::StorageClass::StorageBuffer) {
+            heap_vars.insert(bin[i + 2u]);
+        }
+        i += wc;
     }
 
     // Pass 2: count instructions & track access chains from `_bdmeta_*` and heap vars.
@@ -480,18 +507,32 @@ struct DxilStaticStats {
                 if (wc >= 4u) {
                     auto res = ops[2];
                     auto base = ops[3];
+                    value_types[res] = ops[1];
                     if (bdmeta_vars.contains(base) || bdmeta_ptrs.contains(base)) {
                         bdmeta_ptrs.insert(res);
                     }
                     if (heap_vars.contains(base)) {
                         ++s.heap_access_chains;
+                        heap_ptrs.insert(res);
+                    } else if (heap_ptrs.contains(base)) {
+                        heap_ptrs.insert(res);
                     }
                 }
                 break;
             case spv::Op::OpLoad: {
                 ++s.op_load;
-                if (wc >= 4u && bdmeta_ptrs.contains(ops[3])) {
-                    ++s.bdmeta_loads;
+                if (wc >= 4u) {
+                    value_types[ops[2]] = ops[1];
+                    if (bdmeta_ptrs.contains(ops[3])) {
+                        ++s.bdmeta_loads;
+                    }
+                    if (heap_ptrs.contains(ops[3])) {
+                        if (ops[1] == v4u32_type && v4u32_type != 0u) {
+                            ++s.op_load_v4uint;
+                        } else if (ops[1] == v2u32_type && v2u32_type != 0u) {
+                            ++s.op_load_v2uint;
+                        }
+                    }
                 }
                 auto align = spirv_memory_aligned_literal(ops, wc, 4u);
                 if (align >= 16u) { ++s.aligned_16_loads; }
@@ -500,6 +541,15 @@ struct DxilStaticStats {
             }
             case spv::Op::OpStore: {
                 ++s.op_store;
+                if (wc >= 3u && heap_ptrs.contains(ops[1])) {
+                    auto it = value_types.find(ops[2]);
+                    auto val_ty = it != value_types.end() ? it->second : 0u;
+                    if (val_ty == v4u32_type && v4u32_type != 0u) {
+                        ++s.op_store_v4uint;
+                    } else if (val_ty == v2u32_type && v2u32_type != 0u) {
+                        ++s.op_store_v2uint;
+                    }
+                }
                 auto align = spirv_memory_aligned_literal(ops, wc, 3u);
                 if (align >= 16u) { ++s.aligned_16_stores; }
                 if (align >= 4u) { ++s.aligned_ge4_stores; }
@@ -508,16 +558,25 @@ struct DxilStaticStats {
             case spv::Op::OpShiftLeftLogical:
                 ++s.op_shift;
                 ++s.op_shift_left;
+                if (wc >= 3u) { value_types[ops[2]] = ops[1]; }
                 break;
             case spv::Op::OpShiftRightLogical:
             case spv::Op::OpShiftRightArithmetic:
                 ++s.op_shift;
+                if (wc >= 3u) { value_types[ops[2]] = ops[1]; }
                 break;
             case spv::Op::OpAtomicCompareExchange:
             case spv::Op::OpAtomicCompareExchangeWeak:
                 ++s.op_atomic_cmpxchg;
+                if (wc >= 3u) { value_types[ops[2]] = ops[1]; }
                 break;
             default:
+                if (wc >= 3u && op != spv::Op::OpDecorate && op != spv::Op::OpMemberDecorate &&
+                    op != spv::Op::OpBranch && op != spv::Op::OpBranchConditional &&
+                    op != spv::Op::OpSelectionMerge && op != spv::Op::OpLoopMerge &&
+                    op != spv::Op::OpName && op != spv::Op::OpMemberName) {
+                    value_types[ops[2]] = ops[1];
+                }
                 break;
         }
         i += wc;
@@ -1509,9 +1568,13 @@ void write_timing_json(yyjson_mut_doc *doc, yyjson_mut_val *obj,
             yyjson_mut_obj_add_uint(doc.get(), spv, "total_words", r.spirv.total_words);
             yyjson_mut_obj_add_uint(doc.get(), spv, "total_insts", r.spirv.total_insts);
             yyjson_mut_obj_add_uint(doc.get(), spv, "op_load", r.spirv.op_load);
+            yyjson_mut_obj_add_uint(doc.get(), spv, "op_load_v4uint", r.spirv.op_load_v4uint);
+            yyjson_mut_obj_add_uint(doc.get(), spv, "op_load_v2uint", r.spirv.op_load_v2uint);
             yyjson_mut_obj_add_uint(doc.get(), spv, "aligned_16_loads", r.spirv.aligned_16_loads);
             yyjson_mut_obj_add_uint(doc.get(), spv, "aligned_ge4_loads", r.spirv.aligned_ge4_loads);
             yyjson_mut_obj_add_uint(doc.get(), spv, "op_store", r.spirv.op_store);
+            yyjson_mut_obj_add_uint(doc.get(), spv, "op_store_v4uint", r.spirv.op_store_v4uint);
+            yyjson_mut_obj_add_uint(doc.get(), spv, "op_store_v2uint", r.spirv.op_store_v2uint);
             yyjson_mut_obj_add_uint(doc.get(), spv, "aligned_16_stores", r.spirv.aligned_16_stores);
             yyjson_mut_obj_add_uint(doc.get(), spv, "aligned_ge4_stores", r.spirv.aligned_ge4_stores);
             yyjson_mut_obj_add_uint(doc.get(), spv, "op_shift", r.spirv.op_shift);
@@ -1594,9 +1657,13 @@ void write_timing_json(yyjson_mut_doc *doc, yyjson_mut_val *obj,
                 r.spirv.total_words = yyjson_get_uint(yyjson_obj_get(spv, "total_words"));
                 r.spirv.total_insts = yyjson_get_uint(yyjson_obj_get(spv, "total_insts"));
                 r.spirv.op_load = yyjson_get_uint(yyjson_obj_get(spv, "op_load"));
+                r.spirv.op_load_v4uint = yyjson_get_uint(yyjson_obj_get(spv, "op_load_v4uint"));
+                r.spirv.op_load_v2uint = yyjson_get_uint(yyjson_obj_get(spv, "op_load_v2uint"));
                 r.spirv.aligned_16_loads = yyjson_get_uint(yyjson_obj_get(spv, "aligned_16_loads"));
                 r.spirv.aligned_ge4_loads = yyjson_get_uint(yyjson_obj_get(spv, "aligned_ge4_loads"));
                 r.spirv.op_store = yyjson_get_uint(yyjson_obj_get(spv, "op_store"));
+                r.spirv.op_store_v4uint = yyjson_get_uint(yyjson_obj_get(spv, "op_store_v4uint"));
+                r.spirv.op_store_v2uint = yyjson_get_uint(yyjson_obj_get(spv, "op_store_v2uint"));
                 r.spirv.aligned_16_stores = yyjson_get_uint(yyjson_obj_get(spv, "aligned_16_stores"));
                 r.spirv.aligned_ge4_stores = yyjson_get_uint(yyjson_obj_get(spv, "aligned_ge4_stores"));
                 r.spirv.op_shift = yyjson_get_uint(yyjson_obj_get(spv, "op_shift"));
@@ -1637,13 +1704,15 @@ void print_summary_table(const Options &opt, const std::vector<CaseReport> &repo
         char ir_buf[256]{};
         if (r.spirv.available) {
             std::snprintf(ir_buf, sizeof(ir_buf),
-                          "words=%llu load=%llu(a16=%llu,a4+=%llu) store=%llu(a4+=%llu) sh=%llu cas=%llu meta=%llu heap=%llu",
+                          "words=%llu inst=%llu ld=%llu(v4=%llu,a16=%llu) st=%llu(v4=%llu,a16=%llu) sh=%llu cas=%llu meta=%llu heap=%llu",
                           static_cast<unsigned long long>(r.spirv.total_words),
+                          static_cast<unsigned long long>(r.spirv.total_insts),
                           static_cast<unsigned long long>(r.spirv.op_load),
+                          static_cast<unsigned long long>(r.spirv.op_load_v4uint),
                           static_cast<unsigned long long>(r.spirv.aligned_16_loads),
-                          static_cast<unsigned long long>(r.spirv.aligned_ge4_loads),
                           static_cast<unsigned long long>(r.spirv.op_store),
-                          static_cast<unsigned long long>(r.spirv.aligned_ge4_stores),
+                          static_cast<unsigned long long>(r.spirv.op_store_v4uint),
+                          static_cast<unsigned long long>(r.spirv.aligned_16_stores),
                           static_cast<unsigned long long>(r.spirv.op_shift),
                           static_cast<unsigned long long>(r.spirv.op_atomic_cmpxchg),
                           static_cast<unsigned long long>(r.spirv.bdmeta_loads),
@@ -1700,17 +1769,19 @@ void print_comparison_table(const Options &opt,
         char ir_diff[256]{};
         if (a.spirv.available && b.spirv.available) {
             std::snprintf(ir_diff, sizeof(ir_diff),
-                          "ld:%llu->%llu a4+:%llu->%llu sh:%llu->%llu cas:%llu->%llu meta:%llu->%llu heap:%llu->%llu",
+                          "w:%llu->%llu inst:%llu->%llu ld:%llu->%llu st:%llu->%llu v4ld:%llu->%llu v4st:%llu->%llu heap:%llu->%llu",
+                          static_cast<unsigned long long>(b.spirv.total_words),
+                          static_cast<unsigned long long>(a.spirv.total_words),
+                          static_cast<unsigned long long>(b.spirv.total_insts),
+                          static_cast<unsigned long long>(a.spirv.total_insts),
                           static_cast<unsigned long long>(b.spirv.op_load),
                           static_cast<unsigned long long>(a.spirv.op_load),
-                          static_cast<unsigned long long>(b.spirv.aligned_ge4_loads + b.spirv.aligned_ge4_stores),
-                          static_cast<unsigned long long>(a.spirv.aligned_ge4_loads + a.spirv.aligned_ge4_stores),
-                          static_cast<unsigned long long>(b.spirv.op_shift),
-                          static_cast<unsigned long long>(a.spirv.op_shift),
-                          static_cast<unsigned long long>(b.spirv.op_atomic_cmpxchg),
-                          static_cast<unsigned long long>(a.spirv.op_atomic_cmpxchg),
-                          static_cast<unsigned long long>(b.spirv.bdmeta_loads),
-                          static_cast<unsigned long long>(a.spirv.bdmeta_loads),
+                          static_cast<unsigned long long>(b.spirv.op_store),
+                          static_cast<unsigned long long>(a.spirv.op_store),
+                          static_cast<unsigned long long>(b.spirv.op_load_v4uint),
+                          static_cast<unsigned long long>(a.spirv.op_load_v4uint),
+                          static_cast<unsigned long long>(b.spirv.op_store_v4uint),
+                          static_cast<unsigned long long>(a.spirv.op_store_v4uint),
                           static_cast<unsigned long long>(b.spirv.heap_access_chains),
                           static_cast<unsigned long long>(a.spirv.heap_access_chains));
         } else if (a.dxil.available && b.dxil.available) {

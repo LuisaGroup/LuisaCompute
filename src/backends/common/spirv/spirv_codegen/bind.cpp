@@ -120,6 +120,13 @@ SpirvCodegenEntry::BindingPlan SpirvCodegenEntry::_plan_bindings(
     _use_tex3d_bindless = false;
     _use_buffer_bindless = false;
     _use_buffer_bindless_metadata = false;
+    _buffer_heap_id = spv::NoResult;
+    _buffer_heap_u2_id = spv::NoResult;
+    _buffer_heap_u4_id = spv::NoResult;
+    _buffer_heap_space_index = 0u;
+    _buffer_heap_register_index = 0u;
+    _buffer_heap_array_size = 0u;
+    _buffer_heap_non_writable = false;
     _has_argument_buffer = false;
     _argument_buffer_id = spv::NoResult;
     _indirect_dispatch_buffer_id = spv::NoResult;
@@ -1328,8 +1335,13 @@ void SpirvCodegenEntry::_emit_bindings(const BindingPlan &plan) {
                                    spv::Decoration::Binding,
                                    prop.register_index);
                 _builder.addDecoration(var, spv::Decoration::Aliased);
-                if (!writable && !xir_may_alias_writable_user_resource) { _builder.addDecoration(var, spv::Decoration::NonWritable); }
+                const bool non_writable = !writable && !xir_may_alias_writable_user_resource;
+                if (non_writable) { _builder.addDecoration(var, spv::Decoration::NonWritable); }
                 _buffer_heap_id = var;
+                _buffer_heap_space_index = prop.space_index;
+                _buffer_heap_register_index = prop.register_index;
+                _buffer_heap_array_size = prop.array_size;
+                _buffer_heap_non_writable = non_writable;
                 break;
             }
             case ShaderVariableType::SPIRVAccel: {
@@ -1366,6 +1378,82 @@ void SpirvCodegenEntry::_emit_bindings(const BindingPlan &plan) {
             (_print_counter_id != spv::NoResult &&
              _print_buffer_id != spv::NoResult),
         "SPIR-V native compute shader is missing its printer buffers.");
+}
+
+spv::Id SpirvCodegenEntry::_ensure_buffer_heap_u2() noexcept {
+    if (_buffer_heap_u2_id != spv::NoResult) { return _buffer_heap_u2_id; }
+    LUISA_ASSERT(
+        _buffer_heap_id != spv::NoResult,
+        "SPIR-V companion 8-byte buffer heap requested before SRVBufferHeap was bound.");
+    auto u2_type = _builder.makeVectorType(_builder.makeUintType(32), 2);
+    auto runtime_array = _builder.makeRuntimeArray(u2_type);
+    add_u32_decoration(
+        _builder, runtime_array, spv::Decoration::ArrayStride, 8u);
+    auto struct_type = _builder.makeStructType(
+        {runtime_array}, {}, "_BindlessBufferU2", false);
+    _builder.addDecoration(struct_type, spv::Decoration::Block);
+    add_u32_member_decoration(
+        _builder, struct_type, 0u, spv::Decoration::Offset, 0u);
+    auto array_type =
+        _buffer_heap_array_size == std::numeric_limits<uint32_t>::max() ?
+            _builder.makeRuntimeArray(struct_type) :
+            _builder.makeArrayType(
+                struct_type,
+                _builder.makeUintConstant(_buffer_heap_array_size), 0);
+    auto var = _builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::StorageBuffer,
+        array_type, "bdls_u2");
+    add_u32_decoration(
+        _builder, var, spv::Decoration::DescriptorSet,
+        _buffer_heap_space_index);
+    add_u32_decoration(
+        _builder, var, spv::Decoration::Binding,
+        _buffer_heap_register_index);
+    _builder.addDecoration(var, spv::Decoration::Aliased);
+    if (_buffer_heap_non_writable) {
+        _builder.addDecoration(var, spv::Decoration::NonWritable);
+    }
+    _register_entry_point_interface(var);
+    _buffer_heap_u2_id = var;
+    return var;
+}
+
+spv::Id SpirvCodegenEntry::_ensure_buffer_heap_u4() noexcept {
+    if (_buffer_heap_u4_id != spv::NoResult) { return _buffer_heap_u4_id; }
+    LUISA_ASSERT(
+        _buffer_heap_id != spv::NoResult,
+        "SPIR-V companion 16-byte buffer heap requested before SRVBufferHeap was bound.");
+    auto u4_type = _builder.makeVectorType(_builder.makeUintType(32), 4);
+    auto runtime_array = _builder.makeRuntimeArray(u4_type);
+    add_u32_decoration(
+        _builder, runtime_array, spv::Decoration::ArrayStride, 16u);
+    auto struct_type = _builder.makeStructType(
+        {runtime_array}, {}, "_BindlessBufferU4", false);
+    _builder.addDecoration(struct_type, spv::Decoration::Block);
+    add_u32_member_decoration(
+        _builder, struct_type, 0u, spv::Decoration::Offset, 0u);
+    auto array_type =
+        _buffer_heap_array_size == std::numeric_limits<uint32_t>::max() ?
+            _builder.makeRuntimeArray(struct_type) :
+            _builder.makeArrayType(
+                struct_type,
+                _builder.makeUintConstant(_buffer_heap_array_size), 0);
+    auto var = _builder.createVariable(
+        spv::NoPrecision, spv::StorageClass::StorageBuffer,
+        array_type, "bdls_u4");
+    add_u32_decoration(
+        _builder, var, spv::Decoration::DescriptorSet,
+        _buffer_heap_space_index);
+    add_u32_decoration(
+        _builder, var, spv::Decoration::Binding,
+        _buffer_heap_register_index);
+    _builder.addDecoration(var, spv::Decoration::Aliased);
+    if (_buffer_heap_non_writable) {
+        _builder.addDecoration(var, spv::Decoration::NonWritable);
+    }
+    _register_entry_point_interface(var);
+    _buffer_heap_u4_id = var;
+    return var;
 }
 
 }// namespace lc::spirv

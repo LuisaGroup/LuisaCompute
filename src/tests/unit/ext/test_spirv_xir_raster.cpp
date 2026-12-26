@@ -689,62 +689,118 @@ int main(int argc, char **argv) {
         expect(plan.diagnostic.empty()) << plan.diagnostic;
         auto target = SpirvTargetFeatures::from_enabled_mask(
             target_feature::known_mask, raster_feature::kKnownMask);
-        auto pair = SpirvCodegenEntry::compile_raster(plan, {}, target);
-        if (!check_pair(pair)) { return; }
-
-        const auto &words = pair.vertex().spv_bin;
-        Program vertex{words};
-        expect(vertex.count(spv::Op::OpUGreaterThan) == 0u);
-        expect(vertex.count(spv::Op::OpSelect) == 0u);
-        expect(vertex.count(spv::Op::OpBitwiseOr) == 0u);
-        expect(vertex.count(spv::Op::OpShiftRightLogical) == 4u);
-        expect(vertex.count(spv::Op::OpAtomicCompareExchange) == 0u);
-
-        luisa::unordered_set<uint32_t> bdmeta_vars, bdmeta_ptrs, const_ids;
-        size_t aligned_16_loads = 0u, aligned_ge4_loads = 0u, bdmeta_loads = 0u,
-               dynamic_shift_left = 0u;
-        auto decode_name = [](const uint32_t *w, uint32_t n) noexcept {
-            std::string out;
-            for (uint32_t i = 0u; i < n; ++i) {
-                for (uint32_t b = 0u; b < 4u; ++b) {
-                    auto ch = static_cast<char>((w[i] >> (b * 8u)) & 0xffu);
-                    if (ch == '\0') { return out; }
-                    out.push_back(ch);
+        struct ScopedOptLevel {
+            std::string saved;
+            bool had_saved{false};
+            explicit ScopedOptLevel(const char *level) {
+                if (auto *cur = std::getenv("LUISA_SPIRV_OPT_LEVEL")) {
+                    had_saved = true;
+                    saved = cur;
                 }
+#ifdef _WIN32
+                _putenv_s("LUISA_SPIRV_OPT_LEVEL", level);
+#else
+                setenv("LUISA_SPIRV_OPT_LEVEL", level, 1);
+#endif
             }
-            return out;
+            ~ScopedOptLevel() {
+#ifdef _WIN32
+                _putenv_s("LUISA_SPIRV_OPT_LEVEL", had_saved ? saved.c_str() : "");
+#else
+                if (had_saved) {
+                    setenv("LUISA_SPIRV_OPT_LEVEL", saved.c_str(), 1);
+                } else {
+                    unsetenv("LUISA_SPIRV_OPT_LEVEL");
+                }
+#endif
+            }
         };
-        for (size_t i = 5u; i < words.size(); i += words[i] >> 16u) {
-            auto op = static_cast<spv::Op>(words[i] & 0xffffu);
-            auto wc = words[i] >> 16u;
-            if (op == spv::Op::OpName && wc >= 3u) {
-                if (decode_name(&words[i + 2u], wc - 2u).starts_with("_bdmeta_")) {
-                    bdmeta_vars.insert(words[i + 1u]);
-                }
-            } else if (op == spv::Op::OpConstant && wc >= 3u) {
-                const_ids.insert(words[i + 2u]);
+
+        for (const char *opt_level : {"0", "2"}) {
+            ScopedOptLevel set_opt{opt_level};
+            auto pair = SpirvCodegenEntry::compile_raster(plan, {}, target);
+            if (!check_pair(pair)) { return; }
+            expect((pair.required_raster_features() &
+                    (raster_feature::kVertexPipelineStoresAndAtomics |
+                     raster_feature::kFragmentStoresAndAtomics)) == 0u)
+                << "read-only companion bdls_u4 heaps must preserve NonWritable";
+            size_t srv_buffer_heaps = 0u;
+            for (const auto &prop : pair.vertex().properties) {
+                if (prop.type == lc::spirv::ShaderVariableType::SRVBufferHeap) { ++srv_buffer_heaps; }
             }
-        }
-        for (size_t i = 5u; i < words.size(); i += words[i] >> 16u) {
-            auto op = static_cast<spv::Op>(words[i] & 0xffffu);
-            auto wc = words[i] >> 16u;
-            if ((op == spv::Op::OpAccessChain || op == spv::Op::OpInBoundsAccessChain) && wc >= 4u) {
-                if (bdmeta_vars.contains(words[i + 3u]) || bdmeta_ptrs.contains(words[i + 3u])) {
-                    bdmeta_ptrs.insert(words[i + 2u]);
+            expect(srv_buffer_heaps == 1u) << srv_buffer_heaps;
+
+            const auto &words = pair.vertex().spv_bin;
+            Program vertex{words};
+            expect(vertex.count(spv::Op::OpUGreaterThan) == 0u);
+            expect(vertex.count(spv::Op::OpSelect) == 0u);
+            expect(vertex.count(spv::Op::OpBitwiseOr) == 0u);
+            expect(vertex.count(spv::Op::OpShiftRightLogical) == 4u);
+            expect(vertex.count(spv::Op::OpAtomicCompareExchange) == 0u);
+
+            luisa::unordered_set<uint32_t> bdmeta_vars, bdmeta_ptrs, heap_vars, heap_ptrs, const_ids;
+            uint32_t u32_type = 0u, v4u32_type = 0u;
+            size_t aligned_16_loads = 0u, heap_loads = 0u, v4uint_loads = 0u,
+                   bdmeta_loads = 0u, dynamic_shift_left = 0u;
+            auto decode_name = [](const uint32_t *w, uint32_t n) noexcept {
+                std::string out;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    for (uint32_t b = 0u; b < 4u; ++b) {
+                        auto ch = static_cast<char>((w[i] >> (b * 8u)) & 0xffu);
+                        if (ch == '\0') { return out; }
+                        out.push_back(ch);
+                    }
                 }
-            } else if (op == spv::Op::OpShiftLeftLogical && wc >= 5u) {
-                if (!const_ids.contains(words[i + 4u])) { ++dynamic_shift_left; }
-            } else if (op == spv::Op::OpLoad) {
-                if (wc >= 4u && bdmeta_ptrs.contains(words[i + 3u])) { ++bdmeta_loads; }
-                if (wc >= 6u && (words[i + 4u] & static_cast<uint32_t>(spv::MemoryAccessMask::Aligned)) != 0u) {
-                    if (words[i + 5u] == 16u) { ++aligned_16_loads; }
-                    if (words[i + 5u] >= 4u) { ++aligned_ge4_loads; }
+                return out;
+            };
+            for (size_t i = 5u; i < words.size(); i += words[i] >> 16u) {
+                auto op = static_cast<spv::Op>(words[i] & 0xffffu);
+                auto wc = words[i] >> 16u;
+                if (op == spv::Op::OpName && wc >= 3u) {
+                    if (decode_name(&words[i + 2u], wc - 2u).starts_with("_bdmeta_")) {
+                        bdmeta_vars.insert(words[i + 1u]);
+                    }
+                } else if (op == spv::Op::OpDecorate && wc >= 4u &&
+                           static_cast<spv::Decoration>(words[i + 2u]) == spv::Decoration::DescriptorSet &&
+                           words[i + 3u] >= 2u) {
+                    heap_vars.insert(words[i + 1u]);
+                } else if (op == spv::Op::OpTypeInt && wc == 4u && words[i + 2u] == 32u && words[i + 3u] == 0u) {
+                    u32_type = words[i + 1u];
+                } else if (op == spv::Op::OpTypeVector && wc == 4u && words[i + 2u] == u32_type && words[i + 3u] == 4u) {
+                    v4u32_type = words[i + 1u];
+                } else if (op == spv::Op::OpConstant && wc >= 3u) {
+                    const_ids.insert(words[i + 2u]);
                 }
             }
+            for (size_t i = 5u; i < words.size(); i += words[i] >> 16u) {
+                auto op = static_cast<spv::Op>(words[i] & 0xffffu);
+                auto wc = words[i] >> 16u;
+                if ((op == spv::Op::OpAccessChain || op == spv::Op::OpInBoundsAccessChain) && wc >= 4u) {
+                    if (bdmeta_vars.contains(words[i + 3u]) || bdmeta_ptrs.contains(words[i + 3u])) {
+                        bdmeta_ptrs.insert(words[i + 2u]);
+                    }
+                    if (heap_vars.contains(words[i + 3u]) || heap_ptrs.contains(words[i + 3u])) {
+                        heap_ptrs.insert(words[i + 2u]);
+                    }
+                } else if (op == spv::Op::OpShiftLeftLogical && wc >= 5u) {
+                    if (!const_ids.contains(words[i + 4u])) { ++dynamic_shift_left; }
+                } else if (op == spv::Op::OpLoad) {
+                    if (wc >= 4u && bdmeta_ptrs.contains(words[i + 3u])) { ++bdmeta_loads; }
+                    if (wc >= 4u && heap_ptrs.contains(words[i + 3u])) {
+                        ++heap_loads;
+                        if (words[i + 1u] == v4u32_type && v4u32_type != 0u) { ++v4uint_loads; }
+                        if (wc >= 6u && (words[i + 4u] & static_cast<uint32_t>(spv::MemoryAccessMask::Aligned)) != 0u &&
+                            words[i + 5u] == 16u) {
+                            ++aligned_16_loads;
+                        }
+                    }
+                }
+            }
+            expect(dynamic_shift_left == 0u) << dynamic_shift_left;
+            expect(v4uint_loads == 4u) << v4uint_loads;
+            expect(aligned_16_loads == 4u) << aligned_16_loads;
+            expect(heap_loads == 4u) << heap_loads;
+            expect(bdmeta_loads == 2u) << bdmeta_loads;
         }
-        expect(dynamic_shift_left == 0u) << dynamic_shift_left;
-        expect(aligned_16_loads == 4u) << aligned_16_loads;
-        expect(aligned_ge4_loads >= 16u) << aligned_ge4_loads;
-        expect(bdmeta_loads == 2u) << bdmeta_loads;
     };
 }
