@@ -3899,23 +3899,34 @@ OpName %8 "Fma"
             "luisa_vk_spirv_bindless_buffer_view"};
         ScopedSourceDump source_dump;
 
-        constexpr auto byte_count = 37u;
-        constexpr auto view_offset = 5u;
-        constexpr auto view_size = 13u;
+        // Disjoint slices with canary bytes around every view:
+        // - Slot 0: odd byte offset (5, len 13) -> unaligned byte_buffer(0)
+        // - Slot 1: 4B-aligned offset (20, len 16) -> typed buffer<uint32_t>(1)
+        // - Slot 2: 16B-aligned offset (48, len 32) -> typed buffer<uint4>(2)
+        constexpr auto byte_count = 96u;
+        constexpr auto byte_view_offset = 5u;
+        constexpr auto byte_view_size = 13u;
+        constexpr auto word_view_offset = 20u;
+        constexpr auto word_view_size = 16u;
+        constexpr auto vec4_view_offset = 48u;
+        constexpr auto vec4_view_size = 32u;
         constexpr auto wide_index = luisa::ulong{2u};
         constexpr auto replacement = 0xa1b2c3d4u;
+        constexpr auto replacement_vec4 = make_uint4(
+            0x11223344u, 0x55667788u, 0x99aabbccu, 0xddeeff00u);
         auto dc = luisa::test::create_device(argc, argv);
         auto bytes = dc.device.create_byte_buffer(byte_count);
         auto indices = dc.device.create_buffer<luisa::ulong>(1u);
-        auto observed = dc.device.create_buffer<uint32_t>(6u);
-        auto heap = dc.device.create_bindless_array(1u);
+        auto observed = dc.device.create_buffer<uint32_t>(15u);
+        auto heap = dc.device.create_bindless_array(3u);
         auto stream = dc.device.create_stream();
 
         Kernel1D kernel = [](BindlessVar bindless,
                              BufferULong dynamic_indices,
                              BufferUInt out) noexcept {
             auto byte_view = bindless.byte_buffer(0u);
-            auto word_view = bindless.buffer<uint32_t>(0u);
+            auto word_view = bindless.buffer<uint32_t>(1u);
+            auto vec4_view = bindless.buffer<uint4>(2u);
             auto wide = dynamic_indices.read(0u);
             out.write(0u, byte_view.size());
             out.write(1u, word_view.size());
@@ -3924,7 +3935,20 @@ OpName %8 "Fma"
             word_view.write(wide - 1ull, 0xa1b2c3d4u);
             out.write(4u, word_view.read(wide - 1ull));
             out.write(
-                5u, byte_view.read<uint32_t>(view_size - sizeof(uint32_t)));
+                5u, byte_view.read<uint32_t>(byte_view_size - sizeof(uint32_t)));
+            out.write(6u, vec4_view.size());
+            auto v0 = vec4_view.read(0u);
+            out.write(7u, v0.x);
+            out.write(8u, v0.y);
+            out.write(9u, v0.z);
+            out.write(10u, v0.w);
+            vec4_view.write(1u, make_uint4(0x11223344u, 0x55667788u,
+                                           0x99aabbccu, 0xddeeff00u));
+            auto v1 = vec4_view.read(1u);
+            out.write(11u, v1.x);
+            out.write(12u, v1.y);
+            out.write(13u, v1.z);
+            out.write(14u, v1.w);
         };
         auto shader = dc.device.compile(
             kernel, ShaderOption{.enable_cache = false,
@@ -3938,27 +3962,38 @@ OpName %8 "Fma"
         uint32_t expected_first{};
         uint32_t expected_wide{};
         uint32_t expected_last{};
-        std::memcpy(&expected_first, source.data() + view_offset,
+        uint4 expected_v0{};
+        std::memcpy(&expected_first, source.data() + byte_view_offset,
                     sizeof(expected_first));
         std::memcpy(
             &expected_wide,
-            source.data() + view_offset + wide_index * sizeof(uint32_t),
+            source.data() + word_view_offset + wide_index * sizeof(uint32_t),
             sizeof(expected_wide));
         std::memcpy(
             &expected_last,
-            source.data() + view_offset + view_size - sizeof(uint32_t),
+            source.data() + byte_view_offset + byte_view_size - sizeof(uint32_t),
             sizeof(expected_last));
         std::memcpy(
-            expected_bytes.data() + view_offset + sizeof(uint32_t),
+            &expected_v0, source.data() + vec4_view_offset,
+            sizeof(expected_v0));
+        std::memcpy(
+            expected_bytes.data() + word_view_offset + sizeof(uint32_t),
             &replacement, sizeof(replacement));
+        std::memcpy(
+            expected_bytes.data() + vec4_view_offset + sizeof(uint4),
+            &replacement_vec4, sizeof(replacement_vec4));
 
         constexpr std::array<luisa::ulong, 1u> index_source{wide_index};
-        std::array<uint32_t, 6u> result{};
+        std::array<uint32_t, 15u> result{};
         std::array<uint8_t, byte_count> result_bytes{};
         stream << bytes.copy_from(source.data())
                << indices.copy_from(luisa::span{index_source})
                << heap.emplace_on_update(
-                          0u, bytes.view(view_offset, view_size))
+                          0u, bytes.view(byte_view_offset, byte_view_size))
+                      .emplace_on_update(
+                          1u, bytes.view(word_view_offset, word_view_size))
+                      .emplace_on_update(
+                          2u, bytes.view(vec4_view_offset, vec4_view_size))
                       .update()
                << shader(heap, indices, observed).dispatch(1u)
                << observed.copy_to(luisa::span{result})
@@ -3966,12 +4001,21 @@ OpName %8 "Fma"
                << synchronize();
 
         const std::array expected{
-            view_size,
-            view_size / static_cast<uint32_t>(sizeof(uint32_t)),
+            byte_view_size,
+            word_view_size / static_cast<uint32_t>(sizeof(uint32_t)),
             expected_first,
             expected_wide,
             replacement,
-            expected_last};
+            expected_last,
+            vec4_view_size / static_cast<uint32_t>(sizeof(uint4)),
+            expected_v0.x,
+            expected_v0.y,
+            expected_v0.z,
+            expected_v0.w,
+            replacement_vec4.x,
+            replacement_vec4.y,
+            replacement_vec4.z,
+            replacement_vec4.w};
         expect(result == expected)
             << "bindless byte/typed reads and exact size queries must be relative to the logical view";
         expect(result_bytes == expected_bytes)

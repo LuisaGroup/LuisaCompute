@@ -616,6 +616,29 @@ endif ()
 if (MSVC)
     target_compile_options(benchmark_spirv_opt_passes PRIVATE /bigobj)
 endif ()
+# Paired GPU benchmark + static SPIR-V / DXIL IR telemetry suite for Bindless
+# Buffer code generation (alignment proofs, base-word addressing, and per-BB
+# metadata/descriptor/handle CSE). Needs a GPU device (not CTest-registered):
+#   benchmark_bindless_buffer_codegen <dx|vk> [--case ALL|...] [--json <out.json>]
+#                                     [--compare <before.json>]
+luisa_compute_add_test(benchmark_bindless_buffer_codegen benchmark/benchmark_bindless_buffer_codegen.cpp)
+if (TARGET luisa-compute-spirv)
+    target_link_libraries(benchmark_bindless_buffer_codegen PRIVATE luisa-compute-spirv)
+    target_compile_definitions(benchmark_bindless_buffer_codegen PRIVATE LUISA_BENCHMARK_HAS_SPIRV_CODEGEN=1)
+endif ()
+if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER AND TARGET luisa-compute-dxil-codegen)
+    target_link_libraries(benchmark_bindless_buffer_codegen PRIVATE
+            luisa-compute-dxil-codegen
+            luisa-compute-ext-dxil-builder)
+    target_compile_definitions(benchmark_bindless_buffer_codegen PRIVATE LUISA_BENCHMARK_HAS_DXIL_CODEGEN=1)
+endif ()
+if (TARGET luisa-compute-shader-abi)
+    target_link_libraries(benchmark_bindless_buffer_codegen PRIVATE luisa-compute-shader-abi)
+    target_compile_definitions(benchmark_bindless_buffer_codegen PRIVATE LUISA_BENCHMARK_HAS_SHADER_ABI=1)
+endif ()
+if (MSVC)
+    target_compile_options(benchmark_bindless_buffer_codegen PRIVATE /bigobj)
+endif ()
 # benchmark_procedural_ray_query <dx|cuda|vk> [--rounds N] [--width W] [--height H] [--workload name]
 luisa_compute_add_test(benchmark_procedural_ray_query benchmark/benchmark_procedural_ray_query.cpp)
 # Plan P5.1: ordered batch shader compilation (worker pool, per-request tickets,

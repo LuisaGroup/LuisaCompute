@@ -303,6 +303,32 @@ private:
         spv::Id slot_index{spv::NoResult};
     };
 
+    // Per-XIR-basic-block cache of resolved bindless buffer descriptors and
+    // metadata loads. Cleared at every `_emit_block` boundary and function
+    // reset so SSA IDs never cross basic blocks or violate dominance.
+    struct BindlessBufferBindingCacheEntry {
+        spv::Id bindless_array{spv::NoResult};
+        const xir::Value *slot{nullptr};
+        bool nonuniform{false};
+        BindlessBufferBinding binding{};
+    };
+    struct BindlessBufferSlotWordCacheEntry {
+        spv::Id bindless_array{spv::NoResult};
+        spv::Id slot_index{spv::NoResult};
+        spv::Id base_word{spv::NoResult};
+    };
+    struct BindlessBufferMetadataCacheEntry {
+        spv::Id bindless_array{spv::NoResult};
+        spv::Id slot_index{spv::NoResult};
+        uint32_t field{0u};
+        uint32_t target_width{0u};
+        spv::Id value{spv::NoResult};
+    };
+    luisa::vector<BindlessBufferBindingCacheEntry> _block_bindless_buffer_bindings;
+    luisa::vector<BindlessBufferSlotWordCacheEntry> _block_bindless_buffer_slot_words;
+    luisa::vector<BindlessBufferMetadataCacheEntry> _block_bindless_buffer_metadata;
+    void _clear_block_bindless_cache() noexcept;
+
     struct BindlessTextureBinding {
         spv::Id image{spv::NoResult};
         spv::Id packed{spv::NoResult};

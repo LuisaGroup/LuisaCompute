@@ -35,6 +35,13 @@ void validate_modified_buffer(
             LUISA_ASSERT(modified.size_bytes != 0u,
                          "Vulkan bindless buffer slot {} has an empty view.",
                          slot);
+            // Alignment contract: arbitrary byte offsets are permitted here so
+            // untyped `array.byte_buffer(slot)` views can slice at any byte
+            // offset (keeping conservative 1-byte alignment in codegen).
+            // Typed `array.buffer<T>(slot)` accesses require the slot's
+            // `offset_bytes` to be aligned to
+            // `A = gcd(sizeof(T), min(alignof(T), 16))` (automatically
+            // satisfied by every typed `Buffer<T>` / `BufferView<T>`).
             break;
         default:
             LUISA_ERROR("Vulkan bindless buffer slot {} has invalid operation {}.",
@@ -169,6 +176,18 @@ Device::HeapAlloc &get_alloc(Device &device, BindlessSlotType type) {
                  modified.offset_bytes,
                  modified.offset_bytes + logical_size,
                  buffer->byte_size());
+    // `storage_buffer_descriptor_range` aligns the Vulkan descriptor base down
+    // to a multiple of `minStorageBufferOffsetAlignment` (always a power of
+    // two) and records `descriptor_bias_bytes = offset_bytes - aligned_base`.
+    // Whenever a typed `array.buffer<T>(slot)` view has `offset_bytes` aligned
+    // to `A = gcd(sizeof(T), min(alignof(T), 16))`, both `offset_bytes` and
+    // `aligned_base` are multiples of `A` (since `minStorageBufferOffsetAlignment`
+    // is a power of two >= 1; if `minStorageBufferOffsetAlignment >= A` then
+    // `A | aligned_base`, and if `minStorageBufferOffsetAlignment < A` then
+    // `aligned_base == offset_bytes` so `descriptor_bias_bytes == 0`), so
+    // `descriptor_bias_bytes` is guaranteed divisible by `A`. Untyped
+    // `array.byte_buffer(slot)` allows arbitrary byte offsets and keeps 1-byte
+    // alignment in SPIR-V codegen.
     return storage_buffer_descriptor_range(
         buffer, modified.offset_bytes, logical_size, 0u,
         buffer->device_address_capable());

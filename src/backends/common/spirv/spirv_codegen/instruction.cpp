@@ -4249,9 +4249,18 @@ SpirvCodegenEntry::_load_bindless_buffer_binding(
     spv::Id bindless_array, const xir::Value *slot,
     xir::BindlessResourceAccess access) noexcept {
     auto uint_type = _builder.makeUintType(32);
-    auto slot_index = _ensure_type(_emit_value(slot), uint_type);
     auto nonuniform = _bindless_index_is_nonuniform(slot, access);
     _require_storage_buffer_array_indexing(nonuniform);
+    if (_current_xir_block != nullptr) {
+        for (const auto &entry : _block_bindless_buffer_bindings) {
+            if (entry.bindless_array == bindless_array &&
+                entry.slot == slot &&
+                entry.nonuniform == nonuniform) {
+                return entry.binding;
+            }
+        }
+    }
+    auto slot_index = _ensure_type(_emit_value(slot), uint_type);
     // The descriptor index lives in the *metadata* record, not in the slot
     // record of the indices buffer: that record is 3 words for a MULTIPLE array,
     // 4 for a BUFFER_ONLY one and 1 for a texture-only one, so a single shader
@@ -4269,7 +4278,12 @@ SpirvCodegenEntry::_load_bindless_buffer_binding(
     auto buffer = _create_access_chain(
         _builder.getStorageClass(_buffer_heap_id), _buffer_heap_id,
         {descriptor_index}, nonuniform);
-    return {buffer, slot_index};
+    BindlessBufferBinding binding{buffer, slot_index};
+    if (_current_xir_block != nullptr) {
+        _block_bindless_buffer_bindings.push_back(
+            {bindless_array, slot, nonuniform, binding});
+    }
+    return binding;
 }
 
 SpirvCodegenEntry::BindlessTextureBinding
@@ -5179,10 +5193,38 @@ spv::Id SpirvCodegenEntry::_load_bindless_buffer_metadata(
 
     auto uint_type = _builder.makeUintType(32);
     slot_index = _ensure_type(slot_index, uint_type);
-    auto word = _builder.createBinOp(
-        spv::Op::OpIMul, uint_type, slot_index,
-        _builder.makeUintConstant(static_cast<uint32_t>(
-            sizeof(StorageBufferMetadata) / sizeof(uint32_t))));
+    const auto field_id = static_cast<uint32_t>(field);
+    if (_current_xir_block != nullptr) {
+        for (const auto &entry : _block_bindless_buffer_metadata) {
+            if (entry.bindless_array == bindless_array &&
+                entry.slot_index == slot_index &&
+                entry.field == field_id &&
+                entry.target_width == target_width) {
+                return entry.value;
+            }
+        }
+    }
+    spv::Id base_word = spv::NoResult;
+    if (_current_xir_block != nullptr) {
+        for (const auto &entry : _block_bindless_buffer_slot_words) {
+            if (entry.bindless_array == bindless_array &&
+                entry.slot_index == slot_index) {
+                base_word = entry.base_word;
+                break;
+            }
+        }
+    }
+    if (base_word == spv::NoResult) {
+        base_word = _builder.createBinOp(
+            spv::Op::OpIMul, uint_type, slot_index,
+            _builder.makeUintConstant(static_cast<uint32_t>(
+                sizeof(StorageBufferMetadata) / sizeof(uint32_t))));
+        if (_current_xir_block != nullptr) {
+            _block_bindless_buffer_slot_words.push_back(
+                {bindless_array, slot_index, base_word});
+        }
+    }
+    auto word = base_word;
     auto field_word = storage_buffer_metadata_field_offset(field) /
                       sizeof(uint32_t);
     if (field_word != 0u) {
@@ -5197,19 +5239,29 @@ spv::Id SpirvCodegenEntry::_load_bindless_buffer_metadata(
             {_builder.makeUintConstant(0u), index});
         return _builder.createLoad(ptr, spv::NoPrecision);
     };
+    spv::Id result = spv::NoResult;
     auto low = load_word(word);
-    if (target_width == 32u) { return low; }
-    auto high_word = _builder.createBinOp(
-        spv::Op::OpIAdd, uint_type, word,
-        _builder.makeUintConstant(1u));
-    auto high = load_word(high_word);
-    low = _builder.createUnaryOp(spv::Op::OpUConvert, target_type, low);
-    high = _builder.createUnaryOp(spv::Op::OpUConvert, target_type, high);
-    high = _builder.createBinOp(
-        spv::Op::OpShiftLeftLogical, target_type, high,
-        _builder.makeUint64Constant(32u));
-    return _builder.createBinOp(
-        spv::Op::OpBitwiseOr, target_type, low, high);
+    if (target_width == 32u) {
+        result = low;
+    } else {
+        auto high_word = _builder.createBinOp(
+            spv::Op::OpIAdd, uint_type, word,
+            _builder.makeUintConstant(1u));
+        auto high = load_word(high_word);
+        low = _builder.createUnaryOp(spv::Op::OpUConvert, target_type, low);
+        high = _builder.createUnaryOp(spv::Op::OpUConvert, target_type, high);
+        high = _builder.createBinOp(
+            spv::Op::OpShiftLeftLogical, target_type, high,
+            _builder.makeUint64Constant(32u));
+        result = _builder.createBinOp(
+            spv::Op::OpBitwiseOr, target_type, low, high);
+    }
+    if (_current_xir_block != nullptr) {
+        _block_bindless_buffer_metadata.push_back(
+            {bindless_array, slot_index, field_id,
+             static_cast<uint32_t>(target_width), result});
+    }
+    return result;
 }
 
 spv::Id SpirvCodegenEntry::_add_direct_buffer_bias(
@@ -5265,7 +5317,6 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
                    _builder.makeUint64Constant(static_cast<uint64_t>(value)) :
                    _builder.makeUintConstant(static_cast<uint32_t>(value));
     };
-    auto spv_type = _convert_type(elem_type, Usage::READ);
     auto add_byte_offset = [&](spv::Id base, size_t offset) noexcept {
         return offset == 0u ? base :
                               _builder.createBinOp(spv::Op::OpIAdd, address_type, base,
@@ -5274,76 +5325,27 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
     auto offset_alignment = [](size_t base_alignment, size_t offset) noexcept {
         return std::gcd(base_alignment, offset);
     };
-
-    // Composite values are always decomposed first. Their ABI is defined by
-    // Type::size()/alignment(), not by the number of 32-bit backing words.
-    if (elem_type->is_vector() || elem_type->is_cooperative_vector()) {
-        auto component_type = elem_type->element();
-        std::vector<spv::Id> components;
-        components.reserve(elem_type->dimension());
-        for (auto i = 0u; i < elem_type->dimension(); ++i) {
-            auto relative_offset = static_cast<size_t>(i) * component_type->size();
-            components.emplace_back(_emit_buffer_read_impl(
-                buffer, add_byte_offset(byte_offset, relative_offset), component_type,
-                offset_alignment(byte_alignment, relative_offset), memory_access));
+    // When the root byte offset is provably 4-byte aligned, compute `base_word =
+    // byte_offset >> 2` once and address word-aligned leaves via `base_word +
+    // (rel_offset / 4)`. This avoids per-lane `(byte_offset + 4*i) >> 2`
+    // modulo-2^32 wraparound semantics that prevent GPU drivers from coalescing
+    // adjacent word loads into LDG.E.128.
+    spv::Id base_word = spv::NoResult;
+    auto word_index_at = [&](size_t rel_offset) noexcept -> spv::Id {
+        LUISA_ASSERT((byte_alignment % 4u) == 0u && (rel_offset % 4u) == 0u,
+                     "SPIR-V base-word addressing requires 4-byte alignment.");
+        if (base_word == spv::NoResult) {
+            base_word = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, address_type,
+                byte_offset, make_address_constant(2u));
         }
-        return _builder.createCompositeConstruct(spv_type, components);
-    }
-    if (elem_type->is_matrix()) {
-        auto column_type = Type::vector(elem_type->element(), elem_type->dimension());
-        std::vector<spv::Id> columns;
-        columns.reserve(elem_type->dimension());
-        for (auto i = 0u; i < elem_type->dimension(); ++i) {
-            auto relative_offset = static_cast<size_t>(i) * column_type->size();
-            columns.emplace_back(_emit_buffer_read_impl(
-                buffer, add_byte_offset(byte_offset, relative_offset), column_type,
-                offset_alignment(byte_alignment, relative_offset), memory_access));
-        }
-        return _builder.createCompositeConstruct(spv_type, columns);
-    }
-    if (elem_type->is_array()) {
-        auto element_type = elem_type->element();
-        std::vector<spv::Id> elements;
-        elements.reserve(elem_type->dimension());
-        for (auto i = 0u; i < elem_type->dimension(); ++i) {
-            auto relative_offset = static_cast<size_t>(i) * element_type->size();
-            elements.emplace_back(_emit_buffer_read_impl(
-                buffer, add_byte_offset(byte_offset, relative_offset), element_type,
-                offset_alignment(byte_alignment, relative_offset), memory_access));
-        }
-        return _builder.createCompositeConstruct(spv_type, elements);
-    }
-    if (elem_type->is_structure()) {
-        std::vector<spv::Id> fields;
-        fields.reserve(elem_type->members().size());
-        size_t relative_offset = 0u;
-        for (auto member : elem_type->members()) {
-            relative_offset = luisa::align(relative_offset, member->alignment());
-            fields.emplace_back(_emit_buffer_read_impl(
-                buffer, add_byte_offset(byte_offset, relative_offset), member,
-                offset_alignment(byte_alignment, relative_offset), memory_access));
-            relative_offset += member->size();
-        }
-        return _builder.createCompositeConstruct(spv_type, fields);
-    }
-
-    LUISA_ASSERT(elem_type->is_scalar(),
-                 "SPIR-V word-storage buffer read does not support type {}.",
-                 elem_type->description());
-    auto scalar_size = elem_type->size();
-    LUISA_ASSERT(scalar_size == 1u || scalar_size == 2u || scalar_size == 4u || scalar_size == 8u,
-                 "SPIR-V word-storage scalar read requires a 1-, 2-, 4-, or 8-byte type, got {} bytes for {}.",
-                 scalar_size, elem_type->description());
-
-    // Freeze this level's exact alignment proof once. Every word operand below
-    // is loaded with the plan that its own address proves: the word at
-    // `byte_offset` carries `byte_alignment`, while any sibling word four bytes
-    // further only carries `gcd(byte_alignment, 4)`. Annotating the shifted word
-    // with the parent proof would be an unsound claim.
-    auto aligned_access =
-        plan_spirv_aligned_word_access(memory_access, byte_alignment);
-    auto shifted_access = plan_spirv_aligned_word_access(
-        memory_access, std::gcd(byte_alignment, size_t{4u}));
+        auto word_offset = rel_offset / 4u;
+        return word_offset == 0u ?
+                   base_word :
+                   _builder.createBinOp(
+                       spv::Op::OpIAdd, address_type,
+                       base_word, make_address_constant(word_offset));
+    };
     auto load_word = [&](spv::Id word_index,
                          const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
         auto ptr = _create_access_chain(
@@ -5356,103 +5358,169 @@ spv::Id SpirvCodegenEntry::_emit_buffer_read_impl(spv::Id buffer, spv::Id byte_o
         }
         return _builder.createLoad(ptr, spv::NoPrecision, access_plan.mask);
     };
-    auto load_word_window = [&](spv::Id address, size_t byte_count,
-                                bool can_cross_word) noexcept {
-        LUISA_ASSERT(byte_count > 0u && byte_count <= 4u,
-                     "SPIR-V word window must contain between one and four bytes.");
-        auto word_index = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, address_type, address, make_address_constant(2u));
-        auto byte_in_word = _builder.createBinOp(
-            spv::Op::OpBitwiseAnd, address_type, address, make_address_constant(3u));
-        byte_in_word = _ensure_type(byte_in_word, uint_type);
-        auto shift = _builder.createBinOp(
-            spv::Op::OpIMul, uint_type, byte_in_word, _builder.makeUintConstant(8u));
-        auto first = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, uint_type,
-            load_word(word_index, aligned_access), shift);
-        auto raw = first;
-        if (can_cross_word) {
-            // Select the first word again when the requested bytes do not cross
-            // the boundary. This keeps the speculative second load in bounds
-            // without relying on descriptor padding.
-            auto crosses = _builder.createBinOp(
-                spv::Op::OpUGreaterThan, _builder.makeBoolType(), byte_in_word,
-                _builder.makeUintConstant(static_cast<uint32_t>(4u - byte_count)));
-            auto increment = _builder.createTriOp(
-                spv::Op::OpSelect, address_type, crosses,
-                make_address_constant(1u), make_address_constant(0u));
-            auto next_word_index = _builder.createBinOp(
-                spv::Op::OpIAdd, address_type, word_index, increment);
-            auto inverse_bytes = _builder.createBinOp(
-                spv::Op::OpISub, uint_type, _builder.makeUintConstant(4u), byte_in_word);
-            inverse_bytes = _builder.createBinOp(
-                spv::Op::OpBitwiseAnd, uint_type, inverse_bytes, _builder.makeUintConstant(3u));
-            auto inverse_shift = _builder.createBinOp(
-                spv::Op::OpIMul, uint_type, inverse_bytes, _builder.makeUintConstant(8u));
-            auto second = _builder.createBinOp(
-                spv::Op::OpShiftLeftLogical, uint_type,
-                load_word(next_word_index, shifted_access), inverse_shift);
-            second = _builder.createTriOp(
-                spv::Op::OpSelect, uint_type, crosses, second,
-                _builder.makeUintConstant(0u));
-            raw = _builder.createBinOp(
-                spv::Op::OpBitwiseOr, uint_type, first, second);
-        }
-        if (byte_count < 4u) {
-            auto mask = static_cast<uint32_t>((uint64_t{1u} << (byte_count * 8u)) - 1u);
-            raw = _builder.createBinOp(
-                spv::Op::OpBitwiseAnd, uint_type, raw, _builder.makeUintConstant(mask));
-        }
-        return raw;
-    };
-    auto convert_low_word = [&](spv::Id raw) noexcept {
-        if (elem_type->is_bool()) {
-            return _builder.createBinOp(
-                spv::Op::OpINotEqual, spv_type, raw, _builder.makeUintConstant(0u));
-        }
-        if (scalar_size == 4u) {
-            return spv_type == uint_type ? raw :
-                                           _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, raw);
-        }
-        auto bit_width = static_cast<int32_t>(scalar_size * 8u);
-        auto raw_type = _builder.makeUintType(bit_width);
-        auto narrowed = _builder.createUnaryOp(spv::Op::OpUConvert, raw_type, raw);
-        return raw_type == spv_type ? narrowed :
-                                      _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, narrowed);
-    };
 
-    if (scalar_size <= 4u) {
-        spv::Id raw;
-        if (scalar_size == 4u && byte_alignment >= 4u) {
+    auto emit_read = [&](auto &&self, const Type *cur_type, size_t rel_offset) noexcept -> spv::Id {
+        auto spv_type = _convert_type(cur_type, Usage::READ);
+        // Composite values are always decomposed first. Their ABI is defined by
+        // Type::size()/alignment(), not by the number of 32-bit backing words.
+        if (cur_type->is_vector() || cur_type->is_cooperative_vector()) {
+            auto component_type = cur_type->element();
+            std::vector<spv::Id> components;
+            components.reserve(cur_type->dimension());
+            for (auto i = 0u; i < cur_type->dimension(); ++i) {
+                components.emplace_back(self(
+                    self, component_type,
+                    rel_offset + static_cast<size_t>(i) * component_type->size()));
+            }
+            return _builder.createCompositeConstruct(spv_type, components);
+        }
+        if (cur_type->is_matrix()) {
+            auto column_type = Type::vector(cur_type->element(), cur_type->dimension());
+            std::vector<spv::Id> columns;
+            columns.reserve(cur_type->dimension());
+            for (auto i = 0u; i < cur_type->dimension(); ++i) {
+                columns.emplace_back(self(
+                    self, column_type,
+                    rel_offset + static_cast<size_t>(i) * column_type->size()));
+            }
+            return _builder.createCompositeConstruct(spv_type, columns);
+        }
+        if (cur_type->is_array()) {
+            auto element_type = cur_type->element();
+            std::vector<spv::Id> elements;
+            elements.reserve(cur_type->dimension());
+            for (auto i = 0u; i < cur_type->dimension(); ++i) {
+                elements.emplace_back(self(
+                    self, element_type,
+                    rel_offset + static_cast<size_t>(i) * element_type->size()));
+            }
+            return _builder.createCompositeConstruct(spv_type, elements);
+        }
+        if (cur_type->is_structure()) {
+            std::vector<spv::Id> fields;
+            fields.reserve(cur_type->members().size());
+            size_t member_offset = 0u;
+            for (auto member : cur_type->members()) {
+                member_offset = luisa::align(member_offset, member->alignment());
+                fields.emplace_back(self(self, member, rel_offset + member_offset));
+                member_offset += member->size();
+            }
+            return _builder.createCompositeConstruct(spv_type, fields);
+        }
+
+        LUISA_ASSERT(cur_type->is_scalar(),
+                     "SPIR-V word-storage buffer read does not support type {}.",
+                     cur_type->description());
+        auto scalar_size = cur_type->size();
+        LUISA_ASSERT(scalar_size == 1u || scalar_size == 2u || scalar_size == 4u || scalar_size == 8u,
+                     "SPIR-V word-storage scalar read requires a 1-, 2-, 4-, or 8-byte type, got {} bytes for {}.",
+                     scalar_size, cur_type->description());
+
+        // Freeze this leaf's exact alignment proof once. Every word operand
+        // carries the proof established by its own address: the word at
+        // `rel_offset` carries `cur_alignment`, while a sibling word four bytes
+        // further carries `offset_alignment(byte_alignment, rel_offset + 4u)`.
+        auto cur_alignment = offset_alignment(byte_alignment, rel_offset);
+        auto aligned_access =
+            plan_spirv_aligned_word_access(memory_access, cur_alignment);
+        auto shifted_access = plan_spirv_aligned_word_access(
+            memory_access, offset_alignment(byte_alignment, rel_offset + 4u));
+        auto load_word_window = [&](spv::Id address, size_t byte_count,
+                                    bool can_cross_word) noexcept {
+            LUISA_ASSERT(byte_count > 0u && byte_count <= 4u,
+                         "SPIR-V word window must contain between one and four bytes.");
             auto word_index = _builder.createBinOp(
-                spv::Op::OpShiftRightLogical, address_type, byte_offset, make_address_constant(2u));
-            raw = load_word(word_index, aligned_access);
-        } else {
-            raw = load_word_window(
-                byte_offset, scalar_size, byte_alignment < scalar_size);
-        }
-        return convert_low_word(raw);
-    }
+                spv::Op::OpShiftRightLogical, address_type, address, make_address_constant(2u));
+            auto byte_in_word = _builder.createBinOp(
+                spv::Op::OpBitwiseAnd, address_type, address, make_address_constant(3u));
+            byte_in_word = _ensure_type(byte_in_word, uint_type);
+            auto shift = _builder.createBinOp(
+                spv::Op::OpIMul, uint_type, byte_in_word, _builder.makeUintConstant(8u));
+            auto first = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, uint_type,
+                load_word(word_index, aligned_access), shift);
+            auto raw = first;
+            if (can_cross_word) {
+                // Select the first word again when the requested bytes do not cross
+                // the boundary. This keeps the speculative second load in bounds
+                // without relying on descriptor padding.
+                auto crosses = _builder.createBinOp(
+                    spv::Op::OpUGreaterThan, _builder.makeBoolType(), byte_in_word,
+                    _builder.makeUintConstant(static_cast<uint32_t>(4u - byte_count)));
+                auto increment = _builder.createTriOp(
+                    spv::Op::OpSelect, address_type, crosses,
+                    make_address_constant(1u), make_address_constant(0u));
+                auto next_word_index = _builder.createBinOp(
+                    spv::Op::OpIAdd, address_type, word_index, increment);
+                auto inverse_bytes = _builder.createBinOp(
+                    spv::Op::OpISub, uint_type, _builder.makeUintConstant(4u), byte_in_word);
+                inverse_bytes = _builder.createBinOp(
+                    spv::Op::OpBitwiseAnd, uint_type, inverse_bytes, _builder.makeUintConstant(3u));
+                auto inverse_shift = _builder.createBinOp(
+                    spv::Op::OpIMul, uint_type, inverse_bytes, _builder.makeUintConstant(8u));
+                auto second = _builder.createBinOp(
+                    spv::Op::OpShiftLeftLogical, uint_type,
+                    load_word(next_word_index, shifted_access), inverse_shift);
+                second = _builder.createTriOp(
+                    spv::Op::OpSelect, uint_type, crosses, second,
+                    _builder.makeUintConstant(0u));
+                raw = _builder.createBinOp(
+                    spv::Op::OpBitwiseOr, uint_type, first, second);
+            }
+            if (byte_count < 4u) {
+                auto mask = static_cast<uint32_t>((uint64_t{1u} << (byte_count * 8u)) - 1u);
+                raw = _builder.createBinOp(
+                    spv::Op::OpBitwiseAnd, uint_type, raw, _builder.makeUintConstant(mask));
+            }
+            return raw;
+        };
+        auto convert_low_word = [&](spv::Id raw) noexcept {
+            if (cur_type->is_bool()) {
+                return _builder.createBinOp(
+                    spv::Op::OpINotEqual, spv_type, raw, _builder.makeUintConstant(0u));
+            }
+            if (scalar_size == 4u) {
+                return spv_type == uint_type ? raw :
+                                               _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, raw);
+            }
+            auto bit_width = static_cast<int32_t>(scalar_size * 8u);
+            auto raw_type = _builder.makeUintType(bit_width);
+            auto narrowed = _builder.createUnaryOp(spv::Op::OpUConvert, raw_type, raw);
+            return raw_type == spv_type ? narrowed :
+                                          _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, narrowed);
+        };
 
-    spv::Id low_word;
-    spv::Id high_word;
-    if (byte_alignment >= 4u) {
-        auto word_index = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, address_type, byte_offset, make_address_constant(2u));
-        low_word = load_word(word_index, aligned_access);
-        // The second word starts four bytes later, so it only carries the
-        // four-byte proof of the shifted address.
-        high_word = load_word(_builder.createBinOp(
-                                  spv::Op::OpIAdd, address_type, word_index,
-                                  make_address_constant(1u)),
-                              shifted_access);
-    } else {
-        low_word = load_word_window(byte_offset, 4u, true);
-        high_word = load_word_window(add_byte_offset(byte_offset, 4u), 4u, true);
-    }
-    auto raw_type = _builder.makeVectorType(uint_type, 2);
-    auto raw = _builder.createCompositeConstruct(raw_type, {low_word, high_word});
-    return _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, raw);
+        auto word_aligned = (byte_alignment % 4u) == 0u && (rel_offset % 4u) == 0u;
+        if (scalar_size <= 4u) {
+            spv::Id raw;
+            if (scalar_size == 4u && word_aligned) {
+                raw = load_word(word_index_at(rel_offset), aligned_access);
+            } else {
+                raw = load_word_window(
+                    add_byte_offset(byte_offset, rel_offset), scalar_size,
+                    cur_alignment < scalar_size);
+            }
+            return convert_low_word(raw);
+        }
+
+        spv::Id low_word;
+        spv::Id high_word;
+        if (word_aligned) {
+            low_word = load_word(word_index_at(rel_offset), aligned_access);
+            // The second word starts four bytes later, so it carries the
+            // shifted proof.
+            high_word = load_word(word_index_at(rel_offset + 4u), shifted_access);
+        } else {
+            auto cur_address = add_byte_offset(byte_offset, rel_offset);
+            low_word = load_word_window(cur_address, 4u, true);
+            high_word = load_word_window(add_byte_offset(cur_address, 4u), 4u, true);
+        }
+        auto raw_type = _builder.makeVectorType(uint_type, 2);
+        auto raw = _builder.createCompositeConstruct(raw_type, {low_word, high_word});
+        return _builder.createUnaryOp(spv::Op::OpBitcast, spv_type, raw);
+    };
+
+    return emit_read(emit_read, elem_type, 0u);
 }
 
 spv::Id SpirvCodegenEntry::_emit_buffer_read(spv::Id buffer, spv::Id index, const Type *read_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access, size_t byte_index_alignment) noexcept {
@@ -5603,76 +5671,25 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
     auto offset_alignment = [](size_t base_alignment, size_t offset) noexcept {
         return std::gcd(base_alignment, offset);
     };
-
-    if (elem_type->is_vector() || elem_type->is_cooperative_vector()) {
-        auto component_type = elem_type->element();
-        auto component_spv_type = _convert_type(component_type, Usage::READ);
-        for (auto i = 0u; i < elem_type->dimension(); ++i) {
-            auto relative_offset = static_cast<size_t>(i) * component_type->size();
-            auto component = _builder.createCompositeExtract(value, component_spv_type, i);
-            _emit_buffer_write_impl(
-                buffer, add_byte_offset(byte_offset, relative_offset), component, component_type,
-                offset_alignment(byte_alignment, relative_offset), memory_access);
+    // Mirror the read path: compute `base_word = byte_offset >> 2` once when
+    // the root offset is provably 4-byte aligned so adjacent word stores use
+    // `base_word + (rel_offset / 4)` and can coalesce into STG.E.128.
+    spv::Id base_word = spv::NoResult;
+    auto word_index_at = [&](size_t rel_offset) noexcept -> spv::Id {
+        LUISA_ASSERT((byte_alignment % 4u) == 0u && (rel_offset % 4u) == 0u,
+                     "SPIR-V base-word addressing requires 4-byte alignment.");
+        if (base_word == spv::NoResult) {
+            base_word = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, address_type,
+                byte_offset, make_address_constant(2u));
         }
-        return;
-    }
-    if (elem_type->is_matrix()) {
-        auto column_type = Type::vector(elem_type->element(), elem_type->dimension());
-        auto column_spv_type = _convert_type(column_type, Usage::READ);
-        for (auto i = 0u; i < elem_type->dimension(); ++i) {
-            auto relative_offset = static_cast<size_t>(i) * column_type->size();
-            auto column = _builder.createCompositeExtract(value, column_spv_type, i);
-            _emit_buffer_write_impl(
-                buffer, add_byte_offset(byte_offset, relative_offset), column, column_type,
-                offset_alignment(byte_alignment, relative_offset), memory_access);
-        }
-        return;
-    }
-    if (elem_type->is_array()) {
-        auto element_type = elem_type->element();
-        auto element_spv_type = _convert_type(element_type, Usage::READ);
-        for (auto i = 0u; i < elem_type->dimension(); ++i) {
-            auto relative_offset = static_cast<size_t>(i) * element_type->size();
-            auto element = _builder.createCompositeExtract(value, element_spv_type, i);
-            _emit_buffer_write_impl(
-                buffer, add_byte_offset(byte_offset, relative_offset), element, element_type,
-                offset_alignment(byte_alignment, relative_offset), memory_access);
-        }
-        return;
-    }
-    if (elem_type->is_structure()) {
-        auto members = elem_type->members();
-        size_t relative_offset = 0u;
-        for (auto i = 0u; i < members.size(); ++i) {
-            auto member = members[i];
-            relative_offset = luisa::align(relative_offset, member->alignment());
-            auto field = _builder.createCompositeExtract(
-                value, _convert_type(member, Usage::READ), static_cast<uint32_t>(i));
-            _emit_buffer_write_impl(
-                buffer, add_byte_offset(byte_offset, relative_offset), field, member,
-                offset_alignment(byte_alignment, relative_offset), memory_access);
-            relative_offset += member->size();
-        }
-        return;
-    }
-
-    LUISA_ASSERT(elem_type->is_scalar(),
-                 "SPIR-V word-storage buffer write does not support type {}.",
-                 elem_type->description());
-    auto scalar_size = elem_type->size();
-    LUISA_ASSERT(scalar_size == 1u || scalar_size == 2u || scalar_size == 4u || scalar_size == 8u,
-                 "SPIR-V word-storage scalar write requires a 1-, 2-, 4-, or 8-byte type, got {} bytes for {}.",
-                 scalar_size, elem_type->description());
-
-    // Same frozen proof as the read path: the exact byte alignment of this level
-    // decides the literal of the word at `byte_offset`, and a strictly weaker
-    // `gcd(byte_alignment, 4)` proof covers any word four bytes further. The
-    // masked compare-exchange window keeps its plain atomic path, which the plan
-    // never annotates.
-    auto aligned_access =
-        plan_spirv_aligned_word_access(memory_access, byte_alignment);
-    auto shifted_access = plan_spirv_aligned_word_access(
-        memory_access, std::gcd(byte_alignment, size_t{4u}));
+        auto word_offset = rel_offset / 4u;
+        return word_offset == 0u ?
+                   base_word :
+                   _builder.createBinOp(
+                       spv::Op::OpIAdd, address_type,
+                       base_word, make_address_constant(word_offset));
+    };
     auto store_word = [&](spv::Id word_index, spv::Id word,
                           const SpirvAlignedMemoryAccessPlan &access_plan) noexcept {
         auto ptr = _create_access_chain(
@@ -5685,108 +5702,172 @@ void SpirvCodegenEntry::_emit_buffer_write_impl(spv::Id buffer, spv::Id byte_off
         }
         _builder.createStore(word, ptr, access_plan.mask);
     };
-    auto scalar_word = [&]() noexcept {
-        if (elem_type->is_bool()) {
-            return _builder.createOp(
-                spv::Op::OpSelect, uint_type,
-                {value, _builder.makeUintConstant(1u), _builder.makeUintConstant(0u)});
+
+    auto emit_write = [&](auto &&self, spv::Id cur_value, const Type *cur_type, size_t rel_offset) noexcept -> void {
+        if (cur_type->is_vector() || cur_type->is_cooperative_vector()) {
+            auto component_type = cur_type->element();
+            auto component_spv_type = _convert_type(component_type, Usage::READ);
+            for (auto i = 0u; i < cur_type->dimension(); ++i) {
+                auto component = _builder.createCompositeExtract(cur_value, component_spv_type, i);
+                self(self, component, component_type,
+                     rel_offset + static_cast<size_t>(i) * component_type->size());
+            }
+            return;
         }
-        auto value_type = _builder.getTypeId(value);
-        if (scalar_size == 4u) {
-            return value_type == uint_type ? value :
-                                             _builder.createUnaryOp(spv::Op::OpBitcast, uint_type, value);
+        if (cur_type->is_matrix()) {
+            auto column_type = Type::vector(cur_type->element(), cur_type->dimension());
+            auto column_spv_type = _convert_type(column_type, Usage::READ);
+            for (auto i = 0u; i < cur_type->dimension(); ++i) {
+                auto column = _builder.createCompositeExtract(cur_value, column_spv_type, i);
+                self(self, column, column_type,
+                     rel_offset + static_cast<size_t>(i) * column_type->size());
+            }
+            return;
         }
-        auto bit_width = static_cast<int32_t>(scalar_size * 8u);
-        auto raw_type = _builder.makeUintType(bit_width);
-        auto raw = value_type == raw_type ? value :
-                                            _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, value);
-        return _builder.createUnaryOp(spv::Op::OpUConvert, uint_type, raw);
+        if (cur_type->is_array()) {
+            auto element_type = cur_type->element();
+            auto element_spv_type = _convert_type(element_type, Usage::READ);
+            for (auto i = 0u; i < cur_type->dimension(); ++i) {
+                auto element = _builder.createCompositeExtract(cur_value, element_spv_type, i);
+                self(self, element, element_type,
+                     rel_offset + static_cast<size_t>(i) * element_type->size());
+            }
+            return;
+        }
+        if (cur_type->is_structure()) {
+            auto members = cur_type->members();
+            size_t member_offset = 0u;
+            for (auto i = 0u; i < members.size(); ++i) {
+                auto member = members[i];
+                member_offset = luisa::align(member_offset, member->alignment());
+                auto field = _builder.createCompositeExtract(
+                    cur_value, _convert_type(member, Usage::READ), static_cast<uint32_t>(i));
+                self(self, field, member, rel_offset + member_offset);
+                member_offset += member->size();
+            }
+            return;
+        }
+
+        LUISA_ASSERT(cur_type->is_scalar(),
+                     "SPIR-V word-storage buffer write does not support type {}.",
+                     cur_type->description());
+        auto scalar_size = cur_type->size();
+        LUISA_ASSERT(scalar_size == 1u || scalar_size == 2u || scalar_size == 4u || scalar_size == 8u,
+                     "SPIR-V word-storage scalar write requires a 1-, 2-, 4-, or 8-byte type, got {} bytes for {}.",
+                     scalar_size, cur_type->description());
+
+        // Same frozen proof as the read path: the exact byte alignment of this
+        // leaf decides the literal of the word at `rel_offset`, and
+        // `offset_alignment(byte_alignment, rel_offset + 4u)` covers any word
+        // four bytes further. The masked compare-exchange window keeps its
+        // plain atomic path, which the plan never annotates.
+        auto cur_alignment = offset_alignment(byte_alignment, rel_offset);
+        auto aligned_access =
+            plan_spirv_aligned_word_access(memory_access, cur_alignment);
+        auto shifted_access = plan_spirv_aligned_word_access(
+            memory_access, offset_alignment(byte_alignment, rel_offset + 4u));
+        auto scalar_word = [&]() noexcept {
+            if (cur_type->is_bool()) {
+                return _builder.createOp(
+                    spv::Op::OpSelect, uint_type,
+                    {cur_value, _builder.makeUintConstant(1u), _builder.makeUintConstant(0u)});
+            }
+            auto value_type = _builder.getTypeId(cur_value);
+            if (scalar_size == 4u) {
+                return value_type == uint_type ? cur_value :
+                                                 _builder.createUnaryOp(spv::Op::OpBitcast, uint_type, cur_value);
+            }
+            auto bit_width = static_cast<int32_t>(scalar_size * 8u);
+            auto raw_type = _builder.makeUintType(bit_width);
+            auto raw = value_type == raw_type ? cur_value :
+                                                _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, cur_value);
+            return _builder.createUnaryOp(spv::Op::OpUConvert, uint_type, raw);
+        };
+
+        auto word_aligned = (byte_alignment % 4u) == 0u && (rel_offset % 4u) == 0u;
+        if (scalar_size == 4u && word_aligned) {
+            store_word(word_index_at(rel_offset), scalar_word(), aligned_access);
+            return;
+        }
+        if (scalar_size == 8u && word_aligned) {
+            auto raw_type = _builder.makeVectorType(uint_type, 2);
+            auto raw = _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, cur_value);
+            store_word(word_index_at(rel_offset),
+                       _builder.createCompositeExtract(raw, uint_type, 0u),
+                       aligned_access);
+            // The high word starts four bytes later and carries the shifted proof.
+            store_word(word_index_at(rel_offset + 4u),
+                       _builder.createCompositeExtract(raw, uint_type, 1u),
+                       shifted_access);
+            return;
+        }
+
+        spv::Id low_word = spv::NoResult;
+        spv::Id high_word = spv::NoResult;
+        if (scalar_size <= 4u) {
+            low_word = scalar_word();
+        } else {
+            auto raw_type = _builder.makeVectorType(uint_type, 2);
+            auto raw = _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, cur_value);
+            low_word = _builder.createCompositeExtract(raw, uint_type, 0u);
+            high_word = _builder.createCompositeExtract(raw, uint_type, 1u);
+        }
+        auto write_word_window = [&](spv::Id address, spv::Id raw, size_t byte_count, bool can_cross_word) noexcept {
+            LUISA_ASSERT(byte_count > 0u && byte_count <= 4u,
+                         "SPIR-V masked word window must contain between one and four bytes.");
+            auto word_index = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, address_type, address, make_address_constant(2u));
+            auto byte_in_word = _builder.createBinOp(
+                spv::Op::OpBitwiseAnd, address_type, address, make_address_constant(3u));
+            byte_in_word = _ensure_type(byte_in_word, uint_type);
+            auto shift = _builder.createBinOp(
+                spv::Op::OpIMul, uint_type, byte_in_word, _builder.makeUintConstant(8u));
+            auto raw_mask_value = byte_count == 4u ?
+                                      0xffffffffu :
+                                      static_cast<uint32_t>((uint64_t{1u} << (byte_count * 8u)) - 1u);
+            auto raw_mask = _builder.makeUintConstant(raw_mask_value);
+            auto first_mask = _builder.createBinOp(
+                spv::Op::OpShiftLeftLogical, uint_type, raw_mask, shift);
+            auto first_value = _builder.createBinOp(
+                spv::Op::OpShiftLeftLogical, uint_type, raw, shift);
+            _emit_buffer_write_word_masked(buffer, word_index, first_value, first_mask);
+            if (!can_cross_word) { return; }
+
+            auto crosses = _builder.createBinOp(
+                spv::Op::OpUGreaterThan, _builder.makeBoolType(), byte_in_word,
+                _builder.makeUintConstant(static_cast<uint32_t>(4u - byte_count)));
+            auto increment = _builder.createTriOp(
+                spv::Op::OpSelect, address_type, crosses,
+                make_address_constant(1u), make_address_constant(0u));
+            auto next_word_index = _builder.createBinOp(
+                spv::Op::OpIAdd, address_type, word_index, increment);
+            auto inverse_bytes = _builder.createBinOp(
+                spv::Op::OpISub, uint_type, _builder.makeUintConstant(4u), byte_in_word);
+            inverse_bytes = _builder.createBinOp(
+                spv::Op::OpBitwiseAnd, uint_type, inverse_bytes, _builder.makeUintConstant(3u));
+            auto inverse_shift = _builder.createBinOp(
+                spv::Op::OpIMul, uint_type, inverse_bytes, _builder.makeUintConstant(8u));
+            auto second_mask = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, uint_type, raw_mask, inverse_shift);
+            second_mask = _builder.createTriOp(
+                spv::Op::OpSelect, uint_type, crosses, second_mask, _builder.makeUintConstant(0u));
+            auto second_value = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, uint_type, raw, inverse_shift);
+            second_value = _builder.createTriOp(
+                spv::Op::OpSelect, uint_type, crosses, second_value, _builder.makeUintConstant(0u));
+            _emit_buffer_write_word_masked(buffer, next_word_index, second_value, second_mask);
+        };
+        auto cur_address = add_byte_offset(byte_offset, rel_offset);
+        if (scalar_size <= 4u) {
+            auto can_cross_word = scalar_size > 1u && cur_alignment < scalar_size;
+            write_word_window(cur_address, low_word, scalar_size, can_cross_word);
+        } else {
+            write_word_window(cur_address, low_word, 4u, true);
+            write_word_window(add_byte_offset(cur_address, 4u), high_word, 4u, true);
+        }
     };
 
-    if (scalar_size == 4u && byte_alignment >= 4u) {
-        auto word_index = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, address_type, byte_offset, make_address_constant(2u));
-        store_word(word_index, scalar_word(), aligned_access);
-        return;
-    }
-    if (scalar_size == 8u && byte_alignment >= 4u) {
-        auto raw_type = _builder.makeVectorType(uint_type, 2);
-        auto raw = _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, value);
-        auto word_index = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, address_type, byte_offset, make_address_constant(2u));
-        store_word(word_index,
-                   _builder.createCompositeExtract(raw, uint_type, 0u),
-                   aligned_access);
-        // The high word starts four bytes later and only proves four bytes.
-        store_word(_builder.createBinOp(
-                       spv::Op::OpIAdd, address_type, word_index, make_address_constant(1u)),
-                   _builder.createCompositeExtract(raw, uint_type, 1u),
-                   shifted_access);
-        return;
-    }
-
-    spv::Id low_word = spv::NoResult;
-    spv::Id high_word = spv::NoResult;
-    if (scalar_size <= 4u) {
-        low_word = scalar_word();
-    } else {
-        auto raw_type = _builder.makeVectorType(uint_type, 2);
-        auto raw = _builder.createUnaryOp(spv::Op::OpBitcast, raw_type, value);
-        low_word = _builder.createCompositeExtract(raw, uint_type, 0u);
-        high_word = _builder.createCompositeExtract(raw, uint_type, 1u);
-    }
-    auto write_word_window = [&](spv::Id address, spv::Id raw, size_t byte_count, bool can_cross_word) noexcept {
-        LUISA_ASSERT(byte_count > 0u && byte_count <= 4u,
-                     "SPIR-V masked word window must contain between one and four bytes.");
-        auto word_index = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, address_type, address, make_address_constant(2u));
-        auto byte_in_word = _builder.createBinOp(
-            spv::Op::OpBitwiseAnd, address_type, address, make_address_constant(3u));
-        byte_in_word = _ensure_type(byte_in_word, uint_type);
-        auto shift = _builder.createBinOp(
-            spv::Op::OpIMul, uint_type, byte_in_word, _builder.makeUintConstant(8u));
-        auto raw_mask_value = byte_count == 4u ?
-                                  0xffffffffu :
-                                  static_cast<uint32_t>((uint64_t{1u} << (byte_count * 8u)) - 1u);
-        auto raw_mask = _builder.makeUintConstant(raw_mask_value);
-        auto first_mask = _builder.createBinOp(
-            spv::Op::OpShiftLeftLogical, uint_type, raw_mask, shift);
-        auto first_value = _builder.createBinOp(
-            spv::Op::OpShiftLeftLogical, uint_type, raw, shift);
-        _emit_buffer_write_word_masked(buffer, word_index, first_value, first_mask);
-        if (!can_cross_word) { return; }
-
-        auto crosses = _builder.createBinOp(
-            spv::Op::OpUGreaterThan, _builder.makeBoolType(), byte_in_word,
-            _builder.makeUintConstant(static_cast<uint32_t>(4u - byte_count)));
-        auto increment = _builder.createTriOp(
-            spv::Op::OpSelect, address_type, crosses,
-            make_address_constant(1u), make_address_constant(0u));
-        auto next_word_index = _builder.createBinOp(
-            spv::Op::OpIAdd, address_type, word_index, increment);
-        auto inverse_bytes = _builder.createBinOp(
-            spv::Op::OpISub, uint_type, _builder.makeUintConstant(4u), byte_in_word);
-        inverse_bytes = _builder.createBinOp(
-            spv::Op::OpBitwiseAnd, uint_type, inverse_bytes, _builder.makeUintConstant(3u));
-        auto inverse_shift = _builder.createBinOp(
-            spv::Op::OpIMul, uint_type, inverse_bytes, _builder.makeUintConstant(8u));
-        auto second_mask = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, uint_type, raw_mask, inverse_shift);
-        second_mask = _builder.createTriOp(
-            spv::Op::OpSelect, uint_type, crosses, second_mask, _builder.makeUintConstant(0u));
-        auto second_value = _builder.createBinOp(
-            spv::Op::OpShiftRightLogical, uint_type, raw, inverse_shift);
-        second_value = _builder.createTriOp(
-            spv::Op::OpSelect, uint_type, crosses, second_value, _builder.makeUintConstant(0u));
-        _emit_buffer_write_word_masked(buffer, next_word_index, second_value, second_mask);
-    };
-    if (scalar_size <= 4u) {
-        auto can_cross_word = scalar_size > 1u && byte_alignment < scalar_size;
-        write_word_window(byte_offset, low_word, scalar_size, can_cross_word);
-    } else {
-        write_word_window(byte_offset, low_word, 4u, true);
-        write_word_window(add_byte_offset(byte_offset, 4u), high_word, 4u, true);
-    }
+    emit_write(emit_write, value, elem_type, 0u);
 }
 
 void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::Id value, const Type *value_type, const Type *buffer_type, BufferIndexUnit index_unit, spv::MemoryAccessMask memory_access, size_t byte_index_alignment) noexcept {
@@ -5868,6 +5949,13 @@ void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::I
 }
 
 namespace {
+
+[[nodiscard]] size_t spirv_typed_bindless_byte_alignment(
+    const Type *type) noexcept {
+    if (type == nullptr) { return 1u; }
+    return std::gcd(type->size(),
+                    std::min<size_t>(type->alignment(), spirv_max_aligned_access));
+}
 
 [[nodiscard]] CoopRefVecType spirv_cooperative_interpretation(
     const xir::Value *interp) noexcept {
@@ -6092,7 +6180,9 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
                 inst->bindless_access());
             id = _emit_buffer_read(
                 binding.buffer, byte_index, inst->type(), nullptr,
-                BufferIndexUnit::BYTE);
+                BufferIndexUnit::BYTE,
+                spv::MemoryAccessMask::MaskNone,
+                spirv_typed_bindless_byte_alignment(inst->type()));
             break;
         }
         case xir::ResourceReadOp::BINDLESS_BYTE_BUFFER_READ: {
@@ -6660,7 +6750,9 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
                 inst->bindless_access());
             _emit_buffer_write(
                 binding.buffer, byte_index, value, elem_type, nullptr,
-                BufferIndexUnit::BYTE);
+                BufferIndexUnit::BYTE,
+                spv::MemoryAccessMask::MaskNone,
+                spirv_typed_bindless_byte_alignment(elem_type));
             break;
         }
         case xir::ResourceWriteOp::BINDLESS_BYTE_BUFFER_WRITE: {

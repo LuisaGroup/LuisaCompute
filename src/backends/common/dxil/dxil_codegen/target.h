@@ -23,7 +23,7 @@ namespace lc::dxil {
 // persisted in every produced artifact and participates in the native cache
 // identity, so a plan/target built for another codegen contract is rejected
 // instead of being reinterpreted (plans 05 §6.1 and 05 §7).
-constexpr uint32_t kDxilCodegenAbiVersion = 2u;
+constexpr uint32_t kDxilCodegenAbiVersion = 3u;
 
 // Target capabilities a kernel may require from the selected device. This is a
 // *requirement* mask: codegen only sets a bit that the emitted DXIL really
