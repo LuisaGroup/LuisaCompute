@@ -396,6 +396,12 @@ void DxilCodegenContext::declare_phi_nodes() noexcept {
     }
 }
 
+void DxilCodegenContext::clear_block_bindless_cache() noexcept {
+    _block_bindless_descriptors.clear();
+    _block_bindless_typed_bases.clear();
+    _block_bindless_handles.clear();
+}
+
 void DxilCodegenContext::emit_block(const xir::BasicBlock *block) noexcept {
     auto block_it = _blocks.find(block);
     if (block_it == _blocks.end()) {
@@ -403,6 +409,7 @@ void DxilCodegenContext::emit_block(const xir::BasicBlock *block) noexcept {
         return;
     }
     _current_xir_block = block;
+    clear_block_bindless_cache();
     _builder.set_build_point(block_it->second);
     for (auto *instruction : block->instructions()) {
         auto tag = instruction->derived_instruction_tag();
@@ -411,6 +418,7 @@ void DxilCodegenContext::emit_block(const xir::BasicBlock *block) noexcept {
         auto value = emit_instruction(instruction);
         if (value) { _values.emplace(instruction, value); }
     }
+    clear_block_bindless_cache();
     _current_xir_block = nullptr;
 }
 

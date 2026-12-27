@@ -169,9 +169,12 @@ Device::HeapAlloc &get_alloc(Device &device, BindlessSlotType type) {
                  modified.offset_bytes,
                  modified.offset_bytes + logical_size,
                  buffer->byte_size());
+    // The same byte slice can be accessed as any T. Align the descriptor
+    // base for the widest companion heap even on devices with a smaller
+    // minimum; the shader checks the remaining byte bias per access.
     return storage_buffer_descriptor_range(
         buffer, modified.offset_bytes, logical_size, 0u,
-        buffer->device_address_capable());
+        buffer->device_address_capable(), 16u);
 }
 
 [[nodiscard]] uint pack_texture_binding(

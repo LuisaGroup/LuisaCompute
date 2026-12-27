@@ -771,6 +771,29 @@ private:
     luisa::vector<const xir::BasicBlock *> _emission_order;
     // Block of the XIR block currently being emitted (its split chain entry).
     const xir::BasicBlock *_current_xir_block{nullptr};
+    // Per-XIR-basic-block cache of resolved bindless descriptors, typed slot
+    // bases, and resource handles. Cleared on entry and exit of `emit_block`
+    // so cached SSA handles stay strictly dominated within one XIR basic block.
+    struct BindlessDescriptorCacheEntry {
+        size_t ast_arg_index{0u};
+        DxilResourceKind heap_kind{DxilResourceKind::BindlessBufferHeap};
+        const xir::Value *slot_operand{nullptr};
+        BindlessDescriptor descriptor{};
+    };
+    struct BindlessTypedBaseCacheEntry {
+        size_t ast_arg_index{0u};
+        luisa::dxil::ValueId base_index{};
+    };
+    struct BindlessHandleCacheEntry {
+        DxilResourceKind heap_kind{DxilResourceKind::BindlessBufferHeap};
+        luisa::dxil::ValueId descriptor_index{};
+        bool non_uniform{false};
+        luisa::dxil::ValueId handle{};
+    };
+    luisa::vector<BindlessDescriptorCacheEntry> _block_bindless_descriptors;
+    luisa::vector<BindlessTypedBaseCacheEntry> _block_bindless_typed_bases;
+    luisa::vector<BindlessHandleCacheEntry> _block_bindless_handles;
+    void clear_block_bindless_cache() noexcept;
 
     // Declared allocas of the current function.
     luisa::unordered_map<const xir::Value *, DxilAddress> _allocas;

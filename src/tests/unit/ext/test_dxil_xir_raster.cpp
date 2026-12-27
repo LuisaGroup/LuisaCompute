@@ -31,6 +31,20 @@ struct UniformTable {
 };
 LUISA_STRUCT(UniformTable, bias, values) {};
 
+struct TerrainBindlessVertex {
+    float4 pos_uv;
+    uint4 offsets;
+};
+LUISA_STRUCT(TerrainBindlessVertex, pos_uv, offsets) {};
+
+struct TerrainBindlessVarying {
+    float4 position;
+    uint slot;
+    uint hash;
+    LUISA_RASTER_VARYING_INTERPOLATION(FLAT, FLAT)
+};
+LUISA_STRUCT(TerrainBindlessVarying, position, slot, hash) {};
+
 namespace {
 
 using AstBuilder = compute::detail::FunctionBuilder;
@@ -596,5 +610,81 @@ int main(int argc, char **argv) {
         auto depth = compile_dxil_raster(no_color, {}, make_default_test_target());
         check_pair(depth, true);
         expect(depth.depth == lc::raster::Depth::none && no_color.colors.empty());
+    };
+    "dxil_raster_bindless_terrain_alignment_cse_and_dominance"_test = [] {
+        MeshFormat mesh;
+        mesh.emplace_vertex_stream(std::array{
+            VertexAttribute{VertexAttributeType::Position, PixelFormat::RGBA32F},
+            VertexAttribute{VertexAttributeType::Normal, PixelFormat::RGBA32UInt}});
+        RasterStageKernel vs = [](Var<TerrainBindlessVertex> v, BindlessVar pages) noexcept {
+            UInt slot = v.offsets.z;
+            UInt base = v.offsets.x;
+            auto buf = pages.buffer<uint4>(slot);
+            auto a = buf.read(base);
+            auto b = buf.read(base + 1u);
+            auto c = buf.read(base + 2u);
+            auto d = buf.read(base + 3u);
+            UInt4 sum = (a ^ b) + (c ^ d);
+            Var<TerrainBindlessVarying> out;
+            out.position = make_float4(v.pos_uv.xy(), 0.5f, 1.f);
+            out.slot = slot;
+            out.hash = sum.x ^ sum.y ^ sum.z ^ sum.w;
+            return out;
+        };
+        RasterStageKernel ps = [](Var<TerrainBindlessVarying> v, BindlessVar pages) noexcept {
+            UInt slot = v.slot;
+            UInt base = v.hash & 255u;
+            UInt4 acc = make_uint4(0u);
+            $if (v.position.x > 0.5f) {
+                acc = pages.buffer<uint4>(slot).read(base);
+            } $else {
+                acc = pages.buffer<uint4>(slot).read(base + 1u);
+            };
+            auto tail = pages.buffer<uint4>(slot).read(base + 2u);
+            UInt4 total = acc + tail;
+            return make_float4(cast<float>(total.x), cast<float>(total.y),
+                               cast<float>(total.z), cast<float>(total.w));
+        };
+        RasterKernel<decltype(vs), decltype(ps)> kernel{vs, ps};
+        auto count_lines = [](luisa::string_view text, luisa::string_view needle,
+                              luisa::string_view also = {}) noexcept -> size_t {
+            size_t count = 0u;
+            bool in_fn = false;
+            size_t pos = 0u;
+            while (pos < text.size()) {
+                auto nl = text.find('\n', pos);
+                auto end = nl == luisa::string_view::npos ? text.size() : nl;
+                auto line = text.substr(pos, end - pos);
+                if (!line.empty() && line.back() == '\r') { line.remove_suffix(1u); }
+                pos = nl == luisa::string_view::npos ? text.size() : nl + 1u;
+                if (line.starts_with("define ")) { in_fn = true; continue; }
+                if (in_fn && line == "}") { in_fn = false; continue; }
+                if (!in_fn) { continue; }
+                if (line.find(needle) != luisa::string_view::npos &&
+                    (also.empty() || line.find(also) != luisa::string_view::npos)) {
+                    ++count;
+                }
+            }
+            return count;
+        };
+        for (auto sm : {5u, 6u}) {
+            for (auto optimize : {false, true}) {
+                ShaderOption option{.enable_driver_optimization = optimize};
+                auto plan = lc::raster::make_plan(mesh, kernel.vert(), kernel.pixel(), option);
+                expect(plan.diagnostic.empty()) << plan.diagnostic;
+                auto target = make_default_test_target(sm);
+                target.enable_bindless = true;
+                auto pair = compile_dxil_raster(plan, option, target);
+                check_pair(pair);
+                if (!pair.succeeded()) { continue; }
+                auto vs_text = disassemble_dxil_container(pair.vertex.dxil_container);
+                auto ps_text = disassemble_dxil_container(pair.fragment.dxil_container);
+                expect(count_lines(vs_text, "@dx.op.rawBufferLoad", "i8 15, i32 16)") == 4u) << vs_text;
+                expect(count_lines(vs_text, "@dx.op.rawBufferLoad", "i32 1)") == 0u) << vs_text;
+                expect(count_lines(vs_text, "@dx.op.bufferLoad") == 1u) << vs_text;
+                expect(count_lines(vs_text, "@dx.op.createHandle", "i1 true)") == 1u) << vs_text;
+                expect(count_lines(ps_text, "@dx.op.rawBufferLoad", "i32 1)") == 0u) << ps_text;
+            }
+        }
     };
 }

@@ -23,7 +23,7 @@ namespace {
 
 StorageBufferDescriptorRange storage_buffer_descriptor_range(
     const Buffer *buffer, size_t view_offset, size_t view_size,
-    size_t logical_element_stride, bool include_device_address) {
+    size_t logical_element_stride, bool include_device_address, size_t base_alignment) {
     LUISA_ASSERT(buffer != nullptr, "Vulkan buffer argument is null.");
     LUISA_ASSERT(view_size > 0u,
                  "Vulkan does not permit an empty storage-buffer descriptor.");
@@ -32,8 +32,10 @@ StorageBufferDescriptorRange storage_buffer_descriptor_range(
                  "Vulkan buffer view [{}, {}) exceeds the logical buffer size {}.",
                  view_offset, view_offset + view_size, buffer->byte_size());
 
+    LUISA_ASSERT(std::has_single_bit(base_alignment),
+                 "Vulkan buffer descriptor base alignment must be a power of two.");
     const auto descriptor_alignment = std::max<VkDeviceSize>(
-        1u, buffer->device()->properties().limits.minStorageBufferOffsetAlignment);
+        base_alignment, buffer->device()->properties().limits.minStorageBufferOffsetAlignment);
     LUISA_ASSERT(std::has_single_bit(static_cast<uint64_t>(descriptor_alignment)),
                  "Vulkan minStorageBufferOffsetAlignment {} is not a power of two.",
                  descriptor_alignment);

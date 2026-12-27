@@ -26,9 +26,12 @@
 // handle (plan 04 §6.3).
 #include "emit.h"
 
+#include <algorithm>
 #include <array>
+#include <numeric>
 #include <luisa/core/stl/format.h>
 #include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/passes/integer_alignment.h>
 
 namespace lc::dxil {
 
@@ -137,13 +140,22 @@ DxilCodegenContext::emit_bindless_descriptor(const xir::Instruction *instruction
         return result;
     }
     auto *slot_operand = instruction->operand(1u);
+    if (_current_xir_block != nullptr) {
+        for (const auto &cached : _block_bindless_descriptors) {
+            if (cached.ast_arg_index == entry.ast_arg_index &&
+                cached.heap_kind == heap_kind &&
+                cached.slot_operand == slot_operand) {
+                return cached.descriptor;
+            }
+        }
+    }
     auto slot = normalize_index_i32(_builder, emit_value(slot_operand),
                                    slot_operand == nullptr ? nullptr : slot_operand->type());
     if (!slot) {
         add_error_at(instruction, "the bindless slot index is not available");
         return result;
     }
-result.non_uniform = !value_is_uniform(instruction, slot_operand);
+    result.non_uniform = !value_is_uniform(instruction, slot_operand);
     // M4a: a debug out-of-range slot is reported and the invocation aborts before the
     // descriptor is resolved. The bound is the *slot count* the runtime pushes into the
     // bindless array's `_Global` trailer word (`BindlessArray::size()`), so only an
@@ -158,12 +170,29 @@ result.non_uniform = !value_is_uniform(instruction, slot_operand);
         // Typed contiguous range: word 0 holds the global-heap base index and the
         // slot is a relative offset (`_TYPED_BUFFER_INDEX`/`_TYPED_TEXTURE_INDEX`
         // for the DX ABI), so no sampler is encoded in the slot.
-        auto base = emit_bindless_table_word(instruction, table_it->second,
+        luisa::dxil::ValueId base{};
+        if (_current_xir_block != nullptr) {
+            for (const auto &cached : _block_bindless_typed_bases) {
+                if (cached.ast_arg_index == entry.ast_arg_index) {
+                    base = cached.base_index;
+                    break;
+                }
+            }
+        }
+        if (!base) {
+            base = emit_bindless_table_word(instruction, table_it->second,
                                             _builder.make_int_constant(32u, 0u));
-        if (!base) { return result; }
+            if (!base) { return result; }
+            if (_current_xir_block != nullptr) {
+                _block_bindless_typed_bases.push_back({entry.ast_arg_index, base});
+            }
+        }
         result.descriptor_index = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, base, slot);
         if (!result.descriptor_index) {
             add_error_at(instruction, "failed to compute the typed bindless descriptor index");
+        } else if (_current_xir_block != nullptr) {
+            _block_bindless_descriptors.push_back(
+                {entry.ast_arg_index, heap_kind, slot_operand, result});
         }
         (void)array_value;
         (void)heap_kind;
@@ -197,6 +226,9 @@ result.non_uniform = !value_is_uniform(instruction, slot_operand);
     }
     if (!result.descriptor_index) {
         add_error_at(instruction, "failed to decode the bindless descriptor index");
+    } else if (_current_xir_block != nullptr) {
+        _block_bindless_descriptors.push_back(
+            {entry.ast_arg_index, heap_kind, slot_operand, result});
     }
     return result;
 }
@@ -215,30 +247,44 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_handle(
         add_error_at(instruction, "the bindless descriptor index is not available");
         return {};
     }
+    if (_current_xir_block != nullptr) {
+        for (const auto &cached : _block_bindless_handles) {
+            if (cached.heap_kind == heap_kind &&
+                cached.descriptor_index == descriptor_index &&
+                cached.non_uniform == non_uniform) {
+                return cached.handle;
+            }
+        }
+    }
     auto raw = _builder.create_resource_handle(heap_it->second, descriptor_index, non_uniform);
     if (!raw) {
         add_error_at(instruction, "failed to create the bindless descriptor handle");
         return {};
     }
-    if (!shader_model().at_least(6u, 6u)) { return raw; }
-    // SM 6.6+ requires every handle to carry its physical properties.
-    luisa::dxil::ResourcePropertiesDesc props{};
-    props.res_class = luisa::dxil::ResourceClass::SRV;
-    if (heap_kind == DxilResourceKind::BindlessBufferHeap) {
-        props.kind = luisa::dxil::ResourceKind::RawBuffer;
-    } else {
-        props.kind = heap_kind == DxilResourceKind::BindlessTexture3DHeap ?
-                         luisa::dxil::ResourceKind::Texture3D :
-                         luisa::dxil::ResourceKind::Texture2D;
-        props.comp_type = luisa::dxil::CompType::F32;
-        props.comp_count = 4u;
+    luisa::dxil::ValueId handle = raw;
+    if (shader_model().at_least(6u, 6u)) {
+        // SM 6.6+ requires every handle to carry its physical properties.
+        luisa::dxil::ResourcePropertiesDesc props{};
+        props.res_class = luisa::dxil::ResourceClass::SRV;
+        if (heap_kind == DxilResourceKind::BindlessBufferHeap) {
+            props.kind = luisa::dxil::ResourceKind::RawBuffer;
+        } else {
+            props.kind = heap_kind == DxilResourceKind::BindlessTexture3DHeap ?
+                             luisa::dxil::ResourceKind::Texture3D :
+                             luisa::dxil::ResourceKind::Texture2D;
+            props.comp_type = luisa::dxil::CompType::F32;
+            props.comp_count = 4u;
+        }
+        handle = _builder.annotate_handle(raw, props);
+        if (!handle) {
+            add_error_at(instruction, "failed to annotate the bindless descriptor handle");
+            return {};
+        }
     }
-    auto annotated = _builder.annotate_handle(raw, props);
-    if (!annotated) {
-        add_error_at(instruction, "failed to annotate the bindless descriptor handle");
-        return {};
+    if (_current_xir_block != nullptr) {
+        _block_bindless_handles.push_back({heap_kind, descriptor_index, non_uniform, handle});
     }
-    return annotated;
+    return handle;
 }
 
 luisa::dxil::ValueId DxilCodegenContext::emit_bindless_read(const xir::Instruction *instruction) noexcept {
@@ -295,13 +341,16 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_read(const xir::Instructi
                 add_error_at(instruction, "failed to compute the bindless buffer byte address");
                 return {};
             }
+            auto alignment = std::clamp<uint32_t>(
+                static_cast<uint32_t>(std::gcd(type->size(), size_t{16u})),
+                1u, 16u);
             DxilAddress address{
                 .kind = DxilAddress::Kind::RawBuffer,
                 .handle = handle,
                 .base = byte_address,
                 .stride = 0u,
                 .constant_bytes = 0u,
-                .alignment = 1u,
+                .alignment = alignment,
                 .object_words = 0u,
                 .layout = DxilLayoutKind::Physical};
             auto value = emit_load_value(address, type, 0u);
@@ -338,13 +387,16 @@ luisa::dxil::ValueId DxilCodegenContext::emit_bindless_read(const xir::Instructi
                 add_error_at(instruction, "the bindless byte-buffer offset is not available");
                 return {};
             }
+            auto alignment = static_cast<uint32_t>(std::clamp<size_t>(
+                xir::integer_value_guaranteed_alignment(offset_operand, 16u),
+                1u, 16u));
             DxilAddress address{
                 .kind = DxilAddress::Kind::RawBuffer,
                 .handle = handle,
                 .base = byte_offset,
                 .stride = 0u,
                 .constant_bytes = 0u,
-                .alignment = 1u,
+                .alignment = alignment,
                 .object_words = 0u,
                 .layout = DxilLayoutKind::Physical};
             auto value = emit_load_value(address, type, 0u);

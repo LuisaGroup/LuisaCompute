@@ -509,6 +509,23 @@ point argument analysis emits `SPIRVBindlessBufferMetadata` only beside each
 bindless argument that actually needs it; do not turn this back into one
 module-wide optional descriptor per bindless argument.
 
+Typed `BINDLESS_BUFFER_READ`/`BINDLESS_BUFFER_WRITE` operations lazily declare
+aliased companion `StorageBuffer` runtime-array views (`bdls_u4` with
+`ArrayStride 16` `%v4uint` and `bdls_u2` with `ArrayStride 8` `%v2uint`) at the
+same `(DescriptorSet, Binding)` and `NonWritable` contract as `bdls` so drivers
+do not fail to vectorize scalar loads/stores across `NonUniformEXT`. Register
+them only through `_register_entry_point_interface` — never push companion heap
+variables into `_properties` or `_property_ids`. Three-component vectors split
+into `.xy` + `.z` to avoid 16-byte tail over-reads or padding clobber, and
+`BINDLESS_BYTE_BUFFER_*` retains 1-byte alignment on `bdls`.
+
+Bindless slots accept arbitrary byte slices. The descriptor base is aligned
+to at least 16 bytes, but a typed access must test the runtime byte bias
+before using the stride's alignment. Keep cross-word loads and masked CAS
+stores in the unaligned arm. Resolve cached per-width heap pointers in the
+selection header so they dominate both arms and subsequent uses. A typed
+read can split a physical block, including in `Loop.prepare`.
+
 The native route currently accepts only ordinary `BindlessSlotType::MULTIPLE` layout
 operations whose uniformity can be proven from XIR. Typed and explicit
 uniform-index AST operations remain honest HLSL fallback reasons: XIR resource

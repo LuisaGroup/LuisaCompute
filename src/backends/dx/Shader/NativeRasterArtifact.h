@@ -7,7 +7,7 @@ namespace lc::dx {
 
 inline constexpr uint64_t kRasterDxilMagic = 0x313058445258434cull;// LCXRDX01
 
-inline constexpr uint32_t kRasterCodegenRevision = 16u;
+inline constexpr uint32_t kRasterCodegenRevision = 17u;
 
 struct RasterHeaderDXIL {
     uint64_t checksum{};
