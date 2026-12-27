@@ -616,6 +616,8 @@ endif ()
 if (MSVC)
     target_compile_options(benchmark_spirv_opt_passes PRIVATE /bigobj)
 endif ()
+luisa_compute_add_test(test_bindless_buffer_benchmark unit/ext/test_bindless_buffer_benchmark.cpp
+        LABELS "unit;unit_ext")
 # Paired GPU benchmark + static SPIR-V / DXIL IR telemetry suite for Bindless
 # Buffer code generation (alignment proofs, base-word addressing, and per-BB
 # metadata/descriptor/handle CSE). Needs a GPU device (not CTest-registered):

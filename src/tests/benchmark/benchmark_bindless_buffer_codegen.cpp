@@ -18,6 +18,8 @@
 // - Interleaves bindless and paired direct-buffer samples to cancel thermal /
 //   clock drift and reports both absolute GPU timing and bindless-vs-direct
 //   overhead.
+// - Compares verified cases with matching backend, actual workload and timing
+//   settings. A mismatch fails --compare before printing any speedups.
 // - Exception-free (`_HAS_EXCEPTIONS=0` compatible) and safe-mode compatible
 //   (`luisa::span` on all buffer/image transfers).
 
@@ -57,6 +59,7 @@
 #include <luisa/runtime/image.h>
 #include <luisa/runtime/stream.h>
 
+#include "bindless_buffer_benchmark.h"
 #include "memory_binary_io.h"
 
 #if defined(LUISA_BENCHMARK_HAS_SHADER_ABI)
@@ -98,10 +101,10 @@ LUISA_STRUCT(TerrainBenchVarying, position, hash) {};
 
 namespace {
 
-constexpr uint32_t kNumSlots = 256u;
+using namespace luisa::test::bindless_benchmark;
+
 constexpr uint32_t kVsPageElems = 1024u;     // 16 KiB / page * 256 = 4 MiB L2-hot working set
 constexpr uint32_t kVsChunkVerts = 98304u;   // 32768 triangles, divisible by 3 and 64
-constexpr uint32_t kCsPageElems = 65536u;    // 1 MiB / page * 256 = 256 MiB streaming working set
 constexpr uint32_t kCsBlockSize = 256u;
 
 // ===========================================================================
@@ -157,21 +160,6 @@ void ensure_dir(const std::string &path) noexcept {
 // ===========================================================================
 // CLI Options
 // ===========================================================================
-struct Options {
-    std::string backend;
-    std::vector<std::string> cases;
-    uint32_t vertices{20600004u};
-    uint32_t threads{4194304u};
-    uint32_t warmup{5u};
-    uint32_t iterations{21u};
-    uint32_t inner_repeats{4u};
-    std::string json_path;
-    std::string compare_path;
-    std::string stats_dir;
-    std::string artifact_dir;
-    bool profile_scope{false};
-};
-
 constexpr std::array<const char *, 6u> kAllCases = {
     "vs_terrain_patch",
     "vs_terrain_divergent",
@@ -720,27 +708,8 @@ struct CaseReport {
 };
 
 // ===========================================================================
-// Deterministic data generator (matches GPU init kernel identically)
+// GPU counterpart of cpu_reduce4
 // ===========================================================================
-[[nodiscard]] inline uint4 cpu_page_elem(uint32_t slot, uint32_t idx) noexcept {
-    uint32_t k0 = (slot * 2654435761u) ^ (idx * 2246822519u) ^ 0x13579bdfu;
-    uint32_t k1 = k0 ^ (k0 >> 16u);
-    uint32_t x = k1 * 0x7feb352du;
-    uint32_t y = (k1 + 1u) * 0x846ca68bu;
-    uint32_t z = (k1 + 2u) * 0x9e3779b1u;
-    uint32_t w = (k1 + 3u) * 0x85ebca6bu;
-    return make_uint4(x, y, z, w);
-}
-
-[[nodiscard]] inline uint32_t cpu_reduce4(uint4 a, uint4 b, uint4 c, uint4 d) noexcept {
-    uint4 sum = make_uint4(
-        (a.x ^ (b.x * 3u)) + (c.x ^ (d.x * 5u)),
-        (a.y ^ (b.y * 3u)) + (c.y ^ (d.y * 5u)),
-        (a.z ^ (b.z * 3u)) + (c.z ^ (d.z * 5u)),
-        (a.w ^ (b.w * 3u)) + (c.w ^ (d.w * 5u)));
-    return sum.x ^ (sum.y * 17u) ^ (sum.z * 31u) ^ (sum.w * 61u);
-}
-
 [[nodiscard]] inline UInt dsl_reduce4(Expr<uint4> a, Expr<uint4> b,
                                       Expr<uint4> c, Expr<uint4> d) noexcept {
     UInt4 sum = (a ^ (b * 3u)) + (c ^ (d * 5u));
@@ -1121,21 +1090,6 @@ struct ComputePagePool {
     }
 };
 
-[[nodiscard]] inline std::pair<uint32_t, uint32_t>
-cs_slot_and_base(uint32_t tid, bool divergent) noexcept {
-    if (divergent) {
-        uint32_t slot = tid & (kNumSlots - 1u);
-        uint32_t base = ((tid >> 8u) * 4u) & (kCsPageElems - 4u);
-        return {slot, base};
-    }
-    uint32_t patch = tid >> 6u;
-    uint32_t slot = patch & (kNumSlots - 1u);
-    uint32_t page_patch = patch >> 8u;
-    uint32_t lane = tid & 63u;
-    uint32_t base = (((page_patch << 6u) | lane) * 4u) & (kCsPageElems - 4u);
-    return {slot, base};
-}
-
 // ===========================================================================
 // Compute Read Benchmarks: cs_patch / cs_divergent / cs_byte_aligned16
 // ===========================================================================
@@ -1153,6 +1107,19 @@ void run_cs_read_case(Device &device, Stream &stream,
     const uint32_t threads = opt.threads;
     auto out_bindless = device.create_buffer<uint32_t>(threads);
     auto out_direct = device.create_buffer<uint32_t>(threads);
+
+    auto verify_outputs = [&]() noexcept {
+        luisa::vector<uint32_t> hb(threads), hd(threads);
+        stream << out_bindless.copy_to(luisa::span{hb})
+               << out_direct.copy_to(luisa::span{hd})
+               << synchronize();
+        auto tid = first_cs_read_mismatch(hb, hd, divergent);
+        if (tid != threads) {
+            LUISA_ERROR("{} mismatch at tid={}: bindless=0x{:08x} direct=0x{:08x} exp=0x{:08x}",
+                        report.name, tid, hb[tid], hd[tid], cs_read_expected(static_cast<uint32_t>(tid), divergent));
+        }
+        report.verified = true;
+    };
 
     auto compute_slot_base = [divergent](Expr<uint> tid) noexcept -> std::pair<UInt, UInt> {
         if (divergent) {
@@ -1231,27 +1198,7 @@ void run_cs_read_case(Device &device, Stream &stream,
         stream << sh_b(pool.bindless, out_bindless).dispatch(threads)
                << sh_d(direct_bytes, out_direct).dispatch(threads)
                << synchronize();
-        luisa::vector<uint32_t> hb(threads);
-        luisa::vector<uint32_t> hd(threads);
-        stream << out_bindless.copy_to(luisa::span{hb})
-               << out_direct.copy_to(luisa::span{hd})
-               << synchronize();
-        bool ok = true;
-        uint32_t step = std::max(1u, threads / 4096u);
-        for (uint32_t t = 0u; t < threads; t += step) {
-            auto [s, base] = cs_slot_and_base(t, divergent);
-            uint32_t exp = cpu_reduce4(
-                cpu_page_elem(s, base), cpu_page_elem(s, base + 1u),
-                cpu_page_elem(s, base + 2u), cpu_page_elem(s, base + 3u));
-            if (hb[t] != exp || hd[t] != exp) {
-                LUISA_WARNING("{} mismatch at tid={}: bindless=0x{:08x} direct=0x{:08x} exp=0x{:08x}",
-                              report.name, t, hb[t], hd[t], exp);
-                ok = false;
-                break;
-            }
-        }
-        report.verified = ok;
-        LUISA_ASSERT(report.verified, "Verification failed for {}.", report.name);
+        verify_outputs();
 
         auto run_b = [&](uint32_t repeats) noexcept {
             auto list = CommandList::create(repeats);
@@ -1327,27 +1274,7 @@ void run_cs_read_case(Device &device, Stream &stream,
     stream << sh_b(pool.bindless, out_bindless).dispatch(threads)
            << sh_d(pool.direct_buf, out_direct).dispatch(threads)
            << synchronize();
-    luisa::vector<uint32_t> hb(threads);
-    luisa::vector<uint32_t> hd(threads);
-    stream << out_bindless.copy_to(luisa::span{hb})
-           << out_direct.copy_to(luisa::span{hd})
-           << synchronize();
-    bool ok = true;
-    uint32_t step = std::max(1u, threads / 4096u);
-    for (uint32_t t = 0u; t < threads; t += step) {
-        auto [s, base] = cs_slot_and_base(t, divergent);
-        uint32_t exp = cpu_reduce4(
-            cpu_page_elem(s, base), cpu_page_elem(s, base + 1u),
-            cpu_page_elem(s, base + 2u), cpu_page_elem(s, base + 3u));
-        if (hb[t] != exp || hd[t] != exp) {
-            LUISA_WARNING("{} mismatch at tid={}: bindless=0x{:08x} direct=0x{:08x} exp=0x{:08x}",
-                          report.name, t, hb[t], hd[t], exp);
-            ok = false;
-            break;
-        }
-    }
-    report.verified = ok;
-    LUISA_ASSERT(report.verified, "Verification failed for {}.", report.name);
+    verify_outputs();
 
     auto run_b = [&](uint32_t repeats) noexcept {
         auto list = CommandList::create(repeats);
@@ -1607,8 +1534,9 @@ void write_timing_json(yyjson_mut_doc *doc, yyjson_mut_val *obj,
     return ok;
 }
 
-[[nodiscard]] bool load_baseline_json(const std::string &path,
+[[nodiscard]] bool load_baseline_json(const Options &opt, const std::vector<CaseReport> &reports,
                                       std::unordered_map<std::string, CaseReport> &out) noexcept {
+    const auto &path = opt.compare_path;
     yyjson_read_err err{};
     DocPtr doc{yyjson_read_file(path.c_str(), 0u, nullptr, &err), &yyjson_doc_free};
     if (!doc) {
@@ -1617,6 +1545,10 @@ void write_timing_json(yyjson_mut_doc *doc, yyjson_mut_val *obj,
         return false;
     }
     auto *root = yyjson_doc_get_root(doc.get());
+    if (auto reason = baseline_config_error(root, opt)) {
+        std::fprintf(stderr, "error: incompatible baseline '%s': %s\n", path.c_str(), reason);
+        return false;
+    }
     auto *cases = yyjson_obj_get(root, "cases");
     if (!yyjson_is_arr(cases)) {
         std::fprintf(stderr, "error: baseline JSON '%s' has no 'cases' array\n", path.c_str());
@@ -1640,50 +1572,64 @@ void write_timing_json(yyjson_mut_doc *doc, yyjson_mut_val *obj,
     yyjson_arr_foreach(cases, idx, max, item) {
         auto *name_val = yyjson_obj_get(item, "name");
         if (!yyjson_is_str(name_val)) { continue; }
-        CaseReport r{};
-        r.name = yyjson_get_str(name_val);
-        if (auto *v = yyjson_obj_get(item, "stage"); yyjson_is_str(v)) { r.stage = yyjson_get_str(v); }
-        if (auto *v = yyjson_obj_get(item, "throughput_unit"); yyjson_is_str(v)) { r.throughput_unit = yyjson_get_str(v); }
-        r.skipped = yyjson_get_bool(yyjson_obj_get(item, "skipped"));
-        if (!r.skipped) {
-            r.verified = yyjson_get_bool(yyjson_obj_get(item, "verified"));
-            r.bindless = read_timing(yyjson_obj_get(item, "bindless"));
-            r.direct = read_timing(yyjson_obj_get(item, "direct"));
-            r.overhead_us = yyjson_get_num(yyjson_obj_get(item, "overhead_us"));
-            r.ratio_to_direct = yyjson_get_num(yyjson_obj_get(item, "ratio_to_direct"));
-            if (auto *spv = yyjson_obj_get(item, "spirv"); yyjson_is_obj(spv)) {
-                r.spirv.available = true;
-                r.spirv.valid = yyjson_get_bool(yyjson_obj_get(spv, "valid"));
-                r.spirv.total_words = yyjson_get_uint(yyjson_obj_get(spv, "total_words"));
-                r.spirv.total_insts = yyjson_get_uint(yyjson_obj_get(spv, "total_insts"));
-                r.spirv.op_load = yyjson_get_uint(yyjson_obj_get(spv, "op_load"));
-                r.spirv.op_load_v4uint = yyjson_get_uint(yyjson_obj_get(spv, "op_load_v4uint"));
-                r.spirv.op_load_v2uint = yyjson_get_uint(yyjson_obj_get(spv, "op_load_v2uint"));
-                r.spirv.aligned_16_loads = yyjson_get_uint(yyjson_obj_get(spv, "aligned_16_loads"));
-                r.spirv.aligned_ge4_loads = yyjson_get_uint(yyjson_obj_get(spv, "aligned_ge4_loads"));
-                r.spirv.op_store = yyjson_get_uint(yyjson_obj_get(spv, "op_store"));
-                r.spirv.op_store_v4uint = yyjson_get_uint(yyjson_obj_get(spv, "op_store_v4uint"));
-                r.spirv.op_store_v2uint = yyjson_get_uint(yyjson_obj_get(spv, "op_store_v2uint"));
-                r.spirv.aligned_16_stores = yyjson_get_uint(yyjson_obj_get(spv, "aligned_16_stores"));
-                r.spirv.aligned_ge4_stores = yyjson_get_uint(yyjson_obj_get(spv, "aligned_ge4_stores"));
-                r.spirv.op_shift = yyjson_get_uint(yyjson_obj_get(spv, "op_shift"));
-                r.spirv.op_shift_left = yyjson_get_uint(yyjson_obj_get(spv, "op_shift_left"));
-                r.spirv.op_atomic_cmpxchg = yyjson_get_uint(yyjson_obj_get(spv, "op_atomic_cmpxchg"));
-                r.spirv.bdmeta_loads = yyjson_get_uint(yyjson_obj_get(spv, "bdmeta_loads"));
-                r.spirv.heap_access_chains = yyjson_get_uint(yyjson_obj_get(spv, "heap_access_chains"));
-            }
-            if (auto *dx = yyjson_obj_get(item, "dxil"); yyjson_is_obj(dx)) {
-                r.dxil.available = true;
-                r.dxil.valid = yyjson_get_bool(yyjson_obj_get(dx, "valid"));
-                r.dxil.total_inst_lines = yyjson_get_uint(yyjson_obj_get(dx, "total_inst_lines"));
-                r.dxil.raw_buffer_load_total = yyjson_get_uint(yyjson_obj_get(dx, "raw_buffer_load_total"));
-                r.dxil.raw_buffer_load_align16 = yyjson_get_uint(yyjson_obj_get(dx, "raw_buffer_load_align16"));
-                r.dxil.raw_buffer_load_align1 = yyjson_get_uint(yyjson_obj_get(dx, "raw_buffer_load_align1"));
-                r.dxil.buffer_load_table = yyjson_get_uint(yyjson_obj_get(dx, "buffer_load_table"));
-                r.dxil.create_handle = yyjson_get_uint(yyjson_obj_get(dx, "create_handle"));
-            }
+        auto current = std::find_if(reports.begin(), reports.end(), [&](const CaseReport &r) noexcept {
+            return !r.skipped && yyjson_equals_str(name_val, r.name.c_str());
+        });
+        if (current == reports.end()) { continue; }
+        if (!current->verified) {
+            std::fprintf(stderr, "error: cannot compare unverified result for %s\n", current->name.c_str());
+            return false;
         }
-        out.emplace(r.name, std::move(r));
+        if (auto reason = baseline_case_error(item, opt, current->stage, current->workload_count)) {
+            std::fprintf(stderr, "error: incompatible baseline '%s' for %s: %s\n",
+                         path.c_str(), current->name.c_str(), reason);
+            return false;
+        }
+        CaseReport r{};
+        r.name = current->name;
+        r.stage = current->stage;
+        r.verified = true;
+        r.workload_count = current->workload_count;
+        r.inner_repeats = opt.inner_repeats;
+        r.bindless = read_timing(yyjson_obj_get(item, "bindless"));
+        r.direct = read_timing(yyjson_obj_get(item, "direct"));
+        r.overhead_us = r.bindless.median_us - r.direct.median_us;
+        r.ratio_to_direct = r.bindless.median_us / r.direct.median_us;
+        if (auto *spv = yyjson_obj_get(item, "spirv"); yyjson_is_obj(spv)) {
+            r.spirv.available = true;
+            r.spirv.valid = yyjson_get_bool(yyjson_obj_get(spv, "valid"));
+            r.spirv.total_words = yyjson_get_uint(yyjson_obj_get(spv, "total_words"));
+            r.spirv.total_insts = yyjson_get_uint(yyjson_obj_get(spv, "total_insts"));
+            r.spirv.op_load = yyjson_get_uint(yyjson_obj_get(spv, "op_load"));
+            r.spirv.op_load_v4uint = yyjson_get_uint(yyjson_obj_get(spv, "op_load_v4uint"));
+            r.spirv.op_load_v2uint = yyjson_get_uint(yyjson_obj_get(spv, "op_load_v2uint"));
+            r.spirv.aligned_16_loads = yyjson_get_uint(yyjson_obj_get(spv, "aligned_16_loads"));
+            r.spirv.aligned_ge4_loads = yyjson_get_uint(yyjson_obj_get(spv, "aligned_ge4_loads"));
+            r.spirv.op_store = yyjson_get_uint(yyjson_obj_get(spv, "op_store"));
+            r.spirv.op_store_v4uint = yyjson_get_uint(yyjson_obj_get(spv, "op_store_v4uint"));
+            r.spirv.op_store_v2uint = yyjson_get_uint(yyjson_obj_get(spv, "op_store_v2uint"));
+            r.spirv.aligned_16_stores = yyjson_get_uint(yyjson_obj_get(spv, "aligned_16_stores"));
+            r.spirv.aligned_ge4_stores = yyjson_get_uint(yyjson_obj_get(spv, "aligned_ge4_stores"));
+            r.spirv.op_shift = yyjson_get_uint(yyjson_obj_get(spv, "op_shift"));
+            r.spirv.op_shift_left = yyjson_get_uint(yyjson_obj_get(spv, "op_shift_left"));
+            r.spirv.op_atomic_cmpxchg = yyjson_get_uint(yyjson_obj_get(spv, "op_atomic_cmpxchg"));
+            r.spirv.bdmeta_loads = yyjson_get_uint(yyjson_obj_get(spv, "bdmeta_loads"));
+            r.spirv.heap_access_chains = yyjson_get_uint(yyjson_obj_get(spv, "heap_access_chains"));
+        }
+        if (auto *dx = yyjson_obj_get(item, "dxil"); yyjson_is_obj(dx)) {
+            r.dxil.available = true;
+            r.dxil.valid = yyjson_get_bool(yyjson_obj_get(dx, "valid"));
+            r.dxil.total_inst_lines = yyjson_get_uint(yyjson_obj_get(dx, "total_inst_lines"));
+            r.dxil.raw_buffer_load_total = yyjson_get_uint(yyjson_obj_get(dx, "raw_buffer_load_total"));
+            r.dxil.raw_buffer_load_align16 = yyjson_get_uint(yyjson_obj_get(dx, "raw_buffer_load_align16"));
+            r.dxil.raw_buffer_load_align1 = yyjson_get_uint(yyjson_obj_get(dx, "raw_buffer_load_align1"));
+            r.dxil.buffer_load_table = yyjson_get_uint(yyjson_obj_get(dx, "buffer_load_table"));
+            r.dxil.create_handle = yyjson_get_uint(yyjson_obj_get(dx, "create_handle"));
+        }
+        if (!out.emplace(r.name, std::move(r)).second) {
+            std::fprintf(stderr, "error: duplicate baseline entry for %s\n", current->name.c_str());
+            return false;
+        }
     }
     return true;
 }
@@ -1884,6 +1830,12 @@ int main(int argc, char **argv) {
 
     print_summary_table(opt, reports);
 
+    // Read before writing: --json may refer to the same file as --compare.
+    std::unordered_map<std::string, CaseReport> baseline;
+    if (!opt.compare_path.empty() && !load_baseline_json(opt, reports, baseline)) {
+        return 1;
+    }
+
     if (!opt.json_path.empty()) {
         if (!write_report_json(opt.json_path, opt, reports)) {
             return 1;
@@ -1892,10 +1844,6 @@ int main(int argc, char **argv) {
     }
 
     if (!opt.compare_path.empty()) {
-        std::unordered_map<std::string, CaseReport> baseline;
-        if (!load_baseline_json(opt.compare_path, baseline)) {
-            return 1;
-        }
         print_comparison_table(opt, reports, baseline);
     }
 

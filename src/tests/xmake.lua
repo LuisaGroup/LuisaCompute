@@ -656,6 +656,9 @@ if not (has_config("lc_vk_backend") and
         add_deps("lc-yyjson")
     end)
 end
+test_proj("test_bindless_buffer_benchmark", "unit/ext/test_bindless_buffer_benchmark.cpp", false, function()
+    add_deps("lc-yyjson")
+end)
 -- Paired GPU benchmark + static SPIR-V / DXIL IR telemetry suite for Bindless
 -- Buffer code generation; run with `xmake run benchmark_bindless_buffer_codegen <dx|vk>`.
 test_proj("benchmark_bindless_buffer_codegen", "benchmark/benchmark_bindless_buffer_codegen.cpp", false, function()
