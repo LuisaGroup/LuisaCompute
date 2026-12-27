@@ -732,10 +732,8 @@ int main(int argc, char **argv) {
 
             const auto &words = pair.vertex().spv_bin;
             Program vertex{words};
-            expect(vertex.count(spv::Op::OpUGreaterThan) == 0u);
-            expect(vertex.count(spv::Op::OpSelect) == 0u);
-            expect(vertex.count(spv::Op::OpBitwiseOr) == 0u);
-            expect(vertex.count(spv::Op::OpShiftRightLogical) == 4u);
+            expect(vertex.count(spv::Op::OpSelectionMerge) > 0u);
+            expect(vertex.count(spv::Op::OpBitwiseOr) > 0u);
             expect(vertex.count(spv::Op::OpAtomicCompareExchange) == 0u);
 
             luisa::unordered_set<uint32_t> bdmeta_vars, bdmeta_ptrs, heap_vars, heap_ptrs, const_ids;
@@ -796,10 +794,10 @@ int main(int argc, char **argv) {
                     }
                 }
             }
-            expect(dynamic_shift_left == 0u) << dynamic_shift_left;
+            expect(dynamic_shift_left > 0u) << "unaligned raster reads must stitch words";
             expect(v4uint_loads == 4u) << v4uint_loads;
             expect(aligned_16_loads == 4u) << aligned_16_loads;
-            expect(heap_loads == 4u) << heap_loads;
+            expect(heap_loads > v4uint_loads) << "unaligned raster reads need the scalar heap";
             expect(bdmeta_loads == 2u) << bdmeta_loads;
         }
     };

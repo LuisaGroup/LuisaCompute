@@ -314,6 +314,9 @@ private:
         spv::Id slot_index{spv::NoResult};
         spv::Id descriptor_index{spv::NoResult};
         bool nonuniform{false};
+        // An alignment selection resolves both arms' heap pointers in its
+        // header, so the per-XIR-block cache remains valid after the merge.
+        spv::Block *heap_access_block{nullptr};
     };
 
     // Per-XIR-basic-block cache of resolved bindless buffer descriptors and
@@ -521,6 +524,9 @@ private:
     [[nodiscard]] BindlessBufferBinding _load_bindless_buffer_binding(
         spv::Id bindless_array, const xir::Value *slot,
         xir::BindlessResourceAccess access) noexcept;
+    spv::Id _emit_typed_bindless_access(
+        spv::Id bindless_array, BindlessBufferBinding binding, spv::Id index,
+        const Type *type, spv::Id store_value = spv::NoResult) noexcept;
     [[nodiscard]] BindlessTextureBinding _load_bindless_texture_binding(
         spv::Id bindless_array, const xir::Value *slot,
         bool is_2d, xir::BindlessResourceAccess access) noexcept;

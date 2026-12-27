@@ -629,6 +629,42 @@ int main(int argc, char *argv[]) {
             << "exact-XIR bindless SPIR-V must validate for Vulkan 1.2";
     };
 
+    "spirv_bindless_read_in_loop_prepare_keeps_a_valid_header"_test = [] {
+        Kernel1D ast_kernel = [](BindlessVar) noexcept {};
+        auto function = ast_kernel.function()->function();
+        Module module;
+        auto *kernel = module.create_kernel();
+        kernel->set_block_size(function.block_size());
+        auto *heap = kernel->create_resource_argument(Type::from("bindless_array"));
+        auto *zero = module.create_constant_zero(Type::of<uint32_t>());
+        XIRBuilder builder;
+        builder.set_insertion_point(kernel->create_body_block());
+        auto *loop = builder.loop();
+        auto *prepare = loop->create_prepare_block();
+        auto *body = loop->create_body_block();
+        auto *update = loop->create_update_block();
+        auto *merge = loop->create_merge_block();
+        builder.set_insertion_point(prepare);
+        auto *word = builder.call(Type::of<uint32_t>(), ResourceReadOp::BINDLESS_BUFFER_READ,
+                                  {heap, zero, zero});
+        auto *condition = builder.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {zero, word});
+        builder.cond_br(condition, body, merge);
+        builder.set_insertion_point(body);
+        builder.br(update);
+        builder.set_insertion_point(update);
+        builder.br(prepare);
+        builder.set_insertion_point(merge);
+        builder.return_void();
+        expect(xir_verify_module(&module).succeeded());
+        ScopedEnvironmentVariable set_opt{"LUISA_SPIRV_OPT_LEVEL", "0"};
+        ScopedEnvironmentVariable clear_passes{"LUISA_SPIRV_OPT_PASSES", nullptr};
+        auto features = lc::spirv::SpirvTargetFeatures::from_enabled_mask(lc::spirv::target_feature::known_mask);
+        auto result = lc::spirv::SpirvCodegenEntry::compile_spirv_xir(
+            function, &module, ShaderOption{.enable_cache = false}, features);
+        spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+        expect(tools.Validate(result.spv_bin.data(), result.spv_bin.size()));
+    };
+
     "spirv_bindless_uint4_alignment_base_word_and_cse"_test = [] {
         auto decode_name = [](const uint32_t *words, uint32_t max_words) noexcept {
             std::string out;
@@ -642,12 +678,12 @@ int main(int argc, char *argv[]) {
             return out;
         };
         struct SpvStats {
-            size_t shift_left{0u};
             size_t dynamic_shift_left{0u};
-            size_t shift_right{0u};
+            size_t guarded_vector_accesses{0u};
+            size_t fast_path_shifts{0u};
+            size_t fast_path_cas{0u};
             size_t atomic_cmpxchg{0u};
             size_t ugreater_than{0u};
-            size_t select{0u};
             size_t bitwise_or{0u};
             size_t aligned_16_loads{0u};
             size_t aligned_8_loads{0u};
@@ -675,11 +711,17 @@ int main(int argc, char *argv[]) {
             std::unordered_set<uint32_t> aliased_ids, nonwritable_ids;
             std::unordered_map<uint32_t, uint32_t> var_sets, var_bindings, value_types;
             uint32_t u32_type = 0u, v2u32_type = 0u, v4u32_type = 0u;
+            std::unordered_set<uint32_t> fast_blocks;
             for (size_t i = 5u; i < bin.size();) {
                 auto op = static_cast<spv::Op>(bin[i] & 0xffffu);
                 auto wc = bin[i] >> 16u;
                 if (wc == 0u || i + wc > bin.size()) { break; }
-                if (op == spv::Op::OpName && wc >= 3u) {
+                // The true arm of the alignment selection is the fast path.
+                // CAS loop exits also use OpBranchConditional, without a selection.
+                if (op == spv::Op::OpSelectionMerge && i + wc + 3u < bin.size() &&
+                    static_cast<spv::Op>(bin[i + wc] & 0xffffu) == spv::Op::OpBranchConditional) {
+                    fast_blocks.insert(bin[i + wc + 2u]);
+                } else if (op == spv::Op::OpName && wc >= 3u) {
                     auto name = decode_name(&bin[i + 2u], wc - 2u);
                     if (name.starts_with("_bdmeta_")) { bdmeta_vars.insert(bin[i + 1u]); }
                     if (name == "bdls") { s.has_bdls = true; }
@@ -724,12 +766,16 @@ int main(int argc, char *argv[]) {
                     s.all_heaps_same_set_binding = false;
                 }
             }
+            bool fast_path = false;
             for (size_t i = 5u; i < bin.size();) {
                 auto op = static_cast<spv::Op>(bin[i] & 0xffffu);
                 auto wc = bin[i] >> 16u;
                 if (wc == 0u || i + wc > bin.size()) { break; }
                 const auto *ops = &bin[i];
                 switch (op) {
+                    case spv::Op::OpLabel:
+                        fast_path = fast_blocks.contains(ops[1]);
+                        break;
                     case spv::Op::OpAccessChain:
                     case spv::Op::OpInBoundsAccessChain:
                         if (wc >= 4u) {
@@ -746,24 +792,29 @@ int main(int argc, char *argv[]) {
                         }
                         break;
                     case spv::Op::OpShiftLeftLogical:
-                        ++s.shift_left;
                         if (wc >= 5u && !const_ids.contains(ops[4])) {
                             ++s.dynamic_shift_left;
                         }
                         break;
-                    case spv::Op::OpShiftRightLogical: ++s.shift_right; break;
+                    case spv::Op::OpShiftRightLogical:
+                        if (fast_path) { ++s.fast_path_shifts; }
+                        break;
                     case spv::Op::OpAtomicCompareExchange:
-                    case spv::Op::OpAtomicCompareExchangeWeak: ++s.atomic_cmpxchg; break;
+                    case spv::Op::OpAtomicCompareExchangeWeak:
+                        ++s.atomic_cmpxchg;
+                        if (fast_path) { ++s.fast_path_cas; }
+                        break;
                     case spv::Op::OpUGreaterThan: ++s.ugreater_than; break;
-                    case spv::Op::OpSelect: ++s.select; break;
                     case spv::Op::OpBitwiseOr: ++s.bitwise_or; break;
                     case spv::Op::OpLoad: {
                         if (wc >= 4u) {
                             value_types[ops[2]] = ops[1];
                             if (bdmeta_ptrs.contains(ops[3])) { ++s.bdmeta_loads; }
                             if (heap_ptrs.contains(ops[3])) {
-                                if (ops[1] == v4u32_type && v4u32_type != 0u) { ++s.v4uint_loads; }
-                                else if (ops[1] == v2u32_type && v2u32_type != 0u) { ++s.v2uint_loads; }
+                                if (ops[1] == v4u32_type && v4u32_type != 0u) {
+                                    ++s.v4uint_loads;
+                                    if (fast_path) { ++s.guarded_vector_accesses; }
+                                } else if (ops[1] == v2u32_type && v2u32_type != 0u) { ++s.v2uint_loads; }
                                 if (wc >= 6u &&
                                     (ops[4] & static_cast<uint32_t>(spv::MemoryAccessMask::Aligned)) != 0u) {
                                     if (ops[5] == 16u) { ++s.aligned_16_loads; }
@@ -779,8 +830,10 @@ int main(int argc, char *argv[]) {
                             auto val_ty_it = value_types.find(ops[2]);
                             auto val_ty = val_ty_it != value_types.end() ? val_ty_it->second : 0u;
                             if (heap_ptrs.contains(ops[1])) {
-                                if (val_ty == v4u32_type && v4u32_type != 0u) { ++s.v4uint_stores; }
-                                else if (val_ty == v2u32_type && v2u32_type != 0u) { ++s.v2uint_stores; }
+                                if (val_ty == v4u32_type && v4u32_type != 0u) {
+                                    ++s.v4uint_stores;
+                                    if (fast_path) { ++s.guarded_vector_accesses; }
+                                } else if (val_ty == v2u32_type && v2u32_type != 0u) { ++s.v2uint_stores; }
                                 if (wc >= 5u &&
                                     (ops[3] & static_cast<uint32_t>(spv::MemoryAccessMask::Aligned)) != 0u) {
                                     if (ops[4] == 16u) { ++s.aligned_16_stores; }
@@ -882,7 +935,7 @@ int main(int argc, char *argv[]) {
             ScopedEnvironmentVariable clear_passes{"LUISA_SPIRV_OPT_PASSES", nullptr};
             bool is_o0 = std::string_view{opt_level} == "0";
 
-            // Read path check: 4 native %v4uint Aligned 16 loads, 0 scalar fallback loads
+            // Only the aligned arm may use the native %v4uint loads.
             auto r_res = lc::spirv::SpirvCodegenEntry::compile_spirv(
                 read_kernel.function()->function(),
                 ShaderOption{.enable_cache = false}, features, false);
@@ -894,30 +947,25 @@ int main(int argc, char *argv[]) {
             expect(eq(count_srv_buffer_heaps(r_res), 1u))
                 << "SpirvResult::properties must retain a single SRVBufferHeap ABI entry";
             auto rs = inspect(r_res.spv_bin);
-            if (is_o0) {
-                expect(eq(rs.shift_left, 0u)) << "no shift-left emitted at O0";
-            }
-            expect(eq(rs.dynamic_shift_left, 0u)) << "no cross-word dynamic shift-stitching at O" << opt_level;
-            expect(eq(rs.ugreater_than, 0u)) << "no cross-word boundary check at O" << opt_level;
-            expect(eq(rs.select, 0u)) << "no cross-word select at O" << opt_level;
-            expect(eq(rs.bitwise_or, 0u)) << "no cross-word bitwise-or at O" << opt_level;
+            expect(rs.dynamic_shift_left > 0u && rs.bitwise_or > 0u)
+                << "misaligned reads must stitch words at O" << opt_level;
             expect(eq(rs.atomic_cmpxchg, 0u));
             expect(eq(rs.v4uint_loads, 4u)) << "4 uint4 reads => 4 native OpLoad %v4uint";
             expect(eq(rs.aligned_16_loads, 4u)) << "4 uint4 reads => 4 Aligned 16 heap loads";
             expect(eq(rs.aligned_8_loads, 0u)) << "no scalarized Aligned 8 sibling loads";
             expect(eq(rs.aligned_4_loads, 0u)) << "no scalarized Aligned 4 sibling loads";
-            expect(eq(rs.shift_right, 4u)) << "exactly 1 base_vec4 >> 4 per uint4 read";
             expect(eq(rs.bdmeta_loads, 2u)) << "1 descriptor_index + 1 bias load from _bdmeta_";
             expect(!rs.has_bdls_u2) << "unused bdls_u2 companion heap must not be emitted";
             expect(rs.has_bdls_u4);
             expect(rs.all_heaps_same_set_binding);
             expect(eq(rs.aliased_heap_var_count, rs.heap_var_count));
             if (is_o0) {
-                expect(eq(rs.heap_access_chains, 1u))
-                    << "at O0, 4 same-block reads share 1 bdls_u4 heap OpAccessChain with zero dead bdls chain";
+                expect(eq(rs.guarded_vector_accesses, 4u));
+                expect(eq(rs.fast_path_shifts, 4u)) << "one base_vec4 shift per aligned read";
+                expect(eq(rs.heap_access_chains, 2u)) << "share one chain per heap across all reads";
             }
 
-            // Write path check: 4 native %v4uint Aligned 16 stores, 0 scalar fallback stores
+            // The unaligned arm must preserve adjacent bytes with masked CAS.
             auto w_res = lc::spirv::SpirvCodegenEntry::compile_spirv(
                 write_kernel.function()->function(),
                 ShaderOption{.enable_cache = false}, features, false);
@@ -928,24 +976,21 @@ int main(int argc, char *argv[]) {
                 << "bindless uint4 write must validate for Vulkan 1.3 at O" << opt_level;
             expect(eq(count_srv_buffer_heaps(w_res), 1u));
             auto ws = inspect(w_res.spv_bin);
-            expect(eq(ws.atomic_cmpxchg, 0u)) << "aligned uint4 writes must emit zero CAS loops";
-            if (is_o0) {
-                expect(eq(ws.shift_left, 0u)) << "no shift-left emitted at O0";
-            }
-            expect(eq(ws.dynamic_shift_left, 0u)) << "no cross-word dynamic shift at O" << opt_level;
+            expect(ws.atomic_cmpxchg > 0u && ws.dynamic_shift_left > 0u);
             expect(eq(ws.v4uint_stores, 4u)) << "4 uint4 writes => 4 native OpStore %v4uint";
             expect(eq(ws.aligned_16_stores, 4u));
             expect(eq(ws.aligned_8_stores, 0u));
             expect(eq(ws.aligned_4_stores, 0u));
-            expect(eq(ws.shift_right, 4u)) << "exactly 1 base_vec4 >> 4 per uint4 write";
             expect(eq(ws.bdmeta_loads, 2u)) << "1 descriptor_index + 1 bias load from _bdmeta_";
             expect(!ws.has_bdls_u2);
             expect(ws.has_bdls_u4);
             expect(ws.all_heaps_same_set_binding);
             expect(eq(ws.aliased_heap_var_count, ws.heap_var_count));
             if (is_o0) {
-                expect(eq(ws.heap_access_chains, 1u))
-                    << "at O0, 4 same-block writes share 1 bdls_u4 heap OpAccessChain";
+                expect(eq(ws.guarded_vector_accesses, 4u));
+                expect(eq(ws.fast_path_shifts, 4u)) << "one base_vec4 shift per aligned write";
+                expect(eq(ws.fast_path_cas, 0u));
+                expect(eq(ws.heap_access_chains, 2u)) << "share one chain per heap across all writes";
             }
 
             // Scalar-only kernel must not declare bdls_u2 or bdls_u4

@@ -4272,9 +4272,12 @@ spv::Id SpirvCodegenEntry::_resolve_bindless_heap_buffer(
             heap = _ensure_buffer_heap_u4();
             break;
     }
+    auto *saved = _builder.getBuildPoint();
+    if (binding.heap_access_block) { _builder.setBuildPoint(binding.heap_access_block); }
     auto buffer = _create_access_chain(
         _builder.getStorageClass(heap), heap,
         {binding.descriptor_index}, binding.nonuniform);
+    if (binding.heap_access_block) { _builder.setBuildPoint(saved); }
     if (_current_xir_block != nullptr) {
         _block_bindless_heap_access_chains.push_back(
             {binding.descriptor_index, width, binding.nonuniform, buffer});
@@ -6402,14 +6405,70 @@ void SpirvCodegenEntry::_emit_buffer_write(spv::Id buffer, spv::Id index, spv::I
     _emit_buffer_write_impl(buffer, byte_offset, value, value_type, byte_alignment, memory_access, bindless_binding);
 }
 
-namespace {
+spv::Id SpirvCodegenEntry::_emit_typed_bindless_access(
+    spv::Id bindless_array, BindlessBufferBinding binding, spv::Id index,
+    const Type *type, spv::Id store_value) noexcept {
+    auto index_type = _builder.getTypeId(index);
+    LUISA_ASSERT(_builder.isIntType(index_type) || _builder.isUintType(index_type),
+                 "SPIR-V bindless buffer element index must be an integer scalar.");
+    auto wide = _builder.getScalarTypeWidth(index_type) > 32u;
+    auto address_type = _builder.makeUintType(wide ? 64 : 32);
+    auto constant = [&](size_t n) noexcept {
+        return wide ? _builder.makeUint64Constant(n) :
+                      _builder.makeUintConstant(static_cast<uint32_t>(n));
+    };
+    auto scaled = _builder.createBinOp(spv::Op::OpIMul, address_type,
+                                       _ensure_type(index, address_type), constant(type->size()));
+    auto bias = _load_bindless_buffer_metadata(
+        bindless_array, binding.slot_index,
+        StorageBufferMetadataField::DESCRIPTOR_BIAS_BYTES, address_type);
+    auto offset = _builder.createBinOp(spv::Op::OpIAdd, address_type, scaled, bias);
+    auto emit = [&](size_t alignment) noexcept -> spv::Id {
+        if (store_value == spv::NoResult) {
+            return _emit_buffer_read_impl(spv::NoResult, offset, type, alignment,
+                                          spv::MemoryAccessMask::MaskNone, &binding);
+        }
+        _emit_buffer_write_impl(spv::NoResult, offset, store_value, type, alignment,
+                                spv::MemoryAccessMask::MaskNone, &binding);
+        return spv::NoResult;
+    };
 
-[[nodiscard]] size_t spirv_typed_bindless_byte_alignment(
-    const Type *type) noexcept {
-    if (type == nullptr) { return 1u; }
-    return std::gcd(type->size(),
-                    std::min<size_t>(type->alignment(), spirv_max_aligned_access));
+    // The stride proves alignment only for the scaled index. A slot can be
+    // populated with any byte slice, even when accessed through buffer<T>.
+    auto alignment = std::gcd(type->size(), std::min<size_t>(type->alignment(), spirv_max_aligned_access));
+    if (alignment <= 1u) { return emit(1u); }
+    auto low_bits = _builder.createBinOp(spv::Op::OpBitwiseAnd, address_type, bias, constant(alignment - 1u));
+    auto aligned = _builder.createBinOp(spv::Op::OpIEqual, _builder.makeBoolType(), low_bits, constant(0u));
+    auto *header = _builder.getBuildPoint();
+    auto *fast = _create_physical_block();
+    auto *slow = _create_physical_block();
+    auto *merge = _create_physical_block();
+
+    // Leave the header open for lazy per-width descriptor chains. Only the
+    // chosen arm may access memory; the slow arm can contain nested CAS loops.
+    binding.heap_access_block = header;
+    _set_current_tail(fast);
+    auto fast_value = emit(alignment);
+    auto *fast_tail = _builder.getBuildPoint();
+    _builder.createBranch(false, merge);
+    _set_current_tail(slow);
+    auto slow_value = emit(1u);
+    auto *slow_tail = _builder.getBuildPoint();
+    _builder.createBranch(false, merge);
+
+    _set_current_tail(header);
+    auto selection = luisa::make_unique<spv::Instruction>(spv::Op::OpSelectionMerge);
+    selection->addIdOperand(merge->getId());
+    selection->addImmediateOperand(spv::SelectionControlMask::MaskNone);
+    header->addInstruction(to_std_unique_ptr(std::move(selection)));
+    _builder.createConditionalBranch(aligned, fast, slow);
+    _set_current_tail(merge);
+    if (store_value != spv::NoResult) { return spv::NoResult; }
+    return _builder.createOp(spv::Op::OpPhi, _builder.getTypeId(fast_value),
+                             {fast_value, fast_tail->getId(), slow_value, slow_tail->getId()});
 }
+
+namespace {
 
 [[nodiscard]] CoopRefVecType spirv_cooperative_interpretation(
     const xir::Value *interp) noexcept {
@@ -6614,30 +6673,8 @@ void SpirvCodegenEntry::_emit_resource_read_inst(const xir::ResourceReadInst *in
             auto binding = _load_bindless_buffer_binding(
                 bindless_array, inst->operand(1),
                 inst->bindless_access());
-            auto elem_index = _emit_value(inst->operand(2));
-            auto index_type = _builder.getTypeId(elem_index);
-            LUISA_ASSERT(_builder.isIntType(index_type) ||
-                             _builder.isUintType(index_type),
-                         "SPIR-V bindless buffer element index must be an integer scalar.");
-            auto address_type = _builder.getScalarTypeWidth(index_type) > 32u ?
-                                    _builder.makeUintType(64) :
-                                    uint_type;
-            auto byte_index = _builder.createBinOp(
-                spv::Op::OpIMul, address_type,
-                _ensure_type(elem_index, address_type),
-                _builder.getScalarTypeWidth(address_type) == 64u ?
-                    _builder.makeUint64Constant(inst->type()->size()) :
-                    _builder.makeUintConstant(
-                        static_cast<uint32_t>(inst->type()->size())));
-            byte_index = _add_bindless_buffer_bias(
-                bindless_array, binding.slot_index, byte_index,
-                inst->bindless_access());
-            id = _emit_buffer_read(
-                spv::NoResult, byte_index, inst->type(), nullptr,
-                BufferIndexUnit::BYTE,
-                spv::MemoryAccessMask::MaskNone,
-                spirv_typed_bindless_byte_alignment(inst->type()),
-                &binding);
+            id = _emit_typed_bindless_access(
+                bindless_array, binding, _emit_value(inst->operand(2)), inst->type());
             break;
         }
         case xir::ResourceReadOp::BINDLESS_BYTE_BUFFER_READ: {
@@ -7192,30 +7229,8 @@ void SpirvCodegenEntry::_emit_resource_write_inst(const xir::ResourceWriteInst *
                 inst->bindless_access());
             auto elem_index = _emit_value(inst->operand(2));
             auto value = _emit_value(inst->operand(3));
-            auto elem_type = inst->operand(3)->type();
-            auto index_type = _builder.getTypeId(elem_index);
-            LUISA_ASSERT(_builder.isIntType(index_type) ||
-                             _builder.isUintType(index_type),
-                         "SPIR-V bindless buffer element index must be an integer scalar.");
-            auto address_type = _builder.getScalarTypeWidth(index_type) > 32u ?
-                                    _builder.makeUintType(64) :
-                                    uint_type;
-            auto byte_index = _builder.createBinOp(
-                spv::Op::OpIMul, address_type,
-                _ensure_type(elem_index, address_type),
-                _builder.getScalarTypeWidth(address_type) == 64u ?
-                    _builder.makeUint64Constant(elem_type->size()) :
-                    _builder.makeUintConstant(
-                        static_cast<uint32_t>(elem_type->size())));
-            byte_index = _add_bindless_buffer_bias(
-                bindless_array, binding.slot_index, byte_index,
-                inst->bindless_access());
-            _emit_buffer_write(
-                spv::NoResult, byte_index, value, elem_type, nullptr,
-                BufferIndexUnit::BYTE,
-                spv::MemoryAccessMask::MaskNone,
-                spirv_typed_bindless_byte_alignment(elem_type),
-                &binding);
+            _emit_typed_bindless_access(
+                bindless_array, binding, elem_index, inst->operand(3)->type(), value);
             break;
         }
         case xir::ResourceWriteOp::BINDLESS_BYTE_BUFFER_WRITE: {

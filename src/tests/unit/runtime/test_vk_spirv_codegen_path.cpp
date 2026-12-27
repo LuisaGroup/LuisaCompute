@@ -3910,7 +3910,7 @@ OpName %8 "Fma"
         ScopedSourceDump source_dump;
 
         // Disjoint slices with canary bytes around every view:
-        // - Slot 0: odd byte offset (5, len 13) -> unaligned byte_buffer(0)
+        // - Slot 0: odd byte offset (5, len 13) -> both byte and typed access
         // - Slot 1: 4B-aligned offset (20, len 16) -> typed buffer<uint32_t>(1)
         // - Slot 2: 16B-aligned offset (48, len 32) -> typed buffer<uint4>(2)
         constexpr auto byte_count = 96u;
@@ -3927,7 +3927,7 @@ OpName %8 "Fma"
         auto dc = luisa::test::create_device(argc, argv);
         auto bytes = dc.device.create_byte_buffer(byte_count);
         auto indices = dc.device.create_buffer<luisa::ulong>(1u);
-        auto observed = dc.device.create_buffer<uint32_t>(15u);
+        auto observed = dc.device.create_buffer<uint32_t>(18u);
         auto heap = dc.device.create_bindless_array(3u);
         auto stream = dc.device.create_stream();
 
@@ -3935,12 +3935,17 @@ OpName %8 "Fma"
                              BufferULong dynamic_indices,
                              BufferUInt out) noexcept {
             auto byte_view = bindless.byte_buffer(0u);
+            auto odd_words = bindless.buffer<uint32_t>(0u);
             auto word_view = bindless.buffer<uint32_t>(1u);
             auto vec4_view = bindless.buffer<uint4>(2u);
             auto wide = dynamic_indices.read(0u);
             out.write(0u, byte_view.size());
             out.write(1u, word_view.size());
             out.write(2u, byte_view.read<uint32_t>(0u));
+            out.write(15u, odd_words.size());
+            out.write(16u, odd_words.read(wide));
+            odd_words.write(wide - 1ull, 0xa1b2c3d4u);
+            out.write(17u, odd_words.read(wide - 1ull));
             out.write(3u, word_view.read(wide));
             word_view.write(wide - 1ull, 0xa1b2c3d4u);
             out.write(4u, word_view.read(wide - 1ull));
@@ -3972,7 +3977,12 @@ OpName %8 "Fma"
         uint32_t expected_first{};
         uint32_t expected_wide{};
         uint32_t expected_last{};
+        uint32_t expected_odd_word{};
         uint4 expected_v0{};
+        std::memcpy(&expected_odd_word, source.data() + byte_view_offset + wide_index * sizeof(uint32_t),
+                    sizeof(expected_odd_word));
+        std::memcpy(expected_bytes.data() + byte_view_offset + sizeof(uint32_t),
+                    &replacement, sizeof(replacement));
         std::memcpy(&expected_first, source.data() + byte_view_offset,
                     sizeof(expected_first));
         std::memcpy(
@@ -3994,7 +4004,7 @@ OpName %8 "Fma"
             &replacement_vec4, sizeof(replacement_vec4));
 
         constexpr std::array<luisa::ulong, 1u> index_source{wide_index};
-        std::array<uint32_t, 15u> result{};
+        std::array<uint32_t, 18u> result{};
         std::array<uint8_t, byte_count> result_bytes{};
         stream << bytes.copy_from(source.data())
                << indices.copy_from(luisa::span{index_source})
@@ -4025,7 +4035,10 @@ OpName %8 "Fma"
             replacement_vec4.x,
             replacement_vec4.y,
             replacement_vec4.z,
-            replacement_vec4.w};
+            replacement_vec4.w,
+            byte_view_size / static_cast<uint32_t>(sizeof(uint32_t)),
+            expected_odd_word,
+            replacement};
         expect(result == expected)
             << "bindless byte/typed reads and exact size queries must be relative to the logical view";
         expect(result_bytes == expected_bytes)
@@ -4046,6 +4059,55 @@ OpName %8 "Fma"
                        "descriptor-relative bias, word-index division, final "
                        "buffer access chain, and OpLoad without narrowing";
             }
+        }
+    };
+
+    "vk_bindless_typed_slices_check_bias_per_lane"_test = [&] {
+        ScopedEnvironmentVariable require_native{"LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV", "1"};
+        auto dc = luisa::test::create_device(argc, argv);
+        auto stream = dc.device.create_stream();
+        // Keep the lanes disjoint but give them different alignment, including
+        // word-aligned views that cannot use the 8- or 16-byte companion heaps.
+        constexpr std::array offsets{16u, 65u, 116u, 168u, 219u};
+        constexpr auto count = static_cast<uint32_t>(offsets.size());
+        auto bytes = dc.device.create_byte_buffer(256u);
+        auto heap = dc.device.create_bindless_array(count);
+        auto observed = dc.device.create_buffer<uint4>(count);
+        std::array<uint8_t, 256u> source{};
+        for (auto i = 0u; i < source.size(); ++i) { source[i] = static_cast<uint8_t>(i); }
+        auto expected_bytes = source;
+        std::array<uint4, count> expected{};
+        for (auto lane = 0u; lane < count; ++lane) {
+            auto offset = offsets[lane];
+            heap.emplace_on_update(lane, bytes.view(offset, 24u));
+            std::memcpy(&expected[lane], source.data() + offset, sizeof(uint4));
+            // Exchange the first and last 8 bytes of each slice.
+            std::memcpy(expected_bytes.data() + offset, source.data() + offset + 16u, 8u);
+            std::memcpy(expected_bytes.data() + offset + 16u, source.data() + offset, 8u);
+        }
+        stream << heap.update() << synchronize();
+        Kernel1D kernel = [](BindlessVar h, BufferUInt4 out) noexcept {
+            UInt slot = dispatch_id().x;
+            auto head = h.buffer<uint4>(slot).read(0u);
+            auto tail = h.buffer<uint2>(slot).read(2u);
+            out.write(slot, head);
+            h.buffer<uint4>(slot).write(0u, make_uint4(tail, head.zw()));
+            h.buffer<uint2>(slot).write(2u, head.xy());
+        };
+        for (const char *level : {"0", "2"}) {
+            ScopedEnvironmentVariable set_opt{"LUISA_SPIRV_OPT_LEVEL", level};
+            ScopedEnvironmentVariable clear_passes{"LUISA_SPIRV_OPT_PASSES", nullptr};
+            auto shader = dc.device.compile(kernel, ShaderOption{.enable_cache = false});
+            std::array<uint4, count> result{};
+            std::array<uint8_t, 256u> actual_bytes{};
+            stream << bytes.copy_from(source.data())
+                   << shader(heap, observed).dispatch(count)
+                   << observed.copy_to(luisa::span{result})
+                   << bytes.copy_to(actual_bytes.data()) << synchronize();
+            for (auto lane = 0u; lane < count; ++lane) {
+                expect(all(result[lane] == expected[lane])) << "wrong uint4 at slot" << lane << "O" << level;
+            }
+            expect(actual_bytes == expected_bytes) << "typed writes must preserve both canaries at O" << level;
         }
     };
 

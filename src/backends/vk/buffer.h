@@ -67,10 +67,11 @@ struct StorageBufferDescriptorRange {
 // carries the resulting descriptor-relative bias and the exact logical size.
 // A non-zero `logical_element_stride` additionally proves that a typed view is
 // made of whole elements. Pass zero for byte-addressed/word-backed views.
+// `base_alignment` constrains the descriptor base only, never the view.
 [[nodiscard]] StorageBufferDescriptorRange storage_buffer_descriptor_range(
     const Buffer *buffer, size_t view_offset, size_t view_size,
     size_t logical_element_stride = 0u,
-    bool include_device_address = false);
+    bool include_device_address = false, size_t base_alignment = 1u);
 
 class ExternalBuffer : public Buffer {
     VkBuffer _buffer{};

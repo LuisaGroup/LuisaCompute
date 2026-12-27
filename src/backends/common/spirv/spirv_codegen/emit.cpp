@@ -216,6 +216,9 @@ spirv_codegen_canonicalized_structure_index_operands(
         }
         case xir::DerivedInstructionTag::THREAD_GROUP:
             return raster::depth_mode(static_cast<const xir::ThreadGroupInst *>(instruction)->op()) != raster::Depth::none;
+        case xir::DerivedInstructionTag::RESOURCE_READ:
+            return static_cast<const xir::ResourceReadInst *>(instruction)->op() ==
+                   xir::ResourceReadOp::BINDLESS_BUFFER_READ;
         case xir::DerivedInstructionTag::ATOMIC:
         case xir::DerivedInstructionTag::RESOURCE_QUERY:
         case xir::DerivedInstructionTag::RESOURCE_WRITE:

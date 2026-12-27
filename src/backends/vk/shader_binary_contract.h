@@ -27,7 +27,7 @@ namespace lc::vk::detail {
 // raw struct: padding is deliberately excluded by appending every semantic
 // field to a canonical little-endian byte sequence.
 inline constexpr uint32_t kShaderSerVersion = 11u;
-inline constexpr uint32_t kXIRPipelineVersion = 6u;
+inline constexpr uint32_t kXIRPipelineVersion = 7u;
 
 struct ShaderSerHeader {
     uint64_t header_ver;

@@ -519,6 +519,13 @@ variables into `_properties` or `_property_ids`. Three-component vectors split
 into `.xy` + `.z` to avoid 16-byte tail over-reads or padding clobber, and
 `BINDLESS_BYTE_BUFFER_*` retains 1-byte alignment on `bdls`.
 
+Bindless slots accept arbitrary byte slices. The descriptor base is aligned
+to at least 16 bytes, but a typed access must test the runtime byte bias
+before using the stride's alignment. Keep cross-word loads and masked CAS
+stores in the unaligned arm. Resolve cached per-width heap pointers in the
+selection header so they dominate both arms and subsequent uses. A typed
+read can split a physical block, including in `Loop.prepare`.
+
 The native route currently accepts only ordinary `BindlessSlotType::MULTIPLE` layout
 operations whose uniformity can be proven from XIR. Typed and explicit
 uniform-index AST operations remain honest HLSL fallback reasons: XIR resource
