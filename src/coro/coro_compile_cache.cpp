@@ -46,9 +46,9 @@ constexpr std::array<std::byte, 8u> kCacheMagic{
     std::byte{'R'}, std::byte{'O'}, std::byte{'C'}, std::byte{0u}};
 constexpr uint32_t kCacheFormatVersion = 1u;
 // Also key on lowering semantics. The file format did not change, but
-// cached subroutines may still contain the old process-dependent spill
-// names. Do not reuse those AST/XIR pairs after normalizing merge phis.
-constexpr uint32_t kCoroLoweringRevision = 1u;
+// cached subroutines from earlier lowering passes must not be reused after
+// semantic fixes (merge-phi normalization, loop-redefined SSA spilling).
+constexpr uint32_t kCoroLoweringRevision = 2u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
