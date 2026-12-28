@@ -1967,6 +1967,188 @@ void reg_coro_split() {
                     "unknown XIR verification error" :
                     verification.errors.front().message.c_str());
     };
+
+    "rematerializes_empty_post_suspend_merge_cond_branch_in_merge_block"_test = [] {
+        Module m;
+        BasicBlock *entry;
+        auto *kernel = make_kernel_with_body(m, entry);
+        auto *phase = kernel->create_value_argument(Type::of<uint>());
+        auto *dispatch_id = m.create_special_register(
+            DerivedSpecialRegisterTag::DISPATCH_ID);
+        auto *resume = kernel->create_basic_block();
+        auto *branch_left = kernel->create_basic_block();
+        auto *branch_right = kernel->create_basic_block();
+        auto *empty_merge = kernel->create_basic_block();
+        auto *then_bb = kernel->create_basic_block();
+        auto *else_bb = kernel->create_basic_block();
+        XIRBuilder b;
+
+        auto two_val = uint32_t{2u};
+        auto *two = m.create_constant(Type::of<uint>(), &two_val);
+        auto *zero = m.create_constant_zero(Type::of<uint>());
+        auto *one = m.create_constant_one(Type::of<uint>());
+
+        b.set_insertion_point(entry);
+        auto *is_replay = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL, {phase, two});
+        auto *tid = b.call(
+            Type::of<uint>(), ArithmeticOp::EXTRACT, {dispatch_id, zero});
+        auto *odd = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_BIT_AND, {tid, one});
+        auto *take_left = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {odd, zero});
+        b.coro_suspend(311u, "entry", nullptr);
+
+        b.set_insertion_point(resume);
+        b.coro_resume(311u, nullptr);
+        auto *tick = b.clock();
+        auto *tick_lt = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+            {tick, m.create_constant_one(Type::of<uint64_t>())});
+        b.cond_br(tick_lt, branch_left, branch_right);
+
+        // First DFS successor terminates with a nested suspend so clone_order
+        // visits a terminated block right before empty_merge if visited second.
+        b.set_insertion_point(branch_left);
+        b.br(empty_merge);
+
+        b.set_insertion_point(branch_right);
+        static_cast<void>(take_left);
+        b.coro_suspend(313u, "right-suspend", nullptr);
+
+        // Resume scope 2 merges into empty_merge with no preceding instructions:
+        // its sole instruction is the conditional branch on replayable `is_replay`.
+        auto *resume_right = kernel->create_basic_block();
+        b.set_insertion_point(resume_right);
+        b.coro_resume(313u, nullptr);
+        b.br(empty_merge);
+
+        b.set_insertion_point(empty_merge);
+        b.cond_br(is_replay, then_bb, else_bb);
+
+        b.set_insertion_point(then_bb);
+        b.return_void();
+        b.set_insertion_point(else_bb);
+        b.return_void();
+
+        auto verification_before = xir_verify_module(&m);
+        expect(verification_before.succeeded());
+        auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+        expect(cfg.succeeded());
+        auto split =
+            coro_split_pass_run_on_module_with_cfg_and_frame_info(
+                &m, cfg, nullptr);
+        expect(split.succeeded());
+        expect(split.subroutines.size() == 3u);
+
+        for (auto &sub : split.subroutines) {
+            expect(sub.callable != nullptr);
+            if (sub.callable == nullptr) { continue; }
+            sub.callable->definition()->traverse_basic_blocks(
+                [&](BasicBlock *bb) noexcept {
+                    expect(bb->is_terminated());
+                    auto *term = bb->terminator();
+                    expect(term != nullptr);
+                    bool seen_term = false;
+                    for (auto *inst : bb->instructions()) {
+                        expect(!seen_term) << "instruction placed after block terminator";
+                        if (inst == term) { seen_term = true; }
+                    }
+                    expect(seen_term);
+                });
+        }
+        auto verification = xir_verify_module(&m);
+        expect(verification.succeeded())
+            << (verification.errors.empty() ?
+                    "unknown XIR verification error" :
+                    verification.errors.front().message.c_str());
+    };
+
+    "rematerializes_empty_post_suspend_merge_indexed_branch_and_returns"_test = [] {
+        Module m;
+        BasicBlock *entry;
+        auto *kernel = make_kernel_with_body(m, entry);
+        auto *mode = kernel->create_value_argument(Type::of<uint>());
+        auto *x = kernel->create_value_argument(Type::of<float>());
+        auto *resume = kernel->create_basic_block();
+        auto *other_arm = kernel->create_basic_block();
+        auto *empty_merge = kernel->create_basic_block();
+        auto *default_arm = kernel->create_basic_block();
+        auto *cross_case = kernel->create_basic_block();
+        auto *cross_resume = kernel->create_basic_block();
+        auto *slot = static_cast<Value *>(nullptr);
+        XIRBuilder b;
+
+        auto one_val = uint32_t{1u};
+        auto *one_u = m.create_constant(Type::of<uint>(), &one_val);
+        auto *one_f = m.create_constant_one(Type::of<float>());
+
+        b.set_insertion_point(entry);
+        slot = b.alloca_local(Type::of<float>());
+        auto *sel = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {mode, one_u});
+        auto *derived_f = b.call(
+            Type::of<float>(), ArithmeticOp::BINARY_ADD, {x, one_f});
+        b.coro_suspend(401u, "entry", nullptr);
+
+        b.set_insertion_point(resume);
+        b.coro_resume(401u, nullptr);
+        auto *tick = b.clock();
+        auto *tick_lt = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+            {tick, m.create_constant_one(Type::of<uint64_t>())});
+        b.cond_br(tick_lt, empty_merge, other_arm);
+
+        b.set_insertion_point(other_arm);
+        b.br(empty_merge);
+
+        b.set_insertion_point(empty_merge);
+        auto *ib = b.indexed_branch(sel);
+        ib->set_default_block(default_arm);
+        ib->add_case(1, cross_case);
+
+        b.set_insertion_point(default_arm);
+        b.store(slot, derived_f);
+        b.return_void();
+
+        b.set_insertion_point(cross_case);
+        b.coro_suspend(403u, "cross-case", nullptr);
+
+        b.set_insertion_point(cross_resume);
+        b.coro_resume(403u, nullptr);
+        b.store(slot, derived_f);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+        expect(cfg.succeeded());
+        auto split =
+            coro_split_pass_run_on_module_with_cfg_and_frame_info(
+                &m, cfg, nullptr);
+        expect(split.succeeded());
+        expect(split.subroutines.size() == 3u);
+        for (auto &sub : split.subroutines) {
+            expect(sub.callable != nullptr);
+            if (sub.callable == nullptr) { continue; }
+            sub.callable->definition()->traverse_basic_blocks(
+                [&](BasicBlock *bb) noexcept {
+                    expect(bb->is_terminated());
+                    auto *term = bb->terminator();
+                    expect(term != nullptr);
+                    bool seen_term = false;
+                    for (auto *inst : bb->instructions()) {
+                        expect(!seen_term) << "instruction placed after block terminator";
+                        if (inst == term) { seen_term = true; }
+                    }
+                    expect(seen_term);
+                });
+        }
+        auto verification = xir_verify_module(&m);
+        expect(verification.succeeded())
+            << (verification.errors.empty() ?
+                    "unknown XIR verification error" :
+                    verification.errors.front().message.c_str());
+    };
 }
 
 int main(int argc, char *argv[]) {

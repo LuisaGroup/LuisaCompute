@@ -265,6 +265,19 @@ public:
         }
     }
 
+    [[nodiscard]] XIRBuilder *active_builder() const noexcept {
+        return _builder;
+    }
+
+    [[nodiscard]] const BasicBlock *current_original_block() const noexcept {
+        return _current_orig_block;
+    }
+
+    void set_active_builder(XIRBuilder *b, const BasicBlock *orig_bb) noexcept {
+        _builder = b;
+        _current_orig_block = orig_bb;
+    }
+
     void set_current_original_block(const BasicBlock *bb) noexcept {
         _current_orig_block = bb;
     }
@@ -356,13 +369,15 @@ public:
                 auto it = _value_map.find(inst);
                 if (it != _value_map.end()) { return it->second; }
                 if (entry_it != _entry_value_map.end()) { return entry_it->second; }
-                if (auto remat = _rematerialized_values.find(inst);
-                    remat != _rematerialized_values.end()) {
-                    for (auto &&candidate : remat->second) {
-                        if (_scope_dominates(
-                                candidate.original_block,
-                                _current_orig_block)) {
-                            return candidate.value;
+                if (_current_orig_block != nullptr) {
+                    if (auto remat = _rematerialized_values.find(inst);
+                        remat != _rematerialized_values.end()) {
+                        for (auto &&candidate : remat->second) {
+                            if (_scope_dominates(
+                                    candidate.original_block,
+                                    _current_orig_block)) {
+                                return candidate.value;
+                            }
                         }
                     }
                 }
@@ -385,11 +400,13 @@ public:
                     if (_replayable.detect(inst)) {
                         auto *cloned = inst->clone_with_metadata(
                             *_builder, *this);
-                        _rematerialized_values[inst].emplace_back(
-                            RematerializedValue{
-                                .original_block =
-                                    _current_orig_block,
-                                .value = cloned});
+                        if (_current_orig_block != nullptr) {
+                            _rematerialized_values[inst].emplace_back(
+                                RematerializedValue{
+                                    .original_block =
+                                        _current_orig_block,
+                                    .value = cloned});
+                        }
                         return cloned;
                     }
                 }
@@ -1379,6 +1396,7 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
     }
 
     b.set_insertion_point(first_cloned_bb);
+    resolver.set_active_builder(&b, scope.blocks.front());
     load_live_values_from_frame(
         b, mod, frame_arg, result, scope, resolver);
 
@@ -1394,6 +1412,9 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
         auto *fb = new_func->create_basic_block();
         XIRBuilder fb_builder;
         fb_builder.set_insertion_point(fb);
+        auto *saved_builder = resolver.active_builder();
+        auto *saved_orig_bb = resolver.current_original_block();
+        resolver.set_active_builder(&fb_builder, nullptr);
         if (auto target_scope = block_to_scope_index.find(target);
             target_scope != block_to_scope_index.end()) {
             auto values = store_values_for_branch_transition(
@@ -1410,6 +1431,7 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
                                        resolver);
             store_frame_token(fb_builder, frame_arg, mod, TERMINAL_TOKEN);
         }
+        resolver.set_active_builder(saved_builder, saved_orig_bb);
         fb_builder.return_void();
         by_target.emplace(target, fb);
         return fb;
@@ -1417,7 +1439,8 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
 
     for (auto *orig_bb : clone_order) {
         auto *cloned_bb = static_cast<BasicBlock *>(resolver.resolve(orig_bb));
-        resolver.set_current_original_block(orig_bb);
+        b.set_insertion_point(cloned_bb);
+        resolver.set_active_builder(&b, orig_bb);
         for (auto *inst : orig_bb->instructions()) {
             auto tag = inst->derived_instruction_tag();
 
@@ -1459,6 +1482,8 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
                 }
                 case DerivedInstructionTag::CONDITIONAL_BRANCH: {
                     auto *cbr = static_cast<ConditionalBranchInst *>(inst);
+                    b.set_insertion_point(cloned_bb);
+                    resolver.set_active_builder(&b, orig_bb);
                     if (auto *selected = scope.selected_successor(orig_bb)) {
                         // Resolve only the executable arm. Resolving a pruned
                         // arm could synthesize a fallback return/token store
@@ -1493,20 +1518,24 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
                 case DerivedInstructionTag::INDEXED_BRANCH: {
                     auto *indexed_branch =
                         static_cast<IndexedBranchInst *>(inst);
+                    b.set_insertion_point(cloned_bb);
+                    resolver.set_active_builder(&b, orig_bb);
                     auto *value =
                         resolver.resolve(indexed_branch->value());
                     auto *default_block = resolve_branch_target(
                         orig_bb, indexed_branch->default_block());
+                    luisa::vector<BasicBlock *> case_blocks;
+                    case_blocks.reserve(indexed_branch->case_count());
+                    for (size_t i = 0u; i < indexed_branch->case_count(); ++i) {
+                        case_blocks.emplace_back(resolve_branch_target(
+                            orig_bb, indexed_branch->case_block(i)));
+                    }
                     b.set_insertion_point(cloned_bb);
                     auto *cloned = b.indexed_branch(value);
                     cloned->set_default_block(default_block);
-                    for (size_t i = 0u;
-                         i < indexed_branch->case_count(); ++i) {
+                    for (size_t i = 0u; i < indexed_branch->case_count(); ++i) {
                         cloned->add_case(
-                            indexed_branch->case_value(i),
-                            resolve_branch_target(
-                                orig_bb,
-                                indexed_branch->case_block(i)));
+                            indexed_branch->case_value(i), case_blocks[i]);
                     }
                     for (auto *metadata :
                          indexed_branch->metadata_list()) {
@@ -1527,6 +1556,7 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
         }
     block_terminated:;
     }
+    resolver.set_active_builder(nullptr, nullptr);
 }
 
 static void instrument_terminal_returns(Module *mod, const CoroCfgDistillResult::Scope &scope,
@@ -1546,12 +1576,14 @@ static void instrument_terminal_returns(Module *mod, const CoroCfgDistillResult:
                                      DerivedInstructionTag::CORO_TERMINATE);
             b.set_insertion_point(term->prev());
             if (!was_suspend && !was_terminal) {
+                resolver.set_active_builder(&b, nullptr);
                 store_live_values_to_frame(b, mod, frame_arg, result,
                                            luisa::span<const size_t>{
                                                scope.live_out_frame_value_indices},
                                            luisa::span<const size_t>{
                                                scope.live_out_frame_value_indices},
                                            resolver);
+                resolver.set_active_builder(nullptr, nullptr);
                 store_frame_token(b, frame_arg, mod, TERMINAL_TOKEN);
             }
         }

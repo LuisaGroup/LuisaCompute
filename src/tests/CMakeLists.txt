@@ -2065,6 +2065,24 @@ if(TEST test_coro_readonly_forwarding_vk)
     set_tests_properties(test_coro_readonly_forwarding_vk PROPERTIES ENVIRONMENT
         "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
 endif()
+luisa_compute_add_test(test_coro_replayable_merge_branch unit/coro/test_coro_replayable_merge_branch.cpp)
+foreach(_replayable_backend IN ITEMS hip fallback vk)
+    string(TOUPPER "${_replayable_backend}" _replayable_backend_option)
+    if(_replayable_backend STREQUAL "vk")
+        set(_replayable_backend_option VULKAN)
+    endif()
+    if(NOT LUISA_COMPUTE_ENABLE_${_replayable_backend_option})
+        continue()
+    endif()
+    add_test(NAME test_coro_replayable_merge_branch_${_replayable_backend}
+        COMMAND test_coro_replayable_merge_branch ${_replayable_backend})
+    set_tests_properties(test_coro_replayable_merge_branch_${_replayable_backend}
+        PROPERTIES LABELS "unit_coro_runtime")
+endforeach()
+if(TEST test_coro_replayable_merge_branch_vk)
+    set_tests_properties(test_coro_replayable_merge_branch_vk PROPERTIES ENVIRONMENT
+        "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
+endif()
 luisa_compute_add_test(test_coro_suspend         unit/dsl/test_coro_suspend.cpp         LABELS "unit;unit_xir;unit_coro")
 luisa_compute_add_test(test_coro_graph unit/coro/test_coro_graph.cpp LABELS "unit;unit_coro")
 luisa_compute_add_test(test_coro_transition_predicates unit/coro/test_coro_transition_predicates.cpp
