@@ -494,12 +494,21 @@ private:
     ValueMap _value_map;
     luisa::vector<const Value *> _value_map_insertion_log;
     luisa::vector<ValueMapFrame> _value_map_stack;
-    struct LoopUpdateContext {
-        const BasicBlock *prepare;
-        const BasicBlock *update;
-        bool emit_update_slice;
+    enum struct ControlScopeKind : uint8_t {
+        LOOP,
+        SWITCH,
     };
-    luisa::vector<LoopUpdateContext> _loop_update_stack;
+    struct ControlScopeContext {
+        ControlScopeKind kind{ControlScopeKind::LOOP};
+        const BasicBlock *prepare{nullptr};
+        const BasicBlock *continue_target{nullptr};
+        const BasicBlock *merge{nullptr};
+        const RefExpr *nonlocal_break_flag{nullptr};
+        bool emit_update_slice{false};
+        bool emitting_update_slice{false};
+        bool propagate_nonlocal_loop_break{false};
+    };
+    luisa::vector<ControlScopeContext> _control_scope_stack;
     // Only a translation root publishes its retained-XIR fingerprint. The
     // snapshot closure already carries every dependency, and folding a
     // dependency fingerprint into the structural hash would make an otherwise
@@ -1264,26 +1273,178 @@ private:
         }
     }
 
+    [[nodiscard]] bool _is_enclosing_exit_target(
+        const BasicBlock *target) const noexcept {
+        if (target == nullptr) { return false; }
+        bool crossed_switch = false;
+        for (auto it = _control_scope_stack.rbegin();
+             it != _control_scope_stack.rend(); ++it) {
+            if (it->kind == ControlScopeKind::SWITCH) {
+                if (!crossed_switch && target == it->merge) { return true; }
+                crossed_switch = true;
+            } else {
+                if (target == it->merge) { return true; }
+                if (!it->emitting_update_slice && target == it->continue_target) {
+                    return true;
+                }
+                break;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool _try_emit_enclosing_exit(
+        const BasicBlock *target,
+        const BasicBlock *stop) noexcept {
+        if (target == nullptr || target == stop) { return false; }
+        bool crossed_switch = false;
+        for (size_t idx = _control_scope_stack.size(); idx-- > 0u;) {
+            const auto scope = _control_scope_stack[idx];
+            if (scope.kind == ControlScopeKind::SWITCH) {
+                if (!crossed_switch && target == scope.merge) {
+                    _current_builder()->break_();
+                    return true;
+                }
+                crossed_switch = true;
+            } else {
+                if (!scope.emitting_update_slice && target == scope.continue_target) {
+                    if (scope.emit_update_slice) {
+                        _control_scope_stack[idx].emitting_update_slice = true;
+                        _emit_block(scope.continue_target, scope.prepare);
+                        _control_scope_stack[idx].emitting_update_slice = false;
+                    }
+                    _current_builder()->continue_();
+                    return true;
+                }
+                if (target == scope.merge) {
+                    if (!crossed_switch) {
+                        _current_builder()->break_();
+                        return true;
+                    }
+                    auto *flag = scope.nonlocal_break_flag;
+                    LUISA_ASSERT(flag != nullptr,
+                                 "XIR-to-AST missing non-local loop break flag for switch exit.");
+                    for (size_t k = idx + 1u; k < _control_scope_stack.size(); ++k) {
+                        if (_control_scope_stack[k].kind == ControlScopeKind::SWITCH) {
+                            _control_scope_stack[k].propagate_nonlocal_loop_break = true;
+                        }
+                    }
+                    _current_builder()->assign(
+                        flag, _current_builder()->literal(Type::of<bool>(), true));
+                    _current_builder()->break_();
+                    return true;
+                }
+                break;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] static bool _loop_needs_nonlocal_switch_break(
+        const BasicBlock *body_entry,
+        const BasicBlock *update_entry,
+        const BasicBlock *loop_prepare,
+        const BasicBlock *loop_merge) noexcept {
+        if (loop_merge == nullptr) { return false; }
+        luisa::unordered_map<const BasicBlock *, uint8_t> visited;
+        luisa::unordered_set<const BasicBlock *> known_switch_merges;
+        luisa::vector<std::pair<const BasicBlock *, uint32_t>> worklist;
+
+        auto enqueue_edge = [&](const BasicBlock *target, uint32_t switch_depth,
+                                bool stop_at_prepare = true) noexcept -> bool {
+            if (target == nullptr || (stop_at_prepare && target == loop_prepare)) {
+                return false;
+            }
+            if (target == loop_merge) { return switch_depth > 0u; }
+            if (switch_depth > 0u && known_switch_merges.contains(target)) {
+                return false;
+            }
+            const uint8_t bit = switch_depth > 0u ? uint8_t{2u} : uint8_t{1u};
+            auto &seen = visited[target];
+            if ((seen & bit) == 0u) {
+                seen |= bit;
+                worklist.emplace_back(target, switch_depth);
+            }
+            return false;
+        };
+
+        if (enqueue_edge(body_entry, 0u, false)) { return true; }
+        if (update_entry != nullptr && enqueue_edge(update_entry, 0u, false)) { return true; }
+
+        for (size_t wi = 0u; wi < worklist.size(); ++wi) {
+            auto [bb, sw_depth] = worklist[wi];
+            if (!bb->is_terminated()) { continue; }
+            auto *term = bb->terminator();
+            switch (term->derived_instruction_tag()) {
+                case DerivedInstructionTag::BRANCH: {
+                    auto *br = static_cast<const BranchInst *>(term);
+                    if (enqueue_edge(br->target_block(), sw_depth)) { return true; }
+                    break;
+                }
+                case DerivedInstructionTag::CONDITIONAL_BRANCH: {
+                    auto *cbr = static_cast<const ConditionalBranchInst *>(term);
+                    if (enqueue_edge(cbr->true_block(), sw_depth) ||
+                        enqueue_edge(cbr->false_block(), sw_depth)) {
+                        return true;
+                    }
+                    break;
+                }
+                case DerivedInstructionTag::BREAK: {
+                    auto *brk = static_cast<const BreakInst *>(term);
+                    if (brk->target_block() == loop_merge && sw_depth > 0u) { return true; }
+                    break;
+                }
+                case DerivedInstructionTag::CONTINUE: {
+                    auto *cont = static_cast<const ContinueInst *>(term);
+                    if (update_entry != nullptr && cont->target_block() == update_entry &&
+                        enqueue_edge(update_entry, sw_depth)) {
+                        return true;
+                    }
+                    break;
+                }
+                case DerivedInstructionTag::IF: {
+                    auto *if_inst = static_cast<const IfInst *>(term);
+                    if (enqueue_edge(if_inst->true_block(), sw_depth) ||
+                        enqueue_edge(if_inst->false_block(), sw_depth) ||
+                        enqueue_edge(if_inst->merge_block(), sw_depth)) {
+                        return true;
+                    }
+                    break;
+                }
+                case DerivedInstructionTag::SWITCH: {
+                    auto *sw = static_cast<const SwitchInst *>(term);
+                    if (sw->merge_block() != nullptr) {
+                        known_switch_merges.emplace(sw->merge_block());
+                    }
+                    for (auto i = 0u; i < sw->case_count(); ++i) {
+                        if (enqueue_edge(sw->case_block(i), sw_depth + 1u)) { return true; }
+                    }
+                    if (enqueue_edge(sw->default_block(), sw_depth + 1u)) { return true; }
+                    if (enqueue_edge(sw->merge_block(), sw_depth)) { return true; }
+                    break;
+                }
+                case DerivedInstructionTag::LOOP: {
+                    auto *inner = static_cast<const LoopInst *>(term);
+                    if (enqueue_edge(inner->merge_block(), sw_depth)) { return true; }
+                    break;
+                }
+                case DerivedInstructionTag::SIMPLE_LOOP: {
+                    auto *inner = static_cast<const SimpleLoopInst *>(term);
+                    if (enqueue_edge(inner->merge_block(), sw_depth)) { return true; }
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        return false;
+    }
+
     void _emit_selection_path(
         const BasicBlock *target,
         const BasicBlock *stop) noexcept {
         if (target == nullptr || target == stop) { return; }
-        // Restructuring represents a physical loop-boundary guard as a
-        // structured selection without an OpSelectionMerge. One arm may point
-        // directly at the enclosing loop's canonical update block instead of
-        // owning a ContinueInst proxy. Recursing through that block as an
-        // ordinary selection arm walks back to the loop prepare and invents an
-        // unstructured cycle. Preserve the edge semantics explicitly: execute
-        // the update slice once, then continue the AST loop.
-        if (!_loop_update_stack.empty() &&
-            target == _loop_update_stack.back().update) {
-            auto context = _loop_update_stack.back();
-            if (context.emit_update_slice) {
-                _emit_block(context.update, context.prepare);
-            }
-            _current_builder()->continue_();
-            return;
-        }
+        if (_try_emit_enclosing_exit(target, stop)) { return; }
         _emit_block(target, stop);
     }
 
@@ -1291,29 +1452,133 @@ private:
         const ConditionalBranchInst *br, const BasicBlock *stop) noexcept {
         auto true_block = br->true_block();
         auto false_block = br->false_block();
+        auto is_region_exit = [&](const BasicBlock *block) noexcept {
+            return block != nullptr &&
+                   (block == stop || _is_enclosing_exit_target(block));
+        };
+        if (is_region_exit(true_block) || is_region_exit(false_block)) {
+            return luisa::optional<const BasicBlock *>{stop};
+        }
         auto branch_target = [](const BasicBlock *block) noexcept -> const BasicBlock * {
+            if (block == nullptr || !block->is_terminated()) { return nullptr; }
             auto term = block->terminator();
             return term != nullptr && term->isa<BranchInst>() ?
                        static_cast<const BranchInst *>(term)->target_block() :
                        nullptr;
         };
-        auto true_target = true_block == stop ? stop : branch_target(true_block);
-        auto false_target = false_block == stop ? stop : branch_target(false_block);
-        if (true_block == stop || false_block == stop) { return stop; }
+        auto true_target = branch_target(true_block);
+        auto false_target = branch_target(false_block);
         if (true_target != nullptr && true_target == false_block) { return false_block; }
         if (false_target != nullptr && false_target == true_block) { return true_block; }
-        if (true_target == false_target) { return luisa::optional<const BasicBlock *>{true_target}; }
+        if (true_target != nullptr && true_target == false_target) {
+            return is_region_exit(true_target) ?
+                       luisa::optional<const BasicBlock *>{stop} :
+                       luisa::optional<const BasicBlock *>{true_target};
+        }
         auto *function = const_cast<Function *>(br->parent_function());
         auto pdom = compute_post_dom_tree(function);
         auto *parent = const_cast<BasicBlock *>(br->parent_block());
         auto *merge = pdom.immediate_post_dominator(parent);
         if (merge == parent) { return luisa::nullopt; }
-        if (merge != nullptr) { return merge; }
+        if (merge != nullptr) {
+            if (is_region_exit(merge)) {
+                return luisa::optional<const BasicBlock *>{stop};
+            }
+            if (stop == nullptr ||
+                !pdom.contains(const_cast<BasicBlock *>(stop)) ||
+                !pdom.strictly_post_dominates(merge, const_cast<BasicBlock *>(stop))) {
+                return merge;
+            }
+        }
         if (stop != nullptr && pdom.contains(const_cast<BasicBlock *>(stop)) &&
             pdom.post_dominates(const_cast<BasicBlock *>(stop), parent)) {
             return stop;
         }
-        return luisa::nullopt;
+        // Check whether both arms stay disjoint and exit cleanly to null, stop,
+        // or an enclosing structured boundary without re-entering an active block.
+        auto collect_region_blocks =
+            [&](const BasicBlock *start,
+                luisa::unordered_set<const BasicBlock *> &out_blocks) noexcept -> bool {
+            luisa::vector<const BasicBlock *> stack;
+            auto push_block = [&](const BasicBlock *b) noexcept -> bool {
+                if (b == nullptr || is_region_exit(b)) { return true; }
+                if (_active_blocks.contains(b)) { return false; }
+                if (out_blocks.emplace(b).second) { stack.emplace_back(b); }
+                return true;
+            };
+            if (!push_block(start)) { return false; }
+            while (!stack.empty()) {
+                auto *cur = stack.back();
+                stack.pop_back();
+                if (!cur->is_terminated()) { continue; }
+                auto *term = cur->terminator();
+                switch (term->derived_instruction_tag()) {
+                    case DerivedInstructionTag::RETURN:
+                    case DerivedInstructionTag::UNREACHABLE:
+                        break;
+                    case DerivedInstructionTag::BRANCH:
+                        if (!push_block(static_cast<const BranchInst *>(term)->target_block())) {
+                            return false;
+                        }
+                        break;
+                    case DerivedInstructionTag::BREAK: {
+                        auto *tgt = static_cast<const BreakInst *>(term)->target_block();
+                        if (!is_region_exit(tgt)) { return false; }
+                        break;
+                    }
+                    case DerivedInstructionTag::CONTINUE: {
+                        auto *tgt = static_cast<const ContinueInst *>(term)->target_block();
+                        if (!is_region_exit(tgt)) { return false; }
+                        break;
+                    }
+                    case DerivedInstructionTag::CONDITIONAL_BRANCH: {
+                        auto *cbr = static_cast<const ConditionalBranchInst *>(term);
+                        if (!push_block(cbr->true_block()) ||
+                            !push_block(cbr->false_block())) {
+                            return false;
+                        }
+                        break;
+                    }
+                    case DerivedInstructionTag::IF: {
+                        auto *if_inst = static_cast<const IfInst *>(term);
+                        if (!push_block(if_inst->true_block()) ||
+                            !push_block(if_inst->false_block()) ||
+                            !push_block(if_inst->merge_block())) {
+                            return false;
+                        }
+                        break;
+                    }
+                    case DerivedInstructionTag::SWITCH: {
+                        auto *sw = static_cast<const SwitchInst *>(term);
+                        if (!push_block(sw->merge_block())) { return false; }
+                        break;
+                    }
+                    case DerivedInstructionTag::LOOP: {
+                        auto *lp = static_cast<const LoopInst *>(term);
+                        if (!push_block(lp->merge_block())) { return false; }
+                        break;
+                    }
+                    case DerivedInstructionTag::SIMPLE_LOOP: {
+                        auto *lp = static_cast<const SimpleLoopInst *>(term);
+                        if (!push_block(lp->merge_block())) { return false; }
+                        break;
+                    }
+                    default:
+                        return false;
+                }
+            }
+            return true;
+        };
+        luisa::unordered_set<const BasicBlock *> true_blocks;
+        luisa::unordered_set<const BasicBlock *> false_blocks;
+        if (!collect_region_blocks(true_block, true_blocks) ||
+            !collect_region_blocks(false_block, false_blocks)) {
+            return luisa::nullopt;
+        }
+        for (auto *b : true_blocks) {
+            if (false_blocks.contains(b)) { return luisa::nullopt; }
+        }
+        return luisa::optional<const BasicBlock *>{stop};
     }
 
     template<typename T>
@@ -1376,37 +1641,52 @@ private:
         }
     }
 
-    void _predeclare_allocas(const BasicBlock *block) noexcept {
-        if (block == nullptr) { return; }
+    void _predeclare_allocas(
+        const BasicBlock *block,
+        luisa::unordered_set<const BasicBlock *> &visited) noexcept {
+        if (block == nullptr || !visited.emplace(block).second) { return; }
         for (auto inst : block->instructions()) {
             switch (inst->derived_instruction_tag()) {
                 case DerivedInstructionTag::ALLOCA: static_cast<void>(_expr(inst)); break;
+                case DerivedInstructionTag::BRANCH: {
+                    auto br = static_cast<const BranchInst *>(inst);
+                    _predeclare_allocas(br->target_block(), visited);
+                    break;
+                }
+                case DerivedInstructionTag::CONDITIONAL_BRANCH: {
+                    auto cbr = static_cast<const ConditionalBranchInst *>(inst);
+                    _predeclare_allocas(cbr->true_block(), visited);
+                    _predeclare_allocas(cbr->false_block(), visited);
+                    break;
+                }
                 case DerivedInstructionTag::IF: {
                     auto if_inst = static_cast<const IfInst *>(inst);
-                    _predeclare_allocas(if_inst->true_block());
-                    _predeclare_allocas(if_inst->false_block());
-                    _predeclare_allocas(if_inst->merge_block());
+                    _predeclare_allocas(if_inst->true_block(), visited);
+                    _predeclare_allocas(if_inst->false_block(), visited);
+                    _predeclare_allocas(if_inst->merge_block(), visited);
                     break;
                 }
                 case DerivedInstructionTag::LOOP: {
                     auto loop = static_cast<const LoopInst *>(inst);
-                    _predeclare_allocas(loop->prepare_block());
-                    _predeclare_allocas(loop->body_block());
-                    _predeclare_allocas(loop->update_block());
-                    _predeclare_allocas(loop->merge_block());
+                    _predeclare_allocas(loop->prepare_block(), visited);
+                    _predeclare_allocas(loop->body_block(), visited);
+                    _predeclare_allocas(loop->update_block(), visited);
+                    _predeclare_allocas(loop->merge_block(), visited);
                     break;
                 }
                 case DerivedInstructionTag::SIMPLE_LOOP: {
                     auto loop = static_cast<const SimpleLoopInst *>(inst);
-                    _predeclare_allocas(loop->body_block());
-                    _predeclare_allocas(loop->merge_block());
+                    _predeclare_allocas(loop->body_block(), visited);
+                    _predeclare_allocas(loop->merge_block(), visited);
                     break;
                 }
                 case DerivedInstructionTag::SWITCH: {
                     auto sw = static_cast<const SwitchInst *>(inst);
-                    for (auto i = 0u; i < sw->case_count(); i++) { _predeclare_allocas(sw->case_block(i)); }
-                    _predeclare_allocas(sw->default_block());
-                    _predeclare_allocas(sw->merge_block());
+                    for (auto i = 0u; i < sw->case_count(); i++) {
+                        _predeclare_allocas(sw->case_block(i), visited);
+                    }
+                    _predeclare_allocas(sw->default_block(), visited);
+                    _predeclare_allocas(sw->merge_block(), visited);
                     break;
                 }
                 default: break;
@@ -1525,8 +1805,11 @@ private:
         return ForLoopPattern{store->variable(), cond_br->condition(), step};
     }
 
-    void _emit_block(const BasicBlock *block, const BasicBlock *stop = nullptr) noexcept {
-        if (block == nullptr || block == stop) { return; }
+    void _emit_block(
+        const BasicBlock *block,
+        const BasicBlock *stop = nullptr,
+        bool allow_entry_at_stop = false) noexcept {
+        if (block == nullptr || (!allow_entry_at_stop && block == stop)) { return; }
         if (!_active_blocks.emplace(block).second) { return; }
         struct ActiveBlockGuard {
             luisa::unordered_set<const BasicBlock *> &active_blocks;
@@ -1603,19 +1886,19 @@ private:
                     return;
                 }
                 case DerivedInstructionTag::BREAK: {
-                    _current_builder()->break_();
+                    auto break_inst = static_cast<const BreakInst *>(inst);
+                    if (break_inst->target_block() == stop ||
+                        !_try_emit_enclosing_exit(break_inst->target_block(), stop)) {
+                        _current_builder()->break_();
+                    }
                     return;
                 }
                 case DerivedInstructionTag::CONTINUE: {
                     auto continue_inst = static_cast<const ContinueInst *>(inst);
                     if (continue_inst->target_block() == stop) { return; }
-                    if (!_loop_update_stack.empty() && continue_inst->target_block() == _loop_update_stack.back().update) {
-                        auto context = _loop_update_stack.back();
-                        if (context.emit_update_slice) {
-                            _emit_block(context.update, context.prepare);
-                        }
+                    if (!_try_emit_enclosing_exit(continue_inst->target_block(), stop)) {
+                        _current_builder()->continue_();
                     }
-                    _current_builder()->continue_();
                     return;
                 }
                 case DerivedInstructionTag::UNREACHABLE: {
@@ -1627,7 +1910,11 @@ private:
                 }
                 case DerivedInstructionTag::BRANCH: {
                     auto br = static_cast<const BranchInst *>(inst);
-                    if (br->target_block() != stop) { _emit_block(br->target_block(), stop); }
+                    auto target = br->target_block();
+                    if (target != nullptr && target != stop &&
+                        !_try_emit_enclosing_exit(target, stop)) {
+                        _emit_block(target, stop);
+                    }
                     return;
                 }
                 case DerivedInstructionTag::CONDITIONAL_BRANCH: {
@@ -1729,22 +2016,40 @@ private:
                 }
                 case DerivedInstructionTag::SIMPLE_LOOP: {
                     auto loop = static_cast<const SimpleLoopInst *>(inst);
+                    const RefExpr *nonlocal_break_flag = nullptr;
+                    if (_loop_needs_nonlocal_switch_break(
+                            loop->body_block(), nullptr,
+                            loop->body_block(), loop->merge_block())) {
+                        nonlocal_break_flag = _current_builder()->local(Type::of<bool>());
+                        _current_builder()->assign(
+                            nonlocal_break_flag,
+                            _current_builder()->literal(Type::of<bool>(), false));
+                    }
                     auto ast_loop = _current_builder()->loop_();
-                    _loop_update_stack.emplace_back(
-                        LoopUpdateContext{
-                            loop->body_block(),
-                            loop->body_block(),
-                            false});
+                    _control_scope_stack.emplace_back(
+                        ControlScopeContext{
+                            .kind = ControlScopeKind::LOOP,
+                            .prepare = loop->body_block(),
+                            .continue_target = loop->body_block(),
+                            .merge = loop->merge_block(),
+                            .nonlocal_break_flag = nonlocal_break_flag,
+                            .emit_update_slice = false});
                     _current_builder()->with(ast_loop->body(), [&] {
-                        _with_value_map_checkpoint([&] { _emit_block(loop->body_block(), loop->merge_block()); });
+                        _with_value_map_checkpoint([&] {
+                            _emit_block(loop->body_block(), loop->body_block(), true);
+                        });
                     });
-                    _loop_update_stack.pop_back();
+                    _control_scope_stack.pop_back();
                     _emit_block(loop->merge_block(), stop);
                     return;
                 }
                 case DerivedInstructionTag::SWITCH: {
                     auto sw = static_cast<const SwitchInst *>(inst);
                     auto ast_switch = _current_builder()->switch_(_expr(sw->value()));
+                    _control_scope_stack.emplace_back(
+                        ControlScopeContext{
+                            .kind = ControlScopeKind::SWITCH,
+                            .merge = sw->merge_block()});
                     _current_builder()->with(ast_switch->body(), [&] {
                         // Preserve the first-occurrence order without relying
                         // on hash-table iteration, and group labels in O(N).
@@ -1819,31 +2124,64 @@ private:
                             });
                         });
                     });
+                    const auto switch_scope = _control_scope_stack.back();
+                    _control_scope_stack.pop_back();
+                    if (switch_scope.propagate_nonlocal_loop_break) {
+                        const RefExpr *flag = nullptr;
+                        for (auto it = _control_scope_stack.rbegin();
+                             it != _control_scope_stack.rend(); ++it) {
+                            if (it->kind == ControlScopeKind::LOOP) {
+                                flag = it->nonlocal_break_flag;
+                                break;
+                            }
+                        }
+                        LUISA_ASSERT(flag != nullptr,
+                                     "XIR-to-AST lost enclosing non-local loop break flag.");
+                        auto *break_if = _current_builder()->if_(flag);
+                        _current_builder()->with(break_if->true_branch(), [&] {
+                            _current_builder()->break_();
+                        });
+                    }
                     _emit_block(sw->merge_block(), stop);
                     return;
                 }
                 case DerivedInstructionTag::LOOP: {
                     auto loop = static_cast<const LoopInst *>(inst);
+                    const RefExpr *nonlocal_break_flag = nullptr;
+                    if (_loop_needs_nonlocal_switch_break(
+                            loop->body_block(), loop->update_block(),
+                            loop->prepare_block(), loop->merge_block())) {
+                        nonlocal_break_flag = _current_builder()->local(Type::of<bool>());
+                        _current_builder()->assign(
+                            nonlocal_break_flag,
+                            _current_builder()->literal(Type::of<bool>(), false));
+                    }
                     if (auto for_loop = _match_for_loop(loop)) {
                         auto ast_for = _current_builder()->for_(_expr(for_loop->variable), _expr(for_loop->condition), _expr(for_loop->step));
-                        _loop_update_stack.emplace_back(
-                            LoopUpdateContext{
-                                loop->prepare_block(),
-                                loop->update_block(),
-                                false});
+                        _control_scope_stack.emplace_back(
+                            ControlScopeContext{
+                                .kind = ControlScopeKind::LOOP,
+                                .prepare = loop->prepare_block(),
+                                .continue_target = loop->update_block(),
+                                .merge = loop->merge_block(),
+                                .nonlocal_break_flag = nonlocal_break_flag,
+                                .emit_update_slice = false});
                         _current_builder()->with(ast_for->body(), [&] {
                             _with_value_map_checkpoint([&] { _emit_block(loop->body_block(), loop->update_block()); });
                         });
-                        _loop_update_stack.pop_back();
+                        _control_scope_stack.pop_back();
                         _emit_block(loop->merge_block(), stop);
                         return;
                     }
                     auto ast_loop = _current_builder()->loop_();
-                    _loop_update_stack.emplace_back(
-                        LoopUpdateContext{
-                            loop->prepare_block(),
-                            loop->update_block(),
-                            true});
+                    _control_scope_stack.emplace_back(
+                        ControlScopeContext{
+                            .kind = ControlScopeKind::LOOP,
+                            .prepare = loop->prepare_block(),
+                            .continue_target = loop->update_block(),
+                            .merge = loop->merge_block(),
+                            .nonlocal_break_flag = nonlocal_break_flag,
+                            .emit_update_slice = true});
                     _current_builder()->with(ast_loop->body(), [&] {
                         _with_value_map_checkpoint([&] {
                             _emit_loop_prepare_prefix(loop->prepare_block());
@@ -1860,7 +2198,7 @@ private:
                             _emit_block(loop->update_block(), loop->prepare_block());
                         });
                     });
-                    _loop_update_stack.pop_back();
+                    _control_scope_stack.pop_back();
                     _emit_block(loop->merge_block(), stop);
                     return;
                 }
@@ -1910,7 +2248,10 @@ private:
             }
             _declare_arguments(f);
             if (f.derived_function_tag() == DerivedFunctionTag::KERNEL) { _current_builder()->set_block_size(static_cast<const KernelFunction &>(f).block_size()); }
-            _predeclare_allocas(f.body_block());
+            {
+                luisa::unordered_set<const BasicBlock *> predeclared_blocks;
+                _predeclare_allocas(f.body_block(), predeclared_blocks);
+            }
             _emit_block(f.body_block());
             _retain_transformed_function(f);
         };
@@ -1985,7 +2326,7 @@ public:
         // completed ordinary callable builders in _function_map are shared.
         LUISA_ASSERT(
             _value_map_stack.empty() && _active_blocks.empty() &&
-                _loop_update_stack.empty() && _translating_functions.empty(),
+                _control_scope_stack.empty() && _translating_functions.empty(),
             "XIR-to-AST root translation started with live per-root state.");
         _value_map.clear();
         _value_map_insertion_log.clear();
@@ -2014,7 +2355,7 @@ public:
             "XIR-to-AST root cache changed during translation.");
         LUISA_ASSERT(
             _value_map_stack.empty() && _active_blocks.empty() &&
-                _loop_update_stack.empty() && _translating_functions.empty(),
+                _control_scope_stack.empty() && _translating_functions.empty(),
             "XIR-to-AST root translation leaked per-root state.");
         return builder;
     }

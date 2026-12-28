@@ -8,6 +8,7 @@
 
 #include <luisa/luisa-compute.h>
 #include <luisa/ast/callable_library.h>
+#include <luisa/coro/schedulers/wavefront.h>
 #include <luisa/core/platform.h>
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/dsl/coro_func.h>
@@ -382,6 +383,220 @@ int main(int argc, char *argv[]) {
                 expect(c->hash() != ast_only_hashes[i]);
             }
             expect(run_scheduler_xir_stats(warm).cached_function_imports == 3_u);
+        }
+    };
+
+    "coro_compile_cache_retains_large_xir_by_default_and_matches_uncached"_test = [&] {
+        auto make_large_coro = [] {
+            return Coroutine<void(Buffer<uint>)>{[](BufferUInt output) {
+                UInt tid = dispatch_x();
+                UInt v = tid ^ 0x9e3779b9u;
+                for (uint i = 0u; i < 1500u; ++i) {
+                    v = (v ^ (i * 0x45d9f3bu + 17u)) + ((v << 3u) ^ (v >> 5u));
+                }
+                $suspend("large_split");
+                for (uint i = 0u; i < 1500u; ++i) {
+                    v = (v + (i * 0x27d4eb2du + 31u)) ^ ((v << 5u) ^ (v >> 3u));
+                }
+                output.write(tid, v);
+            }};
+        };
+        auto continuation_of = [](const Coroutine<void(Buffer<uint>)> &coro, size_t idx) {
+            auto f = coro[idx].function();
+            expect(f.custom_callables().size() == 1_u) << fatal;
+            return *f.custom_callables().begin();
+        };
+        auto count_scheduler_imports = [](const Coroutine<void(Buffer<uint>)> &coro) {
+            Kernel1D sched = [&](BufferUInt output) {
+                auto frame = coro.instantiate(dispatch_id(), dispatch_size());
+                coro.entry()(frame, output);
+                coro.subroutine("large_split")(frame, output);
+            };
+            xir::AST2XIRTranslationStatistics stats{};
+            auto ir = xir::ast_to_xir_translate(sched.function()->function(), {.statistics = &stats});
+            expect(xir::xir_verify_module(ir.get()).succeeded());
+            return stats.cached_function_imports;
+        };
+
+        ScopedTempDir cache_dir{"coro_cache_large_xir_default"};
+        auto cache_dir_str = cache_dir.narrow();
+        ScopedEnvVar env_enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar env_dir{"LUISA_CORO_COMPILE_CACHE_DIR", cache_dir_str.c_str()};
+
+        auto uncached = [&] {
+            ScopedEnvVar disable{"LUISA_CORO_COMPILE_CACHE", "0"};
+            return make_large_coro();
+        }();
+        auto cold = make_large_coro();
+        auto warm = make_large_coro();
+        expect(uncached.subroutine_count() == 2_u &&
+               cold.subroutine_count() == 2_u &&
+               warm.subroutine_count() == 2_u)
+            << fatal;
+        for (size_t i = 0u; i < 2_u; ++i) {
+            auto u = continuation_of(uncached, i);
+            auto c = continuation_of(cold, i);
+            auto w = continuation_of(warm, i);
+            expect(u->has_xir_cache() && u->xir_cache_hash() != 0_u64);
+            expect(c->has_xir_cache() && c->xir_cache_hash() == u->xir_cache_hash() &&
+                   c->resolve_xir_cache() != nullptr);
+            expect(w->has_xir_cache() && w->xir_cache_hash() == u->xir_cache_hash() &&
+                   w->resolve_xir_cache() != nullptr);
+            expect(u->hash() == c->hash());
+            expect(c->hash() == w->hash());
+        }
+        expect(count_scheduler_imports(cold) == 2_u);
+        expect(count_scheduler_imports(warm) == 2_u);
+
+        if (argc > 1) {
+            Context context{argv[0]};
+            auto device = context.create_device(argv[1]);
+            auto stream = device.create_stream();
+            constexpr uint count = 16u;
+            coro::WavefrontCoroSchedulerConfig wf_cfg{};
+            wf_cfg.thread_count = count;
+            wf_cfg.shader_option.enable_cache = false;
+            auto run_coro = [&](const Coroutine<void(Buffer<uint>)> &coro) {
+                coro::WavefrontCoroScheduler<Buffer<uint>> sched{device, coro, wf_cfg};
+                auto out = device.create_buffer<uint>(count);
+                std::array<uint, count> host{};
+                stream << sched(out).dispatch(count)
+                       << out.copy_to(host.data()) << synchronize();
+                return host;
+            };
+            auto h_u = run_coro(uncached);
+            auto h_c = run_coro(cold);
+            auto h_w = run_coro(warm);
+            expect(h_u == h_c && h_c == h_w);
+        }
+    };
+
+    "coro_compile_cache_ast_only_preserves_nested_loop_switch_nonlocal_exit"_test = [&] {
+        auto make_nested_coro = [] {
+            return Coroutine<void(Buffer<uint>)>{[](BufferUInt output) {
+                UInt tid = dispatch_x();
+                UInt outer = 0u;
+                UInt acc = 0u;
+                $while(outer < 3u) {
+                    $suspend("outer_head");
+                    UInt inner = 0u;
+                    $while(inner < 4u) {
+                        UInt sel = (tid + outer + inner) % 3u;
+                        $switch(sel) {
+                            $case(0) {
+                                $suspend("case0_step");
+                                acc += 1u;
+                                $if(inner >= 2u) {
+                                    acc += 100u;
+                                    $break;
+                                };
+                            };
+                            $case(1) {
+                                acc += 20u;
+                                $suspend("case1_exit");
+                                inner = 99u;
+                            };
+                            $default {
+                                $switch((tid ^ outer) & 1u) {
+                                    $case(0) { acc += 30u; };
+                                    $default { acc += 40u; };
+                                };
+                                $suspend("default_exit");
+                                inner = 99u;
+                            };
+                        };
+                        $if(inner >= 99u) {
+                            $break;
+                        };
+                        inner += 1u;
+                    };
+                    // Post-inner-loop work inside outer loop: must execute for every outer iteration.
+                    acc = (acc ^ 0x1357u) + 7u;
+                    outer += 1u;
+                };
+                output.write(tid, acc);
+            }};
+        };
+
+        auto expected_acc = [](uint tid) noexcept -> uint {
+            uint acc = 0u;
+            for (uint outer = 0u; outer < 3u; ++outer) {
+                for (uint inner = 0u; inner < 4u; ++inner) {
+                    const uint sel = (tid + outer + inner) % 3u;
+                    if (sel == 0u) {
+                        acc += 1u;
+                        if (inner >= 2u) {
+                            acc += 100u;
+                            break;
+                        }
+                    } else if (sel == 1u) {
+                        acc += 20u;
+                        break;
+                    } else {
+                        acc += ((tid ^ outer) & 1u) == 0u ? 30u : 40u;
+                        break;
+                    }
+                }
+                acc = (acc ^ 0x1357u) + 7u;
+            }
+            return acc;
+        };
+
+        ScopedTempDir xir_cache_dir{"coro_nested_switch_xir"};
+        auto xir_dir_str = xir_cache_dir.narrow();
+        ScopedTempDir ast_cache_dir{"coro_nested_switch_ast_only"};
+        auto ast_dir_str = ast_cache_dir.narrow();
+
+        auto coro_xir_warm = [&] {
+            ScopedEnvVar env_enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+            ScopedEnvVar env_dir{"LUISA_CORO_COMPILE_CACHE_DIR", xir_dir_str.c_str()};
+            auto cold_xir = make_nested_coro();
+            auto warm_xir = make_nested_coro();
+            expect(cold_xir.subroutine_count() == warm_xir.subroutine_count());
+            return warm_xir;
+        }();
+
+        auto [coro_ast_cold, coro_ast_warm] = [&] {
+            ScopedEnvVar env_enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+            ScopedEnvVar env_dir{"LUISA_CORO_COMPILE_CACHE_DIR", ast_dir_str.c_str()};
+            ScopedEnvVar env_max{"LUISA_CORO_COMPILE_CACHE_XIR_MAX_INSTS", "0"};
+            auto cold_ast = make_nested_coro();
+            auto warm_ast = make_nested_coro();
+            expect(cold_ast.subroutine_count() == coro_xir_warm.subroutine_count());
+            expect(warm_ast.subroutine_count() == coro_xir_warm.subroutine_count());
+            for (size_t i = 0u; i < cold_ast.subroutine_count(); ++i) {
+                expect(cold_ast[i].function().hash() == warm_ast[i].function().hash());
+            }
+            return std::pair{std::move(cold_ast), std::move(warm_ast)};
+        }();
+
+        if (argc > 1) {
+            Context context{argv[0]};
+            auto device = context.create_device(argv[1]);
+            auto stream = device.create_stream();
+            constexpr uint count = 32u;
+            coro::WavefrontCoroSchedulerConfig wf_cfg{};
+            wf_cfg.thread_count = count;
+            wf_cfg.shader_option.enable_cache = false;
+
+            auto run_coro = [&](const Coroutine<void(Buffer<uint>)> &coro) {
+                coro::WavefrontCoroScheduler<Buffer<uint>> sched{device, coro, wf_cfg};
+                auto out = device.create_buffer<uint>(count);
+                std::array<uint, count> host{};
+                stream << sched(out).dispatch(count)
+                       << out.copy_to(host.data()) << synchronize();
+                return host;
+            };
+
+            auto host_xir = run_coro(coro_xir_warm);
+            auto host_ast_cold = run_coro(coro_ast_cold);
+            auto host_ast_warm = run_coro(coro_ast_warm);
+            for (uint tid = 0u; tid < count; ++tid) {
+                const uint exp = expected_acc(tid);
+                expect(host_xir[tid] == exp);
+                expect(host_ast_cold[tid] == exp);
+                expect(host_ast_warm[tid] == exp);
+            }
         }
     };
 }

@@ -1817,6 +1817,273 @@ void reg_xir2ast_direct() {
         expect(counter.stores == 3u);
         expect(counter.returns == 1u);
     };
+
+    "xir_to_ast_nonlocal_switch_break_exits_enclosing_loop_and_preserves_outer_continue"_test = [] {
+        Module module;
+        auto *kernel = module.create_kernel();
+        auto *buffer = kernel->create_resource_argument(Type::buffer(Type::of<uint>()));
+        auto *entry = kernel->create_body_block();
+        auto *outer_loop_block = kernel->create_basic_block();
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *tid = b.call(Type::of<uint32_t>(), ArithmeticOp::EXTRACT,
+                           {module.create_thread_id(),
+                            module.create_constant_zero(Type::of<uint32_t>())});
+        auto *outer_idx = b.alloca_local(Type::of<uint32_t>());
+        auto *inner_idx = b.alloca_local(Type::of<uint32_t>());
+        auto *acc = b.alloca_local(Type::of<uint32_t>());
+        b.store(outer_idx, module.create_constant_zero(Type::of<uint32_t>()));
+        b.store(acc, module.create_constant_zero(Type::of<uint32_t>()));
+        auto *outer_loop = b.simple_loop();
+        outer_loop->set_body_block(outer_loop_block);
+        auto *outer_merge = outer_loop->create_merge_block();
+
+        uint32_t three_v = 3u;
+        uint32_t two_v = 2u;
+        uint32_t four_v = 4u;
+        uint32_t twenty_v = 20u;
+        uint32_t thirty_v = 30u;
+        uint32_t forty_v = 40u;
+        uint32_t hundred_v = 100u;
+        uint32_t sentinel_v = 0x1357u;
+        auto *three_c = module.create_constant(Type::of<uint32_t>(), &three_v);
+        auto *two_c = module.create_constant(Type::of<uint32_t>(), &two_v);
+        auto *four_c = module.create_constant(Type::of<uint32_t>(), &four_v);
+        auto *twenty_c = module.create_constant(Type::of<uint32_t>(), &twenty_v);
+        auto *thirty_c = module.create_constant(Type::of<uint32_t>(), &thirty_v);
+        auto *forty_c = module.create_constant(Type::of<uint32_t>(), &forty_v);
+        auto *hundred_c = module.create_constant(Type::of<uint32_t>(), &hundred_v);
+        auto *sentinel_c = module.create_constant(Type::of<uint32_t>(), &sentinel_v);
+        auto *one_c = module.create_constant_one(Type::of<uint32_t>());
+
+        b.set_insertion_point(outer_loop_block);
+        b.store(inner_idx, module.create_constant_zero(Type::of<uint32_t>()));
+        auto *inner_loop = b.loop();
+        auto *inner_prepare = inner_loop->create_prepare_block();
+        auto *inner_body = inner_loop->create_body_block();
+        auto *inner_update = inner_loop->create_update_block();
+        auto *inner_merge = inner_loop->create_merge_block();
+
+        b.set_insertion_point(inner_prepare);
+        auto *inner_cond = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_LESS,
+            {b.load(Type::of<uint32_t>(), inner_idx), four_c});
+        b.cond_br(inner_cond, inner_body, inner_merge);
+
+        b.set_insertion_point(inner_body);
+        auto *sum_idx = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                               {tid, b.load(Type::of<uint32_t>(), outer_idx)});
+        auto *sum2 = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {sum_idx, b.load(Type::of<uint32_t>(), inner_idx)});
+
+        auto *sel = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_MOD, {sum2, three_c});
+        auto *sw = b.switch_(sel);
+        auto *case0 = sw->create_case_block(0);
+        auto *case1 = sw->create_case_block(1);
+        auto *sw_default = sw->create_default_block();
+        auto *sw_merge = sw->create_merge_block();
+
+        // case 0: conditionally break out of inner_loop via non-local BranchInst(inner_merge)
+        // or continue inner_loop update.
+        b.set_insertion_point(case0);
+        auto *cur_in = b.load(Type::of<uint32_t>(), inner_idx);
+        auto *done_in = b.call(Type::of<bool>(), ArithmeticOp::BINARY_GREATER_EQUAL, {cur_in, two_c});
+        auto *if_in = b.if_(done_in);
+        auto *if_in_t = if_in->create_true_block();
+        auto *if_in_f = if_in->create_false_block();
+        auto *if_in_m = if_in->create_merge_block();
+        b.set_insertion_point(if_in_t);
+        b.store(acc, b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {b.load(Type::of<uint32_t>(), acc), hundred_c}));
+        b.br(inner_merge);
+        b.set_insertion_point(if_in_f);
+        b.store(acc, b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {b.load(Type::of<uint32_t>(), acc), one_c}));
+        b.continue_(inner_update);
+        b.set_insertion_point(if_in_m);
+        b.unreachable_();
+
+        // case 1: direct non-local switch break to inner_merge (canonical representation
+        // emitted by restructure_cfg::canonicalize_nonlocal_switch_breaks).
+        b.set_insertion_point(case1);
+        b.store(acc, b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {b.load(Type::of<uint32_t>(), acc), twenty_c}));
+        b.br(inner_merge);
+
+        // default: nested switch whose arms also non-locally break to inner_merge.
+        b.set_insertion_point(sw_default);
+        auto *nested_sel = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_AND,
+                                  {b.load(Type::of<uint32_t>(), outer_idx), one_c});
+        auto *sw2 = b.switch_(nested_sel);
+        auto *sw2_c0 = sw2->create_case_block(0);
+        auto *sw2_def = sw2->create_default_block();
+        auto *sw2_merge = sw2->create_merge_block();
+        b.set_insertion_point(sw2_c0);
+        b.store(acc, b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {b.load(Type::of<uint32_t>(), acc), thirty_c}));
+        b.br(inner_merge);
+        b.set_insertion_point(sw2_def);
+        b.store(acc, b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                            {b.load(Type::of<uint32_t>(), acc), forty_c}));
+        b.br(inner_merge);
+        b.set_insertion_point(sw2_merge);
+        b.unreachable_();
+
+        b.set_insertion_point(sw_merge);
+        b.unreachable_();
+
+        b.set_insertion_point(inner_update);
+        b.store(inner_idx, b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                                  {b.load(Type::of<uint32_t>(), inner_idx), one_c}));
+        b.br(inner_prepare);
+
+        // Post-inner-loop work inside outer_loop (must NOT be inlined inside switch or dropped!).
+        b.set_insertion_point(inner_merge);
+        b.store(acc, b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_XOR,
+                            {b.load(Type::of<uint32_t>(), acc), sentinel_c}));
+        auto *next_outer = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD,
+                                  {b.load(Type::of<uint32_t>(), outer_idx), one_c});
+        b.store(outer_idx, next_outer);
+        auto *done_outer = b.call(Type::of<bool>(), ArithmeticOp::BINARY_GREATER_EQUAL,
+                                  {next_outer, four_c});
+        auto *if_outer = b.if_(done_outer);
+        auto *if_out_t = if_outer->create_true_block();
+        auto *if_out_f = if_outer->create_false_block();
+        auto *if_out_m = if_outer->create_merge_block();
+        b.set_insertion_point(if_out_t);
+        b.break_(outer_merge);
+        b.set_insertion_point(if_out_f);
+        b.continue_(outer_loop_block);
+        b.set_insertion_point(if_out_m);
+        b.unreachable_();
+
+        b.set_insertion_point(outer_merge);
+        b.call(ResourceWriteOp::BUFFER_WRITE,
+               {buffer, tid, b.load(Type::of<uint32_t>(), acc)});
+        b.return_void();
+
+        expect(xir_verify_function(
+                   kernel,
+                   {.require_no_phi = true,
+                    .require_canonical_break_continue_targets = true})
+                   .succeeded());
+        auto ast = xir_to_ast_translate(*kernel, {});
+        expect(ast != nullptr) << fatal;
+        auto rebuilt = ast_to_xir_translate(ast->function(), {});
+        expect(rebuilt != nullptr) << fatal;
+        expect(xir_verify_module(
+                   rebuilt.get(),
+                   {.require_canonical_break_continue_targets = true})
+                   .succeeded());
+        auto *rebuilt_kernel = first_kernel_definition(rebuilt.get());
+        expect(rebuilt_kernel != nullptr) << fatal;
+        uint xor_count = 0u;
+        uint write_count = 0u;
+        rebuilt_kernel->traverse_instructions([&](const Instruction *inst) noexcept {
+            if (inst->isa<ArithmeticInst>() &&
+                static_cast<const ArithmeticInst *>(inst)->op() == ArithmeticOp::BINARY_BIT_XOR) {
+                ++xor_count;
+            } else if (inst->isa<ResourceWriteInst>() &&
+                       static_cast<const ResourceWriteInst *>(inst)->op() == ResourceWriteOp::BUFFER_WRITE) {
+                ++write_count;
+            }
+        });
+        expect(xor_count == 1u)
+            << "post-inner-loop XOR in inner_merge must survive xir2ast->ast2xir";
+        expect(write_count == 1u)
+            << "outer_merge buffer write must survive xir2ast->ast2xir";
+    };
+
+    "xir_to_ast_cond_br_non_branch_arms_find_merge_and_enclosing_exits"_test = [] {
+        Module module;
+        auto *kernel = module.create_kernel();
+        auto *cond0 = kernel->create_value_argument(Type::of<bool>());
+        auto *cond1 = kernel->create_value_argument(Type::of<bool>());
+        auto *cond2 = kernel->create_value_argument(Type::of<bool>());
+        auto *buffer = kernel->create_resource_argument(Type::buffer(Type::of<uint>()));
+        auto *entry = kernel->create_body_block();
+        auto *arm_t = kernel->create_basic_block();
+        auto *arm_f = kernel->create_basic_block();
+        auto *join = kernel->create_basic_block();
+        XIRBuilder b;
+
+        b.set_insertion_point(entry);
+        auto *local = b.alloca_local(Type::of<uint32_t>());
+        b.store(local, module.create_constant_zero(Type::of<uint32_t>()));
+        b.cond_br(cond0, arm_t, arm_f);
+
+        // Both arms begin with structured IfInst rather than bare BranchInst, so
+        // _find_conditional_branch_merge must not equate nullptr == nullptr.
+        uint32_t ten = 10u, twenty = 20u, forty2 = 42u;
+        auto *c10 = module.create_constant(Type::of<uint32_t>(), &ten);
+        auto *c20 = module.create_constant(Type::of<uint32_t>(), &twenty);
+        auto *c42 = module.create_constant(Type::of<uint32_t>(), &forty2);
+        auto *one = module.create_constant_one(Type::of<uint32_t>());
+        auto *zero = module.create_constant_zero(Type::of<uint32_t>());
+
+        b.set_insertion_point(arm_t);
+        auto *if1 = b.if_(cond1);
+        auto *if1_m = if1->create_merge_block();
+        b.set_insertion_point(if1->create_true_block());
+        b.store(local, one);
+        b.br(if1_m);
+        b.set_insertion_point(if1->create_false_block());
+        b.store(local, c10);
+        b.br(if1_m);
+        b.set_insertion_point(if1_m);
+        b.br(join);
+
+        b.set_insertion_point(arm_f);
+        auto *if2 = b.if_(cond2);
+        auto *if2_m = if2->create_merge_block();
+        b.set_insertion_point(if2->create_true_block());
+        b.store(local, c20);
+        b.br(if2_m);
+        b.set_insertion_point(if2->create_false_block());
+        b.store(local, c42);
+        b.br(if2_m);
+        b.set_insertion_point(if2_m);
+        b.br(join);
+
+        // In join, verify a ConditionalBranchInst whose true arm jumps to switch_merge
+        // and false arm returns cleanly is structured inside SwitchInst.
+        b.set_insertion_point(join);
+        auto *alloca_in_join = b.alloca_local(Type::of<uint32_t>());
+        b.store(alloca_in_join, b.load(Type::of<uint32_t>(), local));
+        auto *sw = b.switch_(b.load(Type::of<uint32_t>(), alloca_in_join));
+        auto *sw_c0 = sw->create_case_block(0);
+        auto *sw_def = sw->create_default_block();
+        auto *sw_merge = sw->create_merge_block();
+        auto *early_ret = kernel->create_basic_block();
+        auto *emit_join = kernel->create_basic_block();
+        b.set_insertion_point(sw_c0);
+        b.cond_br(cond1, emit_join, early_ret);
+        b.set_insertion_point(emit_join);
+        b.store(local, c42);
+        b.br(sw_merge);
+        b.set_insertion_point(early_ret);
+        b.call(ResourceWriteOp::BUFFER_WRITE, {buffer, zero, c10});
+        b.return_void();
+        b.set_insertion_point(sw_def);
+        b.br(sw_merge);
+
+        b.set_insertion_point(sw_merge);
+        b.call(ResourceWriteOp::BUFFER_WRITE, {buffer, zero, b.load(Type::of<uint32_t>(), local)});
+        b.return_void();
+
+        expect(xir_verify_function(
+                   kernel,
+                   {.require_no_phi = true,
+                    .require_canonical_break_continue_targets = true})
+                   .succeeded());
+        auto ast = xir_to_ast_translate(*kernel, {});
+        expect(ast != nullptr) << fatal;
+        StatementCounter counter;
+        ast->body()->accept(counter);
+        expect(counter.switches == 1u);
+        auto rebuilt = ast_to_xir_translate(ast->function(), {});
+        expect(rebuilt != nullptr && xir_verify_module(rebuilt.get()).succeeded());
+    };
 }
 
 void reg_xir2ast_ast_roundtrip() {

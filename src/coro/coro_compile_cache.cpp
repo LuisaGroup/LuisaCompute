@@ -47,12 +47,13 @@ constexpr std::array<std::byte, 8u> kCacheMagic{
 constexpr uint32_t kCacheFormatVersion = 1u;
 // Also key on lowering semantics. The file format did not change, but
 // cached subroutines from earlier lowering passes must not be reused after
-// semantic fixes (merge-phi normalization, loop-redefined SSA spilling).
-constexpr uint32_t kCoroLoweringRevision = 2u;
+// semantic fixes (merge-phi normalization, loop-redefined SSA spilling,
+// default full-XIR retention and xir2ast structured exit lowering).
+constexpr uint32_t kCoroLoweringRevision = 3u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
-constexpr size_t kDefaultXirMaxInsts = 16384u;
+constexpr size_t kDefaultXirMaxInsts = std::numeric_limits<size_t>::max();
 
 struct CoroCacheFileHeader {
     std::array<std::byte, 8u> magic{};
@@ -1193,7 +1194,8 @@ bool coro_compile_cache_should_retain_xir(
     const xir::Module *xir_module) noexcept {
     if (!store_allowed) { return true; }
     const auto max_insts = coro_compile_cache_detail::xir_cache_max_insts();
-    return max_insts > 0u && xir_module != nullptr &&
+    if (max_insts == 0u || xir_module == nullptr) { return false; }
+    return max_insts == std::numeric_limits<size_t>::max() ||
            coro_compile_cache_detail::count_module_instructions(xir_module) <= max_insts;
 }
 
@@ -1334,7 +1336,8 @@ void coro_compile_cache_store(
     const auto max_insts = coro_compile_cache_detail::xir_cache_max_insts();
     if (max_insts > 0u && xir_module != nullptr &&
         continuation_definitions.size() == result.subroutines.size() &&
-        coro_compile_cache_detail::count_module_instructions(xir_module) <= max_insts) {
+        (max_insts == std::numeric_limits<size_t>::max() ||
+         coro_compile_cache_detail::count_module_instructions(xir_module) <= max_insts)) {
         luisa::unordered_map<const xir::FunctionDefinition *, size_t> def_to_idx;
         size_t fn_idx = 0u;
         for (auto *f : xir_module->function_list()) {
