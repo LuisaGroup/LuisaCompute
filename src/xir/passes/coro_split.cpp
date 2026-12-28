@@ -62,6 +62,7 @@ class CoroSplitValueResolver final : public InstructionCloneValueResolver {
 private:
     luisa::unordered_map<const Value *, Value *> _value_map;
     luisa::unordered_map<const Value *, Value *> _entry_value_map;
+    luisa::unordered_map<const Value *, AllocaInst *> _mutable_entry_alloca_map;
     struct RematerializedValue {
         const BasicBlock *original_block;
         Value *value;
@@ -312,6 +313,20 @@ public:
         }
     }
 
+    void map_mutable_entry_alloca(const Value *orig, AllocaInst *slot) noexcept {
+        if (orig != nullptr && slot != nullptr) {
+            _mutable_entry_alloca_map.emplace(orig, slot);
+            if (slot->parent_block() == _alloca_bb) {
+                _alloca_insertion_point = slot;
+            }
+        }
+    }
+
+    [[nodiscard]] AllocaInst *find_mutable_entry_alloca(const Value *orig) const noexcept {
+        auto it = _mutable_entry_alloca_map.find(orig);
+        return it == _mutable_entry_alloca_map.end() ? nullptr : it->second;
+    }
+
     [[nodiscard]] bool has_value(const Value *orig) const noexcept {
         return _value_map.contains(orig);
     }
@@ -357,6 +372,12 @@ public:
             case DerivedValueTag::INSTRUCTION:
             default: {
                 const auto *inst = static_cast<const Instruction *>(value);
+                if (auto *slot = find_mutable_entry_alloca(inst)) {
+                    LUISA_ASSERT(
+                        _builder != nullptr,
+                        "Coro split mutable live-in SSA resolution requires an active builder.");
+                    return _builder->load(inst->type(), slot);
+                }
                 auto entry_it = _entry_value_map.find(inst);
                 if (entry_it != _entry_value_map.end()) {
                     auto *def_block = inst->parent_block();
@@ -1284,7 +1305,11 @@ static void load_live_values_from_frame(XIRBuilder &b, Module *mod, Value *frame
                 b, mod, frame_value, resolver);
             b.store(pointer, loaded);
         } else if (frame_value.access_chain.empty()) {
-            resolver.map_entry_value(frame_value.value, loaded);
+            if (auto *slot = resolver.find_mutable_entry_alloca(frame_value.value)) {
+                b.store(slot, loaded);
+            } else {
+                resolver.map_entry_value(frame_value.value, loaded);
+            }
         } else {
             auto [iter, inserted] = aggregate_reload_indices.try_emplace(
                 frame_value.value, aggregate_reloads.size());
@@ -1303,7 +1328,11 @@ static void load_live_values_from_frame(XIRBuilder &b, Module *mod, Value *frame
         // validate_distilled_cfg proves that these disjoint paths cover every
         // primitive leaf, so no observable component of the reconstructed SSA
         // value remains undefined.
-        resolver.map_entry_value(reload.root, reload.value);
+        if (auto *slot = resolver.find_mutable_entry_alloca(reload.root)) {
+            b.store(slot, reload.value);
+        } else {
+            resolver.map_entry_value(reload.root, reload.value);
+        }
     }
 }
 
@@ -1395,6 +1424,30 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
         resolver.map_value(orig_alloca, cloned_alloca);
     }
 
+    // A live-in SSA value whose defining instruction is also inside this scope
+    // has two reaching definitions in the continuation: the entry reload from
+    // the coroutine frame and the re-executed instruction along an in-scope
+    // loop back-edge. Spill it to an unnamed continuation-local alloca so uses
+    // and subsequent frame stores always observe the latest dynamic definition.
+    b.set_insertion_point(first_cloned_bb);
+    for (auto frame_value_index : scope.live_in_frame_value_indices) {
+        LUISA_DEBUG_ASSERT(frame_value_index < result.frame_values.size(),
+                           "Coroutine frame value index is out of range.");
+        auto *orig_val = result.frame_values[frame_value_index].value;
+        if (orig_val == nullptr || is_memory_frame_value(orig_val) ||
+            !orig_val->isa<Instruction>() || orig_val->is_lvalue() ||
+            orig_val->type() == nullptr || orig_val->type()->is_resource() ||
+            resolver.find_mutable_entry_alloca(orig_val) != nullptr) {
+            continue;
+        }
+        auto *orig_inst = static_cast<const Instruction *>(orig_val);
+        if (!scope_block_set.contains(orig_inst->parent_block())) {
+            continue;
+        }
+        auto *slot = b.alloca_(orig_inst->type(), AllocaOp::LOCAL);
+        resolver.map_mutable_entry_alloca(orig_inst, slot);
+    }
+
     b.set_insertion_point(first_cloned_bb);
     resolver.set_active_builder(&b, scope.blocks.front());
     load_live_values_from_frame(
@@ -1423,12 +1476,6 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
                 fb_builder, mod, frame_arg, result, values.stored, values.live, resolver);
             store_frame_token(fb_builder, frame_arg, mod, result.scopes[target_scope->second].trigger_token);
         } else {
-            store_live_values_to_frame(fb_builder, mod, frame_arg, result,
-                                       luisa::span<const size_t>{
-                                           scope.live_out_frame_value_indices},
-                                       luisa::span<const size_t>{
-                                           scope.live_out_frame_value_indices},
-                                       resolver);
             store_frame_token(fb_builder, frame_arg, mod, TERMINAL_TOKEN);
         }
         resolver.set_active_builder(saved_builder, saved_orig_bb);
@@ -1451,6 +1498,7 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
                 case DerivedInstructionTag::CORO_SUSPEND: {
                     auto *s = static_cast<CoroSuspendInst *>(inst);
                     b.set_insertion_point(cloned_bb);
+                    resolver.set_active_builder(&b, orig_bb);
                     auto values = store_values_for_suspend(result, static_cast<size_t>(scope.scope_id), s->token());
                     store_live_values_to_frame(
                         b, mod, frame_arg, result, values.stored, values.live, resolver);
@@ -1461,12 +1509,6 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
                 }
                 case DerivedInstructionTag::CORO_TERMINATE: {
                     b.set_insertion_point(cloned_bb);
-                    store_live_values_to_frame(b, mod, frame_arg, result,
-                                               luisa::span<const size_t>{
-                                                   scope.live_out_frame_value_indices},
-                                               luisa::span<const size_t>{
-                                                   scope.live_out_frame_value_indices},
-                                               resolver);
                     store_frame_token(b, frame_arg, mod, TERMINAL_TOKEN);
                     auto *cloned = b.return_void();
                     coro_split_clone_instruction_metadata(inst, cloned);
@@ -1547,9 +1589,14 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
                 }
                 default: {
                     b.set_insertion_point(cloned_bb);
+                    resolver.set_active_builder(&b, orig_bb);
                     auto *cloned = inst->clone_with_metadata(b, resolver);
                     LUISA_DEBUG_ASSERT(cloned != nullptr, "Failed to clone instruction.");
-                    resolver.map_value(inst, cloned);
+                    if (auto *slot = resolver.find_mutable_entry_alloca(inst)) {
+                        b.store(slot, cloned);
+                    } else {
+                        resolver.map_value(inst, cloned);
+                    }
                     break;
                 }
             }
@@ -1576,14 +1623,6 @@ static void instrument_terminal_returns(Module *mod, const CoroCfgDistillResult:
                                      DerivedInstructionTag::CORO_TERMINATE);
             b.set_insertion_point(term->prev());
             if (!was_suspend && !was_terminal) {
-                resolver.set_active_builder(&b, nullptr);
-                store_live_values_to_frame(b, mod, frame_arg, result,
-                                           luisa::span<const size_t>{
-                                               scope.live_out_frame_value_indices},
-                                           luisa::span<const size_t>{
-                                               scope.live_out_frame_value_indices},
-                                           resolver);
-                resolver.set_active_builder(nullptr, nullptr);
                 store_frame_token(b, frame_arg, mod, TERMINAL_TOKEN);
             }
         }

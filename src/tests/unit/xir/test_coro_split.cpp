@@ -2149,6 +2149,178 @@ void reg_coro_split() {
                     "unknown XIR verification error" :
                     verification.errors.front().message.c_str());
     };
+
+    "spills_live_in_ssa_values_redefined_by_in_scope_loop_backedge"_test = [] {
+        Module m;
+        BasicBlock *entry;
+        auto *kernel = make_kernel_with_body(m, entry);
+        auto *out_sink = kernel->create_resource_argument(Type::of<Buffer<uint>>());
+        auto *mask = kernel->create_value_argument(Type::of<uint>());
+        auto *loop_header = kernel->create_basic_block();
+        auto *loop_body = kernel->create_basic_block();
+        auto *suspend1 = kernel->create_basic_block();
+        auto *resume1 = kernel->create_basic_block();
+        auto *after_s1 = kernel->create_basic_block();
+        auto *suspend2 = kernel->create_basic_block();
+        auto *resume2 = kernel->create_basic_block();
+        auto *after_s2 = kernel->create_basic_block();
+        auto *exit_bb = kernel->create_basic_block();
+        XIRBuilder b;
+
+        auto *pair_type = Type::structure({Type::of<uint>(), Type::of<uint>()});
+        auto *zero_u = m.create_constant_zero(Type::of<uint>());
+        auto *one_u = m.create_constant_one(Type::of<uint>());
+        auto two_val = uint32_t{2u};
+        auto *two_u = m.create_constant(Type::of<uint>(), &two_val);
+        auto four_val = uint32_t{4u};
+        auto *four_u = m.create_constant(Type::of<uint>(), &four_val);
+
+        b.set_insertion_point(entry);
+        auto *iter_slot = b.alloca_local(Type::of<uint>());
+        iter_slot->set_name("iter");
+        b.store(iter_slot, zero_u);
+        b.br(loop_header);
+
+        b.set_insertion_point(loop_header);
+        auto *cur_iter = b.load(Type::of<uint>(), iter_slot);
+        auto *cont = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {cur_iter, two_u});
+        b.cond_br(cont, loop_body, exit_bb);
+
+        b.set_insertion_point(loop_body);
+        auto *clk = b.clock();
+        auto *clk_u = b.cast_(Type::of<uint>(), xir::CastOp::STATIC_CAST, clk);
+        auto *cur_iter_body = b.load(Type::of<uint>(), iter_slot);
+        auto *v_scalar = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD, {clk_u, cur_iter_body});
+        auto *v_other = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_MUL, {clk_u, two_u});
+        auto *v_agg = b.call(
+            pair_type, ArithmeticOp::AGGREGATE, {v_scalar, v_other});
+        auto *s1_shift = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_SHIFT_RIGHT, {mask, cur_iter_body});
+        auto *s1_bit = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_BIT_AND, {s1_shift, one_u});
+        auto *do_s1 = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL, {s1_bit, zero_u});
+        b.cond_br(do_s1, suspend1, after_s1);
+
+        b.set_insertion_point(suspend1);
+        b.coro_suspend(501u, "s1", nullptr);
+
+        b.set_insertion_point(resume1);
+        b.coro_resume(501u, nullptr);
+        b.br(after_s1);
+
+        b.set_insertion_point(after_s1);
+        auto *s1_field = b.call(Type::of<uint>(), ArithmeticOp::EXTRACT, {v_agg, one_u});
+        auto *s1_sum = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD, {v_scalar, s1_field});
+        b.call(ResourceWriteOp::BUFFER_WRITE, {out_sink, zero_u, s1_sum});
+        auto *cur_iter_s2 = b.load(Type::of<uint>(), iter_slot);
+        auto *s2_shift_base = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_SHIFT_RIGHT, {mask, four_u});
+        auto *s2_shift = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_SHIFT_RIGHT, {s2_shift_base, cur_iter_s2});
+        auto *s2_bit = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_BIT_AND, {s2_shift, one_u});
+        auto *do_s2 = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL, {s2_bit, zero_u});
+        b.cond_br(do_s2, suspend2, after_s2);
+
+        b.set_insertion_point(suspend2);
+        b.coro_suspend(502u, "s2", nullptr);
+
+        b.set_insertion_point(resume2);
+        b.coro_resume(502u, nullptr);
+        b.br(after_s2);
+
+        b.set_insertion_point(after_s2);
+        auto *s2_field0 = b.call(Type::of<uint>(), ArithmeticOp::EXTRACT, {v_agg, zero_u});
+        auto *s2_sum = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD, {v_scalar, s2_field0});
+        b.call(ResourceWriteOp::BUFFER_WRITE, {out_sink, one_u, s2_sum});
+        auto *next_iter = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD,
+            {b.load(Type::of<uint>(), iter_slot), one_u});
+        b.store(iter_slot, next_iter);
+        b.br(loop_header);
+
+        b.set_insertion_point(exit_bb);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+        expect(cfg.succeeded());
+        auto split = coro_split_pass_run_on_module_with_cfg_and_frame_info(
+            &m, cfg, nullptr);
+        expect(split.succeeded());
+        expect(split.subroutines.size() == 3u);
+        auto verification = xir_verify_module(&m);
+        expect(verification.succeeded())
+            << (verification.errors.empty() ?
+                    "unknown XIR verification error" :
+                    verification.errors.front().message.c_str());
+
+        CallableFunction *scope_s2 = nullptr;
+        for (auto &sub : split.subroutines) {
+            if (sub.trigger_token == 502u) {
+                scope_s2 = sub.callable;
+            }
+        }
+        expect(scope_s2 != nullptr);
+        if (scope_s2 != nullptr) {
+            AllocaInst *agg_spill = nullptr;
+            luisa::vector<AllocaInst *> scalar_spills;
+            scope_s2->traverse_instructions([&](Instruction *inst) noexcept {
+                if (inst->derived_instruction_tag() != DerivedInstructionTag::ALLOCA) { return; }
+                auto *alloca_inst = static_cast<AllocaInst *>(inst);
+                if (alloca_inst->name().has_value()) { return; }
+                if (alloca_inst->type() == pair_type) {
+                    agg_spill = alloca_inst;
+                } else if (alloca_inst->type() == Type::of<uint>()) {
+                    scalar_spills.emplace_back(alloca_inst);
+                }
+            });
+            expect(agg_spill != nullptr);
+            expect(!scalar_spills.empty());
+            if (agg_spill != nullptr) {
+                size_t agg_stores = 0u;
+                size_t agg_loads = 0u;
+                scope_s2->traverse_instructions([&](Instruction *inst) noexcept {
+                    if (inst->isa<StoreInst>() &&
+                        static_cast<StoreInst *>(inst)->variable() == agg_spill) {
+                        ++agg_stores;
+                    }
+                    if (inst->isa<LoadInst>() &&
+                        static_cast<LoadInst *>(inst)->variable() == agg_spill) {
+                        ++agg_loads;
+                    }
+                });
+                // One store reloads the aggregate from the frame on resume;
+                // a second store updates it inside the cloned loop body.
+                expect(agg_stores >= 2u);
+                expect(agg_loads >= 2u);
+            }
+            size_t max_scalar_stores = 0u;
+            size_t max_scalar_loads = 0u;
+            for (auto *spill : scalar_spills) {
+                size_t stores = 0u;
+                size_t loads = 0u;
+                scope_s2->traverse_instructions([&](Instruction *inst) noexcept {
+                    if (inst->isa<StoreInst>() &&
+                        static_cast<StoreInst *>(inst)->variable() == spill) {
+                        ++stores;
+                    }
+                    if (inst->isa<LoadInst>() &&
+                        static_cast<LoadInst *>(inst)->variable() == spill) {
+                        ++loads;
+                    }
+                });
+                max_scalar_stores = std::max(max_scalar_stores, stores);
+                max_scalar_loads = std::max(max_scalar_loads, loads);
+            }
+            expect(max_scalar_stores >= 2u);
+            expect(max_scalar_loads >= 2u);
+        }
+    };
 }
 
 int main(int argc, char *argv[]) {
