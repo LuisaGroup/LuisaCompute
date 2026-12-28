@@ -658,6 +658,123 @@ void test_partial_warp_wave_aggregated_atomics(Device &device) {
     for (auto cov : sub_covered) { expect(cov == 1u); }
 }
 
+void test_divergent_warp_aggregated_slot_compaction(Device &device) {
+    // Regression test for SM70+ Independent Thread Scheduling reconvergence
+    // around single-leader warp-aggregated atomics: both wave-atomic-optimizer
+    // rewrites (plain `atomic.fetch_add(1u)` inside a divergent loop with a
+    // NoInline call) and hand-written `if (warp_is_first_active_lane())` +
+    // `warp_read_first_active_lane` compaction must assign every emitted slot
+    // uniquely with zero overwrites and zero unwritten holes.
+    constexpr uint32_t thread_count = 32768u;
+    constexpr uint32_t max_steps = 8u;
+    constexpr uint32_t max_slots = thread_count * 4u;
+    constexpr uint32_t sentinel = 0xffffffffu;
+
+    Callable<uint(uint, uint)> eval_step = [](UInt tid, UInt step) noexcept {
+        luisa::compute::detail::FunctionBuilder::current()->mark_noinline();
+        UInt h = tid * 747796405u + step * 2891336453u + 1u;
+        h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+        h = (h >> 22u) ^ h;
+        return h;
+    };
+
+    auto auto_counter = device.create_buffer<uint32_t>(1u);
+    auto auto_slots = device.create_buffer<uint32_t>(max_slots);
+    auto manual_counter = device.create_buffer<uint32_t>(1u);
+    auto manual_slots = device.create_buffer<uint32_t>(max_slots);
+
+    Kernel1D kernel = [&](BufferUInt ac, BufferUInt as, BufferUInt mc, BufferUInt ms) noexcept {
+        set_block_size(256u, 1u, 1u);
+        auto tid = dispatch_x();
+        UInt steps = (tid % max_steps) + 1u;
+        $for (s, steps) {
+            UInt h = eval_step(tid, s);
+            $if ((h & 3u) == 0u) {
+                auto slot = ac.atomic(0u).fetch_add(1u);
+                $if (slot < max_slots) {
+                    as.write(slot, (tid << 4u) | s);
+                };
+            };
+            $if ((h & 3u) == 1u) {
+                auto n = warp_active_count_bits(true);
+                auto rank = warp_prefix_count_bits(true);
+                UInt base = 0u;
+                $if (warp_is_first_active_lane()) {
+                    base = mc.atomic(0u).fetch_add(n);
+                };
+                auto slot = warp_read_first_active_lane(base) + rank;
+                $if (slot < max_slots) {
+                    ms.write(slot, (tid << 4u) | s);
+                };
+            };
+        };
+    };
+
+    auto shader = device.compile(kernel, {.enable_cache = false});
+    uint32_t expected_auto = 0u;
+    uint32_t expected_manual = 0u;
+    for (uint32_t tid = 0u; tid < thread_count; ++tid) {
+        const uint32_t steps = (tid % max_steps) + 1u;
+        for (uint32_t s = 0u; s < steps; ++s) {
+            uint32_t h = tid * 747796405u + s * 2891336453u + 1u;
+            h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+            h = (h >> 22u) ^ h;
+            if ((h & 3u) == 0u) { ++expected_auto; }
+            if ((h & 3u) == 1u) { ++expected_manual; }
+        }
+    }
+    expect(expected_auto > 0u && expected_auto <= max_slots);
+    expect(expected_manual > 0u && expected_manual <= max_slots);
+
+    const uint32_t zero = 0u;
+    luisa::vector<uint32_t> init_slots(max_slots, sentinel);
+    luisa::vector<uint32_t> host_auto_slots(max_slots, sentinel);
+    luisa::vector<uint32_t> host_manual_slots(max_slots, sentinel);
+    uint32_t host_auto_count = 0u;
+    uint32_t host_manual_count = 0u;
+
+    auto stream = device.create_stream();
+    for (uint32_t round = 0u; round < 4u; ++round) {
+        stream << auto_counter.copy_from(&zero)
+               << manual_counter.copy_from(&zero)
+               << auto_slots.copy_from(init_slots.data())
+               << manual_slots.copy_from(init_slots.data())
+               << shader(auto_counter, auto_slots, manual_counter, manual_slots).dispatch(thread_count)
+               << auto_counter.copy_to(&host_auto_count)
+               << manual_counter.copy_to(&host_manual_count)
+               << auto_slots.copy_to(host_auto_slots.data())
+               << manual_slots.copy_to(host_manual_slots.data())
+               << synchronize();
+
+        expect(host_auto_count == expected_auto);
+        expect(host_manual_count == expected_manual);
+
+        auto verify_compaction = [&](const luisa::vector<uint32_t> &slots, uint32_t count, const char *label) {
+            luisa::vector<uint8_t> seen(thread_count * 16u, 0u);
+            uint32_t unwritten = 0u;
+            uint32_t duplicates = 0u;
+            uint32_t out_of_range = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t v = slots[i];
+                if (v == sentinel) {
+                    ++unwritten;
+                } else if (v >= seen.size()) {
+                    ++out_of_range;
+                } else if (seen[v]) {
+                    ++duplicates;
+                } else {
+                    seen[v] = 1u;
+                }
+            }
+            expect(unwritten == 0u) << label << " round " << round << " had unwritten slots";
+            expect(duplicates == 0u) << label << " round " << round << " had duplicate writes";
+            expect(out_of_range == 0u) << label << " round " << round << " had out-of-range payload";
+        };
+        verify_compaction(host_auto_slots, host_auto_count, "wave_atomic_optimizer");
+        verify_compaction(host_manual_slots, host_manual_count, "manual_warp_compact");
+    }
+}
+
 int main(int argc, char *argv[]) {
     auto dc = luisa::test::create_device_from_ut(argc, argv);
     if (!dc) {
@@ -675,4 +792,5 @@ int main(int argc, char *argv[]) {
     "float_atomic_cross_dispatch_visibility"_test = [&] { test_float_atomic_cross_dispatch_visibility(device); };
     "atomic_aggregate_access"_test = [&] { test_atomic(device); };
     "partial_warp_wave_aggregated_atomics"_test = [&] { test_partial_warp_wave_aggregated_atomics(device); };
+    "divergent_warp_aggregated_slot_compaction"_test = [&] { test_divergent_warp_aggregated_slot_compaction(device); };
 }

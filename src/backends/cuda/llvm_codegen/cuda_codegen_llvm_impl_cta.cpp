@@ -32,8 +32,10 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
     auto reduce_active = [&](llvm::Value *mask, llvm::Value *lane, llvm::Value *value, auto binary_op) noexcept -> llvm::Value * {
         LUISA_DEBUG_ASSERT(value->getType()->isIntOrIntVectorTy(32));
         auto shuffle_idx = [&b, mask](llvm::Value *x, llvm::Value *src_lane) noexcept {
-            return b.CreateIntrinsic(llvm::Intrinsic::nvvm_shfl_sync_idx_i32,
-                                     {mask, x, src_lane, b.getInt32(31)});
+            auto *shfl = b.CreateIntrinsic(llvm::Intrinsic::nvvm_shfl_sync_idx_i32,
+                                           {mask, x, src_lane, b.getInt32(31)});
+            shfl->setConvergent();
+            return shfl;
         };
         auto shuffle_value = [&](llvm::Value *x, llvm::Value *src_lane) noexcept -> llvm::Value * {
             if (auto vt = llvm::dyn_cast<llvm::VectorType>(x->getType())) {
@@ -76,102 +78,62 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
         return shuffle_value(value, first_lane);
     };
 
-    // i1 luisa.warp.prefix.scan.cond(i32 lane, i32 mask, i32 offset)
-    auto reduce_prefix_cond_func = [this] {
-        using namespace std::string_view_literals;
-        constexpr auto name = "luisa.warp.prefix.scan.cond"sv;
-        auto cond = _llvm_module->getFunction(name);
-        if (cond != nullptr) { return cond; }
-        auto i1_type = llvm::Type::getInt1Ty(_llvm_module->getContext());
-        auto i32_type = llvm::Type::getInt32Ty(_llvm_module->getContext());
-        auto func_type = llvm::FunctionType::get(i1_type, {i32_type, i32_type, i32_type}, false);
-        cond = llvm::Function::Create(func_type, llvm::Function::PrivateLinkage, name, *_llvm_module);
-        cond->addFnAttr(llvm::Attribute::AlwaysInline);
-        auto entry_bb = llvm::BasicBlock::Create(_llvm_context, "entry", cond);
-        IB b{entry_bb};
-        auto lane = cond->getArg(0);
-        auto mask = cond->getArg(1);
-        auto offset = cond->getArg(2);
-        auto lane_ge_offset = b.CreateICmpUGE(lane, offset);
-        auto lane_sub_offset = b.CreateSub(lane, offset);
-        auto lane_shift = b.CreateShl(b.getInt32(1), lane_sub_offset);
-        auto is_alive = b.CreateICmpNE(b.CreateAnd(mask, lane_shift), b.getInt32(0));
-        b.CreateRet(b.CreateAnd(lane_ge_offset, is_alive));
-        return cond;
-        // auto true_bb = llvm::BasicBlock::Create(_llvm_context, "exit.true", cond);
-        // auto false_bb = llvm::BasicBlock::Create(_llvm_context, "exit.false", cond);
-        // auto active_bb = llvm::BasicBlock::Create(_llvm_context, "active", cond);
-        // IB func_b{entry_bb};
-        // auto lane = cond->getArg(0);
-        // auto mask = cond->getArg(1);
-        // auto offset = cond->getArg(2);
-        // auto lane_ge_offset = func_b.CreateICmpUGE(lane, offset);
-        // func_b.CreateCondBr(lane_ge_offset, active_bb, false_bb);
-        // func_b.SetInsertPoint(active_bb);
-        // auto relative_offset = func_b.CreateSub(lane, offset, "", true, true);
-        // auto alive_mask = func_b.CreateShl(func_b.getInt32(1), relative_offset, "", true, true);
-        // auto is_alive = func_b.CreateICmpNE(func_b.CreateAnd(mask, alive_mask), func_b.getInt32(0));
-        // func_b.CreateCondBr(is_alive, true_bb, false_bb);
-        // func_b.SetInsertPoint(true_bb);
-        // func_b.CreateRet(func_b.getInt1(true));
-        // func_b.SetInsertPoint(false_bb);
-        // func_b.CreateRet(func_b.getInt1(false));
-        // return cond;
-    };
-
     auto reduce_prefix = [&](llvm::Value *mask, llvm::Value *lane, llvm::Value *unit, llvm::Value *value, auto binary_op) noexcept {
         LUISA_DEBUG_ASSERT(value->getType()->isIntOrIntVectorTy(32));
-        auto shuffle = [&b, mask](llvm::Value *x, auto offset) noexcept {
-            return b.CreateIntrinsic(llvm::Intrinsic::nvvm_shfl_sync_up_i32,
-                                     {mask, x, b.getInt32(offset), b.getInt32(0) /* !!! NOTE: ONYL shfl_sync_up USES 0 !!! */});
+        auto shuffle_idx = [&b, mask](llvm::Value *x, llvm::Value *src_lane) noexcept {
+            auto *shfl = b.CreateIntrinsic(llvm::Intrinsic::nvvm_shfl_sync_idx_i32,
+                                           {mask, x, src_lane, b.getInt32(31)});
+            shfl->setConvergent();
+            return shfl;
         };
-        auto prev_mask = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_read_ptx_sreg_lanemask_lt, {});
-        auto active_prev_mask = b.CreateAnd(prev_mask, mask);
-        auto active_prev_lane = b.CreateSub(b.getInt32(31),
-                                            b.CreateBinaryIntrinsic(llvm::Intrinsic::ctlz, active_prev_mask, b.getInt1(false)),
-                                            "", true, true);
-        // value = shfl_sync_idx(mask, x, active_prev_lane)
-        if (auto vt = llvm::dyn_cast<llvm::VectorType>(value->getType())) {
-            llvm::SmallVector<llvm::Value *, 8> shuffled_values;
-            auto dim = vt->getElementCount().getFixedValue();
-            for (auto i = 0; i < dim; i++) {
-                auto elem = b.CreateExtractElement(value, i);
-                shuffled_values.emplace_back(b.CreateIntrinsic(llvm::Intrinsic::nvvm_shfl_sync_idx_i32,
-                                                               {mask, elem, active_prev_lane, b.getInt32(31)}));
-            }
-            value = _create_llvm_vector(b, shuffled_values);
-        } else {
-            value = b.CreateIntrinsic(llvm::Intrinsic::nvvm_shfl_sync_idx_i32,
-                                      {mask, value, active_prev_lane, b.getInt32(31)});
-        }
-        // value = select(lane == first_active_lane, unit, value)
-        auto first_active_lane = b.CreateBinaryIntrinsic(llvm::Intrinsic::cttz, mask, b.getInt1(true));
-        auto is_first_active = b.CreateICmpEQ(lane, first_active_lane);
-        value = b.CreateSelect(is_first_active, unit, value);
-        // perform shuffles
-        auto cond_func = reduce_prefix_cond_func();
-        for (auto offset = 1u; offset <= 16u; offset *= 2u) {
-            auto shuffled_value = static_cast<llvm::Value *>(nullptr);
-            if (auto vt = llvm::dyn_cast<llvm::VectorType>(value->getType())) {
+        auto shuffle_value = [&](llvm::Value *x, llvm::Value *src_lane) noexcept -> llvm::Value * {
+            if (auto vt = llvm::dyn_cast<llvm::VectorType>(x->getType())) {
                 llvm::SmallVector<llvm::Value *, 8> shuffled_values;
                 auto dim = vt->getElementCount().getFixedValue();
                 for (auto i = 0; i < dim; i++) {
-                    auto elem = b.CreateExtractElement(value, i);
-                    shuffled_values.emplace_back(shuffle(elem, offset));
+                    auto elem = b.CreateExtractElement(x, i);
+                    shuffled_values.emplace_back(shuffle_idx(elem, src_lane));
                 }
-                shuffled_value = _create_llvm_vector(b, shuffled_values);
-            } else {
-                shuffled_value = shuffle(value, offset);
+                return _create_llvm_vector(b, shuffled_values);
             }
-            auto cond = b.CreateCall(cond_func, {lane, mask, b.getInt32(offset)});
-            auto new_value = binary_op(value, shuffled_value);
-            value = b.CreateSelect(cond, new_value, value);
+            return shuffle_idx(x, src_lane);
+        };
+        auto select_value = [&](llvm::Value *cond, llvm::Value *t_val, llvm::Value *f_val) noexcept {
+            if (auto vt = llvm::dyn_cast<llvm::VectorType>(t_val->getType())) {
+                auto vcond = b.CreateVectorSplat(vt->getElementCount().getFixedValue(), cond);
+                return b.CreateSelect(vcond, t_val, f_val);
+            }
+            return b.CreateSelect(cond, t_val, f_val);
+        };
+        // PTX `fns.b32 d, mask, lane, -(d + 1)`: with `lane` active, finds the
+        // active lane of dense rank `rank(lane) - d`, or 0xffffffff if none.
+        // This connects arbitrary sparse active masks (e.g. `tid % 3 != 0`)
+        // where power-of-two `shfl.sync.up` deltas skip over inactive gaps.
+        auto fns = [this, &b](llvm::Value *m, llvm::Value *base, llvm::Value *offset) noexcept {
+            auto llvm_asm = _get_inline_asm("fns.b32 $0, $1, $2, $3;", "=r,r,r,r", false);
+            return b.CreateCall(llvm_asm, {m, base, offset});
+        };
+        auto const_32 = b.getInt32(32);
+        // Exclusive shift: each active lane receives its immediate active predecessor's value (or unit).
+        auto prev_peer = fns(mask, lane, b.getInt32(-2));
+        auto has_prev = b.CreateICmpULT(prev_peer, const_32);
+        auto prev_src = b.CreateSelect(has_prev, prev_peer, lane);
+        value = select_value(has_prev, shuffle_value(value, prev_src), unit);
+        // Compressed Hillis-Steele doubling over active lane ranks.
+        for (auto d = 1u; d < 32u; d <<= 1u) {
+            auto peer = fns(mask, lane, b.getInt32(-static_cast<int32_t>(d + 1u)));
+            auto has_peer = b.CreateICmpULT(peer, const_32);
+            auto src_lane = b.CreateSelect(has_peer, peer, lane);
+            auto shuffled_value = shuffle_value(value, src_lane);
+            auto combined = binary_op(shuffled_value, value);
+            value = select_value(has_peer, combined, value);
         }
         return value;
     };
 
     switch (auto op = inst->op()) {
         case xir::ThreadGroupOp::SHADER_EXECUTION_REORDER: {
+            func_ctx.invalidate_warp_active_mask();
             // no-op in CUDA, while asm sideeffect "call (), _optix_hitobject_reorder, ($0,$1);", "r,r"(i32 %3, i32 %4) in ray tracing shaders
             if (_rt_analysis.uses_ray_tracing) {
                 // we observe almost constant slowdown with SER, so warn our users...
@@ -189,20 +151,22 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
         case xir::ThreadGroupOp::RASTER_QUAD_DDY: LUISA_ERROR_WITH_LOCATION("RASTER_QUAD_DDY is not supported in CUDA backend.");
         case xir::ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE: {// lane_id == ctz(activemask)
             LUISA_DEBUG_ASSERT(inst->type()->is_bool());
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
+            func_ctx.warp_inst_masks[inst] = llvm_active_mask;
             auto llvm_first_active_lane_id = b.CreateBinaryIntrinsic(llvm::Intrinsic::cttz, llvm_active_mask, b.getInt1(true));
             auto llvm_lane_id = _read_warp_lane_id(b, func_ctx);
             return b.CreateICmpEQ(llvm_lane_id, llvm_first_active_lane_id);
         }
         case xir::ThreadGroupOp::WARP_FIRST_ACTIVE_LANE: {// ctz(activemask)
             LUISA_DEBUG_ASSERT(inst->type()->is_int32() || inst->type()->is_uint32());
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
+            func_ctx.warp_inst_masks[inst] = llvm_active_mask;
             return b.CreateBinaryIntrinsic(llvm::Intrinsic::cttz, llvm_active_mask, b.getInt1(true));
         }
         case xir::ThreadGroupOp::WARP_ACTIVE_ALL_EQUAL: {
             LUISA_DEBUG_ASSERT(inst->type()->is_bool_or_bool_vector());
             LUISA_DEBUG_ASSERT(inst->operand_count() == 1 && inst->operand(0)->type()->is_scalar_or_vector());
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
             auto llvm_value = _get_llvm_value(b, func_ctx, inst->operand(0));
             auto llvm_value_type = llvm_value->getType();
             auto llvm_scalar_bitwidth = llvm_value_type->getScalarType()->getPrimitiveSizeInBits();
@@ -262,7 +226,7 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
             LUISA_DEBUG_ASSERT(inst->operand_count() == 1 && inst->type() == inst->operand(0)->type());
             auto llvm_value = _get_llvm_value(b, func_ctx, inst->operand(0));
             LUISA_DEBUG_ASSERT(llvm_value->getType()->isIntOrIntVectorTy());
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
             auto llvm_lane_id = _read_warp_lane_id(b, func_ctx);
             auto [llvm_packed_value, packed_i32_count] = pack_into_i32_vector(llvm_value);
             auto llvm_result_packed = static_cast<llvm::Value *>(llvm::PoisonValue::get(llvm_packed_value->getType()));
@@ -296,8 +260,16 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
             LUISA_DEBUG_ASSERT(inst->type()->is_int32() || inst->type()->is_uint32());
             auto llvm_pred = _get_llvm_value(b, func_ctx, inst->operand(0));
             LUISA_DEBUG_ASSERT(llvm_pred->getType()->isIntegerTy(1));
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
-            auto llvm_ballot = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_vote_ballot_sync, {llvm_active_mask, llvm_pred});
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
+            llvm::Value *llvm_ballot = nullptr;
+            if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(llvm_pred)) {
+                if (c->isZero()) { return b.getInt32(0); }
+                llvm_ballot = llvm_active_mask;
+            } else {
+                auto *ballot = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_vote_ballot_sync, {llvm_active_mask, llvm_pred});
+                ballot->setConvergent();
+                llvm_ballot = ballot;
+            }
             return b.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, llvm_ballot);
         }
         case xir::ThreadGroupOp::WARP_ACTIVE_MAX: [[fallthrough]];
@@ -307,7 +279,7 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
             auto llvm_value = _get_llvm_value(b, func_ctx, inst->operand(0));
             auto llvm_value_type = llvm_value->getType();
             LUISA_DEBUG_ASSERT(llvm_value_type->isIntOrIntVectorTy() || llvm_value_type->isFPOrFPVectorTy());
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
             // we might use nvvm.redux.sync.i32/fp32 on supported archs
             if (op != xir::ThreadGroupOp::WARP_ACTIVE_PRODUCT &&
                 _config.cuda_arch >= nvvm_required_arch_redux_i32 &&
@@ -405,22 +377,33 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
             LUISA_DEBUG_ASSERT(inst->type()->is_bool());
             auto llvm_pred = _get_llvm_value(b, func_ctx, inst->operand(0));
             LUISA_DEBUG_ASSERT(llvm_pred->getType()->isIntegerTy(1));
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
-            return b.CreateIntrinsic(b.getInt1Ty(), llvm::Intrinsic::nvvm_vote_all_sync, {llvm_active_mask, llvm_pred});
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
+            auto *vote = b.CreateIntrinsic(b.getInt1Ty(), llvm::Intrinsic::nvvm_vote_all_sync, {llvm_active_mask, llvm_pred});
+            vote->setConvergent();
+            return vote;
         }
         case xir::ThreadGroupOp::WARP_ACTIVE_ANY: {
             LUISA_DEBUG_ASSERT(inst->type()->is_bool());
             auto llvm_pred = _get_llvm_value(b, func_ctx, inst->operand(0));
             LUISA_DEBUG_ASSERT(llvm_pred->getType()->isIntegerTy(1));
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
-            return b.CreateIntrinsic(b.getInt1Ty(), llvm::Intrinsic::nvvm_vote_any_sync, {llvm_active_mask, llvm_pred});
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
+            auto *vote = b.CreateIntrinsic(b.getInt1Ty(), llvm::Intrinsic::nvvm_vote_any_sync, {llvm_active_mask, llvm_pred});
+            vote->setConvergent();
+            return vote;
         }
         case xir::ThreadGroupOp::WARP_ACTIVE_BIT_MASK: {// uint4(ballot(activemask, pred), 0, 0, 0)
             LUISA_DEBUG_ASSERT(inst->type() == Type::of<int4>() || inst->type() == Type::of<uint4>());
             auto llvm_pred = _get_llvm_value(b, func_ctx, inst->operand(0));
             LUISA_DEBUG_ASSERT(llvm_pred->getType()->isIntegerTy(1));
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
-            auto llvm_ballot = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_vote_ballot_sync, {llvm_active_mask, llvm_pred});
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
+            llvm::Value *llvm_ballot = nullptr;
+            if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(llvm_pred)) {
+                llvm_ballot = c->isZero() ? static_cast<llvm::Value *>(b.getInt32(0)) : llvm_active_mask;
+            } else {
+                auto *ballot = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_vote_ballot_sync, {llvm_active_mask, llvm_pred});
+                ballot->setConvergent();
+                llvm_ballot = ballot;
+            }
             auto llvm_zero = llvm::Constant::getNullValue(llvm::VectorType::get(b.getInt32Ty(), 4, false));
             return b.CreateInsertElement(llvm_zero, llvm_ballot, b.getInt64(0));
         }
@@ -428,9 +411,17 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
             LUISA_DEBUG_ASSERT(inst->type()->is_int32() || inst->type()->is_uint32());
             auto llvm_pred = _get_llvm_value(b, func_ctx, inst->operand(0));
             LUISA_DEBUG_ASSERT(llvm_pred->getType()->isIntegerTy(1));
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
             auto llvm_prefix_mask = _read_warp_prefix_lane_mask(b);
-            auto llvm_ballot = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_vote_ballot_sync, {llvm_active_mask, llvm_pred});
+            llvm::Value *llvm_ballot = nullptr;
+            if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(llvm_pred)) {
+                if (c->isZero()) { return b.getInt32(0); }
+                llvm_ballot = llvm_active_mask;
+            } else {
+                auto *ballot = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_vote_ballot_sync, {llvm_active_mask, llvm_pred});
+                ballot->setConvergent();
+                llvm_ballot = ballot;
+            }
             auto llvm_ballot_and_prefix = b.CreateAnd(llvm_ballot, llvm_prefix_mask);
             return b.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, llvm_ballot_and_prefix);
         }
@@ -439,7 +430,7 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
             auto llvm_value = _get_llvm_value(b, func_ctx, inst->operand(0));
             auto llvm_value_type = llvm_value->getType();
             LUISA_DEBUG_ASSERT(llvm_value_type->isIntOrIntVectorTy() || llvm_value_type->isFPOrFPVectorTy());
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
             auto llvm_lane_id = _read_warp_lane_id(b, func_ctx);
             auto llvm_packed_value = pack_into_i32_vector(llvm_value).first;
             auto llvm_result_packed = static_cast<llvm::Value *>(nullptr);
@@ -474,7 +465,7 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
         }
         case xir::ThreadGroupOp::WARP_READ_LANE: [[fallthrough]];
         case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE: {
-            auto llvm_active_mask = _read_warp_active_lane_mask(b);
+            auto llvm_active_mask = _read_warp_active_lane_mask(b, func_ctx);
             auto llvm_value = _get_llvm_value(b, func_ctx, inst->operand(0));
             auto llvm_lane_id = op == xir::ThreadGroupOp::WARP_READ_LANE ?
                                     _get_llvm_value(b, func_ctx, inst->operand(1)) :
@@ -484,14 +475,16 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
             auto llvm_result_packed = static_cast<llvm::Value *>(llvm::PoisonValue::get(llvm_value_packed->getType()));
             for (auto i = 0; i < llvm_packed_i32_count; i++) {
                 auto llvm_local_elem = b.CreateExtractElement(llvm_value_packed, i);
-                auto llvm_elem_from_lane = b.CreateIntrinsic(
+                auto *llvm_elem_from_lane = b.CreateIntrinsic(
                     llvm::Intrinsic::nvvm_shfl_sync_idx_i32,
                     {llvm_active_mask, llvm_local_elem, llvm_lane_id, b.getInt32(31)});
+                llvm_elem_from_lane->setConvergent();
                 llvm_result_packed = b.CreateInsertElement(llvm_result_packed, llvm_elem_from_lane, i);
             }
             return unpack_from_i32_vector(llvm_result_packed, llvm_value->getType());
         }
         case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK: {
+            func_ctx.invalidate_warp_active_mask();
 #if LLVM_VERSION_MAJOR >= 21
             return b.CreateIntrinsic(llvm::Intrinsic::nvvm_barrier_cta_sync_aligned_all, {b.getInt32(0)});
 #else

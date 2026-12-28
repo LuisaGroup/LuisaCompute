@@ -1375,23 +1375,35 @@ private:
                 auto resume_count = Expr<Buffer<uint>>{*resume_count_buffer};
                 if (warp_aggregate_counts) {
                     $if (warp_active_all_equal(next)) {
-                        auto total = warp_active_count_bits(true);
-                        $if ((next != 0u) & (next < queue_count) &
-                             (warp_prefix_count_bits(true) == 0u)) {
-                            resume_count.atomic(next).fetch_add(total);
+                        $if ((next != 0u) & (next < queue_count)) {
+                            auto total = warp_active_count_bits(true);
+                            $if (warp_is_first_active_lane()) {
+                                resume_count.atomic(next).fetch_add(total);
+                            };
                         };
                     } $else {
                         if (candidates.size() <= 8u) {
-                            auto is_leader = warp_prefix_count_bits(true) == 0u;
+                            // Evaluate every ballot before diverging on the single
+                            // leader lane. Under SM70+ Independent Thread Scheduling,
+                            // branching on the leader between ballots lets non-leader
+                            // lanes run later activemask/ballot ops without the leader
+                            // and drop continuation counts.
+                            auto is_leader = warp_is_first_active_lane();
                             Bool unmatched = (next != 0u) & (next < queue_count);
+                            luisa::vector<UInt> counts;
+                            counts.reserve(candidates.size());
                             for (uint q : candidates) {
                                 auto match_q = (next == q);
                                 unmatched = unmatched & (!match_q);
-                                auto cnt = warp_active_count_bits(match_q);
-                                $if (is_leader & (cnt != 0u)) {
-                                    resume_count.atomic(q).fetch_add(cnt);
-                                };
+                                counts.emplace_back(warp_active_count_bits(match_q));
                             }
+                            $if (is_leader) {
+                                for (size_t idx = 0u; idx < candidates.size(); ++idx) {
+                                    $if (counts[idx] != 0u) {
+                                        resume_count.atomic(candidates[idx]).fetch_add(counts[idx]);
+                                    };
+                                }
+                            };
                             $if (unmatched) {
                                 resume_count.atomic(next).fetch_add(1u);
                             };
@@ -2126,10 +2138,12 @@ private:
                                         auto p = warp_prefix_count_bits(act);
                                         auto wc = warp_active_count_bits(act);
                                         auto wbase = def(0u);
-                                        $if((lane_id == 0u) & (wc != 0u)) {
-                                            wbase = block_meta.atomic(4u).fetch_add(wc);
+                                        $if(warp_is_first_active_lane()) {
+                                            $if(wc != 0u) {
+                                                wbase = block_meta.atomic(4u).fetch_add(wc);
+                                            };
                                         };
-                                        wbase = warp_read_lane(wbase, 0u);
+                                        wbase = warp_read_first_active_lane(wbase);
                                         $if(act) {
                                             tile_out[wbase + p] = s * 256u + tid;
                                         };
@@ -2205,10 +2219,12 @@ private:
                                         auto p = warp_prefix_count_bits(active);
                                         auto wc = warp_active_count_bits(active);
                                         auto wbase = def(0u);
-                                        $if((lane_id == 0u) & (wc != 0u)) {
-                                            wbase = block_meta.atomic(4u).fetch_add(wc);
+                                        $if(warp_is_first_active_lane()) {
+                                            $if(wc != 0u) {
+                                                wbase = block_meta.atomic(4u).fetch_add(wc);
+                                            };
                                         };
-                                        wbase = warp_read_lane(wbase, 0u);
+                                        wbase = warp_read_first_active_lane(wbase);
                                         $if(active) {
                                             index.write(base_out + wbase + p, idx);
                                         };
@@ -2346,10 +2362,12 @@ private:
                         auto lane_prefix = warp_prefix_count_bits(is_active_src);
                         auto warp_total = warp_active_count_bits(is_active_src);
                         auto warp_base = def(0u);
-                        $if (((thread_x() & 31u) == 0u) & (warp_total != 0u)) {
-                            warp_base = global.atomic(count_slot).fetch_add(warp_total);
+                        $if (warp_is_first_active_lane()) {
+                            $if (warp_total != 0u) {
+                                warp_base = global.atomic(count_slot).fetch_add(warp_total);
+                            };
                         };
-                        warp_base = warp_read_lane(warp_base, 0u);
+                        warp_base = warp_read_first_active_lane(warp_base);
                         $if (is_active_src) {
                             auto res = warp_base + lane_prefix;
                             $if (res < empty_count) {

@@ -122,9 +122,16 @@ llvm::Value *CUDACodegenLLVMImpl::_read_kernel_id(IB &, const FunctionContext &f
     return func_ctx.llvm_kernel_id;
 }
 
-llvm::Value *CUDACodegenLLVMImpl::_read_warp_active_lane_mask(IB &b) const noexcept {
-    auto mask = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_activemask, {});
+llvm::Value *CUDACodegenLLVMImpl::_read_warp_active_lane_mask(IB &b, FunctionContext &func_ctx) const noexcept {
+    auto *cur_bb = b.GetInsertBlock();
+    if (func_ctx.cached_warp_mask_block == cur_bb && func_ctx.cached_warp_active_mask != nullptr) {
+        return func_ctx.cached_warp_active_mask;
+    }
+    auto *mask = b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_activemask, {});
+    mask->setConvergent();
     mask->setName("sreg.warp.active.mask");
+    func_ctx.cached_warp_mask_block = cur_bb;
+    func_ctx.cached_warp_active_mask = mask;
     return mask;
 }
 

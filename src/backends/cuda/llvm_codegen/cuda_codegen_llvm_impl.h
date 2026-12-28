@@ -72,9 +72,17 @@ public:
         llvm::DenseMap<const xir::AllocaInst *, llvm::Value *> packed_spill_slots;
         llvm::DenseMap<const xir::Value *, llvm::Value *> local_values;
         llvm::DenseMap<const xir::BasicBlock *, llvm::BasicBlock *> block_exits;
+        llvm::BasicBlock *cached_warp_mask_block{nullptr};
+        llvm::Value *cached_warp_active_mask{nullptr};
+        llvm::DenseMap<const xir::ThreadGroupInst *, llvm::Value *> warp_inst_masks;
         std::vector<const xir::PhiInst *> pending_phi_nodes;
 
         explicit FunctionContext(llvm::Function *f) noexcept;
+
+        void invalidate_warp_active_mask() noexcept {
+            cached_warp_mask_block = nullptr;
+            cached_warp_active_mask = nullptr;
+        }
 
         template<typename T = llvm::Value>
             requires std::derived_from<T, llvm::Value>
@@ -326,7 +334,7 @@ private:
     [[nodiscard]] llvm::Value *_read_warp_size(IB &b, const FunctionContext &func_ctx) const noexcept;
     [[nodiscard]] llvm::Value *_read_warp_lane_id(IB &b, const FunctionContext &func_ctx) const noexcept;
     [[nodiscard]] static llvm::Value *_read_kernel_id(IB &b, const FunctionContext &func_ctx) noexcept;
-    [[nodiscard]] llvm::Value *_read_warp_active_lane_mask(IB &b) const noexcept;
+    [[nodiscard]] llvm::Value *_read_warp_active_lane_mask(IB &b, FunctionContext &func_ctx) const noexcept;
     [[nodiscard]] llvm::Value *_read_warp_prefix_lane_mask(IB &b) const noexcept;
 
     /* the following methods are defined in cuda_codegen_llvm_impl_cast.cpp */

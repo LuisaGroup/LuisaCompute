@@ -527,8 +527,9 @@ static const bool cuda_llvm_optix_ir_requested = [] {
 // Revision 32 expands CUDASurface to 32B and switches direct texture sampling to hardware tex.
 // Revision 33 names compute entries `luisa_kernel_<hash16>` instead of `kernel_main`.
 // Revision 34 adds the post-CFG byte-buffer/early-cse/select-factor cleanup.
+// Revision 35 coalesces same-block activemask, reconverges single-leader warp branches via bar.warp.sync, and uses fns.b32 for sparse warp prefix scans.
 namespace cuda_device_detail_2 {
-static constexpr uint64_t cuda_llvm_cache_revision = 34u;
+static constexpr uint64_t cuda_llvm_cache_revision = 35u;
 
 [[nodiscard]] static uint64_t cuda_llvm_shader_hash(Function kernel, const ShaderOption &option,
                                                    uint32_t cuda_arch) noexcept {

@@ -245,6 +245,334 @@ void luisa_compute_cuda_codegen_llvm_traverse_dom_tree(const xir::DomTree &tree,
     luisa_compute_cuda_codegen_llvm_traverse_dom_tree_impl(visited, tree.root(), f);
 }
 
+[[nodiscard]] const xir::ThreadGroupInst *extract_single_leader_warp_inst(
+    const xir::BasicBlock *bb, const xir::Value *cond) noexcept {
+    if (bb == nullptr || cond == nullptr) { return nullptr; }
+    auto match_is_first = [bb](const xir::Value *v) noexcept -> const xir::ThreadGroupInst * {
+        if (v == nullptr || !v->isa<xir::ThreadGroupInst>()) { return nullptr; }
+        auto *tg = static_cast<const xir::ThreadGroupInst *>(v);
+        return (tg->parent_block() == bb &&
+                tg->op() == xir::ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE) ?
+                   tg :
+                   nullptr;
+    };
+    if (auto *tg = match_is_first(cond)) { return tg; }
+    if (cond->isa<xir::ArithmeticInst>()) {
+        auto *arith = static_cast<const xir::ArithmeticInst *>(cond);
+        if (arith->op() == xir::ArithmeticOp::UNARY_BIT_NOT && arith->operand_count() == 1u) {
+            return match_is_first(arith->operand(0u));
+        }
+        if ((arith->op() == xir::ArithmeticOp::BINARY_EQUAL ||
+             arith->op() == xir::ArithmeticOp::BINARY_NOT_EQUAL) &&
+            arith->operand_count() == 2u) {
+            auto is_lane_id = [](const xir::Value *v) noexcept {
+                return v != nullptr && v->isa<xir::SpecialRegister>() &&
+                       static_cast<const xir::SpecialRegister *>(v)->derived_special_register_tag() ==
+                           xir::DerivedSpecialRegisterTag::WARP_LANE_ID;
+            };
+            auto match_first_lane = [bb](const xir::Value *v) noexcept -> const xir::ThreadGroupInst * {
+                if (v == nullptr || !v->isa<xir::ThreadGroupInst>()) { return nullptr; }
+                auto *tg = static_cast<const xir::ThreadGroupInst *>(v);
+                return (tg->parent_block() == bb &&
+                        tg->op() == xir::ThreadGroupOp::WARP_FIRST_ACTIVE_LANE) ?
+                           tg :
+                           nullptr;
+            };
+            if (is_lane_id(arith->operand(0u))) { return match_first_lane(arith->operand(1u)); }
+            if (is_lane_id(arith->operand(1u))) { return match_first_lane(arith->operand(0u)); }
+        }
+    }
+    return nullptr;
+}
+
+template<typename Visit>
+void visit_xir_cfg_successors(const xir::BasicBlock *bb, Visit &&visit) noexcept {
+    if (bb == nullptr || !bb->is_terminated()) { return; }
+    auto *term = bb->terminator();
+    auto emit = [&](const xir::BasicBlock *target) noexcept {
+        if (target != nullptr) { visit(target); }
+    };
+    switch (term->derived_instruction_tag()) {
+        case xir::DerivedInstructionTag::BRANCH:
+            emit(static_cast<const xir::BranchInst *>(term)->target_block());
+            break;
+        case xir::DerivedInstructionTag::BREAK:
+            emit(static_cast<const xir::BreakInst *>(term)->target_block());
+            break;
+        case xir::DerivedInstructionTag::CONTINUE:
+            emit(static_cast<const xir::ContinueInst *>(term)->target_block());
+            break;
+        case xir::DerivedInstructionTag::CONDITIONAL_BRANCH: {
+            auto *cb = static_cast<const xir::ConditionalBranchInst *>(term);
+            emit(cb->true_block());
+            if (cb->false_block() != cb->true_block()) { emit(cb->false_block()); }
+            break;
+        }
+        case xir::DerivedInstructionTag::IF: {
+            auto *if_inst = static_cast<const xir::IfInst *>(term);
+            emit(if_inst->true_block());
+            if (if_inst->false_block() != if_inst->true_block()) { emit(if_inst->false_block()); }
+            break;
+        }
+        case xir::DerivedInstructionTag::LOOP:
+            emit(static_cast<const xir::LoopInst *>(term)->prepare_block());
+            break;
+        case xir::DerivedInstructionTag::SIMPLE_LOOP:
+            emit(static_cast<const xir::SimpleLoopInst *>(term)->body_block());
+            break;
+        case xir::DerivedInstructionTag::SWITCH:
+        case xir::DerivedInstructionTag::INDEXED_BRANCH: {
+            auto *sw = static_cast<const xir::IndexedBranchTerminatorInstruction *>(term);
+            llvm::SmallPtrSet<const xir::BasicBlock *, 8> seen;
+            if (auto *def_bb = sw->default_block(); def_bb != nullptr && seen.insert(def_bb).second) {
+                emit(def_bb);
+            }
+            for (auto i = 0u; i < sw->case_count(); i++) {
+                if (auto *case_bb = sw->case_block(i); case_bb != nullptr && seen.insert(case_bb).second) {
+                    emit(case_bb);
+                }
+            }
+            break;
+        }
+        case xir::DerivedInstructionTag::RETURN:
+        case xir::DerivedInstructionTag::UNREACHABLE:
+        case xir::DerivedInstructionTag::RASTER_DISCARD:
+            break;
+        default:
+            bb->traverse_successors(false, [&](const xir::BasicBlock *s) noexcept { emit(s); });
+            break;
+    }
+}
+
+// On SM70+ Independent Thread Scheduling, threads skipping a single-leader
+// `if (warp_is_first_active_lane())` block can reach the merge point while the
+// leader stalls on a global atomic or memory op. A fresh `activemask` at the
+// merge would exclude the leader (or merge unrelated cohorts) and broadcast the
+// wrong lane's value in `warp_read_first_active_lane`. Identifying strict SESE
+// single-leader diamonds lets us emit `bar.warp.sync(saved_mask)` at the merge
+// and reuse `saved_mask` across subsequent warp ops in that merge block.
+[[nodiscard]] llvm::DenseMap<const xir::BasicBlock *, const xir::ThreadGroupInst *>
+collect_warp_leader_reconverge_merges(const xir::DomTree &dom_tree) noexcept {
+    llvm::DenseMap<const xir::BasicBlock *, const xir::ThreadGroupInst *> merge_to_leader;
+    struct CandidateBranch {
+        int block_idx;
+        const xir::BasicBlock *block;
+        const xir::ThreadGroupInst *leader_inst;
+        int succ0;
+        int succ1;
+    };
+    luisa::vector<const xir::BasicBlock *> blocks;
+    llvm::DenseMap<const xir::BasicBlock *, int> block_to_idx;
+    luisa_compute_cuda_codegen_llvm_traverse_dom_tree(dom_tree, [&](const xir::BasicBlock *bb) noexcept {
+        if (bb == nullptr) { return; }
+        auto idx = static_cast<int>(blocks.size());
+        blocks.emplace_back(bb);
+        block_to_idx.try_emplace(bb, idx);
+    });
+    const int n = static_cast<int>(blocks.size());
+    if (n < 2) { return merge_to_leader; }
+
+    luisa::vector<CandidateBranch> candidates;
+    for (int i = 0; i < n; ++i) {
+        auto *bb = blocks[i];
+        if (!bb->is_terminated()) { continue; }
+        auto *term = bb->terminator();
+        const xir::Value *cond = nullptr;
+        const xir::BasicBlock *t_bb = nullptr;
+        const xir::BasicBlock *f_bb = nullptr;
+        if (term->isa<xir::ConditionalBranchInst>()) {
+            auto *cb = static_cast<const xir::ConditionalBranchInst *>(term);
+            cond = cb->condition();
+            t_bb = cb->true_block();
+            f_bb = cb->false_block();
+        } else if (term->isa<xir::IfInst>()) {
+            auto *if_inst = static_cast<const xir::IfInst *>(term);
+            cond = if_inst->condition();
+            t_bb = if_inst->true_block();
+            f_bb = if_inst->false_block();
+        } else {
+            continue;
+        }
+        if (t_bb == nullptr || f_bb == nullptr || t_bb == f_bb) { continue; }
+        auto *leader_inst = extract_single_leader_warp_inst(bb, cond);
+        if (leader_inst == nullptr) { continue; }
+        auto it_t = block_to_idx.find(t_bb);
+        auto it_f = block_to_idx.find(f_bb);
+        if (it_t == block_to_idx.end() || it_f == block_to_idx.end()) { continue; }
+        candidates.emplace_back(CandidateBranch{i, bb, leader_inst, it_t->second, it_f->second});
+    }
+    if (candidates.empty()) { return merge_to_leader; }
+
+    const int exit_idx = n;
+    luisa::vector<llvm::SmallVector<int, 4>> succs(n + 1);
+    luisa::vector<llvm::SmallVector<int, 4>> preds(n + 1);
+    luisa::vector<llvm::SmallVector<int, 4>> rev_succs(n + 1);
+    for (int u = 0; u < n; ++u) {
+        visit_xir_cfg_successors(blocks[u], [&](const xir::BasicBlock *s_bb) noexcept {
+            if (auto it = block_to_idx.find(s_bb); it != block_to_idx.end()) {
+                succs[u].emplace_back(it->second);
+            }
+        });
+        if (succs[u].empty()) {
+            succs[u].emplace_back(exit_idx);
+            rev_succs[exit_idx].emplace_back(u);
+        } else {
+            for (int v : succs[u]) {
+                preds[v].emplace_back(u);
+                rev_succs[v].emplace_back(u);
+            }
+        }
+    }
+
+    // Iterative DFS over the reverse CFG rooted at virtual exit to compute RPO.
+    luisa::vector<uint8_t> visited(n + 1, 0u);
+    luisa::vector<int> postorder;
+    postorder.reserve(n + 1);
+    luisa::vector<std::pair<int, size_t>> stack;
+    stack.reserve(n + 1);
+    visited[exit_idx] = 1u;
+    stack.emplace_back(exit_idx, 0u);
+    while (!stack.empty()) {
+        auto &[u, next_edge] = stack.back();
+        if (next_edge < rev_succs[u].size()) {
+            int v = rev_succs[u][next_edge++];
+            if (!visited[v]) {
+                visited[v] = 1u;
+                stack.emplace_back(v, 0u);
+            }
+        } else {
+            postorder.emplace_back(u);
+            stack.pop_back();
+        }
+    }
+    luisa::vector<int> rpo(postorder.rbegin(), postorder.rend());
+    luisa::vector<int> rpo_num(n + 1, -1);
+    for (int i = 0; i < static_cast<int>(rpo.size()); ++i) {
+        rpo_num[rpo[i]] = i;
+    }
+
+    // Cooper-Harvey-Kennedy immediate post-dominators.
+    luisa::vector<int> ipdom(n + 1, -1);
+    ipdom[exit_idx] = exit_idx;
+    auto intersect = [&](int a, int b) noexcept {
+        while (a != b) {
+            while (rpo_num[a] > rpo_num[b]) { a = ipdom[a]; }
+            while (rpo_num[b] > rpo_num[a]) { b = ipdom[b]; }
+        }
+        return a;
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int u : rpo) {
+            if (u == exit_idx) { continue; }
+            int new_ipdom = -1;
+            for (int s : succs[u]) {
+                if (ipdom[s] == -1) { continue; }
+                new_ipdom = (new_ipdom == -1) ? s : intersect(s, new_ipdom);
+            }
+            if (new_ipdom != -1 && ipdom[u] != new_ipdom) {
+                ipdom[u] = new_ipdom;
+                changed = true;
+            }
+        }
+    }
+
+    auto has_forbidden_region_op = [](const xir::BasicBlock *bb) noexcept {
+        for (auto *inst : bb->instructions()) {
+            if (inst->isa<xir::ThreadGroupInst>()) {
+                auto op = static_cast<const xir::ThreadGroupInst *>(inst)->op();
+                if (op == xir::ThreadGroupOp::SYNCHRONIZE_BLOCK ||
+                    op == xir::ThreadGroupOp::SHADER_EXECUTION_REORDER) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    luisa::vector<int> region_mark(n + 1, 0);
+    luisa::vector<int> rev_mark(n + 1, 0);
+    int stamp = 0;
+    luisa::vector<int> worklist;
+    luisa::vector<int> region_nodes;
+    for (const auto &cand : candidates) {
+        int b_idx = cand.block_idx;
+        int m_idx = ipdom[b_idx];
+        if (m_idx < 0 || m_idx == exit_idx || m_idx == b_idx) { continue; }
+        auto *b_bb = const_cast<xir::BasicBlock *>(cand.block);
+        auto *m_bb = const_cast<xir::BasicBlock *>(blocks[m_idx]);
+        if (!dom_tree.dominates(b_bb, m_bb)) { continue; }
+        if (merge_to_leader.contains(m_bb)) { continue; }
+
+        ++stamp;
+        worklist.clear();
+        region_nodes.clear();
+        bool valid = true;
+        auto enqueue = [&](int node) noexcept {
+            if (node == m_idx) { return; }
+            if (node == b_idx || node == exit_idx) {
+                valid = false;
+                return;
+            }
+            if (region_mark[node] != stamp) {
+                region_mark[node] = stamp;
+                worklist.emplace_back(node);
+                region_nodes.emplace_back(node);
+            }
+        };
+        enqueue(cand.succ0);
+        enqueue(cand.succ1);
+        for (size_t wi = 0u; valid && wi < worklist.size(); ++wi) {
+            int u = worklist[wi];
+            auto *u_bb = const_cast<xir::BasicBlock *>(blocks[u]);
+            if (!dom_tree.dominates(b_bb, u_bb) || has_forbidden_region_op(u_bb)) {
+                valid = false;
+                break;
+            }
+            if (succs[u].empty()) {
+                valid = false;
+                break;
+            }
+            for (int v : succs[u]) {
+                enqueue(v);
+                if (!valid) { break; }
+            }
+        }
+        if (!valid) { continue; }
+
+        // Every predecessor of M must be B or strictly inside the SESE region
+        // (rules out loop backedges re-entering M with a diverging subset).
+        for (int p : preds[m_idx]) {
+            if (p != b_idx && region_mark[p] != stamp) {
+                valid = false;
+                break;
+            }
+        }
+        if (!valid) { continue; }
+
+        // Every block inside the SESE region must be able to reach M.
+        worklist.clear();
+        rev_mark[m_idx] = stamp;
+        worklist.emplace_back(m_idx);
+        size_t reached_region = 0u;
+        for (size_t wi = 0u; wi < worklist.size(); ++wi) {
+            int u = worklist[wi];
+            for (int p : preds[u]) {
+                if (region_mark[p] == stamp && rev_mark[p] != stamp) {
+                    rev_mark[p] = stamp;
+                    ++reached_region;
+                    worklist.emplace_back(p);
+                }
+            }
+        }
+        if (reached_region != region_nodes.size()) { continue; }
+
+        merge_to_leader.try_emplace(m_bb, cand.leader_inst);
+    }
+    return merge_to_leader;
+}
+
 }// namespace
 
 llvm::BasicBlock *CUDACodegenLLVMImpl::_translate_function_definition(FunctionContext &func_ctx, const xir::FunctionDefinition *f) noexcept {
@@ -298,14 +626,34 @@ llvm::BasicBlock *CUDACodegenLLVMImpl::_translate_function_definition(FunctionCo
     // which are handled separately after all blocks are generated
     auto dom_tree = xir::compute_dom_tree(const_cast<xir::FunctionDefinition *>(f));
     LUISA_ASSERT(dom_tree.root()->block() == f->body_block());
+    auto warp_reconverge_merges = collect_warp_leader_reconverge_merges(dom_tree);
     luisa::unordered_set<const xir::BasicBlock *> translated_blocks;
-    luisa_compute_cuda_codegen_llvm_traverse_dom_tree(dom_tree, [this, &func_ctx, &translated_blocks](const xir::BasicBlock *bb) noexcept {
+    luisa_compute_cuda_codegen_llvm_traverse_dom_tree(dom_tree, [this, &func_ctx, &translated_blocks, &warp_reconverge_merges](const xir::BasicBlock *bb) noexcept {
         translated_blocks.emplace(bb);
         auto llvm_bb = func_ctx.get_local_value<llvm::BasicBlock>(bb);
         IB b{llvm_bb};
+        func_ctx.invalidate_warp_active_mask();
+        auto reconverge_iter = warp_reconverge_merges.find(bb);
+        bool pending_warp_reconverge = reconverge_iter != warp_reconverge_merges.end();
+        auto emit_pending_warp_reconverge = [&]() noexcept {
+            if (!pending_warp_reconverge) { return; }
+            pending_warp_reconverge = false;
+            auto mask_iter = func_ctx.warp_inst_masks.find(reconverge_iter->second);
+            if (mask_iter != func_ctx.warp_inst_masks.end() && mask_iter->second != nullptr) {
+                auto *saved_mask = mask_iter->second;
+                auto *sync_call = b.CreateIntrinsic(llvm::Intrinsic::nvvm_bar_warp_sync, {saved_mask});
+                sync_call->setConvergent();
+                func_ctx.cached_warp_mask_block = b.GetInsertBlock();
+                func_ctx.cached_warp_active_mask = saved_mask;
+            }
+        };
         for (auto inst : bb->instructions()) {
+            if (!inst->isa<xir::PhiInst>()) {
+                emit_pending_warp_reconverge();
+            }
             _translate_instruction(b, func_ctx, inst);
         }
+        emit_pending_warp_reconverge();
         // One XIR instruction can expand into several LLVM blocks. Branch
         // targets still use the entry, while outgoing PHI edges use the exit.
         func_ctx.block_exits.try_emplace(bb, b.GetInsertBlock());

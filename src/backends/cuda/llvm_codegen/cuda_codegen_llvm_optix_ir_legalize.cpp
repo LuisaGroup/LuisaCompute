@@ -432,6 +432,7 @@ struct SurfaceMemoryOperation {
     llvm::SmallVector<llvm::Function *, 16u> declarations;
     auto is_warp_sync = [](llvm::Intrinsic::ID id) noexcept {
         switch (id) {
+            case llvm::Intrinsic::nvvm_bar_warp_sync:
             case llvm::Intrinsic::nvvm_vote_ballot_sync:
             case llvm::Intrinsic::nvvm_vote_all_sync:
             case llvm::Intrinsic::nvvm_vote_any_sync:
@@ -477,8 +478,19 @@ struct SurfaceMemoryOperation {
         builder.SetCurrentDebugLocation(call->getDebugLoc());
         llvm::Value *replacement = nullptr;
         switch (id) {
+            case llvm::Intrinsic::nvvm_bar_warp_sync: {
+                auto *fn_type = llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()), {i32}, false);
+                auto *body = llvm::InlineAsm::get(fn_type, "bar.warp.sync $0;", "r", true);
+                auto *sync_call = builder.CreateCall(fn_type, body, {call->getArgOperand(0u)});
+                sync_call->setDoesNotThrow();
+                sync_call->setConvergent();
+                sync_call->setDebugLoc(call->getDebugLoc());
+                call->eraseFromParent();
+                continue;
+            }
             case llvm::Intrinsic::nvvm_vote_all_sync:
             case llvm::Intrinsic::nvvm_vote_any_sync:
+            case llvm::Intrinsic::nvvm_bar_warp_sync:
             case llvm::Intrinsic::nvvm_vote_ballot_sync: {
                 auto *fn_type = llvm::FunctionType::get(pair_type, {i32, i32, i1}, false);
                 auto callee = get_nvvm_fn("llvm.nvvm.vote.sync", fn_type, true);

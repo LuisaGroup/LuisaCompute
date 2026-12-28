@@ -75,6 +75,36 @@ void CUDACodegenLLVMImpl::_translate_instruction(IB &b, FunctionContext &func_ct
         default: LUISA_ERROR("Unknown instruction tag {}.", xir::to_string(inst->derived_instruction_tag()));
     }
 #undef LUISA_CUDA_LLVM_TRANSLATE_INST_CASE
+    switch (inst->derived_instruction_tag()) {
+        case xir::DerivedInstructionTag::CALL:
+        case xir::DerivedInstructionTag::RAY_QUERY_LOOP:
+        case xir::DerivedInstructionTag::RAY_QUERY_DISPATCH:
+        case xir::DerivedInstructionTag::RAY_QUERY_PIPELINE:
+        case xir::DerivedInstructionTag::AUTODIFF_SCOPE:
+        case xir::DerivedInstructionTag::OUTLINE:
+        case xir::DerivedInstructionTag::PRINT:
+        case xir::DerivedInstructionTag::ASSERT:
+        case xir::DerivedInstructionTag::DEBUG_BREAK:
+            func_ctx.invalidate_warp_active_mask();
+            break;
+        case xir::DerivedInstructionTag::RESOURCE_QUERY: {
+            switch (static_cast<const xir::ResourceQueryInst *>(inst)->op()) {
+                case xir::ResourceQueryOp::RAY_TRACING_TRACE_CLOSEST:
+                case xir::ResourceQueryOp::RAY_TRACING_TRACE_ANY:
+                case xir::ResourceQueryOp::RAY_TRACING_QUERY_ALL:
+                case xir::ResourceQueryOp::RAY_TRACING_QUERY_ANY:
+                case xir::ResourceQueryOp::RAY_TRACING_TRACE_CLOSEST_MOTION_BLUR:
+                case xir::ResourceQueryOp::RAY_TRACING_TRACE_ANY_MOTION_BLUR:
+                case xir::ResourceQueryOp::RAY_TRACING_QUERY_ALL_MOTION_BLUR:
+                case xir::ResourceQueryOp::RAY_TRACING_QUERY_ANY_MOTION_BLUR:
+                    func_ctx.invalidate_warp_active_mask();
+                    break;
+                default: break;
+            }
+            break;
+        }
+        default: break;
+    }
     if (result != nullptr) {
         func_ctx.local_values.try_emplace(inst, result);
     }
