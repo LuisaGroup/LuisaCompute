@@ -2066,6 +2066,8 @@ if(TEST test_coro_readonly_forwarding_vk)
         "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
 endif()
 luisa_compute_add_test(test_coro_replayable_merge_branch unit/coro/test_coro_replayable_merge_branch.cpp)
+target_compile_options(test_coro_replayable_merge_branch PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(_replayable_backend IN ITEMS hip fallback vk)
     string(TOUPPER "${_replayable_backend}" _replayable_backend_option)
     if(_replayable_backend STREQUAL "vk")
