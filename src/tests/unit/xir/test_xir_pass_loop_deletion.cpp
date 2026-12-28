@@ -819,6 +819,68 @@ void reg_loop_deletion_dead_loop() {
         expect(loop_count == 0u);
         expect(store_count == 1u);
     };
+
+    "loop_deletion_negated_argument_condition_does_not_crash"_test = [] {
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *arg = kernel->create_value_argument(Type::of<bool>());
+        auto *owner = kernel->create_body_block();
+        auto *def = kernel->definition();
+        XIRBuilder b;
+        b.set_insertion_point(owner);
+        auto *sink = b.alloca_local(Type::of<uint>());
+        auto *loop = b.loop();
+        auto *prepare = loop->create_prepare_block();
+        auto *body = loop->create_body_block();
+        auto *update = loop->create_update_block();
+        auto *merge = loop->create_merge_block();
+
+        b.set_insertion_point(prepare);
+        auto *not_arg = b.call(Type::of<bool>(), ArithmeticOp::UNARY_BIT_NOT, {arg});
+        auto *not_not_arg = b.call(Type::of<bool>(), ArithmeticOp::UNARY_BIT_NOT, {not_arg});
+        b.cond_br(not_not_arg, body, merge);
+
+        b.set_insertion_point(body);
+        b.store(sink, m.create_constant_one(Type::of<uint>()));
+        b.br(update);
+
+        b.set_insertion_point(update);
+        b.br(prepare);
+
+        b.set_insertion_point(merge);
+        b.return_void();
+
+        auto info = loop_deletion_pass_run_on_function(def);
+        expect(!info.changed());
+        expect_module_valid(m);
+    };
+
+    "loop_deletion_negated_constant_false_continuing_header_does_not_crash"_test = [] {
+        LoopFixture fix;
+        auto &m = fix.m;
+        auto *def = fix.kernel->definition();
+        fix.b.set_insertion_point(fix.owner->instructions().head_sentinel());
+        auto *sink = fix.b.alloca_local(Type::of<uint>());
+
+        fix.b.set_insertion_point(fix.prepare);
+        auto *f = m.create_constant_zero(Type::of<bool>());
+        auto *not_f = fix.b.call(Type::of<bool>(), ArithmeticOp::UNARY_BIT_NOT, {f});
+        fix.b.cond_br(not_f, fix.lbody, fix.merge);
+
+        fix.b.set_insertion_point(fix.lbody);
+        fix.b.store(sink, m.create_constant_one(Type::of<uint>()));
+        fix.b.br(fix.update);
+
+        fix.b.set_insertion_point(fix.update);
+        fix.b.br(fix.prepare);
+
+        fix.b.set_insertion_point(fix.merge);
+        fix.b.return_void();
+
+        auto info = loop_deletion_pass_run_on_function(def);
+        expect(!info.changed());
+        expect_module_valid(m);
+    };
 }
 
 int main(int argc, char *argv[]) {

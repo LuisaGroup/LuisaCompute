@@ -729,12 +729,12 @@ void apply_loop_removal(FunctionDefinition *def, LoopRemovalPlan &plan) noexcept
     BasicBlock *prepare, BasicBlock *update, BasicBlock *owner,
     Value *condition, bool continues_on_true,
     uint64_t &trip_count) noexcept {
-    if (condition == nullptr || !condition->isa<ArithmeticInst>()) { return false; }
-    auto *comparison = static_cast<ArithmeticInst *>(condition);
+    if (condition == nullptr) { return false; }
+    Value *current = condition;
     auto negated = false;
     for (auto depth = 0u; depth < 8u; ++depth) {
-        if (!comparison->isa<ArithmeticInst>()) { return false; }
-        auto *arith = static_cast<ArithmeticInst *>(comparison);
+        if (current == nullptr || !current->isa<ArithmeticInst>()) { break; }
+        auto *arith = static_cast<ArithmeticInst *>(current);
         if (arith->op() != ArithmeticOp::UNARY_BIT_NOT ||
             arith->operand_count() != 1u ||
             arith->type() == nullptr || !arith->type()->is_bool()) {
@@ -745,9 +745,11 @@ void apply_loop_removal(FunctionDefinition *def, LoopRemovalPlan &plan) noexcept
             !operand->type()->is_bool()) {
             break;
         }
-        comparison = static_cast<ArithmeticInst *>(operand);
+        current = operand;
         negated = !negated;
     }
+    if (current == nullptr || !current->isa<ArithmeticInst>()) { return false; }
+    auto *comparison = static_cast<ArithmeticInst *>(current);
     if (comparison->operand_count() != 2u) { return false; }
     LoopExitOp exit_op;
     switch (comparison->op()) {
