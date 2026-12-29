@@ -269,7 +269,7 @@ void WavefrontCoroScheduler<Args...>::_compile_side_domain_shaders(
         const auto &se = graph.spawn_edge(se_i);
         const auto &site = _md_plan.spawn_sites[se_i];
         const size_t pd = site.parent_domain_id;
-        const luisa::string s_name = se.name.empty() ? luisa::format("site_{}", se_i) : se.name;
+        const luisa::string s_name = luisa::format("site_{}", se_i);
 
         luisa::unordered_map<size_t, ByteBuffer *> needed_bufs;
         needed_bufs.emplace(pd, domain_buf_ptr(pd));
@@ -976,42 +976,65 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
         rt.tails_dirty = true;
     };
 
-    bool any_completed = false;
-    for (size_t i = 0u; i < rt.in_flight_async.size();) {
-        auto &reg = _side_extension_stages[rt.in_flight_async[i].stage_idx];
-        WavefrontCoroAsyncBatchTicket ready_ticket{};
-        if (reg.handler->poll_async_ready(ready_ticket)) {
-            size_t match = i;
-            if (ready_ticket.valid()) {
-                for (size_t k = 0u; k < rt.in_flight_async.size(); ++k) {
-                    if (rt.in_flight_async[k].ticket.generation == ready_ticket.generation) {
-                        match = k;
-                        break;
-                    }
-                }
+    auto find_matching_batch = [&](size_t stage_idx,
+                                   const WavefrontCoroAsyncBatchTicket &tk) noexcept -> size_t {
+        if (!tk.valid()) {
+            for (size_t k = 0u; k < rt.in_flight_async.size(); ++k) {
+                if (rt.in_flight_async[k].stage_idx == stage_idx) { return k; }
             }
-            complete_batch(match);
-            any_completed = true;
-            continue;
+            return rt.in_flight_async.size();
         }
-        ++i;
+        for (size_t k = 0u; k < rt.in_flight_async.size(); ++k) {
+            const auto &b = rt.in_flight_async[k];
+            if (b.stage_idx == stage_idx &&
+                b.ticket.slot_index == tk.slot_index &&
+                b.ticket.generation == tk.generation) {
+                return k;
+            }
+        }
+        return rt.in_flight_async.size();
+    };
+
+    bool any_completed = false;
+    luisa::vector<WavefrontCoroSchedulerExtensionHandler *> rejected_handlers;
+    for (;;) {
+        bool round_progressed = false;
+        for (size_t i = 0u; i < rt.in_flight_async.size(); ++i) {
+            const size_t st_idx = rt.in_flight_async[i].stage_idx;
+            auto *handler = _side_extension_stages[st_idx].handler.get();
+            if (handler == nullptr) { continue; }
+            if (std::find(rejected_handlers.begin(), rejected_handlers.end(), handler) !=
+                rejected_handlers.end()) {
+                continue;
+            }
+            WavefrontCoroAsyncBatchTicket ready_ticket{};
+            if (!handler->poll_async_ready(ready_ticket)) { continue; }
+            const size_t match = find_matching_batch(st_idx, ready_ticket);
+            if (match < rt.in_flight_async.size()) {
+                complete_batch(match);
+                any_completed = true;
+                round_progressed = true;
+                break;
+            }
+            rejected_handlers.push_back(handler);
+        }
+        if (!round_progressed) { break; }
     }
     if (!any_completed && wait_one && !rt.in_flight_async.empty()) {
         if (!cmds.empty()) { stream << cmds.commit(); }
-        auto &reg = _side_extension_stages[rt.in_flight_async.front().stage_idx];
-        WavefrontCoroAsyncBatchTicket ready_ticket{};
-        if (reg.handler->wait_async_any(ready_ticket)) {
-            size_t match = 0u;
-            if (ready_ticket.valid()) {
-                for (size_t k = 0u; k < rt.in_flight_async.size(); ++k) {
-                    if (rt.in_flight_async[k].ticket.generation == ready_ticket.generation) {
-                        match = k;
-                        break;
-                    }
+        const size_t st_idx = rt.in_flight_async.front().stage_idx;
+        auto *handler = _side_extension_stages[st_idx].handler.get();
+        if (handler != nullptr) {
+            for (uint attempt = 0u; attempt < 64u && !rt.in_flight_async.empty(); ++attempt) {
+                WavefrontCoroAsyncBatchTicket ready_ticket{};
+                if (!handler->wait_async_any(ready_ticket)) { break; }
+                const size_t match = find_matching_batch(st_idx, ready_ticket);
+                if (match < rt.in_flight_async.size()) {
+                    complete_batch(match);
+                    any_completed = true;
+                    break;
                 }
             }
-            complete_batch(match);
-            any_completed = true;
         }
     }
     return any_completed;
@@ -1057,7 +1080,8 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
             if (is_def != allow_deferred) { continue; }
             if (reg.is_blocking_async) {
                 const uint max_slots = std::max<uint>(
-                    1u, reg.handler->current_async_in_flight_limit());
+                    1u, std::min(reg.handler->current_async_in_flight_limit(),
+                                 std::max<uint>(1u, _config.max_async_in_flight_batches)));
                 uint cur_in_flight = 0u;
                 for (const auto &b : rt.in_flight_async) {
                     if (b.stage_idx == q.owner_index) { ++cur_in_flight; }
@@ -1145,9 +1169,25 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
                     _side_ring_slots, indices_buf,
                     make_uint4(q.ring_base, q.ring_cap, head, count))
                     .dispatch(count);
+        const uint max_slots = std::max<uint>(
+            1u, std::min(reg.handler->current_async_in_flight_limit(),
+                         std::max<uint>(1u, _config.max_async_in_flight_batches)));
+        uint picked_slot = 0u;
+        for (; picked_slot < max_slots; ++picked_slot) {
+            bool in_use = false;
+            for (const auto &b : rt.in_flight_async) {
+                if (b.stage_idx == si && b.ticket.slot_index == picked_slot) {
+                    in_use = true;
+                    break;
+                }
+            }
+            if (!in_use) { break; }
+        }
+        LUISA_ASSERT(picked_slot < max_slots,
+                     "Side-domain async slot table exhausted for stage {}.", si);
         const WavefrontCoroAsyncBatchTicket ticket{
-            .slot_index = static_cast<uint>(rt.in_flight_async.size()),
-            .generation = rt.next_async_gen++};
+            .slot_index = picked_slot,
+            .generation = ++_next_async_generation};
         CommandList *h_cmds = reg.handler->supports_command_list() ? &cmds : nullptr;
         if (h_cmds == nullptr) { flush_cmds(); }
         bool accepted = false;

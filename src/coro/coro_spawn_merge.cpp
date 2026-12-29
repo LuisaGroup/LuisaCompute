@@ -548,7 +548,6 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
         for (auto &ls : dom.spawn_lowering.sites) {
             auto &se = dst_spawn_edges.emplace_back();
             se.site_index = ls.site_index;
-            se.name = ls.spawn_name;
             se.parent_domain_id = d;
             se.depth = dom.depth;
             se.spawn_token = ls.spawn_token;

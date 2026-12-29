@@ -22,7 +22,7 @@ struct CoroSpawnDescriptor {
     const CoroSpawnDescriptor &descriptor) noexcept {
     switch (descriptor.role) {
         case CoroSpawnRole::SITE:
-            return descriptor.job_index == 0u;
+            return descriptor.job_index == 0u && descriptor.name.empty();
         case CoroSpawnRole::JOB:
             return !descriptor.name.empty();
     }

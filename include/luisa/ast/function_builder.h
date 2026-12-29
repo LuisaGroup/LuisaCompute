@@ -595,7 +595,7 @@ public:
     /// Add auto diff statement
     [[nodiscard]] AutoDiffStmt *autodiff_() noexcept;
     /// Add structured spawn statement ($spawn)
-    [[nodiscard]] SpawnStmt *spawn_(luisa::string name = {}) noexcept;
+    [[nodiscard]] SpawnStmt *spawn_() noexcept;
     void push_spawn_scope(SpawnStmt *stmt) noexcept;
     void pop_spawn_scope(SpawnStmt *stmt) noexcept;
     [[nodiscard]] ScopeStmt *spawn_job_(luisa::string name) noexcept;

@@ -580,7 +580,7 @@ private:
             }
             case Statement::Tag::SPAWN: {
                 auto s = static_cast<const SpawnStmt *>(stmt);
-                auto sp = fb->spawn_(luisa::string{s->name()});
+                auto sp = fb->spawn_();
                 fb->push_spawn_scope(sp);
                 for (auto &&job : s->jobs()) {
                     _dup_scope(&job->body, fb->spawn_job_(luisa::string{job->name}));

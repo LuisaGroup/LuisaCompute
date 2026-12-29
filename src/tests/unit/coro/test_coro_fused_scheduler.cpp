@@ -553,5 +553,133 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "fused_rejects_stale_and_wrong_slot_async_tickets"_test = [&] {
+        enum class FaultKind { stale, wrong_slot };
+        struct ProbeCounts {
+            uint submitted{0u};
+            uint published{0u};
+            uint invalid{0u};
+            uint premature{0u};
+            uint mismatched{0u};
+            bool injected{false};
+        };
+        class TicketProbe final : public WavefrontCoroSchedulerExtensionHandler {
+            ProbeCounts &_counts;
+            FaultKind _fault;
+            WavefrontCoroAsyncBatchTicket _current{};
+            WavefrontCoroAsyncBatchTicket _previous{};
+            bool _pending{false};
+            bool _ready{false};
+
+        public:
+            TicketProbe(ProbeCounts &counts, FaultKind fault) noexcept
+                : _counts{counts}, _fault{fault} {}
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "fused-ticket-probe"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return 1u; }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                ++_counts.submitted;
+                _current = ctx.async_ticket;
+                if (_pending || !_current.valid() || _current.slot_index != 0u ||
+                    (_counts.published > 0u && _current == _previous)) {
+                    ++_counts.invalid;
+                }
+                _pending = true;
+                _ready = false;
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &ticket) noexcept override {
+                if (!_pending || _ready || _counts.published == 0u || _counts.injected) {
+                    return false;
+                }
+                _counts.injected = true;
+                ticket = _previous;
+                if (_fault == FaultKind::wrong_slot) {
+                    ticket = _current;
+                    ++ticket.slot_index;
+                }
+                return true;
+            }
+            [[nodiscard]] bool wait_async_any(WavefrontCoroAsyncBatchTicket &ticket) noexcept override {
+                if (!_pending) { return false; }
+                if (poll_async_ready(ticket)) { return true; }
+                _ready = true;
+                ticket = _current;
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                ++_counts.published;
+                if (!_pending || !_ready) { ++_counts.premature; }
+                if (!(ctx.async_ticket == _current)) { ++_counts.mismatched; }
+                _previous = ctx.async_ticket;
+                _pending = false;
+            }
+        };
+
+        constexpr uint N = 73u;
+        auto out_buf = device.create_buffer<uint>(N);
+        for (bool use_spawn : {false, true}) {
+            for (FaultKind fault : {FaultKind::stale, FaultKind::wrong_slot}) {
+                Coroutine<void(Buffer<uint>)> coro = [use_spawn](BufferUInt out) {
+                    UInt tid = dispatch_id().x;
+                    UInt value = tid + 10u;
+                    auto body = [&] {
+                        UInt payload = value * 2u;
+                        $suspend("async_cut",
+                                 coro_stage("luisa.test.fused.ticket_probe")
+                                     .read("payload", payload)
+                                     .blocking_async());
+                        value = payload + 3u;
+                    };
+                    if (use_spawn) {
+                        $spawn {
+                            $job("delayed") {
+                                body();
+                            };
+                        };
+                    } else {
+                        body();
+                    }
+                    out.write(tid, value);
+                };
+                ProbeCounts counts{};
+                FusedCoroSchedulerConfig cfg;
+                cfg.thread_count = 16u;
+                cfg.child_frame_capacity = 5u;
+                cfg.execution_block_size = 32u;
+                cfg.max_async_in_flight_batches = 1u;
+                FusedCoroScheduler fused{device, coro, cfg};
+                fused.register_extension_handler(
+                    stream,
+                    [&](WavefrontCoroExtensionPrepareContext &,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                        if (stage.extension != nullptr &&
+                            stage.extension->schema() == "luisa.test.fused.ticket_probe") {
+                            return luisa::make_unique<TicketProbe>(counts, fault);
+                        }
+                        return nullptr;
+                    });
+                std::vector<uint> got(N, 0u);
+                stream << out_buf.copy_from(got.data()) << synchronize();
+                stream << fused(out_buf).dispatch(N)
+                       << out_buf.copy_to(got.data())
+                       << synchronize();
+                expect(counts.injected);
+                expect(counts.submitted > 1u);
+                expect(counts.submitted == counts.published);
+                expect(counts.invalid == 0u);
+                expect(counts.premature == 0u);
+                expect(counts.mismatched == 0u);
+                for (uint t = 0u; t < N; ++t) {
+                    expect(got[t] == 2u * (t + 10u) + 3u);
+                }
+            }
+        }
+    };
+
     return luisa::test::coro_test::run_tests(argc, argv);
 }

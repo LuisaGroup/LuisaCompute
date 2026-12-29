@@ -2237,7 +2237,7 @@ private:
         site_fn->create_metadata<CoroSpawnMD>()->descriptor = CoroSpawnDescriptor{
             .role = CoroSpawnRole::SITE,
             .job_index = 0u,
-            .name = luisa::string{ast_spawn->name()}};
+            .name = {}};
 
         luisa::vector<Argument *> site_capture_args;
         luisa::vector<luisa::string> capture_names;

@@ -710,7 +710,6 @@ void CallableLibrary::deser_ptr(AutoDiffStmt *obj, std::byte const *&ptr, DeserP
 }
 template<>
 void CallableLibrary::ser_value(SpawnStmt const &t, luisa::vector<std::byte> &vec) noexcept {
-    ser_value(t._name, vec);
     ser_value(t._jobs.size(), vec);
     for (auto const &job : t._jobs) {
         ser_value(job->name, vec);
@@ -719,7 +718,6 @@ void CallableLibrary::ser_value(SpawnStmt const &t, luisa::vector<std::byte> &ve
 }
 template<>
 void CallableLibrary::deser_ptr(SpawnStmt *obj, std::byte const *&ptr, DeserPackage &pack) noexcept {
-    obj->_name = deser_value<luisa::string>(ptr, pack);
     auto n = deser_value<size_t>(ptr, pack);
     obj->_jobs.reserve(n);
     for (size_t i = 0u; i < n; ++i) {
@@ -1970,7 +1968,6 @@ bool CallableLibrary::_fg_write_stmt(Statement const &stmt, detail::FunctionBuil
             break;
         case Statement::Tag::SPAWN: {
             auto const &sp = static_cast<SpawnStmt const &>(stmt);
-            w.write_string(sp._name);
             w.write<uint32_t>(static_cast<uint32_t>(sp._jobs.size()));
             for (auto const &job : sp._jobs) {
                 if (job == nullptr) {
@@ -2405,8 +2402,7 @@ bool CallableLibrary::_fg_read_stmt_payload(Statement &stmt, Statement::Tag tag,
         case Statement::Tag::SPAWN: {
             auto &sp = static_cast<SpawnStmt &>(stmt);
             uint32_t job_count = 0u;
-            if (!r.read_string(sp._name) ||
-                !r.read(job_count) || job_count > callable_graph_codec_detail::kMaxTableCount) {
+            if (!r.read(job_count) || job_count > callable_graph_codec_detail::kMaxTableCount) {
                 ok = false;
                 break;
             }

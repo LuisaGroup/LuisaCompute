@@ -123,7 +123,6 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         const size_t site_idx = next_site_global_id++;
         auto &site_out = result.sites.emplace_back();
         site_out.site_index = site_idx;
-        site_out.spawn_name = site_desc.name;
 
         const size_t num_caps = site_desc.captures.size();
         const size_t num_jobs = site_desc.jobs.size();
@@ -270,14 +269,10 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             def, Type::of<uint32_t>(), luisa::format("__spawn_{}_join_counter", site_idx));
         site_out.join_counter_alloca = join_counter_alloca;
 
-        const luisa::string site_label = !site_out.spawn_name.empty() ?
-                                             site_out.spawn_name :
-                                             luisa::format("spawn{}", site_idx);
+        const luisa::string site_label = luisa::format("spawn{}", site_idx);
         auto make_job_label = [&](size_t raw_idx, luisa::string_view job_name) noexcept -> luisa::string {
             if (!job_name.empty()) {
-                return !site_out.spawn_name.empty() ?
-                           luisa::format("{}.{}", site_out.spawn_name, job_name) :
-                           luisa::string{job_name};
+                return luisa::string{job_name};
             }
             return luisa::format("{}.job{}", site_label, raw_idx);
         };

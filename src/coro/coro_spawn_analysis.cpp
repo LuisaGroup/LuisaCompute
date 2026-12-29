@@ -8,6 +8,7 @@
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/deque.h>
 #include <luisa/core/stl/format.h>
+#include <luisa/core/stl/hash.h>
 #include <luisa/xir/argument.h>
 #include <luisa/xir/basic_block.h>
 #include <luisa/xir/constant.h>
@@ -168,7 +169,6 @@ SpawnSiteDesc inspect_spawn_site_callable(xir::Function *site_fn) noexcept {
     LUISA_ASSERT(site_md != nullptr && site_md->descriptor.role == xir::CoroSpawnRole::SITE,
                  "Expected callable with CoroSpawnRole::SITE metadata.");
     SpawnSiteDesc desc;
-    desc.name = site_md->descriptor.name;
     desc.site_callable = site_fn;
 
     luisa::unordered_map<const xir::Value *, uint32_t> arg_to_cap;
@@ -394,8 +394,39 @@ void analyze_job_capture_accesses(
         bool exact{true};
     };
 
+    struct PointerVisitKey {
+        const xir::Value *val{nullptr};
+        size_t cap_idx{0u};
+        bool exact{true};
+        luisa::vector<uint32_t> path;
+        [[nodiscard]] bool operator==(const PointerVisitKey &rhs) const noexcept {
+            return val == rhs.val && cap_idx == rhs.cap_idx &&
+                   exact == rhs.exact && path == rhs.path;
+        }
+    };
+    struct PointerVisitKeyHash {
+        [[nodiscard]] uint64_t operator()(const PointerVisitKey &k) const noexcept {
+            uint64_t h = luisa::hash64(&k.val, sizeof(k.val), luisa::hash64_default_seed);
+            h = luisa::hash64(&k.cap_idx, sizeof(k.cap_idx), h);
+            const uint8_t ex = k.exact ? 1u : 0u;
+            h = luisa::hash64(&ex, sizeof(ex), h);
+            if (!k.path.empty()) {
+                h = luisa::hash64(k.path.data(), k.path.size() * sizeof(uint32_t), h);
+            }
+            return h;
+        }
+    };
+
     luisa::vector<PointerTrack> worklist;
-    luisa::unordered_set<const xir::Value *> visited_vals;
+    luisa::unordered_set<PointerVisitKey, PointerVisitKeyHash> visited_tracks;
+    auto enqueue_track = [&](xir::Function *fn, xir::Value *val, size_t cap_idx,
+                             luisa::vector<uint32_t> path, bool exact) noexcept {
+        if (!exact) { path.clear(); }
+        PointerVisitKey key{.val = val, .cap_idx = cap_idx, .exact = exact, .path = path};
+        if (visited_tracks.emplace(std::move(key)).second) {
+            worklist.emplace_back(PointerTrack{fn, val, cap_idx, std::move(path), exact});
+        }
+    };
 
     luisa::vector<xir::Argument *> args;
     for (auto *a : job_fn->arguments()) { args.emplace_back(a); }
@@ -410,7 +441,7 @@ void analyze_job_capture_accesses(
             }
             continue;
         }
-        worklist.emplace_back(PointerTrack{job_fn, arg, cap_idx, {}, true});
+        enqueue_track(job_fn, arg, cap_idx, {}, true);
     }
 
     while (!worklist.empty()) {
@@ -460,9 +491,7 @@ void analyze_job_capture_accesses(
                         for (size_t ai = 0u; ai < call->argument_count(); ++ai, ++ait) {
                             if (call->argument(ai) == item.val && ait != callee->arguments().end()) {
                                 auto *formal = *ait;
-                                if (visited_vals.emplace(formal).second) {
-                                    worklist.emplace_back(PointerTrack{callee, formal, item.cap_idx, {}, true});
-                                }
+                                enqueue_track(callee, formal, item.cap_idx, {}, true);
                             }
                         }
                         break;
@@ -492,9 +521,7 @@ void analyze_job_capture_accesses(
                         }
                     }
                 }
-                if (visited_vals.emplace(gep).second) {
-                    worklist.emplace_back(PointerTrack{item.fn, gep, item.cap_idx, std::move(next_path), next_exact});
-                }
+                enqueue_track(item.fn, gep, item.cap_idx, std::move(next_path), next_exact);
             } else if (inst->isa<xir::LoadInst>() &&
                        static_cast<xir::LoadInst *>(inst)->variable() == item.val) {
                 mark_matching_leaves(leaves, item.path, item.exact, acc.read_leaves);
@@ -519,10 +546,7 @@ void analyze_job_capture_accesses(
                     if (call->argument(ai) == item.val && ait != callee->arguments().end()) {
                         auto *formal = *ait;
                         if (formal->is_reference()) {
-                            if (visited_vals.emplace(formal).second) {
-                                worklist.emplace_back(PointerTrack{
-                                    callee, formal, item.cap_idx, item.path, item.exact});
-                            }
+                            enqueue_track(callee, formal, item.cap_idx, item.path, item.exact);
                         } else {
                             mark_matching_leaves(leaves, item.path, item.exact, acc.read_leaves);
                         }

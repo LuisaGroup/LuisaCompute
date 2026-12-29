@@ -1088,9 +1088,12 @@ private:
                 }
                 case DerivedMetadataTag::CORO_SPAWN: {
                     auto &&d = static_cast<const CoroSpawnMD *>(item)->descriptor;
-                    s << luisa::format("coro_spawn = {{role = {}, job_index = {}, name = \"{}\"}}",
-                                       d.role == CoroSpawnRole::SITE ? "site" : "job",
-                                       d.job_index, d.name);
+                    if (d.role == CoroSpawnRole::SITE) {
+                        s << "coro_spawn = {role = site}";
+                    } else {
+                        s << luisa::format("coro_spawn = {{role = job, job_index = {}, name = \"{}\"}}",
+                                           d.job_index, d.name);
+                    }
                     break;
                 }
             }

@@ -117,7 +117,6 @@ public:
         size_t after_spawn_node_index{0u};
         luisa::optional<size_t> stolen_entry_node_index;
         luisa::optional<size_t> join_wait_node_index;
-        luisa::string name;
         size_t parent_domain_id{0u};
         size_t depth{0u};
         size_t spawn_token{0u};

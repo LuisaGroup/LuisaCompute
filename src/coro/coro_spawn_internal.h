@@ -42,7 +42,6 @@ struct SpawnJobDesc {
 };
 
 struct SpawnSiteDesc {
-    luisa::string name;
     xir::Function *site_callable{nullptr};
     luisa::vector<SpawnCaptureDesc> captures;
     luisa::vector<SpawnJobDesc> jobs;

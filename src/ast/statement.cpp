@@ -254,8 +254,7 @@ ScopeStmt *SpawnStmt::append_job(luisa::string name) noexcept {
 }
 
 uint64_t SpawnStmt::_compute_hash() const noexcept {
-    auto h = luisa::hash_value(_name);
-    h = luisa::hash_value(static_cast<uint64_t>(_jobs.size()), h);
+    auto h = luisa::hash_value(static_cast<uint64_t>(_jobs.size()));
     for (auto &&job : _jobs) {
         h = luisa::hash_value(job->name, h);
         h = hash_value(job->body.hash(), h);

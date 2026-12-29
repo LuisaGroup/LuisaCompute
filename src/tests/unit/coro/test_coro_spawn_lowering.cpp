@@ -126,7 +126,7 @@ int main(int argc, char *argv[]) {
         Coroutine<void(Buffer<uint>)> c = [](BufferUInt out) {
             UInt tid = dispatch_id().x;
             UInt x = tid + 1u;
-            dsl::spawn_("site_alpha") % [&] {
+            dsl::spawn_() % [&] {
                 $job("worker_0") {
                     $if (x > 10u) { $break; };
                     out.write(tid, x * 2u);
@@ -155,7 +155,6 @@ int main(int argc, char *argv[]) {
         auto *sp = find_first_stmt(fb->body(), Statement::Tag::SPAWN);
         expect(sp != nullptr) << fatal;
         auto *spawn_stmt = static_cast<const SpawnStmt *>(sp);
-        expect(spawn_stmt->name() == "site_alpha");
         expect(spawn_stmt->job_count() == 4u);
         expect(spawn_stmt->job_name(0u) == "worker_0");
         expect(spawn_stmt->job_name(1u) == "unroll_0");
@@ -176,7 +175,7 @@ int main(int argc, char *argv[]) {
                 UInt p3 = parent_only_buf.read(base * 4u + 3u);
                 $suspend("before_detach");
                 UInt local_seed = base + 3u;
-                dsl::spawn_("det_site") % [&] {
+                dsl::spawn_() % [&] {
                     $job("det_job") {
                         $suspend("inner_detached");
                         detached_out.write(base, local_seed + 99u);
@@ -188,7 +187,6 @@ int main(int argc, char *argv[]) {
             const auto &g = detached_coro.graph();
             expect(g.spawn_edge_count() == 1u) << fatal;
             const auto &se = g.spawn_edge(0u);
-            expect(se.name == "det_site");
             expect(!se.is_joined);
             expect(!se.has_stolen_job);
             expect(se.jobs.size() == 1u) << fatal;
@@ -196,8 +194,7 @@ int main(int argc, char *argv[]) {
             expect(!se.jobs[0].is_joined);
             expect(g.frame_domain_count() == 2u) << fatal;
             expect(g.frame_domain(0u).name == "root");
-            expect(g.frame_domain(1u).name == "det_site.det_job");
-            expect(g.domain_by_name("det_site.det_job") == &g.frame_domain(1u));
+            expect(g.frame_domain(1u).name == "det_job");
             expect(g.domain_by_name("det_job") == &g.frame_domain(1u));
             expect(!g.frame_domain(1u).parent_slot_field.has_value());
             expect(g.join_edge_count() == 0u);
@@ -205,7 +202,7 @@ int main(int argc, char *argv[]) {
                    g.frame_domain(0u).frame_desc.total_size());
         }
 
-        // 2. Non-sugar chained spawn_("bidir").job(...) + First-Job Continuation Stealing + bool widening + partial struct writebacks
+        // 2. Non-sugar chained spawn_().job(...) + First-Job Continuation Stealing + bool widening + partial struct writebacks
         Coroutine<void(Buffer<uint>, Buffer<float>)> joined_coro =
             [](BufferUInt out_u, BufferFloat out_f) {
                 UInt tid = dispatch_id().x;
@@ -216,7 +213,7 @@ int main(int argc, char *argv[]) {
                 pair.a = 0.0f;
                 pair.b = 0u;
                 UInt out0 = 0u;
-                dsl::spawn_("bidir")
+                dsl::spawn_()
                     .job("walk_cam", [&] {
                         out0 = shared_val * 2u;
                     })
@@ -237,16 +234,15 @@ int main(int argc, char *argv[]) {
             const auto &g = joined_coro.graph();
             expect(g.spawn_edge_count() == 1u) << fatal;
             const auto &se = g.spawn_edge(0u);
-            expect(se.name == "bidir");
             expect(se.is_joined);
             expect(se.has_stolen_job);
             expect(se.stolen_entry_node_index.has_value());
             expect(se.join_token.has_value());
-            expect(g.node_by_name("bidir.walk_cam") != nullptr);
-            expect(g.node_by_name("bidir.walk_light") != nullptr);
-            expect(g.node_by_name("bidir.connect") != nullptr);
-            expect(g.node_by_name("bidir.join") != nullptr);
-            expect(g.domain_by_name("bidir.walk_light") != nullptr);
+            expect(g.node_by_name("walk_cam") != nullptr);
+            expect(g.node_by_name("walk_light") != nullptr);
+            expect(g.node_by_name("connect") != nullptr);
+            expect(g.node_by_name("spawn0.join") != nullptr);
+            expect(g.domain_by_name("walk_light") != nullptr);
             expect(g.domain_by_name("connect") != nullptr);
             // walk_cam stolen into root; walk_light and connect form 2 child domains.
             expect(se.jobs.size() == 2u) << fatal;
@@ -592,9 +588,9 @@ int main(int argc, char *argv[]) {
         extern Coroutine<void(Buffer<uint>)> make_desugared_spawn_coro();
         auto desugared = make_desugared_spawn_coro();
         const auto &g = desugared.graph();
-        expect(g.domain_by_name("desugar_chain.sib") != nullptr);
-        expect(g.domain_by_name("desugar_scope.detached_j") != nullptr);
-        expect(g.node_by_name("desugar_chain.stolen") != nullptr);
+        expect(g.domain_by_name("sib") != nullptr);
+        expect(g.domain_by_name("detached_j") != nullptr);
+        expect(g.node_by_name("stolen") != nullptr);
         expect(g.spawn_edge_count() == 3u);
 
         constexpr uint N = 64u;
@@ -1268,6 +1264,192 @@ int main(int argc, char *argv[]) {
             const uint d0_v = t + 10u + 100u;
             const uint c_v = d0_v * 2u + 500u + 1u;
             expect(got[t] == d0_v + c_v);
+        }
+    };
+
+    "spawn_shared_ref_callable_writes_distinct_parent_captures"_test = [&] {
+        constexpr uint N = 64u;
+        auto out_buf = device.create_buffer<uint>(4u * N);
+
+        for (bool suspend_inside : {false, true}) {
+            Callable<void(uint &)> bump = [suspend_inside](UInt &value) {
+                if (suspend_inside) {
+                    $suspend("bump_mid");
+                }
+                value = value + 10u;
+            };
+            Coroutine<void(Buffer<uint>)> coro = [&](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt a = tid + 1u;
+                UInt b = tid + 100u;
+                UInt2 pair = make_uint2(tid + 200u, tid + 300u);
+                $spawn {
+                    $job("update_all") {
+                        $suspend("child_mid");
+                        bump(a);
+                        bump(b);
+                        bump(pair.x);
+                        bump(pair.y);
+                    };
+                };
+                out.write(4u * tid + 0u, a);
+                out.write(4u * tid + 1u, b);
+                out.write(4u * tid + 2u, pair.x);
+                out.write(4u * tid + 3u, pair.y);
+            };
+
+            auto check_scheduler = [&](auto &sched) {
+                std::vector<uint> got(4u * N, 0u);
+                stream << out_buf.copy_from(got.data()) << synchronize();
+                stream << sched(out_buf).dispatch(N)
+                       << out_buf.copy_to(got.data())
+                       << synchronize();
+                for (uint t = 0u; t < N; ++t) {
+                    expect(got[4u * t + 0u] == t + 11u);
+                    expect(got[4u * t + 1u] == t + 110u);
+                    expect(got[4u * t + 2u] == t + 210u);
+                    expect(got[4u * t + 3u] == t + 310u);
+                }
+            };
+
+            StateMachineCoroScheduler sm{device, coro};
+            check_scheduler(sm);
+
+            WavefrontCoroScheduler wf{
+                device, coro,
+                WavefrontCoroSchedulerConfig{
+                    .thread_count = 16u,
+                    .execution_block_size = 32u,
+                    .child_frame_capacity = 7u}};
+            check_scheduler(wf);
+        }
+    };
+
+    "spawn_wavefront_rejects_stale_and_wrong_slot_async_tickets"_test = [&] {
+        enum class FaultKind { stale, wrong_slot };
+        struct ProbeCounts {
+            uint submitted{0u};
+            uint published{0u};
+            uint invalid{0u};
+            uint premature{0u};
+            uint mismatched{0u};
+            bool injected{false};
+        };
+        class TicketProbe final : public WavefrontCoroSchedulerExtensionHandler {
+            ProbeCounts &_counts;
+            FaultKind _fault;
+            WavefrontCoroAsyncBatchTicket _current{};
+            WavefrontCoroAsyncBatchTicket _previous{};
+            bool _pending{false};
+            bool _ready{false};
+
+        public:
+            TicketProbe(ProbeCounts &counts, FaultKind fault) noexcept
+                : _counts{counts}, _fault{fault} {}
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "wf-ticket-probe"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return 1u; }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                ++_counts.submitted;
+                _current = ctx.async_ticket;
+                if (_pending || !_current.valid() || _current.slot_index != 0u ||
+                    (_counts.published > 0u && _current == _previous)) {
+                    ++_counts.invalid;
+                }
+                _pending = true;
+                _ready = false;
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &ticket) noexcept override {
+                if (!_pending || _ready || _counts.published == 0u || _counts.injected) {
+                    return false;
+                }
+                _counts.injected = true;
+                ticket = _previous;
+                if (_fault == FaultKind::wrong_slot) {
+                    ticket = _current;
+                    ++ticket.slot_index;
+                }
+                return true;
+            }
+            [[nodiscard]] bool wait_async_any(WavefrontCoroAsyncBatchTicket &ticket) noexcept override {
+                if (!_pending) { return false; }
+                if (poll_async_ready(ticket)) { return true; }
+                _ready = true;
+                ticket = _current;
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                ++_counts.published;
+                if (!_pending || !_ready) { ++_counts.premature; }
+                if (!(ctx.async_ticket == _current)) { ++_counts.mismatched; }
+                _previous = ctx.async_ticket;
+                _pending = false;
+            }
+        };
+
+        constexpr uint N = 73u;
+        auto out_buf = device.create_buffer<uint>(N);
+        for (bool use_spawn : {false, true}) {
+            for (FaultKind fault : {FaultKind::stale, FaultKind::wrong_slot}) {
+                Coroutine<void(Buffer<uint>)> coro = [use_spawn](BufferUInt out) {
+                    UInt tid = dispatch_id().x;
+                    UInt value = tid + 10u;
+                    auto body = [&] {
+                        UInt payload = value * 2u;
+                        $suspend("async_cut",
+                                 coro_stage("luisa.test.spawn.ticket_probe")
+                                     .read("payload", payload)
+                                     .blocking_async());
+                        value = payload + 3u;
+                    };
+                    if (use_spawn) {
+                        $spawn {
+                            $job("delayed") {
+                                body();
+                            };
+                        };
+                    } else {
+                        body();
+                    }
+                    out.write(tid, value);
+                };
+                ProbeCounts counts{};
+                WavefrontCoroSchedulerConfig cfg;
+                cfg.thread_count = 16u;
+                cfg.execution_block_size = 32u;
+                cfg.child_frame_capacity = 5u;
+                cfg.max_async_in_flight_batches = 1u;
+                WavefrontCoroScheduler wf{device, coro, cfg};
+                wf.register_extension_handler(
+                    stream,
+                    [&](WavefrontCoroExtensionPrepareContext &,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                        if (stage.extension != nullptr &&
+                            stage.extension->schema() == "luisa.test.spawn.ticket_probe") {
+                            return luisa::make_unique<TicketProbe>(counts, fault);
+                        }
+                        return nullptr;
+                    });
+                std::vector<uint> got(N, 0u);
+                stream << out_buf.copy_from(got.data()) << synchronize();
+                stream << wf(out_buf).dispatch(N)
+                       << out_buf.copy_to(got.data())
+                       << synchronize();
+                expect(counts.injected);
+                expect(counts.submitted > 1u);
+                expect(counts.submitted == counts.published);
+                expect(counts.invalid == 0u);
+                expect(counts.premature == 0u);
+                expect(counts.mismatched == 0u);
+                for (uint t = 0u; t < N; ++t) {
+                    expect(got[t] == 2u * (t + 10u) + 3u);
+                }
+            }
         }
     };
 

@@ -393,8 +393,8 @@ void CoroSlotAccess::_write(
     }
     for (auto &se : _spawn_edges) {
         s.append(luisa::format(
-            "SpawnEdge site={} '{}' from={} after={} domain={} depth={} token={} joined={} stolen={} jobs={}\n",
-            se.site_index, se.name, se.from_node_index, se.after_spawn_node_index,
+            "SpawnEdge site={} from={} after={} domain={} depth={} token={} joined={} stolen={} jobs={}\n",
+            se.site_index, se.from_node_index, se.after_spawn_node_index,
             se.parent_domain_id, se.depth, se.spawn_token,
             se.is_joined, se.has_stolen_job, se.jobs.size()));
         for (auto &jg : se.jobs) {
@@ -992,8 +992,8 @@ CoroGraph CoroGraph::assemble_multi_domain(
         LUISA_ASSERT(se.parent_domain_id < graph._frame_domains.size() &&
                          se.from_node_index < graph._nodes.size() &&
                          se.after_spawn_node_index < graph._nodes.size(),
-                     "Multi-domain CoroGraph SpawnEdge '{}' has out-of-range parent/node.",
-                     se.name);
+                     "Multi-domain CoroGraph SpawnEdge {} has out-of-range parent/node.",
+                     se.site_index);
         for (const auto &jg : se.jobs) {
             LUISA_ASSERT(jg.child_domain_id < graph._frame_domains.size() &&
                              jg.child_entry_node_index < graph._nodes.size(),

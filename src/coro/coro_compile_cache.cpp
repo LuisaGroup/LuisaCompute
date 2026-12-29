@@ -50,8 +50,9 @@ constexpr uint32_t kCacheFormatVersion = 2u;
 // semantic fixes (merge-phi normalization, loop-redefined SSA spilling,
 // default full-XIR retention, xir2ast structured exit lowering,
 // scope-local return-dispatch reachability pruning, AST coro-feature propagation,
-// and structured $spawn multi-domain CoroGraph).
-constexpr uint32_t kCoroLoweringRevision = 9u;
+// structured $spawn multi-domain CoroGraph, and per-capture/path reference alias
+// tracking inside $spawn capture analysis).
+constexpr uint32_t kCoroLoweringRevision = 10u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
@@ -959,7 +960,6 @@ struct CoroCompileCacheCodec {
             body.write<uint64_t>(static_cast<uint64_t>(se.after_spawn_node_index));
             write_opt_u64(se.stolen_entry_node_index);
             write_opt_u64(se.join_wait_node_index);
-            body.write_string(se.name);
             body.write<uint64_t>(static_cast<uint64_t>(se.parent_domain_id));
             body.write<uint64_t>(static_cast<uint64_t>(se.depth));
             body.write<uint64_t>(static_cast<uint64_t>(se.spawn_token));
@@ -1383,7 +1383,6 @@ struct CoroCompileCacheCodec {
             if (!r.read(sidx) || !r.read(fni) || !r.read(asni) ||
                 !read_opt_u64(se.stolen_entry_node_index) ||
                 !read_opt_u64(se.join_wait_node_index) ||
-                !r.read_string(se.name) ||
                 !r.read(pdid) || !r.read(dep) || !r.read(stok) || !r.read(astok) ||
                 !read_opt_u64(se.stolen_entry_token) ||
                 !read_opt_u64(se.join_token) ||

@@ -284,9 +284,9 @@ AutoDiffStmt *FunctionBuilder::autodiff_() noexcept {
     return _create_and_append_statement<AutoDiffStmt>();
 }
 
-SpawnStmt *FunctionBuilder::spawn_(luisa::string name) noexcept {
+SpawnStmt *FunctionBuilder::spawn_() noexcept {
     _mark_direct_coro_feature(CoroFeature::SPAWN);
-    return _create_and_append_statement<SpawnStmt>(std::move(name));
+    return _create_and_append_statement<SpawnStmt>();
 }
 
 void FunctionBuilder::push_spawn_scope(SpawnStmt *stmt) noexcept {

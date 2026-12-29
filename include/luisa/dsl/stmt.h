@@ -171,20 +171,13 @@ private:
     SpawnStmt *_stmt;
 
 public:
-    explicit SpawnStmtBuilder(luisa::string_view name = {}) noexcept
-        : _stmt{FunctionBuilder::current()->spawn_(luisa::string{name})} {}
+    SpawnStmtBuilder() noexcept
+        : _stmt{FunctionBuilder::current()->spawn_()} {}
 
     template<typename S>
     [[nodiscard]] static auto create_with_comment(S &&s) noexcept {
         luisa::compute::detail::comment(std::forward<S>(s));
         return SpawnStmtBuilder{};
-    }
-
-    template<typename S>
-    [[nodiscard]] static auto create_with_comment(
-        luisa::string_view name, S &&s) noexcept {
-        luisa::compute::detail::comment(std::forward<S>(s));
-        return SpawnStmtBuilder{name};
     }
 
     template<typename Body>
@@ -609,8 +602,8 @@ inline void device_log(FMT &&fmt, Args &&...args) noexcept {
             detail::extract_expression(std::forward<Args>(args))...});
 }
 
-[[nodiscard]] inline auto spawn_(luisa::string_view name = {}) noexcept {
-    return detail::SpawnStmtBuilder{name};
+[[nodiscard]] inline auto spawn_() noexcept {
+    return detail::SpawnStmtBuilder{};
 }
 
 template<typename Body>

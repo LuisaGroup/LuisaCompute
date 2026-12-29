@@ -56,6 +56,7 @@ struct FusedCoroSchedulerConfig {
     uint execution_block_size = 256u;
     bool global_memory_soa = true;
     uint frame_pack_min_jaccard_pct = 100u;
+    uint max_async_in_flight_batches = 2u;
     uint shader_compile_threads = 1u;
     bool report_stats = false;
     ShaderOption shader_option{};
@@ -136,6 +137,7 @@ private:
     bool _finalized{false};
     bool _uses_cut_runtime{false};
     bool _has_dispatched{false};
+    uint64_t _next_async_generation{0ull};
     luisa::vector<uint64_t> _shader_structure_hashes;
     FusedCoroDispatchStats _last_dispatch_stats;
 
@@ -1164,7 +1166,6 @@ private:
         luisa::vector<AsyncBatch> in_flight_async;
         luisa::vector<Buffer<uint>> retired_async_buffers;
         luisa::vector<luisa::vector<uint32_t>> pending_uploads;
-        uint64_t next_async_gen = 1u;
 
         auto cmds = CommandList::create(16u);
         auto flush_cmds = [&]() noexcept {
@@ -1269,42 +1270,65 @@ private:
                 tails_dirty = true;
             };
 
-            bool any_completed = false;
-            for (size_t i = 0u; i < in_flight_async.size();) {
-                auto &reg = _ext_stages[in_flight_async[i].stage_idx];
-                WavefrontCoroAsyncBatchTicket ready_ticket{};
-                if (reg.handler->poll_async_ready(ready_ticket)) {
-                    size_t match = i;
-                    if (ready_ticket.valid()) {
-                        for (size_t k = 0u; k < in_flight_async.size(); ++k) {
-                            if (in_flight_async[k].ticket.generation == ready_ticket.generation) {
-                                match = k;
-                                break;
-                            }
-                        }
+            auto find_matching_batch = [&](size_t stage_idx,
+                                           const WavefrontCoroAsyncBatchTicket &tk) noexcept -> size_t {
+                if (!tk.valid()) {
+                    for (size_t k = 0u; k < in_flight_async.size(); ++k) {
+                        if (in_flight_async[k].stage_idx == stage_idx) { return k; }
                     }
-                    complete_batch(match);
-                    any_completed = true;
-                    continue;
+                    return in_flight_async.size();
                 }
-                ++i;
+                for (size_t k = 0u; k < in_flight_async.size(); ++k) {
+                    const auto &b = in_flight_async[k];
+                    if (b.stage_idx == stage_idx &&
+                        b.ticket.slot_index == tk.slot_index &&
+                        b.ticket.generation == tk.generation) {
+                        return k;
+                    }
+                }
+                return in_flight_async.size();
+            };
+
+            bool any_completed = false;
+            luisa::vector<ExtensionHandler *> rejected_handlers;
+            for (;;) {
+                bool round_progressed = false;
+                for (size_t i = 0u; i < in_flight_async.size(); ++i) {
+                    const size_t st_idx = in_flight_async[i].stage_idx;
+                    auto *handler = _ext_stages[st_idx].handler.get();
+                    if (handler == nullptr) { continue; }
+                    if (std::find(rejected_handlers.begin(), rejected_handlers.end(), handler) !=
+                        rejected_handlers.end()) {
+                        continue;
+                    }
+                    WavefrontCoroAsyncBatchTicket ready_ticket{};
+                    if (!handler->poll_async_ready(ready_ticket)) { continue; }
+                    const size_t match = find_matching_batch(st_idx, ready_ticket);
+                    if (match < in_flight_async.size()) {
+                        complete_batch(match);
+                        any_completed = true;
+                        round_progressed = true;
+                        break;
+                    }
+                    rejected_handlers.push_back(handler);
+                }
+                if (!round_progressed) { break; }
             }
             if (!any_completed && wait_one && !in_flight_async.empty()) {
                 flush_cmds();
-                auto &reg = _ext_stages[in_flight_async.front().stage_idx];
-                WavefrontCoroAsyncBatchTicket ready_ticket{};
-                if (reg.handler->wait_async_any(ready_ticket)) {
-                    size_t match = 0u;
-                    if (ready_ticket.valid()) {
-                        for (size_t k = 0u; k < in_flight_async.size(); ++k) {
-                            if (in_flight_async[k].ticket.generation == ready_ticket.generation) {
-                                match = k;
-                                break;
-                            }
+                const size_t st_idx = in_flight_async.front().stage_idx;
+                auto *handler = _ext_stages[st_idx].handler.get();
+                if (handler != nullptr) {
+                    for (uint attempt = 0u; attempt < 64u && !in_flight_async.empty(); ++attempt) {
+                        WavefrontCoroAsyncBatchTicket ready_ticket{};
+                        if (!handler->wait_async_any(ready_ticket)) { break; }
+                        const size_t match = find_matching_batch(st_idx, ready_ticket);
+                        if (match < in_flight_async.size()) {
+                            complete_batch(match);
+                            any_completed = true;
+                            break;
                         }
                     }
-                    complete_batch(match);
-                    any_completed = true;
                 }
             }
             return any_completed;
@@ -1335,7 +1359,8 @@ private:
                     if (is_def != allow_deferred) { continue; }
                     if (reg.is_blocking_async) {
                         const uint max_slots = std::max<uint>(
-                            1u, reg.handler->current_async_in_flight_limit());
+                            1u, std::min(reg.handler->current_async_in_flight_limit(),
+                                         std::max<uint>(1u, _config.max_async_in_flight_batches)));
                         uint cur = 0u;
                         for (const auto &b : in_flight_async) {
                             if (b.stage_idx == q.owner_index) { ++cur; }
@@ -1411,9 +1436,25 @@ private:
                             _ring_slots, indices_buf,
                             make_uint4(q.ring_base, q.ring_cap, head, count))
                             .dispatch(count);
+                const uint max_slots = std::max<uint>(
+                    1u, std::min(reg.handler->current_async_in_flight_limit(),
+                                 std::max<uint>(1u, _config.max_async_in_flight_batches)));
+                uint picked_slot = 0u;
+                for (; picked_slot < max_slots; ++picked_slot) {
+                    bool in_use = false;
+                    for (const auto &b : in_flight_async) {
+                        if (b.stage_idx == si && b.ticket.slot_index == picked_slot) {
+                            in_use = true;
+                            break;
+                        }
+                    }
+                    if (!in_use) { break; }
+                }
+                LUISA_ASSERT(picked_slot < max_slots,
+                             "Fused async slot table exhausted for stage {}.", si);
                 const WavefrontCoroAsyncBatchTicket ticket{
-                    .slot_index = static_cast<uint>(in_flight_async.size()),
-                    .generation = next_async_gen++};
+                    .slot_index = picked_slot,
+                    .generation = ++_next_async_generation};
                 CommandList *h_cmds = reg.handler->supports_command_list() ? &cmds : nullptr;
                 if (h_cmds == nullptr) { flush_cmds(); }
                 bool accepted = false;

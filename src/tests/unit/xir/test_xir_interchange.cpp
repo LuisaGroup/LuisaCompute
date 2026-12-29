@@ -1413,7 +1413,7 @@ void reg_remaining_misc_instruction_round_trip() {
             f->create_metadata<CoroSpawnMD>()->descriptor = CoroSpawnDescriptor{
                 .role = role, .job_index = idx, .name = std::move(name)};
         };
-        attach_spawn_attrs(site, CoroSpawnRole::SITE, 0u, "pair_site");
+        attach_spawn_attrs(site, CoroSpawnRole::SITE, 0u, "");
         attach_spawn_attrs(job0, CoroSpawnRole::JOB, 0u, "first");
         attach_spawn_attrs(job1, CoroSpawnRole::JOB, 1u, "second");
 
@@ -1458,7 +1458,7 @@ void reg_remaining_misc_instruction_round_trip() {
                 if (auto *md = f->find_metadata<CoroSpawnMD>()) {
                     if (md->descriptor.role == CoroSpawnRole::SITE) {
                         ++found_site;
-                        expect(md->descriptor.name == "pair_site");
+                        expect(md->descriptor.name.empty());
                     } else {
                         ++found_job;
                     }
@@ -1524,7 +1524,7 @@ void reg_remaining_misc_instruction_round_trip() {
             Module bad;
             auto *f = bad.create_callable(Type::of<uint>());
             f->create_metadata<CoroSpawnMD>()->descriptor =
-                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = "bad"};
+                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = ""};
             XIRBuilder b;
             b.set_insertion_point(f->create_body_block());
             b.return_(bad.create_constant_zero(Type::of<uint>()));
@@ -1535,7 +1535,7 @@ void reg_remaining_misc_instruction_round_trip() {
             Module bad;
             auto *site_b = bad.create_callable(nullptr);
             auto *job_b = bad.create_callable(nullptr);
-            attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "bad_site");
+            attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "");
             attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "j0");
             XIRBuilder jb;
             jb.set_insertion_point(job_b->create_body_block());
@@ -1566,7 +1566,7 @@ void reg_remaining_misc_instruction_round_trip() {
         {
             Module bad;
             bad.create_metadata<CoroSpawnMD>()->descriptor =
-                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = "mod_site"};
+                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = ""};
             expect(!xir_verify_module(&bad).succeeded());
         }
         // Negative 6: CoroSuspendInst bridge slot must be a dedicated local AllocaInst.
@@ -1590,6 +1590,24 @@ void reg_remaining_misc_instruction_round_trip() {
             auto *job_b = bad.create_callable(nullptr);
             attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "");
             attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "");
+            XIRBuilder jb;
+            jb.set_insertion_point(job_b->create_body_block());
+            jb.return_void();
+            XIRBuilder sb;
+            sb.set_insertion_point(site_b->create_body_block());
+            sb.call(nullptr, job_b, {});
+            sb.return_void();
+            expect(!xir_verify_module(&bad).succeeded());
+        }
+        // Negative 8: CoroSpawnRole::SITE with non-empty name is rejected.
+        {
+            expect(!is_valid_coro_spawn_descriptor(
+                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = "named_site"}));
+            Module bad;
+            auto *site_b = bad.create_callable(nullptr);
+            auto *job_b = bad.create_callable(nullptr);
+            attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "named_site");
+            attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "j0");
             XIRBuilder jb;
             jb.set_insertion_point(job_b->create_body_block());
             jb.return_void();

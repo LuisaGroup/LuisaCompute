@@ -519,9 +519,12 @@ void XIRDebugPrinter::emit_metadata_list(luisa::string &s, const MetadataList &m
                 }
                 case DerivedMetadataTag::CORO_SPAWN: {
                     auto &&d = static_cast<const CoroSpawnMD *>(md)->descriptor;
-                    luisa::format_to(std::back_inserter(s), "coro_spawn = (role = {}, job_index = {}, name = \"{}\"), ",
-                                     d.role == CoroSpawnRole::SITE ? "site" : "job",
-                                     d.job_index, d.name);
+                    if (d.role == CoroSpawnRole::SITE) {
+                        s.append("coro_spawn = (role = site), "sv);
+                    } else {
+                        luisa::format_to(std::back_inserter(s), "coro_spawn = (role = job, job_index = {}, name = \"{}\"), ",
+                                         d.job_index, d.name);
+                    }
                     break;
                 }
             }

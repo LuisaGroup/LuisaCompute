@@ -1146,9 +1146,6 @@ private:
         j["body"] = _convert_stmt(stmt->body());
     }
     void _convert_spawn_stmt(JSON &j, const SpawnStmt *stmt) noexcept {
-        if (!stmt->name().empty()) {
-            j["name"] = stmt->name();
-        }
         j["jobs"] = [&] {
             JSON::Array a;
             a.reserve(stmt->job_count());

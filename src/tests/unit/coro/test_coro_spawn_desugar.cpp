@@ -25,7 +25,7 @@ make_desugared_spawn_coro() {
             luisa::compute::detail::FunctionBuilder::current()->suspend_(std::move(name));
         };
 
-        spawn_("desugar_chain")
+        spawn_()
             .job("stolen", [&] {
                 suspend_step("desugar_stolen_step");
                 v0 = tid + 10u;
@@ -38,7 +38,7 @@ make_desugared_spawn_coro() {
                 }
             });
 
-        auto s = spawn_("desugar_loop");
+        auto s = spawn_();
         for (luisa::uint k = 0u; k < 2u; ++k) {
             s = std::move(s).job(luisa::format("loop_j{}", k), [&, k] {
                 suspend_step(luisa::format("desugar_loop_j{}", k));
@@ -47,7 +47,7 @@ make_desugared_spawn_coro() {
         }
 
         UInt base_val = v0 + v1;
-        spawn_("desugar_scope") % [&] {
+        spawn_() % [&] {
             job_("detached_j", [&] {
                 suspend_step("desugar_det_step");
                 out.atomic(tid).fetch_add(base_val);

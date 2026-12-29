@@ -1733,6 +1733,7 @@ decode_strided_mma_vectorization(uint64_t value) noexcept {
             if (role_word == "site") {
                 d.role = CoroSpawnRole::SITE;
                 d.job_index = 0u;
+                d.name.clear();
             } else if (role_word == "job") {
                 d.role = CoroSpawnRole::JOB;
                 uint64_t idx = 0u;
@@ -1740,10 +1741,10 @@ decode_strided_mma_vectorization(uint64_t value) noexcept {
                     return parser.fail("Invalid XIR coro-spawn job index.");
                 }
                 d.job_index = static_cast<uint32_t>(idx);
+                if (!parser.string(d.name)) { return false; }
             } else {
                 return parser.fail("Unknown XIR coro-spawn metadata role.");
             }
-            if (!parser.string(d.name)) { return false; }
             if (!is_valid_coro_spawn_descriptor(d)) {
                 return parser.fail("Invalid XIR coro-spawn descriptor.");
             }
@@ -1945,11 +1946,11 @@ void apply_metadata_records(
                     return false;
                 }
                 if (d.role == CoroSpawnRole::SITE) {
-                    text.append("coro_spawn site ");
+                    text.append("coro_spawn site");
                 } else {
                     luisa::format_to(std::back_inserter(text), "coro_spawn job {} ", d.job_index);
+                    append_quoted(text, d.name);
                 }
-                append_quoted(text, d.name);
                 break;
             }
             default:
@@ -2538,7 +2539,9 @@ binary_instruction_tag(uint64_t id) noexcept {
                     if (!add(item.text)) { return false; }
                     break;
                 case MetadataRecord::Kind::CORO_SPAWN:
-                    if (!add(item.coro_spawn.name)) { return false; }
+                    if (item.coro_spawn.role == CoroSpawnRole::JOB && !add(item.coro_spawn.name)) {
+                        return false;
+                    }
                     break;
                 case MetadataRecord::Kind::CURVE_BASIS:
                 case MetadataRecord::Kind::SIGNATURE_CONSTRAINT:
@@ -2726,8 +2729,10 @@ public:
                     }
                     integer(9u);
                     integer(static_cast<uint64_t>(d.role));
-                    integer(d.job_index);
-                    if (!string(d.name)) { return false; }
+                    if (d.role == CoroSpawnRole::JOB) {
+                        integer(d.job_index);
+                        if (!string(d.name)) { return false; }
+                    }
                     break;
                 }
             }
@@ -3028,14 +3033,21 @@ public:
                     record.kind = MetadataRecord::Kind::CORO_SPAWN;
                     auto &d = record.coro_spawn;
                     uint64_t raw_role = 0u;
-                    uint64_t raw_idx = 0u;
-                    if (!integer(raw_role) || !integer(raw_idx) || !string(d.name)) { return false; }
-                    if (raw_role > static_cast<uint64_t>(CoroSpawnRole::JOB) ||
-                        raw_idx > std::numeric_limits<uint32_t>::max()) {
-                        return _reader.fail("Invalid XIR binary coro-spawn scalar fields.");
+                    if (!integer(raw_role)) { return false; }
+                    if (raw_role > static_cast<uint64_t>(CoroSpawnRole::JOB)) {
+                        return _reader.fail("Invalid XIR binary coro-spawn role.");
                     }
                     d.role = static_cast<CoroSpawnRole>(raw_role);
-                    d.job_index = static_cast<uint32_t>(raw_idx);
+                    d.job_index = 0u;
+                    d.name.clear();
+                    if (d.role == CoroSpawnRole::JOB) {
+                        uint64_t raw_idx = 0u;
+                        if (!integer(raw_idx) || !string(d.name)) { return false; }
+                        if (raw_idx > std::numeric_limits<uint32_t>::max()) {
+                            return _reader.fail("Invalid XIR binary coro-spawn job index.");
+                        }
+                        d.job_index = static_cast<uint32_t>(raw_idx);
+                    }
                     if (!is_valid_coro_spawn_descriptor(d)) {
                         return _reader.fail("Invalid XIR binary coro-spawn descriptor.");
                     }

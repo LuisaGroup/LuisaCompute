@@ -486,7 +486,6 @@ private:
         luisa::vector<AsyncBatch> in_flight_async;
         luisa::vector<Buffer<uint>> retired_async_buffers;
         luisa::vector<luisa::vector<uint32_t>> pending_uploads;
-        uint64_t next_async_gen{1u};
     };
     luisa::vector<SideExtStage> _side_extension_stages;
     luisa::vector<luisa::vector<ExtensionRoute>> _side_extension_routes;
@@ -4709,13 +4708,18 @@ private:
                                                  uint cur_scan_count,
                                                  const WavefrontCoroSchedulerSnapshot &snap,
                                                  bool *used_filtered_out = nullptr,
-                                                 bool from_wait = false) noexcept -> bool {
+                                                 bool from_wait = false,
+                                                 const ExtensionHandler *expected_handler = nullptr) noexcept -> bool {
                 if (used_filtered_out != nullptr) { *used_filtered_out = false; }
                 if (!ticket.valid() || ticket.slot_index >= async_slots.size()) {
                     return false;
                 }
                 auto &slot = async_slots[ticket.slot_index];
                 if (!slot.active || slot.generation != ticket.generation) {
+                    return false;
+                }
+                if (expected_handler != nullptr &&
+                    _extension_stages[slot.stage_index].handler.get() != expected_handler) {
                     return false;
                 }
                 if (online_timing_active &&
@@ -4912,7 +4916,7 @@ private:
                         }
                         bool used_filtered = false;
                         if (try_complete_async_ticket(
-                                ticket, cur_scan_count, snap, &used_filtered)) {
+                                ticket, cur_scan_count, snap, &used_filtered, false, handler)) {
                             any_published = true;
                             round_progressed = true;
                             if (used_filtered ||
@@ -4968,7 +4972,7 @@ private:
                 }
                 bool used_filtered = false;
                 bool completed = try_complete_async_ticket(
-                    ticket, cur_scan_count, snap, &used_filtered, true);
+                    ticket, cur_scan_count, snap, &used_filtered, true, handler);
                 if (!used_filtered && _config.incremental_continuation_counts) {
                     completed |= poll_all_ready_async(cur_scan_count, snap);
                 }

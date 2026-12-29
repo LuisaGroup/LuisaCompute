@@ -80,7 +80,6 @@ struct LoweredJobPlan {
 
 struct LoweredSpawnSite {
     size_t site_index{0u};
-    luisa::string spawn_name;
     luisa::string admit_suspend_name;
     luisa::string join_suspend_name;
     uint32_t spawn_token{0u};

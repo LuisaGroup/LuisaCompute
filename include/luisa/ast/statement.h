@@ -615,7 +615,7 @@ public:
 };
 
 /// Structured coroutine spawn statement:
-/// `$spawn { $job { ... }; ... }`
+/// `$spawn { $job("name") { ... }; ... }`
 class LUISA_AST_API SpawnStmt : public Statement {
     friend class CallableLibrary;
     friend class detail::FunctionBuilder;
@@ -627,7 +627,6 @@ public:
     };
 
 private:
-    luisa::string _name;
     luisa::vector<luisa::unique_ptr<Job>> _jobs;
     ScopeStmt _staging_scope;
 
@@ -635,10 +634,7 @@ private:
     [[nodiscard]] uint64_t _compute_hash() const noexcept override;
 
 public:
-    explicit SpawnStmt(luisa::string name = {}) noexcept
-        : Statement{Tag::SPAWN}, _name{std::move(name)} {}
-    [[nodiscard]] luisa::string_view name() const noexcept { return _name; }
-    void set_name(luisa::string name) noexcept { _name = std::move(name); }
+    SpawnStmt() noexcept : Statement{Tag::SPAWN} {}
     [[nodiscard]] size_t job_count() const noexcept { return _jobs.size(); }
     [[nodiscard]] const Job &job(size_t i) const noexcept { return *_jobs[i]; }
     [[nodiscard]] Job &job(size_t i) noexcept { return *_jobs[i]; }
