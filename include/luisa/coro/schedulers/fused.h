@@ -133,6 +133,7 @@ private:
     luisa::vector<RegisteredExtStage> _ext_stages;
     luisa::vector<luisa::string> _async_domain_names;
     luisa::vector<uint> _domain_max_async_slots;
+    uint _global_async_max_slots{0u};
     luisa::vector<uint32_t> _boundary_entry_queue;
     luisa::vector<uint8_t> _domain_active;
     luisa::vector<uint8_t> _site_needs_cut;
@@ -1001,6 +1002,18 @@ private:
     void _finalize_handlers_and_compile() noexcept {
         if (_finalized) { return; }
         const size_t G = _plan.domains.size();
+        _async_domain_names.clear();
+        _domain_max_async_slots.clear();
+        uint effective_async_slots = std::clamp<uint>(
+            std::max<uint>(1u, _config.max_async_in_flight_batches), 1u, 8u);
+        if (const auto *raw_slots = std::getenv("LUISA_CORO_ASYNC_MAX_SLOTS")) {
+            char *end = nullptr;
+            const auto parsed = std::strtoul(raw_slots, &end, 10);
+            if (end != raw_slots && *end == '\0' && parsed >= 1ul && parsed <= 8ul) {
+                effective_async_slots = static_cast<uint>(parsed);
+            }
+        }
+        _global_async_max_slots = _plan.has_extensions ? effective_async_slots : 0u;
         _boundary_entry_queue.assign(_boundaries.size(), detail::kFusedInvalidQueue);
         luisa::vector<uint8_t> domain_has_cut(G, 0u);
         bool any_active_handler = false;
@@ -1067,7 +1080,7 @@ private:
                         dom_idx = _async_domain_names.size();
                         _async_domain_names.emplace_back(std::move(domain_name));
                         _domain_max_async_slots.emplace_back(
-                            std::max<uint>(1u, _config.max_async_in_flight_batches));
+                            std::max<uint>(1u, _global_async_max_slots));
                     } else {
                         dom_idx = static_cast<size_t>(it - _async_domain_names.begin());
                     }
@@ -1201,7 +1214,7 @@ private:
         for (size_t d = 0u; d < _async_domain_names.size(); ++d) {
             const uint cap = (d < _domain_max_async_slots.size()) ?
                                  std::max<uint>(1u, _domain_max_async_slots[d]) :
-                                 std::max<uint>(1u, _config.max_async_in_flight_batches);
+                                 std::max<uint>(1u, _global_async_max_slots);
             domain_slot_busy[d].assign(cap, 0u);
         }
 
@@ -1254,20 +1267,20 @@ private:
                 .refill_threshold = active_cap0 / 2u,
                 .valid = true,
                 .in_flight_async_batches = static_cast<uint>(in_flight_async.size()),
-                .max_async_batch_slots = static_cast<uint>(std::max<size_t>(in_flight_async.size(), 1u))};
+                .max_async_batch_slots = _global_async_max_slots};
         };
 
         auto poll_async = [&](bool wait_one) noexcept -> bool {
             if (in_flight_async.empty()) { return false; }
-            const auto snap = make_snapshot();
             auto complete_batch = [&](size_t idx) noexcept {
                 auto batch = std::move(in_flight_async[idx]);
                 in_flight_async.erase(in_flight_async.begin() + static_cast<std::ptrdiff_t>(idx));
                 auto &reg = _ext_stages[batch.stage_idx];
                 const auto &dom = _plan.domains[reg.domain_id];
                 auto idx_view = batch.indices_buffer.view(0u, batch.frame_count);
+                const auto pub_snap = make_snapshot();
                 {
-                    detail::WavefrontCoroSchedulerSnapshotScope scope{snap};
+                    detail::WavefrontCoroSchedulerSnapshotScope scope{pub_snap};
                     reg.handler->publish_async(WavefrontCoroAsyncPublishContext{
                         .stream = stream,
                         .command_list = cmds,
@@ -1276,7 +1289,7 @@ private:
                         .frame_count = batch.frame_count,
                         .frame_capacity = dom.capacity,
                         .stage = reg.stage,
-                        .scheduler_snapshot = snap,
+                        .scheduler_snapshot = pub_snap,
                         .async_ticket = batch.ticket});
                 }
                 const auto &next_q = _plan.queues[reg.next_queue_id];
@@ -1404,10 +1417,14 @@ private:
                         reg.handler->defer_while_other_queues_nonempty();
                     if (is_def != allow_deferred) { continue; }
                     if (reg.is_blocking_async) {
+                        if (_global_async_max_slots == 0u ||
+                            in_flight_async.size() >= _global_async_max_slots) {
+                            continue;
+                        }
                         const size_t adom = reg.async_domain_index;
                         uint max_slots = (adom < _domain_max_async_slots.size()) ?
                                              _domain_max_async_slots[adom] :
-                                             std::max<uint>(1u, _config.max_async_in_flight_batches);
+                                             _global_async_max_slots;
                         max_slots = std::min(
                             max_slots,
                             std::max<uint>(1u, reg.handler->current_async_in_flight_limit()));
@@ -1488,7 +1505,7 @@ private:
                 const size_t adom = reg.async_domain_index;
                 uint max_slots = (adom < _domain_max_async_slots.size()) ?
                                      _domain_max_async_slots[adom] :
-                                     std::max<uint>(1u, _config.max_async_in_flight_batches);
+                                     std::max<uint>(1u, _global_async_max_slots);
                 max_slots = std::min(
                     max_slots,
                     std::max<uint>(1u, reg.handler->current_async_in_flight_limit()));
@@ -1797,7 +1814,7 @@ public:
         }
     }
 
-    void finalize() noexcept { _finalize_handlers_and_compile(); }
+    void finalize() noexcept override { _finalize_handlers_and_compile(); }
 
     [[nodiscard]] const Config &config() const noexcept { return _config; }
     [[nodiscard]] bool uses_cut_runtime() const noexcept { return _uses_cut_runtime; }
@@ -1809,6 +1826,42 @@ public:
     }
     [[nodiscard]] const FusedCoroDispatchStats &last_dispatch_stats() const noexcept {
         return _last_dispatch_stats;
+    }
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    device_memory_usage() const noexcept override {
+        CoroSchedulerDeviceMemoryUsage mem{};
+        for (const auto &buf : _frame_buffers) {
+            mem.frame_bytes = detail::coro_saturating_add(
+                mem.frame_bytes, detail::coro_buffer_device_bytes(buf));
+        }
+        const auto add_other = [&](uint64_t bytes) noexcept {
+            mem.other_resident_bytes = detail::coro_saturating_add(
+                mem.other_resident_bytes, bytes);
+        };
+        add_other(detail::coro_buffer_device_bytes(_ring_slots));
+        add_other(detail::coro_buffer_device_bytes(_tails));
+        add_other(detail::coro_buffer_device_bytes(_join_counters));
+        add_other(detail::coro_buffer_device_bytes(_ext_scratch_indices));
+        add_other(detail::coro_buffer_device_bytes(_admit_child_heads));
+        add_other(detail::coro_buffer_device_bytes(_advance_ready_flags));
+        if (_uses_cut_runtime && _global_async_max_slots > 0u) {
+            luisa::vector<detail::CoroAsyncTransientStageInfo> stages;
+            for (const auto &reg : _ext_stages) {
+                if (reg.handler != nullptr && reg.is_blocking_async &&
+                    reg.domain_id < _plan.domains.size()) {
+                    stages.push_back(detail::CoroAsyncTransientStageInfo{
+                        .frame_domain_id = reg.domain_id,
+                        .domain_buffer_bytes =
+                            static_cast<uint64_t>(_plan.domains[reg.domain_id].capacity) *
+                            sizeof(uint),
+                        .async_domain_index = reg.async_domain_index});
+                }
+            }
+            mem.dispatch_transient_peak_bytes =
+                detail::coro_compute_async_transient_peak_bytes(
+                    stages, _domain_max_async_slots, _global_async_max_slots);
+        }
+        return mem;
     }
     [[nodiscard]] const CoroFrameStorageLayout &domain_frame_layout(
         size_t domain_id = 0u) const noexcept {

@@ -1649,5 +1649,122 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "spawn_wavefront_global_async_cap_and_live_snapshot"_test = [&] {
+        struct CapCounts {
+            uint expected_slots{0u};
+            uint in_flight{0u};
+            uint peak{0u};
+            uint invalid_snapshots{0u};
+            uint collisions{0u};
+            uint submitted{0u};
+            uint published{0u};
+            std::array<uint, 2u> owners{};
+        };
+        class CapProbe final : public WavefrontCoroSchedulerExtensionHandler {
+            CapCounts &_c;
+            uint _cache_idx;
+            luisa::vector<WavefrontCoroAsyncBatchTicket> _pending;
+
+        public:
+            CapProbe(CapCounts &c, uint cache_idx) noexcept : _c{c}, _cache_idx{cache_idx} {}
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "wf-cap-probe"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return 1u; }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                const auto &s = ctx.scheduler_snapshot;
+                if (!s.valid || s.max_async_batch_slots != _c.expected_slots ||
+                    s.in_flight_async_batches > s.max_async_batch_slots) {
+                    ++_c.invalid_snapshots;
+                }
+                if (_c.owners[_cache_idx]++ != 0u) { ++_c.collisions; }
+                ++_c.submitted;
+                ++_c.in_flight;
+                _c.peak = std::max(_c.peak, _c.in_flight);
+                _pending.push_back(ctx.async_ticket);
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &) noexcept override { return false; }
+            [[nodiscard]] bool wait_async_any(WavefrontCoroAsyncBatchTicket &tk) noexcept override {
+                if (_pending.empty()) { return false; }
+                tk = _pending.front();
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                const auto &s = ctx.scheduler_snapshot;
+                if (!s.valid || s.max_async_batch_slots != _c.expected_slots ||
+                    s.in_flight_async_batches > s.max_async_batch_slots) {
+                    ++_c.invalid_snapshots;
+                }
+                if (!_pending.empty() && ctx.async_ticket == _pending.front()) {
+                    _pending.erase(_pending.begin());
+                    --_c.owners[_cache_idx];
+                }
+                ++_c.published;
+                if (_c.in_flight > 0u) { --_c.in_flight; }
+            }
+        };
+
+        constexpr uint N = 73u;
+        auto out_buf = device.create_buffer<uint>(N);
+        for (bool use_spawn : {false, true}) {
+            for (uint cap_limit : {1u, 2u}) {
+                Coroutine<void(Buffer<uint>)> coro = [use_spawn](BufferUInt out) {
+                    UInt tid = dispatch_id().x;
+                    UInt val = tid + 10u;
+                    auto body = [&] {
+                        UInt p = val * 2u;
+                        $if ((tid & 1u) == 0u) {
+                            $suspend("ev", coro_stage("luisa.test.wfcap.ev").read("p", p).blocking_async()
+                                               .async_domain("luisa.test.wfcap.dom_ev"));
+                        } $else {
+                            $suspend("od", coro_stage("luisa.test.wfcap.od").read("p", p).blocking_async()
+                                               .async_domain("luisa.test.wfcap.dom_od"));
+                        };
+                        val = p + 3u;
+                    };
+                    if (use_spawn) {
+                        $spawn { $job("wfcap_child") { body(); }; };
+                    } else {
+                        body();
+                    }
+                    out.write(tid, val);
+                };
+                CapCounts counts{};
+                counts.expected_slots = cap_limit;
+                WavefrontCoroSchedulerConfig cfg;
+                cfg.thread_count = 16u;
+                cfg.child_frame_capacity = 5u;
+                cfg.execution_block_size = 32u;
+                cfg.max_async_in_flight_batches = cap_limit;
+                WavefrontCoroScheduler wf{device, coro, cfg};
+                wf.register_extension_handler(
+                    stream,
+                    [&](WavefrontCoroExtensionPrepareContext &,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                        if (!stage.extension) { return nullptr; }
+                        if (stage.extension->schema() == "luisa.test.wfcap.ev") {
+                            return luisa::make_unique<CapProbe>(counts, 0u);
+                        }
+                        if (stage.extension->schema() == "luisa.test.wfcap.od") {
+                            return luisa::make_unique<CapProbe>(counts, 1u);
+                        }
+                        return nullptr;
+                    });
+                std::vector<uint> got(N, 0u);
+                stream << out_buf.copy_from(got.data()) << synchronize();
+                stream << wf(out_buf).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
+                expect(counts.peak == cap_limit);
+                expect(counts.invalid_snapshots == 0u);
+                expect(counts.collisions == 0u);
+                expect(counts.submitted == counts.published);
+                for (uint t = 0u; t < N; ++t) { expect(got[t] == 2u * (t + 10u) + 3u); }
+            }
+        }
+    };
+
     return luisa::test::coro_test::run_tests(argc, argv);
 }

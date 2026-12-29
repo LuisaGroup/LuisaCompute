@@ -489,6 +489,7 @@ private:
         luisa::vector<luisa::vector<uint32_t>> pending_uploads;
         luisa::vector<uint> *domain_async_in_flight{nullptr};
         luisa::vector<luisa::vector<uint8_t>> *domain_slot_busy{nullptr};
+        const size_t *d0_in_flight_async_count{nullptr};
     };
     luisa::vector<SideExtStage> _side_extension_stages;
     luisa::vector<luisa::vector<ExtensionRoute>> _side_extension_routes;
@@ -500,6 +501,7 @@ private:
     uint _d0_ext_queue_end{0u};
     uint _queue_count{0u};
     uint _async_slot_count{0u};
+    uint _global_async_max_slots{0u};
     uint _total_token_count{0u};
     uint _used_frame_count{0u};
     uint _active_frame_capacity{0u};
@@ -1140,9 +1142,14 @@ private:
                 effective_async_slots = static_cast<uint>(parsed);
             }
         }
+        const uint clamped_async_slots = std::clamp<uint>(effective_async_slots, 1u, 8u);
+        _global_async_max_slots =
+            (_extension_stages.empty() && _side_extension_stages.empty()) ?
+                0u :
+                clamped_async_slots;
         _async_slot_count = _extension_stages.empty() ?
                                 0u :
-                                std::clamp<uint>(effective_async_slots, 1u, 8u);
+                                clamped_async_slots;
         _total_token_count = _queue_count + _async_slot_count;
         _queue_continuation.assign(_queue_count, static_cast<uint>(nc));
         for (auto i = 0u; i < nc; ++i) { _queue_continuation[i] = i; }
@@ -2948,7 +2955,7 @@ private:
         if (it == _async_domain_names.end()) {
             dom_idx = _async_domain_names.size();
             _async_domain_names.emplace_back(std::move(domain_name));
-            const uint global_cap = std::max<uint>(1u, _config.max_async_in_flight_batches);
+            const uint global_cap = std::max<uint>(1u, _global_async_max_slots);
             _domain_max_async_slots.emplace_back(global_cap);
         } else {
             dom_idx = static_cast<size_t>(it - _async_domain_names.begin());
@@ -3842,11 +3849,13 @@ private:
         for (size_t d = 0u; d < _async_domain_names.size(); ++d) {
             const uint cap = (d < _domain_max_async_slots.size()) ?
                                  std::max<uint>(1u, _domain_max_async_slots[d]) :
-                                 std::max<uint>(1u, _config.max_async_in_flight_batches);
+                                 std::max<uint>(1u, _global_async_max_slots);
             domain_slot_busy[d].assign(cap, 0u);
         }
+        size_t in_flight_async_count = 0u;
         side_rt.domain_async_in_flight = &domain_async_in_flight;
         side_rt.domain_slot_busy = &domain_slot_busy;
+        side_rt.d0_in_flight_async_count = &in_flight_async_count;
         if (_domain_async_est_ms.size() < _async_domain_names.size()) {
             _domain_async_est_ms.resize(_async_domain_names.size(), 0.0);
         }
@@ -3867,7 +3876,6 @@ private:
         auto &continuation_dispatch_seq = _continuation_dispatch_seq;
         auto &async_consumer_dispatch_seq = _async_consumer_dispatch_seq;
         auto &auxiliary_dispatch_seq = _auxiliary_dispatch_seq;
-        size_t in_flight_async_count = 0u;
         size_t in_flight_compaction_blocking_count = 0u;
         luisa::vector<uint> filtered_zero_streak(_extension_stages.size(), 0u);
         size_t pending_filtered_stage = _extension_stages.size();
@@ -3908,7 +3916,10 @@ private:
             const auto si = q - nc;
             const auto &reg = _extension_stages[si];
             if (!reg.is_blocking_async) { return false; }
-            if (_async_slot_count == 0u || in_flight_async_count >= _async_slot_count) {
+            const size_t total_in_flight = in_flight_async_count + side_rt.in_flight_async.size();
+            if (_async_slot_count == 0u || _global_async_max_slots == 0u ||
+                in_flight_async_count >= _async_slot_count ||
+                total_in_flight >= _global_async_max_slots) {
                 return true;
             }
             if (q < _queue_deferred.size() && _queue_deferred[q] != 0u &&
@@ -4789,7 +4800,11 @@ private:
                     indices = gather_queue_indices(parked_tok, count, cur_scan_count);
                 }
                 {
-                    detail::WavefrontCoroSchedulerSnapshotScope snapshot_scope{snap};
+                    auto pub_snap = snap;
+                    pub_snap.in_flight_async_batches =
+                        static_cast<uint>(in_flight_async_count + side_rt.in_flight_async.size());
+                    pub_snap.max_async_batch_slots = _global_async_max_slots;
+                    detail::WavefrontCoroSchedulerSnapshotScope snapshot_scope{pub_snap};
                     reg.handler->publish_async(WavefrontCoroAsyncPublishContext{
                         .stream = stream,
                         .command_list = pending_commands,
@@ -4798,7 +4813,7 @@ private:
                         .frame_count = count,
                         .frame_capacity = _config.thread_count,
                         .stage = reg.stage,
-                        .scheduler_snapshot = snap,
+                        .scheduler_snapshot = pub_snap,
                         .async_ticket = ticket});
                 }
                 if (!reg.modifies_frame) {
@@ -5040,8 +5055,9 @@ private:
                     .continuation_dispatch_seq = continuation_dispatch_seq,
                     .async_consumer_dispatch_seq = async_consumer_dispatch_seq,
                     .auxiliary_dispatch_seq = auxiliary_dispatch_seq,
-                    .in_flight_async_batches = static_cast<uint>(in_flight_async_count),
-                    .max_async_batch_slots = _async_slot_count};
+                    .in_flight_async_batches = static_cast<uint>(
+                        in_flight_async_count + side_rt.in_flight_async.size()),
+                    .max_async_batch_slots = _global_async_max_slots};
                 if (in_flight_async_count > 0u) {
                     notify_active_async_handlers(early_snapshot, false);
                     if (poll_all_ready_async(scan_count, early_snapshot)) {
@@ -5698,8 +5714,9 @@ private:
                 .continuation_dispatch_seq = continuation_dispatch_seq,
                 .async_consumer_dispatch_seq = async_consumer_dispatch_seq,
                 .auxiliary_dispatch_seq = auxiliary_dispatch_seq,
-                .in_flight_async_batches = static_cast<uint>(in_flight_async_count),
-                .max_async_batch_slots = _async_slot_count};
+                .in_flight_async_batches = static_cast<uint>(
+                    in_flight_async_count + side_rt.in_flight_async.size()),
+                .max_async_batch_slots = _global_async_max_slots};
             auto refill_aligned = active_count == 0u ||
                                   selected_is_deferred ||
                                   _config.refill_continuations.empty() ||
@@ -6126,6 +6143,8 @@ private:
                         bool launched_async_before_wait = false;
                         bool launched_from_aux = false;
                         if (in_flight_async_count < _async_slot_count &&
+                            (in_flight_async_count + side_rt.in_flight_async.size()) <
+                                _global_async_max_slots &&
                             eligible_async_deferred_count != 0u &&
                             !eligible_blocker_nonempty) {
                             select_deferred_queue(true);
@@ -6930,7 +6949,7 @@ private:
                         const size_t adom = registered.async_domain_index;
                         uint domain_limit = (adom < _domain_max_async_slots.size()) ?
                                                 _domain_max_async_slots[adom] :
-                                                std::max<uint>(1u, _config.max_async_in_flight_batches);
+                                                std::max<uint>(1u, _global_async_max_slots);
                         if (registered.handler != nullptr) {
                             domain_limit = std::min(
                                 domain_limit,
@@ -6961,7 +6980,11 @@ private:
                         }
                         bool accepted = false;
                         {
-                            detail::WavefrontCoroSchedulerSnapshotScope snapshot_scope{scheduler_snapshot};
+                            auto submit_snap = scheduler_snapshot;
+                            submit_snap.in_flight_async_batches = static_cast<uint>(
+                                in_flight_async_count + side_rt.in_flight_async.size());
+                            submit_snap.max_async_batch_slots = _global_async_max_slots;
+                            detail::WavefrontCoroSchedulerSnapshotScope snapshot_scope{submit_snap};
                             accepted = registered.handler->submit_async(WavefrontCoroExtensionDispatchContext{
                                 .stream = stream,
                                 .frame_buffer = _frame_buffer.view(),
@@ -6974,7 +6997,7 @@ private:
                                 .source_queue_token = static_cast<uint>(i),
                                 .scan_count = scan_count,
                                 .ungathered_scan = false,
-                                .scheduler_snapshot = scheduler_snapshot,
+                                .scheduler_snapshot = submit_snap,
                                 .async_ticket = ticket});
                         }
                         if (accepted) {
@@ -7485,6 +7508,106 @@ public:
         }
         _auxiliary_work.emplace_back(std::move(registered));
     }
+    void finalize() noexcept override { _finalize_extension_handlers(); }
+
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    device_memory_usage() const noexcept override {
+        CoroSchedulerDeviceMemoryUsage mem{};
+        mem.frame_bytes = detail::coro_buffer_device_bytes(_frame_buffer);
+        for (const auto &buf : _side_frame_buffers) {
+            mem.frame_bytes = detail::coro_saturating_add(
+                mem.frame_bytes, detail::coro_buffer_device_bytes(buf));
+        }
+        const auto add_other = [&](uint64_t bytes) noexcept {
+            mem.other_resident_bytes = detail::coro_saturating_add(
+                mem.other_resident_bytes, bytes);
+        };
+        add_other(detail::coro_buffer_device_bytes(_resume_index));
+        add_other(detail::coro_buffer_device_bytes(_identity_index));
+        add_other(detail::coro_buffer_device_bytes(_resume_count));
+        add_other(detail::coro_buffer_device_bytes(_resume_offset));
+        add_other(detail::coro_buffer_device_bytes(_global_buffer));
+        add_other(detail::coro_buffer_device_bytes(_extension_route_buffer));
+        add_other(detail::coro_buffer_device_bytes(_async_slot_source_queue));
+        add_other(detail::coro_buffer_device_bytes(_compact_reloc_buffer));
+        add_other(detail::coro_buffer_device_bytes(_advance_ready_flags));
+        add_other(detail::coro_buffer_device_bytes(_sort_index));
+        add_other(detail::coro_buffer_device_bytes(_sort_key[0]));
+        add_other(detail::coro_buffer_device_bytes(_sort_key[1]));
+        add_other(_sort_temp_storage.size_bytes());
+        add_other(detail::coro_buffer_device_bytes(_side_ring_slots));
+        add_other(detail::coro_buffer_device_bytes(_side_tails));
+        add_other(detail::coro_buffer_device_bytes(_spawn_join_counters));
+        add_other(detail::coro_buffer_device_bytes(_d0_slot_reloc));
+        add_other(detail::coro_buffer_device_bytes(_side_ext_scratch_indices));
+        add_other(detail::coro_buffer_device_bytes(_side_admit_child_heads));
+        add_other(detail::coro_buffer_device_bytes(_side_ext_route_buffer));
+        if (_md_plan.has_spawn && !_side_extension_stages.empty() &&
+            _global_async_max_slots > 0u) {
+            if (_extension_handlers_finalized) {
+                luisa::vector<detail::CoroAsyncTransientStageInfo> stages;
+                for (const auto &reg : _side_extension_stages) {
+                    if (reg.handler != nullptr && reg.is_blocking_async &&
+                        reg.domain_id < _md_plan.domains.size()) {
+                        stages.push_back(detail::CoroAsyncTransientStageInfo{
+                            .frame_domain_id = reg.domain_id,
+                            .domain_buffer_bytes =
+                                static_cast<uint64_t>(_md_plan.domains[reg.domain_id].capacity) *
+                                sizeof(uint),
+                            .async_domain_index = reg.async_domain_index});
+                    }
+                }
+                mem.dispatch_transient_peak_bytes =
+                    detail::coro_compute_async_transient_peak_bytes(
+                        stages, _domain_max_async_slots, _global_async_max_slots);
+            } else {
+                luisa::vector<luisa::string> adom_names;
+                luisa::vector<uint> adom_caps;
+                luisa::vector<detail::CoroAsyncTransientStageInfo> stages;
+                for (size_t si = 0u; si < _side_extension_stages.size(); ++si) {
+                    const auto &reg = _side_extension_stages[si];
+                    if (reg.handler == nullptr ||
+                        reg.handler->execution() !=
+                            WavefrontCoroExtensionExecution::blocking_async ||
+                        reg.domain_id >= _md_plan.domains.size()) {
+                        continue;
+                    }
+                    luisa::string name;
+                    if (!reg.handler->async_domain().empty()) {
+                        name = luisa::string{reg.handler->async_domain()};
+                    } else if (reg.stage.dataflow != nullptr &&
+                               !reg.stage.dataflow->async_domain.empty()) {
+                        name = reg.stage.dataflow->async_domain;
+                    } else {
+                        name = luisa::format("__side_stage_{}", si);
+                    }
+                    auto it = std::find(adom_names.begin(), adom_names.end(), name);
+                    size_t adom = 0u;
+                    if (it == adom_names.end()) {
+                        adom = adom_names.size();
+                        adom_names.emplace_back(std::move(name));
+                        adom_caps.emplace_back(std::max<uint>(1u, _global_async_max_slots));
+                    } else {
+                        adom = static_cast<size_t>(it - adom_names.begin());
+                    }
+                    const uint hmax = std::max<uint>(
+                        1u, reg.handler->max_async_in_flight_batches());
+                    adom_caps[adom] = std::min(adom_caps[adom], hmax);
+                    stages.push_back(detail::CoroAsyncTransientStageInfo{
+                        .frame_domain_id = reg.domain_id,
+                        .domain_buffer_bytes =
+                            static_cast<uint64_t>(_md_plan.domains[reg.domain_id].capacity) *
+                            sizeof(uint),
+                        .async_domain_index = adom});
+                }
+                mem.dispatch_transient_peak_bytes =
+                    detail::coro_compute_async_transient_peak_bytes(
+                        stages, adom_caps, _global_async_max_slots);
+            }
+        }
+        return mem;
+    }
+
     /// Structural hashes of the scheduler-owned generate, continuation, and
     /// queue-management kernels. These exclude allocation sizes and provide a
     /// direct cache-identity diagnostic for scheduler configuration changes.

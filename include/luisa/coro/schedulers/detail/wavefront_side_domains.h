@@ -933,7 +933,12 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
         const auto &dom = _md_plan.domains[reg.domain_id];
         auto idx_view = batch.indices_buffer.view(0u, batch.frame_count);
         {
-            detail::WavefrontCoroSchedulerSnapshotScope scope{snap};
+            auto pub_snap = snap;
+            pub_snap.in_flight_async_batches = static_cast<uint>(
+                (rt.d0_in_flight_async_count != nullptr ? *rt.d0_in_flight_async_count : 0u) +
+                rt.in_flight_async.size());
+            pub_snap.max_async_batch_slots = _global_async_max_slots;
+            detail::WavefrontCoroSchedulerSnapshotScope scope{pub_snap};
             reg.handler->publish_async(WavefrontCoroAsyncPublishContext{
                 .stream = stream,
                 .command_list = cmds,
@@ -942,7 +947,7 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
                 .frame_count = batch.frame_count,
                 .frame_capacity = dom.capacity,
                 .stage = reg.stage,
-                .scheduler_snapshot = snap,
+                .scheduler_snapshot = pub_snap,
                 .async_ticket = batch.ticket});
         }
         const auto &next_q = _md_plan.side_queues[reg.next_queue_id];
@@ -1092,10 +1097,16 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
             const bool is_def = reg.handler != nullptr && reg.handler->defer_while_other_queues_nonempty();
             if (is_def != allow_deferred) { continue; }
             if (reg.is_blocking_async) {
+                const size_t total_in_flight =
+                    (rt.d0_in_flight_async_count != nullptr ? *rt.d0_in_flight_async_count : 0u) +
+                    rt.in_flight_async.size();
+                if (_global_async_max_slots == 0u || total_in_flight >= _global_async_max_slots) {
+                    continue;
+                }
                 const size_t adom = reg.async_domain_index;
                 uint max_slots = (adom < _domain_max_async_slots.size()) ?
                                      _domain_max_async_slots[adom] :
-                                     std::max<uint>(1u, _config.max_async_in_flight_batches);
+                                     _global_async_max_slots;
                 max_slots = std::min(
                     max_slots,
                     std::max<uint>(1u, reg.handler->current_async_in_flight_limit()));
@@ -1190,7 +1201,7 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
         const size_t adom = reg.async_domain_index;
         uint max_slots = (adom < _domain_max_async_slots.size()) ?
                              _domain_max_async_slots[adom] :
-                             std::max<uint>(1u, _config.max_async_in_flight_batches);
+                             std::max<uint>(1u, _global_async_max_slots);
         max_slots = std::min(
             max_slots,
             std::max<uint>(1u, reg.handler->current_async_in_flight_limit()));
@@ -1215,7 +1226,12 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
         if (h_cmds == nullptr) { flush_cmds(); }
         bool accepted = false;
         {
-            detail::WavefrontCoroSchedulerSnapshotScope scope{snap};
+            auto submit_snap = snap;
+            submit_snap.in_flight_async_batches = static_cast<uint>(
+                (rt.d0_in_flight_async_count != nullptr ? *rt.d0_in_flight_async_count : 0u) +
+                rt.in_flight_async.size());
+            submit_snap.max_async_batch_slots = _global_async_max_slots;
+            detail::WavefrontCoroSchedulerSnapshotScope scope{submit_snap};
             accepted = reg.handler->submit_async(WavefrontCoroExtensionDispatchContext{
                 .stream = stream,
                 .frame_buffer = _side_frame_buffers[reg.domain_id].view(),
@@ -1228,7 +1244,7 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
                 .source_queue_token = reg.queue_id,
                 .scan_count = dom.capacity,
                 .ungathered_scan = false,
-                .scheduler_snapshot = snap,
+                .scheduler_snapshot = submit_snap,
                 .async_ticket = ticket});
         }
         if (accepted) {

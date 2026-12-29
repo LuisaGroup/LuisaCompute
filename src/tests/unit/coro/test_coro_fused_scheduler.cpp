@@ -14,6 +14,7 @@
 
 #include <luisa/luisa-compute.h>
 #include <luisa/coro/schedulers/fused.h>
+#include <luisa/coro/schedulers/graph_wavefront.h>
 #include <luisa/coro/schedulers/persistent_threads.h>
 #include <luisa/coro/schedulers/state_machine.h>
 #include <luisa/coro/schedulers/wavefront.h>
@@ -909,6 +910,350 @@ int main(int argc, char *argv[]) {
         stream << fused(out_buf).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
         for (uint t = 0u; t < N; ++t) {
             expect(got[t] == t * 7u + 1u);
+        }
+    };
+
+    "coro_scheduler_device_memory_usage_all_five_schedulers"_test = [&] {
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+
+        Coroutine<void(Buffer<uint>)> simple = [](BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            UInt x = tid + 1u;
+            $suspend("mid");
+            out.write(tid, x * 2u);
+        };
+
+        // 1. StateMachine: zero device allocations.
+        {
+            std::unique_ptr<CoroScheduler<Buffer<uint>>> base =
+                std::make_unique<StateMachineCoroScheduler<Buffer<uint>>>(device, simple);
+            const auto mem = base->device_memory_usage();
+            expect(mem == CoroSchedulerDeviceMemoryUsage{});
+            expect(mem.resident_bytes() == 0ull);
+            expect(mem.peak_bytes() == 0ull);
+        }
+
+        // 2. PersistentThreads: exact _global_frames + _global (4B), 0 transient.
+        {
+            PersistentThreadsCoroSchedulerConfig cfg;
+            cfg.thread_count = 64u;
+            cfg.block_size = 32u;
+            cfg.global_memory_frames = false;
+            std::unique_ptr<CoroScheduler<Buffer<uint>>> shared_base =
+                std::make_unique<PersistentThreadsCoroScheduler<Buffer<uint>>>(device, simple, cfg);
+            const auto m_shared = shared_base->device_memory_usage();
+            expect(m_shared.frame_bytes > 0ull);
+            expect(m_shared.other_resident_bytes == sizeof(uint));
+            expect(m_shared.dispatch_transient_peak_bytes == 0ull);
+
+            cfg.global_memory_frames = true;
+            std::unique_ptr<CoroScheduler<Buffer<uint>>> global_base =
+                std::make_unique<PersistentThreadsCoroScheduler<Buffer<uint>>>(device, simple, cfg);
+            const auto m_global = global_base->device_memory_usage();
+            expect(m_global.frame_bytes > m_shared.frame_bytes);
+            expect(m_global.other_resident_bytes == sizeof(uint));
+            expect(m_global.dispatch_transient_peak_bytes == 0ull);
+        }
+
+        // 3. GraphWavefront: frame_buffer + queues/counts/work/dispatch/snapshots (+ optional tail_offsets).
+        {
+            GraphWavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 64u;
+            cfg.execution_block_size = 32u;
+            cfg.tail_megakernel_threshold = 0u;
+            auto gw_no_tail =
+                std::make_unique<GraphWavefrontCoroScheduler<Buffer<uint>>>(device, simple, cfg);
+            const uint node_count = gw_no_tail->node_count();
+            CoroScheduler<Buffer<uint>> &base_no_tail = *gw_no_tail;
+            const auto m0 = base_no_tail.device_memory_usage();
+            expect(m0.frame_bytes > 0ull);
+            expect(m0.other_resident_bytes > 0ull);
+            expect(m0.dispatch_transient_peak_bytes == 0ull);
+
+            cfg.tail_megakernel_threshold = 16u;
+            std::unique_ptr<CoroScheduler<Buffer<uint>>> base_tail =
+                std::make_unique<GraphWavefrontCoroScheduler<Buffer<uint>>>(device, simple, cfg);
+            const auto m1 = base_tail->device_memory_usage();
+            expect(m1.frame_bytes == m0.frame_bytes);
+            expect(m1.other_resident_bytes == m0.other_resident_bytes + node_count * sizeof(uint));
+            expect(m1.dispatch_transient_peak_bytes == 0ull);
+        }
+
+        // 4. FusedCoroScheduler: zero-cut == {0,0,0}; single-cut exact other_resident + transient.
+        {
+            FusedCoroSchedulerConfig fcfg;
+            fcfg.thread_count = 64u;
+            fcfg.execution_block_size = 32u;
+            std::unique_ptr<CoroScheduler<Buffer<uint>>> zero_base =
+                std::make_unique<FusedCoroScheduler<Buffer<uint>>>(device, simple, fcfg);
+            expect(zero_base->device_memory_usage() == CoroSchedulerDeviceMemoryUsage{});
+
+            Coroutine<void(Buffer<uint>)> single_ext = [](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt v = tid + 1u;
+                $suspend("ext_cut", coro_stage("luisa.test.mem.ext").read_write("val", v).blocking_async());
+                out.write(tid, v);
+            };
+            // (a) Sync-only (no filtered advance, no blocking_async) -> 0 transient, other = 16*cap + 36.
+            {
+                auto visits = std::make_shared<uint>(0u);
+                auto fused = std::make_unique<FusedCoroScheduler<Buffer<uint>>>(device, single_ext, fcfg);
+                fused->register_extension_handler(
+                    stream,
+                    [&](WavefrontCoroExtensionPrepareContext &,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                        if (stage.extension && stage.extension->schema() == "luisa.test.mem.ext") {
+                            return luisa::make_unique<BeforeResumeObserveHandler>(visits);
+                        }
+                        return nullptr;
+                    });
+                CoroScheduler<Buffer<uint>> &base = *fused;
+                base.finalize();
+                const auto m = base.device_memory_usage();
+                expect(m.frame_bytes == std::max<uint64_t>(fused->domain_frame_layout(0u).size_bytes, 16ull));
+                expect(m.other_resident_bytes == 16ull * fcfg.thread_count + 36ull);
+                expect(m.dispatch_transient_peak_bytes == 0ull);
+            }
+            // (b) Filtered blocking_async (VT-like 1-cut) -> other = 20*cap + 36, transient = cap * 4.
+            {
+                auto stats = std::make_shared<AsyncOpStats>();
+                auto fused = std::make_unique<FusedCoroScheduler<Buffer<uint>>>(device, single_ext, fcfg);
+                fused->register_extension_handler(
+                    stream,
+                    [&](WavefrontCoroExtensionPrepareContext &ctx,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                        if (stage.extension && stage.extension->schema() == "luisa.test.mem.ext") {
+                            return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                                "vt-like", 1u, true, ctx, stage, stats);
+                        }
+                        return nullptr;
+                    });
+                CoroScheduler<Buffer<uint>> &base = *fused;
+                base.finalize();
+                const auto m = base.device_memory_usage();
+                expect(m.frame_bytes == std::max<uint64_t>(fused->domain_frame_layout(0u).size_bytes, 16ull));
+                expect(m.other_resident_bytes == 20ull * fcfg.thread_count + 36ull);
+                expect(m.dispatch_transient_peak_bytes == fcfg.thread_count * sizeof(uint));
+            }
+        }
+
+        // 5. Multi-domain ($spawn) Wavefront & Fused: child frames + side resident + async transient peak.
+        {
+            Coroutine<void(Buffer<uint>)> cross_coro = [](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt d0_v = tid + 5u;
+                $suspend("d0_async",
+                         coro_stage("luisa.test.mem.d0")
+                             .read_write("val", d0_v)
+                             .blocking_async()
+                             .async_domain("luisa.test.mem.dom_a"));
+                UInt c_res = 0u;
+                $spawn {
+                    $job("mem_child") {
+                        UInt cv = d0_v * 2u;
+                        $suspend("child_async",
+                                 coro_stage("luisa.test.mem.child")
+                                     .read_write("val", cv)
+                                     .blocking_async()
+                                     .async_domain("luisa.test.mem.dom_b"));
+                        c_res = cv + 1u;
+                    };
+                };
+                out.write(tid, d0_v + c_res);
+            };
+
+            // Wavefront: Domain 0 async is in-place (0 transient), child async allocates up to child_cap * 4.
+            {
+                auto stats = std::make_shared<AsyncOpStats>();
+                WavefrontCoroSchedulerConfig wcfg;
+                wcfg.thread_count = 32u;
+                wcfg.child_frame_capacity = 12u;
+                wcfg.execution_block_size = 32u;
+                wcfg.max_async_in_flight_batches = 2u;
+                auto wf = std::make_unique<WavefrontCoroScheduler<Buffer<uint>>>(device, cross_coro, wcfg);
+                wf->register_extension_handler(
+                    stream,
+                    [&](WavefrontCoroExtensionPrepareContext &ctx,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                        if (stage.extension &&
+                            (stage.extension->schema() == "luisa.test.mem.d0" ||
+                             stage.extension->schema() == "luisa.test.mem.child")) {
+                            return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                                "wf-async", 1u, true, ctx, stage, stats);
+                        }
+                        return nullptr;
+                    });
+                CoroScheduler<Buffer<uint>> &base = *wf;
+                const auto before_fin = base.device_memory_usage();
+                expect(before_fin.dispatch_transient_peak_bytes == wcfg.child_frame_capacity * sizeof(uint));
+                base.finalize();
+                const auto after_fin = base.device_memory_usage();
+                const uint64_t expected_frames =
+                    wf->domain_frame_layout(0u).size_bytes +
+                    std::max<uint64_t>(wf->domain_frame_layout(1u).size_bytes, 16ull);
+                expect(after_fin.frame_bytes == expected_frames);
+                expect(after_fin.other_resident_bytes ==
+                       before_fin.other_resident_bytes + wcfg.thread_count * sizeof(uint));
+                expect(after_fin.dispatch_transient_peak_bytes == wcfg.child_frame_capacity * sizeof(uint));
+            }
+
+            // Fused cross-domain with independent domains: cap=1 -> max(32,12)*4, cap=2 -> (32+12)*4.
+            for (uint cap_limit : {1u, 2u}) {
+                auto stats = std::make_shared<AsyncOpStats>();
+                FusedCoroSchedulerConfig fcfg;
+                fcfg.thread_count = 32u;
+                fcfg.child_frame_capacity = 12u;
+                fcfg.execution_block_size = 32u;
+                fcfg.max_async_in_flight_batches = cap_limit;
+                auto fused = std::make_unique<FusedCoroScheduler<Buffer<uint>>>(device, cross_coro, fcfg);
+                fused->register_extension_handler(
+                    stream,
+                    [&](WavefrontCoroExtensionPrepareContext &ctx,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                        if (stage.extension &&
+                            (stage.extension->schema() == "luisa.test.mem.d0" ||
+                             stage.extension->schema() == "luisa.test.mem.child")) {
+                            return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                                "fused-async", 1u, false, ctx, stage, stats);
+                        }
+                        return nullptr;
+                    });
+                CoroScheduler<Buffer<uint>> &base = *fused;
+                base.finalize();
+                const auto m = base.device_memory_usage();
+                const uint64_t expected_frames =
+                    std::max<uint64_t>(fused->domain_frame_layout(0u).size_bytes, 16ull) +
+                    std::max<uint64_t>(fused->domain_frame_layout(1u).size_bytes, 16ull);
+                const uint64_t expected_transient =
+                    cap_limit == 1u ? 32ull * sizeof(uint) : (32ull + 12ull) * sizeof(uint);
+                expect(m.frame_bytes == expected_frames);
+                expect(m.other_resident_bytes > 0ull);
+                expect(m.dispatch_transient_peak_bytes == expected_transient);
+            }
+        }
+    };
+
+    "fused_global_async_cap_and_live_snapshot"_test = [&] {
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        struct CapCounts {
+            uint expected_slots{0u};
+            uint in_flight{0u};
+            uint peak{0u};
+            uint invalid_snapshots{0u};
+            uint collisions{0u};
+            uint submitted{0u};
+            uint published{0u};
+            std::array<uint, 2u> owners{};
+        };
+        class CapProbe final : public WavefrontCoroSchedulerExtensionHandler {
+            CapCounts &_c;
+            uint _cache_idx;
+            luisa::vector<WavefrontCoroAsyncBatchTicket> _pending;
+
+        public:
+            CapProbe(CapCounts &c, uint cache_idx) noexcept : _c{c}, _cache_idx{cache_idx} {}
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "cap-probe"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return 1u; }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                const auto &s = ctx.scheduler_snapshot;
+                if (!s.valid || s.max_async_batch_slots != _c.expected_slots ||
+                    s.in_flight_async_batches > s.max_async_batch_slots) {
+                    ++_c.invalid_snapshots;
+                }
+                if (_c.owners[_cache_idx]++ != 0u) { ++_c.collisions; }
+                ++_c.submitted;
+                ++_c.in_flight;
+                _c.peak = std::max(_c.peak, _c.in_flight);
+                _pending.push_back(ctx.async_ticket);
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &) noexcept override { return false; }
+            [[nodiscard]] bool wait_async_any(WavefrontCoroAsyncBatchTicket &tk) noexcept override {
+                if (_pending.empty()) { return false; }
+                tk = _pending.front();
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                const auto &s = ctx.scheduler_snapshot;
+                if (!s.valid || s.max_async_batch_slots != _c.expected_slots ||
+                    s.in_flight_async_batches > s.max_async_batch_slots) {
+                    ++_c.invalid_snapshots;
+                }
+                if (!_pending.empty() && ctx.async_ticket == _pending.front()) {
+                    _pending.erase(_pending.begin());
+                    --_c.owners[_cache_idx];
+                }
+                ++_c.published;
+                if (_c.in_flight > 0u) { --_c.in_flight; }
+            }
+        };
+
+        constexpr uint N = 73u;
+        auto out_buf = device.create_buffer<uint>(N);
+        for (bool use_spawn : {false, true}) {
+            for (uint cap_limit : {1u, 2u}) {
+                Coroutine<void(Buffer<uint>)> coro = [use_spawn](BufferUInt out) {
+                    UInt tid = dispatch_id().x;
+                    UInt val = tid + 10u;
+                    auto body = [&] {
+                        UInt p = val * 2u;
+                        $if ((tid & 1u) == 0u) {
+                            $suspend("ev", coro_stage("luisa.test.cap.ev").read("p", p).blocking_async()
+                                               .async_domain("luisa.test.cap.dom_ev"));
+                        } $else {
+                            $suspend("od", coro_stage("luisa.test.cap.od").read("p", p).blocking_async()
+                                               .async_domain("luisa.test.cap.dom_od"));
+                        };
+                        val = p + 3u;
+                    };
+                    if (use_spawn) {
+                        $spawn { $job("cap_child") { body(); }; };
+                    } else {
+                        body();
+                    }
+                    out.write(tid, val);
+                };
+                CapCounts counts{};
+                counts.expected_slots = cap_limit;
+                FusedCoroSchedulerConfig cfg;
+                cfg.thread_count = 16u;
+                cfg.child_frame_capacity = 5u;
+                cfg.execution_block_size = 32u;
+                cfg.max_async_in_flight_batches = cap_limit;
+                FusedCoroScheduler fused{device, coro, cfg};
+                fused.register_extension_handler(
+                    stream,
+                    [&](WavefrontCoroExtensionPrepareContext &,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                        if (!stage.extension) { return nullptr; }
+                        if (stage.extension->schema() == "luisa.test.cap.ev") {
+                            return luisa::make_unique<CapProbe>(counts, 0u);
+                        }
+                        if (stage.extension->schema() == "luisa.test.cap.od") {
+                            return luisa::make_unique<CapProbe>(counts, 1u);
+                        }
+                        return nullptr;
+                    });
+                std::vector<uint> got(N, 0u);
+                stream << out_buf.copy_from(got.data()) << synchronize();
+                stream << fused(out_buf).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
+                expect(counts.peak == cap_limit);
+                expect(counts.invalid_snapshots == 0u);
+                expect(counts.collisions == 0u);
+                expect(counts.submitted == counts.published);
+                for (uint t = 0u; t < N; ++t) { expect(got[t] == 2u * (t + 10u) + 3u); }
+            }
         }
     };
 

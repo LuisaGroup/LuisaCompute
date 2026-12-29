@@ -42,6 +42,14 @@ struct temp_storage {
               ceil_div(max_count, onesweep_block_size * onesweep_item_count) * max_digit)},
           launch_count{device.create_buffer<uint>(1u)},
           hist_buffer{device.create_buffer<uint>(32u * max_digit)} {}
+
+    [[nodiscard]] uint64_t size_bytes() const noexcept {
+        return detail::coro_saturating_add(
+            detail::coro_saturating_add(
+                detail::coro_buffer_device_bytes(bin_buffer),
+                detail::coro_buffer_device_bytes(launch_count)),
+            detail::coro_buffer_device_bytes(hist_buffer));
+    }
 };
 
 struct temp_storage_view {

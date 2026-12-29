@@ -1487,6 +1487,27 @@ public:
               device, coro, GraphWavefrontCoroSchedulerConfig{}} {}
 
     [[nodiscard]] const Config &config() const noexcept { return _config; }
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    device_memory_usage() const noexcept override {
+        uint64_t other = 0ull;
+        const auto add = [&](uint64_t bytes) noexcept {
+            other = detail::coro_saturating_add(other, bytes);
+        };
+        add(detail::coro_buffer_device_bytes(_queue_indices));
+        add(detail::coro_buffer_device_bytes(_queue_counts));
+        add(detail::coro_buffer_device_bytes(_work_state));
+        add(detail::coro_buffer_device_bytes(_dispatch_state));
+        add(detail::coro_buffer_device_bytes(_counter_snapshots));
+        add(detail::coro_buffer_device_bytes(_tail_offsets));
+        add(detail::coro_buffer_device_bytes(_sort_index));
+        add(detail::coro_buffer_device_bytes(_sort_key[0]));
+        add(detail::coro_buffer_device_bytes(_sort_key[1]));
+        add(_sort_temp_storage.size_bytes());
+        return CoroSchedulerDeviceMemoryUsage{
+            .frame_bytes = detail::coro_buffer_device_bytes(_frame_buffer),
+            .other_resident_bytes = other,
+            .dispatch_transient_peak_bytes = 0ull};
+    }
     [[nodiscard]] uint node_count() const noexcept { return _node_count; }
     [[nodiscard]] uint active_frame_capacity() const noexcept {
         return _active_frame_capacity;

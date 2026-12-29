@@ -830,6 +830,13 @@ private:
 
 public:
     [[nodiscard]] const Config &config() const noexcept { return _config; }
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    device_memory_usage() const noexcept override {
+        return CoroSchedulerDeviceMemoryUsage{
+            .frame_bytes = detail::coro_buffer_device_bytes(_global_frames),
+            .other_resident_bytes = detail::coro_buffer_device_bytes(_global),
+            .dispatch_transient_peak_bytes = 0ull};
+    }
     [[nodiscard]] size_t static_shared_memory_size_bytes() const noexcept {
         return _static_shared_memory_size_bytes;
     }

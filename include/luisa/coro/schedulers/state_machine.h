@@ -106,6 +106,11 @@ private:
     }
 
 public:
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    device_memory_usage() const noexcept override {
+        return {};
+    }
+
     StateMachineCoroScheduler(Device &device, const Coro &coro, const Config &config) noexcept {
         _create_shader(device, coro, config);
     }

@@ -4,22 +4,144 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
+#include <functional>
+#include <limits>
 #include <type_traits>
 
 #include <luisa/core/basic_types.h>
 #include <luisa/core/concepts.h>
 #include <luisa/core/stl/format.h>
 #include <luisa/core/stl/functional.h>
+#include <luisa/core/stl/vector.h>
 #include <luisa/runtime/shader.h>
 #include <luisa/runtime/stream.h>
 
 namespace luisa::compute::coro {
 
+/// Host-queryable summary of device memory owned by a CoroScheduler instance.
+/// External scene/extension caches and caller-owned auxiliary queues are
+/// excluded so they are accounted independently without double-counting.
+struct CoroSchedulerDeviceMemoryUsage {
+    /// Resident device bytes for coroutine frame storage across active domains.
+    uint64_t frame_bytes{0ull};
+    /// Resident device bytes for all other scheduler-owned buffers (queues,
+    /// rings, counters, tails, join counters, sort scratch, route tables,
+    /// snapshots, ready flags, etc.).
+    uint64_t other_resident_bytes{0ull};
+    /// Tight upper bound on additional transient device bytes allocated during
+    /// a single dispatch (alive simultaneously across in-flight and deferred
+    /// retirement lifetimes). Zero when dispatch allocates no device buffers.
+    uint64_t dispatch_transient_peak_bytes{0ull};
+
+    [[nodiscard]] constexpr uint64_t resident_bytes() const noexcept {
+        return frame_bytes > std::numeric_limits<uint64_t>::max() - other_resident_bytes ?
+                   std::numeric_limits<uint64_t>::max() :
+                   frame_bytes + other_resident_bytes;
+    }
+
+    [[nodiscard]] constexpr uint64_t peak_bytes() const noexcept {
+        const auto resident = resident_bytes();
+        return resident > std::numeric_limits<uint64_t>::max() - dispatch_transient_peak_bytes ?
+                   std::numeric_limits<uint64_t>::max() :
+                   resident + dispatch_transient_peak_bytes;
+    }
+
+    [[nodiscard]] constexpr bool operator==(
+        const CoroSchedulerDeviceMemoryUsage &) const noexcept = default;
+};
+
 template<typename... Args>
 class CoroScheduler;
 
 namespace detail {
+
+[[nodiscard]] constexpr uint64_t coro_saturating_add(uint64_t a, uint64_t b) noexcept {
+    return b > std::numeric_limits<uint64_t>::max() - a ?
+               std::numeric_limits<uint64_t>::max() :
+               a + b;
+}
+
+template<typename BufferLike>
+[[nodiscard]] inline uint64_t coro_buffer_device_bytes(const BufferLike &buf) noexcept {
+    return buf ? static_cast<uint64_t>(buf.size_bytes()) : 0ull;
+}
+
+struct CoroAsyncTransientStageInfo {
+    uint32_t frame_domain_id{0u};
+    uint64_t domain_buffer_bytes{0ull};
+    size_t async_domain_index{0u};
+};
+
+// Computes a tight upper bound on simultaneously live per-batch async index
+// buffers (`Buffer<uint>(count)`):
+// - Every live batch in frame domain `d` holds disjoint slots of `d`, so total
+//   live bytes in `d` cannot exceed `C_d * sizeof(uint)`.
+// - Each async domain `a` allows at most `domain_max_slots[a]` concurrent
+//   batches; if every blocking-async stage of frame domain `d` uses a single
+//   async domain `a`, at most `domain_max_slots[a]` such frame domains can hold
+//   live buffers concurrently.
+// - Globally, at most `global_max_slots` batches can be live concurrently
+//   (retired buffers are cleared at the next sync before new submissions).
+[[nodiscard]] inline uint64_t coro_compute_async_transient_peak_bytes(
+    luisa::span<const CoroAsyncTransientStageInfo> stages,
+    luisa::span<const uint> domain_max_slots,
+    uint global_max_slots) noexcept {
+    if (stages.empty() || global_max_slots == 0u) { return 0ull; }
+    struct FrameDomainAsync {
+        uint32_t frame_domain_id{0u};
+        uint64_t bytes{0ull};
+        size_t single_async_domain{0u};
+        bool has_multiple_async_domains{false};
+    };
+    luisa::vector<FrameDomainAsync> fdoms;
+    for (const auto &st : stages) {
+        if (st.domain_buffer_bytes == 0ull) { continue; }
+        auto it = std::find_if(fdoms.begin(), fdoms.end(), [&](const FrameDomainAsync &fd) {
+            return fd.frame_domain_id == st.frame_domain_id;
+        });
+        if (it == fdoms.end()) {
+            fdoms.push_back(FrameDomainAsync{
+                .frame_domain_id = st.frame_domain_id,
+                .bytes = st.domain_buffer_bytes,
+                .single_async_domain = st.async_domain_index,
+                .has_multiple_async_domains = false});
+        } else {
+            it->bytes = std::max(it->bytes, st.domain_buffer_bytes);
+            if (it->single_async_domain != st.async_domain_index) {
+                it->has_multiple_async_domains = true;
+            }
+        }
+    }
+    if (fdoms.empty()) { return 0ull; }
+    luisa::vector<uint64_t> candidates;
+    candidates.reserve(fdoms.size());
+    luisa::vector<luisa::vector<uint64_t>> by_adom(domain_max_slots.size());
+    for (const auto &fd : fdoms) {
+        if (!fd.has_multiple_async_domains && fd.single_async_domain < by_adom.size()) {
+            by_adom[fd.single_async_domain].push_back(fd.bytes);
+        } else {
+            candidates.push_back(fd.bytes);
+        }
+    }
+    for (size_t a = 0u; a < by_adom.size(); ++a) {
+        auto &v = by_adom[a];
+        if (v.empty()) { continue; }
+        std::sort(v.begin(), v.end(), std::greater<uint64_t>{});
+        const size_t cap = std::min<size_t>(v.size(), domain_max_slots[a]);
+        for (size_t i = 0u; i < cap; ++i) {
+            candidates.push_back(v[i]);
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), std::greater<uint64_t>{});
+    const size_t limit = std::min<size_t>(candidates.size(), global_max_slots);
+    uint64_t total = 0ull;
+    for (size_t i = 0u; i < limit; ++i) {
+        total = coro_saturating_add(total, candidates[i]);
+    }
+    return total;
+}
 
 // Sanitize a stage label for use in file paths: keep [A-Za-z0-9_-] and
 // replace every other character (including '.' and '/') with '_'.
@@ -183,6 +305,18 @@ private:
 
 public:
     virtual ~CoroScheduler() noexcept = default;
+
+    /// Finalizes any lazily compiled or lazily allocated extension state before
+    /// first dispatch or memory queries. No-op for schedulers that complete all
+    /// allocations during construction.
+    virtual void finalize() noexcept {}
+
+    /// Reports scheduler-owned device memory allocations (frames, other resident
+    /// buffers, and the dispatch-time transient peak upper bound). Pure virtual
+    /// so every scheduler must report its real allocations explicitly rather
+    /// than silently returning zero.
+    [[nodiscard]] virtual CoroSchedulerDeviceMemoryUsage
+    device_memory_usage() const noexcept = 0;
 
     /// Binds coroutine arguments. Returns an invoker on which
     /// `.dispatch(size)` is called, yielding a `CoroSchedulerDispatch`

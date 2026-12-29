@@ -25,6 +25,15 @@ struct TestScheduler final : CoroScheduler<int, float> {
         last_int = i;
         last_float = f;
     }
+
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    device_memory_usage() const noexcept override {
+        return {};
+    }
+};
+
+struct MissingMemoryScheduler : CoroScheduler<int, float> {
+    void _dispatch(Stream &, uint3, const int &, const float &) noexcept override {}
 };
 
 Stream dummy_stream;
@@ -61,9 +70,35 @@ void reg_coro_scheduler_base() {
 
     "pure_virtual_prevents_instantiation"_test = [] {
         static_assert(std::is_abstract_v<CoroScheduler<int, float>>);
+        static_assert(std::is_abstract_v<MissingMemoryScheduler>);
         static_assert(!std::is_abstract_v<TestScheduler>);
         expect(std::is_abstract_v<CoroScheduler<int, float>>);
+        expect(std::is_abstract_v<MissingMemoryScheduler>);
         expect(!std::is_abstract_v<TestScheduler>);
+    };
+
+    "device_memory_usage_base_interface_and_saturation"_test = [] {
+        TestScheduler sched;
+        CoroScheduler<int, float> &base = sched;
+        expect(base.device_memory_usage() == CoroSchedulerDeviceMemoryUsage{});
+        expect(base.device_memory_usage().resident_bytes() == 0ull);
+        expect(base.device_memory_usage().peak_bytes() == 0ull);
+        base.finalize();
+
+        CoroSchedulerDeviceMemoryUsage sample{
+            .frame_bytes = 1572864ull,
+            .other_resident_bytes = 1310756ull,
+            .dispatch_transient_peak_bytes = 262144ull};
+        expect(sample.resident_bytes() == 2883620ull);
+        expect(sample.peak_bytes() == 3145764ull);
+
+        constexpr auto kMax = std::numeric_limits<uint64_t>::max();
+        CoroSchedulerDeviceMemoryUsage sat{
+            .frame_bytes = kMax - 10ull,
+            .other_resident_bytes = 100ull,
+            .dispatch_transient_peak_bytes = 50ull};
+        expect(sat.resident_bytes() == kMax);
+        expect(sat.peak_bytes() == kMax);
     };
 
     "operator_paren_returns_coro_scheduler_invoke"_test = [] {
