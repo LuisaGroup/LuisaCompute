@@ -649,7 +649,9 @@ WavefrontCoroBufferSpec build_wavefront_coro_buffer_spec(
     }
     spec.compact_reloc_count = in.compact_reloc_count;
     if (in.any_filtered_advance) {
-        spec.advance_ready_flags_count = in.thread_count;
+        const WavefrontAdvanceFilters filters{in.has_d0_ext, in.has_side_ext};
+        spec.advance_ready_flags_count = filters.ready_count(
+            in.thread_count, in.md_plan.max_side_capacity);
     }
 
     const auto add_bytes = [&](uint64_t bytes) noexcept {

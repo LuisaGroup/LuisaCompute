@@ -2982,6 +2982,17 @@ private:
         return dom_idx;
     }
 
+    [[nodiscard]] detail::WavefrontAdvanceFilters _advance_filters() const noexcept {
+        const auto filtered = [](const auto &reg) noexcept {
+            return reg.handler != nullptr &&
+                   reg.handler->execution() != WavefrontCoroExtensionExecution::before_resume &&
+                   reg.handler->supports_filtered_advance();
+        };
+        return {
+            std::any_of(_extension_stages.begin(), _extension_stages.end(), filtered),
+            std::any_of(_side_extension_stages.begin(), _side_extension_stages.end(), filtered)};
+    }
+
     void _finalize_extension_handlers() noexcept {
         if (_extension_handlers_finalized) { return; }
         _async_domain_names.clear();
@@ -2994,6 +3005,11 @@ private:
         _queue_is_async_consumer.assign(_queue_count, 0u);
         if (_md_plan.has_spawn) {
             _finalize_side_extension_handlers();
+        }
+        const auto filters = _advance_filters();
+        const auto ready_count = filters.ready_count(_config.thread_count, _md_plan.max_side_capacity);
+        if (ready_count != 0u && _device != nullptr) {
+            _advance_ready_flags = _device->create_buffer<uint>(ready_count);
         }
         if (_extension_stages.empty()) {
             _extension_route_table.clear();
@@ -3198,21 +3214,7 @@ private:
                     _domain_max_async_slots[registered.async_domain_index], slot_cap);
             }
         }
-        bool any_filtered_advance = false;
-        for (const auto &registered : _extension_stages) {
-            if (registered.handler != nullptr &&
-                registered.handler->execution() !=
-                    WavefrontCoroExtensionExecution::before_resume &&
-                registered.handler->supports_filtered_advance()) {
-                any_filtered_advance = true;
-                break;
-            }
-        }
-        if (any_filtered_advance && _device != nullptr) {
-            if (!_advance_ready_flags) {
-                _advance_ready_flags =
-                    _device->create_buffer<uint>(_config.thread_count);
-            }
+        if (filters.root && _device != nullptr) {
             if (!_advance_extension_stage_filtered_shader) {
                 auto *frame_buffer = &_frame_buffer;
                 auto *resume_count_buffer = &_resume_count;
@@ -7622,6 +7624,8 @@ public:
         return mem;
     }
 
+    /// Without registered handlers the filter flag covers all extension domains.
+    /// After registration, planned_device_memory_usage() uses the actual filters.
     [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
         const Device &device,
         const Coro &coro,
@@ -7638,30 +7642,10 @@ public:
     planned_device_memory_usage() const noexcept override {
         auto mem = device_memory_usage();
         if (!_extension_handlers_finalized && !_advance_ready_flags) {
-            bool needs_ready_flags = false;
-            for (const auto &reg : _extension_stages) {
-                if (reg.handler != nullptr &&
-                    reg.handler->execution() != WavefrontCoroExtensionExecution::before_resume &&
-                    reg.handler->supports_filtered_advance()) {
-                    needs_ready_flags = true;
-                    break;
-                }
-            }
-            if (!needs_ready_flags) {
-                for (const auto &reg : _side_extension_stages) {
-                    if (reg.handler != nullptr &&
-                        reg.handler->execution() != WavefrontCoroExtensionExecution::before_resume &&
-                        reg.handler->supports_filtered_advance()) {
-                        needs_ready_flags = true;
-                        break;
-                    }
-                }
-            }
-            if (needs_ready_flags) {
-                mem.other_resident_bytes = detail::coro_saturating_add(
-                    mem.other_resident_bytes,
-                    static_cast<uint64_t>(_config.thread_count) * sizeof(uint));
-            }
+            const auto count = _advance_filters().ready_count(
+                _config.thread_count, _md_plan.max_side_capacity);
+            mem.other_resident_bytes = detail::coro_saturating_add(
+                mem.other_resident_bytes, static_cast<uint64_t>(count) * sizeof(uint));
         }
         return mem;
     }

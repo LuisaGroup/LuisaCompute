@@ -2075,15 +2075,25 @@ int main(int argc, char *argv[]) {
 
         // Wavefront: static quote_device_memory() and pre-finalize planned_device_memory_usage()
         // match post-finalize device_memory_usage() to the exact byte (including _advance_ready_flags)!
-        for (bool filtered : {false, true}) {
+        struct FilterCase {
+            uint child_capacity;
+            bool root;
+            bool child;
+        };
+        for (auto [capacity, root, child] : {FilterCase{16u, false, false},
+                                             FilterCase{16u, true, true},
+                                             FilterCase{96u, false, false},
+                                             FilterCase{96u, true, false},
+                                             FilterCase{96u, false, true},
+                                             FilterCase{96u, true, true}}) {
             auto stats = std::make_shared<AsyncOpStats>();
             WavefrontCoroSchedulerConfig wcfg;
             wcfg.thread_count = 48u;
-            wcfg.child_frame_capacity = 16u;
+            wcfg.child_frame_capacity = capacity;
             wcfg.execution_block_size = 32u;
             wcfg.max_async_in_flight_batches = 2u;
             const auto static_q = WavefrontCoroScheduler<Buffer<uint>>::quote_device_memory(
-                device, spawn_ext_coro, wcfg, filtered, false);
+                device, spawn_ext_coro, wcfg, root || child, false);
             WavefrontCoroScheduler wf{device, spawn_ext_coro, wcfg};
             wf.register_extension_handler(
                 stream,
@@ -2094,17 +2104,25 @@ int main(int argc, char *argv[]) {
                         (stage.extension->schema() == "luisa.test.quote.d0" ||
                          stage.extension->schema() == "luisa.test.quote.child")) {
                         return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
-                            "q-wf", 1u, filtered, ctx, stage, stats);
+                            "q-wf", 1u, stage.extension->schema() == "luisa.test.quote.d0" ? root : child,
+                            ctx, stage, stats);
                     }
                     return nullptr;
                 });
             const auto pre_planned = wf.planned_device_memory_usage();
-            expect(pre_planned == static_q);
+            // A static request assumes every extension filters. Only the
+            // bound plan knows when the wider child never filters.
+            auto conservative = pre_planned;
+            if (root && !child && capacity > wcfg.thread_count) {
+                conservative.other_resident_bytes +=
+                    static_cast<uint64_t>(capacity - wcfg.thread_count) * sizeof(uint);
+            }
+            expect(conservative == static_q);
             wf.finalize();
             const auto live = wf.device_memory_usage();
             expect(live == pre_planned);
             expect(live == wf.planned_device_memory_usage());
-            expect(live.dispatch_transient_peak_bytes == 16ull * sizeof(uint));
+            expect(live.dispatch_transient_peak_bytes == static_cast<uint64_t>(capacity) * sizeof(uint));
         }
     };
 

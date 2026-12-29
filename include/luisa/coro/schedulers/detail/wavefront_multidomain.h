@@ -171,6 +171,19 @@ wavefront_multidomain_resolve_field(
     size_t field_index,
     bool soa) noexcept;
 
+// Root and child extensions use the same ready flags. A child pool can be
+// wider than the root, but a root-only filter never addresses the child pool.
+struct WavefrontAdvanceFilters {
+    bool root{false};
+    bool side{false};
+
+    [[nodiscard]] constexpr size_t ready_count(size_t root_capacity,
+                                               size_t side_capacity) const noexcept {
+        if (side && side_capacity > root_capacity) { return side_capacity; }
+        return root || side ? root_capacity : 0u;
+    }
+};
+
 struct WavefrontCoroBufferSpec {
     size_t frame_buffer_bytes{0u};
     luisa::vector<size_t> side_frame_buffer_bytes;

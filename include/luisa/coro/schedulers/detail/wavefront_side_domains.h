@@ -901,20 +901,6 @@ void WavefrontCoroScheduler<Args...>::_finalize_side_extension_handlers() noexce
             reg.next_queue_id = canonical[reg.next_queue_id];
         }
     }
-    bool any_filtered = false;
-    for (const auto &reg : _side_extension_stages) {
-        if (reg.handler != nullptr &&
-            reg.execution != WavefrontCoroExtensionExecution::before_resume &&
-            reg.handler->supports_filtered_advance()) {
-            any_filtered = true;
-            break;
-        }
-    }
-    if (any_filtered && _device != nullptr &&
-        (!_advance_ready_flags || _advance_ready_flags.size() < _md_plan.max_side_capacity)) {
-        const size_t cap = std::max<size_t>(_config.thread_count, _md_plan.max_side_capacity);
-        _advance_ready_flags = _device->create_buffer<uint>(cap);
-    }
 }
 
 template<typename... Args>
