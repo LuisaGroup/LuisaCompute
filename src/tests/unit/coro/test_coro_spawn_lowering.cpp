@@ -300,6 +300,51 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "spawn_reserves_ids_assigned_by_shared_callable_lowering"_test = [&] {
+        ScopedEnvVar disable_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
+        // The input module contains token 1 in two helpers. When lowered
+        // into the same root they need tokens 1 and 2. The spawn allocator
+        // cannot reuse 2 even though it was absent in the input module.
+        Callable<uint(uint)> first = [](UInt x) {
+            $suspend(1u, "first");
+            return x + 3u;
+        };
+        Callable<uint(uint)> second = [](UInt x) {
+            $suspend(1u, "second");
+            return 2u * x;
+        };
+        Coroutine<void(Buffer<uint>)> task = [&](BufferUInt out) {
+            const UInt i = dispatch_x();
+            const UInt from_helper = second(first(i));
+            UInt child = 0u;
+            $spawn {
+                $job("use_result") {
+                    $suspend(17u, "child");
+                    child = from_helper + 5u;
+                };
+            };
+            out.write(i, child + from_helper);
+        };
+        const auto &graph = task.graph();
+        expect(graph.spawn_edge_count() == 1u);
+        expect(graph.node_by_name("first") != nullptr);
+        expect(graph.node_by_name("second") != nullptr);
+        expect(graph.node_by_name("child") != nullptr);
+        constexpr uint count = 37u;
+        auto output = device.create_buffer<uint>(count);
+        luisa::vector<uint> values(count, 0xdeadbeefu);
+        WavefrontCoroSchedulerConfig config;
+        config.thread_count = 13u;
+        config.child_frame_capacity = 3u;
+        WavefrontCoroScheduler scheduler{device, task, config};
+        stream << output.copy_from(luisa::span{values});
+        stream << scheduler(output).dispatch(count);
+        stream << output.copy_to(luisa::span{values}) << synchronize();
+        for (uint i = 0u; i < count; ++i) {
+            expect(values[i] == (i + 3u) * 4u + 5u) << "lane " << i;
+        }
+    };
+
     "spawn_lcc_cold_and_warm_cache_roundtrip"_test = [&] {
         ScopedTempDir dir{"spawn_cache"};
         auto dir_str = dir.narrow();

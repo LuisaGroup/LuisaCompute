@@ -97,6 +97,10 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
     }
 
     // Phase A: iteratively discover and lower live `$spawn` CallInsts in `coro_func`.
+    // The module scan predates shared callable lowering. Its fresh local
+    // suspension IDs must be occupied before allocating admission and join
+    // tokens, or two unrelated continuations can acquire the same ID.
+    token_allocator.reserve_existing_tokens(coro_func);
     for (;;) {
         xir::CallInst *next_call = nullptr;
         xir::Function *site_fn = nullptr;
@@ -536,8 +540,6 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             token_allocator.reserve_existing_tokens(coro_func);
         }
     }
-
-    token_allocator.reserve_existing_tokens(coro_func);
 
     // Phase B: synthesize an independent `xir::Module` + `child_root` for each non-stolen child job.
     for (auto &pb : pending_children) {

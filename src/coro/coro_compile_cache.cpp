@@ -53,8 +53,9 @@ constexpr uint32_t kCacheFormatVersion = 2u;
 // structured $spawn multi-domain CoroGraph, per-capture/path reference alias
 // tracking inside $spawn capture analysis, dominance-checked replayable
 // value resolution across in-scope loop back-edges in coro-split, and
-// callable cloning through token-only resume edges).
-constexpr uint32_t kCoroLoweringRevision = 12u;
+// callable cloning through token-only resume edges and reservation of
+// shared callable IDs before assigning spawn tokens).
+constexpr uint32_t kCoroLoweringRevision = 13u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
