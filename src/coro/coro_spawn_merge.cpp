@@ -58,24 +58,18 @@ xir::Value *LocalCloneResolver::resolve(const xir::Value *value) noexcept {
         static_cast<uint32_t>(value->derived_value_tag()));
 }
 
-void clone_block_instructions_with_remap(
+static void clone_blocks(
     XIRModuleCloneContext &ctx,
     LocalCloneResolver &resolver,
     xir::FunctionDefinition *dst_fn,
-    const xir::FunctionDefinition *src_fn,
+    luisa::span<xir::BasicBlock *const> blocks,
+    xir::BasicBlock *src_entry_bb,
     xir::BasicBlock *dst_entry_bb,
-    xir::BasicBlock *return_target_bb,
-    luisa::span<xir::Value *const> arg_replacements,
-    bool clone_allocas_to_body_head) noexcept {
-    size_t ai = 0u;
-    for (auto *arg : src_fn->arguments()) {
-        LUISA_ASSERT(ai < arg_replacements.size(), "Argument replacement count mismatch.");
-        resolver.value_map.emplace(arg, arg_replacements[ai++]);
-    }
-
-    auto blocks = collect_all_blocks_rpo(const_cast<xir::FunctionDefinition *>(src_fn));
-    for (auto *bb : src_fn->basic_blocks()) {
-        if (bb == src_fn->body_block()) {
+    xir::BasicBlock *continuation = nullptr,
+    xir::BasicBlock *exit = nullptr) noexcept {
+    auto clone_allocas_to_body_head = continuation != nullptr;
+    for (auto *bb : blocks) {
+        if (bb == src_entry_bb) {
             resolver.value_map.emplace(bb, dst_entry_bb);
         } else {
             auto *nbb = dst_fn->create_basic_block();
@@ -122,13 +116,11 @@ void clone_block_instructions_with_remap(
                 }
                 continue;
             }
-            if (inst->isa<xir::ReturnInst>()) {
-                if (return_target_bb != nullptr) {
-                    b.br(return_target_bb);
-                } else {
-                    auto *cloned = inst->clone_with_metadata(b, resolver);
-                    resolver.value_map.emplace(inst, cloned);
-                }
+            // This group's arrivals leave the outlined region. Nested
+            // spawn/join pairs are ordinary native instructions here.
+            if (continuation && inst->isa<xir::JoinInst>() &&
+                static_cast<xir::JoinInst *>(inst)->target_block() == continuation) {
+                b.br(exit);
                 continue;
             }
             if (inst->isa<xir::CoroSuspendInst>() && !local_token_remap.empty()) {
@@ -176,6 +168,22 @@ void clone_block_instructions_with_remap(
     }
 }
 
+void clone_task_region(
+    XIRModuleCloneContext &ctx,
+    LocalCloneResolver &resolver,
+    xir::FunctionDefinition *dst_fn,
+    const SpawnJobDesc &job,
+    xir::BasicBlock *continuation,
+    xir::BasicBlock *entry,
+    xir::BasicBlock *exit) noexcept {
+    xir::XIRBuilder prologue;
+    prologue.set_insertion_point(dst_fn->body_block()->instructions().head_sentinel());
+    for (auto *local : job.locals) {
+        resolver.value_map.emplace(local, local->clone_with_metadata(prologue, resolver));
+    }
+    clone_blocks(ctx, resolver, dst_fn, job.blocks, job.entry, entry, continuation, exit);
+}
+
 xir::Function *XIRModuleCloneContext::get_or_clone_function(const xir::Function *src_fn) noexcept {
     if (src_fn == nullptr) { return nullptr; }
     if (dst_module == src_module) { return const_cast<xir::Function *>(src_fn); }
@@ -183,10 +191,9 @@ xir::Function *XIRModuleCloneContext::get_or_clone_function(const xir::Function 
 
     if (src_fn->isa<xir::ExternalFunction>()) {
         auto *ext = dst_module->create_external_function(src_fn->type());
-        if (auto n = src_fn->name()) { ext->set_name(*n); }
         for (auto *arg : src_fn->arguments()) {
             auto *na = ext->create_argument(arg->type(), arg->is_reference());
-            if (auto an = arg->name()) { na->set_name(*an); }
+            for (auto *md : arg->metadata_list()) { na->metadata_list().push_front(md->clone()); }
         }
         for (auto *md : src_fn->metadata_list()) { ext->metadata_list().push_front(md->clone()); }
         func_map.emplace(src_fn, ext);
@@ -196,101 +203,28 @@ xir::Function *XIRModuleCloneContext::get_or_clone_function(const xir::Function 
     auto *src_def = src_fn->definition();
     auto *dst_fn = dst_module->create_callable(src_fn->type());
     func_map.emplace(src_fn, dst_fn);
-    if (auto n = src_fn->name()) { dst_fn->set_name(*n); }
     for (auto *md : src_fn->metadata_list()) {
         dst_fn->metadata_list().push_front(md->clone());
     }
-    luisa::vector<xir::Value *> arg_vals;
-    arg_vals.reserve(src_fn->arguments().count_size());
+    LocalCloneResolver resolver;
+    resolver.ctx = this;
     for (auto *arg : src_fn->arguments()) {
         auto *na = dst_fn->create_argument(arg->type(), arg->is_reference());
-        if (auto an = arg->name()) { na->set_name(*an); }
         for (auto *md : arg->metadata_list()) { na->metadata_list().push_front(md->clone()); }
-        arg_vals.emplace_back(na);
+        resolver.value_map.emplace(arg, na);
     }
     if (src_def != nullptr && src_def->body_block() != nullptr) {
         auto *dst_body = dst_fn->create_body_block();
-        LocalCloneResolver r;
-        r.ctx = this;
-        clone_block_instructions_with_remap(
-            *this, r, dst_fn, src_def, dst_body, nullptr, arg_vals, false);
+        auto blocks = collect_all_blocks_rpo(const_cast<xir::FunctionDefinition *>(src_def));
+        clone_blocks(*this, resolver, dst_fn, blocks,
+                     const_cast<xir::BasicBlock *>(src_def->body_block()), dst_body);
     }
     return dst_fn;
 }
 
-xir::CoroSuspendInst *clone_suspend_with_token(
-    xir::CoroSuspendInst *sp,
-    uint32_t new_token) noexcept {
-    xir::XIRBuilder b;
-    b.set_insertion_point(sp->prev());
-    luisa::vector<xir::Value *> ex_vals;
-    ex_vals.reserve(sp->frame_export_count());
-    for (size_t i = 0u; i < sp->frame_export_count(); ++i) {
-        ex_vals.emplace_back(sp->frame_export_value(i));
-    }
-    luisa::vector<CoroSuspendExtensionPtr> exts;
-    exts.reserve(sp->extensions().size());
-    for (auto &&e : sp->extensions()) { exts.emplace_back(e->clone()); }
-    luisa::vector<xir::Value *> bind_vals;
-    bind_vals.reserve(sp->extension_binding_value_count());
-    for (size_t i = 0u; i < sp->extension_binding_value_count(); ++i) {
-        bind_vals.emplace_back(sp->extension_binding_value(i));
-    }
-    luisa::vector<xir::Value *> bridge_vals;
-    bridge_vals.reserve(sp->bridge_slot_count());
-    for (size_t i = 0u; i < sp->bridge_slot_count(); ++i) {
-        bridge_vals.emplace_back(sp->bridge_slot_value(i));
-    }
-    auto *ns = b.coro_suspend(
-        new_token, luisa::string{sp->name()}, sp->frame(),
-        sp->frame_export_names(), ex_vals, std::move(exts), bind_vals,
-        sp->bridge_slot_accesses(), bridge_vals);
-    for (auto *md : sp->metadata_list()) { ns->metadata_list().push_front(md->clone()); }
-    sp->set_operands({});
-    sp->remove_self();
-    return ns;
-}
-
-xir::CoroResumeInst *clone_resume_with_token(
-    xir::CoroResumeInst *rs,
-    uint32_t new_token) noexcept {
-    xir::XIRBuilder b;
-    b.set_insertion_point(rs->prev());
-    auto *nr = b.coro_resume(new_token, rs->frame());
-    for (auto *md : rs->metadata_list()) { nr->metadata_list().push_front(md->clone()); }
-    rs->set_operands({});
-    rs->remove_self();
-    return nr;
-}
-
-void erase_spawn_helpers_and_dead_callables(
+void erase_dead_callables(
     xir::Module *module,
     xir::Function *root_func) noexcept {
-    luisa::unordered_set<xir::Function *> helpers;
-    for (auto *f : module->function_list()) {
-        if (is_spawn_helper_function(f)) {
-            helpers.emplace(f);
-        }
-    }
-    if (helpers.empty()) { return; }
-
-    for (auto *h : helpers) {
-        if (auto *def = h->definition()) {
-            for (auto *bb : def->basic_blocks()) {
-                for (auto *inst : bb->instructions()) {
-                    inst->set_operands({});
-                }
-            }
-        }
-    }
-    luisa::vector<xir::Function *> helper_list{helpers.begin(), helpers.end()};
-    for (auto *h : helper_list) {
-        LUISA_ASSERT(h->use_list().empty(),
-                     "Spawn helper '{}' still has remaining uses after lowering.",
-                     h->name().value_or(""));
-        h->remove_self();
-    }
-
     luisa::unordered_set<xir::Function *> reachable;
     luisa::vector<xir::Function *> work{root_func};
     while (!work.empty()) {
@@ -378,14 +312,12 @@ void coro_spawn_resolve_domain_slots(
             cfg, jp.child_entry_token, jp.child_entry_suspend_name);
         static_cast<void>(ce_from);
         jp.child_entry_to_node_index = ce_to;
-        if (jp.is_joined) {
-            jp.parent_slot_field = resolve_dedicated_alloca_field(
-                cfg, jp.parent_slot_alloca, "parent_slot");
-            auto [cj_from, cj_to] = resolve_suspend_edge_scopes(
-                cfg, jp.child_exit_token, jp.child_join_suspend_name);
-            static_cast<void>(cj_from);
-            jp.child_exit_to_node_index = cj_to;
-        }
+        jp.parent_slot_field = resolve_dedicated_alloca_field(
+            cfg, jp.parent_slot_alloca, "parent_slot");
+        auto [cj_from, cj_to] = resolve_suspend_edge_scopes(
+            cfg, jp.child_exit_token, jp.child_join_suspend_name);
+        static_cast<void>(cj_from);
+        jp.child_exit_to_node_index = cj_to;
         for (auto &fb : jp.shared_read_bindings) {
             fb.child_field_index = resolve_dedicated_alloca_field(
                 cfg, fb.child_alloca, fb.logical_name);
@@ -434,7 +366,7 @@ void coro_spawn_resolve_domain_slots(
 
 MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
     luisa::vector<CompiledCoroDomainData> &domains,
-    SpawnTokenAllocator &token_allocator) noexcept {
+    xir::CoroTokenAllocator &token_allocator) noexcept {
 
     MergedSpawnDomainsResult out;
     LUISA_ASSERT(!domains.empty(), "Expected at least root domain 0.");
@@ -472,9 +404,7 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
             for (auto &lj : ls.jobs) {
                 if (lj.child_domain_id < num_domains) {
                     domain_names[lj.child_domain_id] = lj.domain_name;
-                    if (lj.is_joined) {
-                        domain_child_exit_token[lj.child_domain_id] = lj.child_exit_token;
-                    }
+                    domain_child_exit_token[lj.child_domain_id] = lj.child_exit_token;
                 }
             }
         }
@@ -534,6 +464,7 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
             for (auto &ext : b.extensions) {
                 copy.extensions.emplace_back(ext == nullptr ? nullptr : ext->clone());
             }
+            copy.exports = b.exports;
             copy.bindings = b.bindings;
             copy.source_store = b.source_store;
             copy.target_live = b.target_live;
@@ -551,7 +482,6 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
             se.parent_domain_id = d;
             se.depth = dom.depth;
             se.spawn_token = ls.spawn_token;
-            se.is_joined = ls.is_joined;
             se.has_stolen_job = ls.has_stolen_job;
             se.from_node_index = p_offset + ls.admit_from_node_index;
 
@@ -579,11 +509,8 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
                 jg.child_entry_token = lj.child_entry_token;
                 jg.child_entry_node_index = c_offset + lj.child_entry_to_node_index;
                 jg.name = lj.job_name;
-                jg.is_joined = lj.is_joined;
 
-                if (lj.is_joined) {
-                    dst_domains[cd].parent_slot_field = lj.parent_slot_field;
-                }
+                dst_domains[cd].parent_slot_field = lj.parent_slot_field;
 
                 auto map_fields = [](luisa::span<const LoweredFieldBinding> src,
                                      luisa::vector<coro::CoroGraph::SpawnFieldMapping> &dst) {
@@ -607,18 +534,16 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
                 map_fields(lj.shared_read_bindings, jg.shared_read_mappings);
                 map_fields(lj.seed_bindings, jg.seed_mappings);
 
-                if (lj.is_joined) {
-                    auto &je = dst_join_edges.emplace_back();
-                    je.site_index = ls.site_index;
-                    je.job_index = lj.job_index;
-                    je.child_domain_id = cd;
-                    je.child_exit_token = lj.child_exit_token;
-                    je.child_exit_node_index = c_offset + lj.child_exit_to_node_index;
-                    je.parent_domain_id = d;
-                    je.after_spawn_node_index = se.after_spawn_node_index;
-                    je.after_spawn_token = se.after_spawn_token;
-                    map_fields(lj.writeback_bindings, je.writeback_mappings);
-                }
+                auto &je = dst_join_edges.emplace_back();
+                je.site_index = ls.site_index;
+                je.job_index = lj.job_index;
+                je.child_domain_id = cd;
+                je.child_exit_token = lj.child_exit_token;
+                je.child_exit_node_index = c_offset + lj.child_exit_to_node_index;
+                je.parent_domain_id = d;
+                je.after_spawn_node_index = se.after_spawn_node_index;
+                je.after_spawn_token = se.after_spawn_token;
+                map_fields(lj.writeback_bindings, je.writeback_mappings);
             }
 
             auto append_uniq = [](luisa::vector<size_t> &vec, size_t v) noexcept {

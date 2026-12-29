@@ -610,7 +610,7 @@ public:
     [[nodiscard]] RayQueryStmt *ray_query_(const RefExpr *query) noexcept;
     /// Add auto diff statement
     [[nodiscard]] AutoDiffStmt *autodiff_() noexcept;
-    /// Add structured spawn statement ($spawn)
+    /// Add structured spawn statement ($await)
     [[nodiscard]] SpawnStmt *spawn_() noexcept;
     void push_spawn_scope(SpawnStmt *stmt) noexcept;
     void pop_spawn_scope(SpawnStmt *stmt) noexcept;

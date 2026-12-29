@@ -26,23 +26,6 @@ namespace luisa::compute::xir {
 
 namespace arg_promotion_detail {
 
-[[nodiscard]] static bool has_coroutine_ops(const FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return false; }
-    auto found = false;
-    def->traverse_instructions([&](const Instruction *inst) noexcept {
-        switch (inst->derived_instruction_tag()) {
-            case DerivedInstructionTag::CORO_SUSPEND:
-            case DerivedInstructionTag::CORO_RESUME:
-            case DerivedInstructionTag::CORO_TERMINATE:
-                found = true;
-                break;
-            default:
-                break;
-        }
-    });
-    return found;
-}
-
 struct FieldPath {
     luisa::vector<uint64_t> decoded_indices;
     // The original module constants of the access chain, concatenated.
@@ -334,7 +317,7 @@ static void promote_in_function(
     const FunctionAttrsAnalysis &attrs,
     ArgPromotionInfo &info) noexcept {
     if (function == nullptr || function->body_block() == nullptr) { return; }
-    if (has_coroutine_ops(function)) { return; }
+    if (function_has_coro_ops(function)) { return; }
     if (function->find_metadata<SignatureConstraintMD>() != nullptr) { return; }
     // Every use must be a direct call site with matching arity; no indirect or
     // unknown uses and at least one call site.

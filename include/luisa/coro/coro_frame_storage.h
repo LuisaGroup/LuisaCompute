@@ -25,6 +25,7 @@ struct CoroFrameStorageLayout {
         size_t capacity_stride{0u};
         uint8_t width{0u};
         std::array<uint32_t, 4u> fields{0u, 0u, 0u, 0u};
+        [[nodiscard]] bool operator==(const PackedChunk &) const noexcept = default;
     };
 
     luisa::vector<size_t> field_offsets;
@@ -40,6 +41,7 @@ struct CoroFrameStorageLayout {
     size_t frame_stride{0u};
     size_t size_bytes{0u};
 
+    [[nodiscard]] bool operator==(const CoroFrameStorageLayout &) const noexcept = default;
     [[nodiscard]] auto is_field_omitted(size_t field_index) const noexcept {
         return field_index < omitted_fields.size() &&
                omitted_fields[field_index] != 0u;

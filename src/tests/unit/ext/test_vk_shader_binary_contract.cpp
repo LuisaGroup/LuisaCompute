@@ -577,11 +577,11 @@ int main(int argc, char *argv[]) {
         using namespace lc::vk::detail;
         auto header = make_compute_semantic_header();
         expect(valid_shader_semantic_header(header));
-          expect(header.semantic_header_md5.to_string(false) ==
-                 "0d276020b4e1ecafc5f737ff3a1a6bc5"sv)
-              << "the compute semantic header must retain its canonical "
-                 "little-endian field order";
-          expect(eq(shader_semantic_header_byte_size, 237u));
+        expect(header.semantic_header_md5.to_string(false) ==
+               "c37a7a967a2c4025e17001a095bcb3a5"sv)
+            << "the compute semantic header must retain its canonical "
+               "little-endian field order";
+        expect(eq(shader_semantic_header_byte_size, 237u));
 
         auto rejects = [&](luisa::string_view field, auto mutate) {
             auto tampered = header;
@@ -641,11 +641,11 @@ int main(int argc, char *argv[]) {
         using namespace lc::vk::detail;
         auto header = make_raster_semantic_header();
         expect(valid_raster_semantic_header(header));
-          expect(header.semantic_header_md5.to_string(false) ==
-                 "98904da6782bb5cd2cf22f4fa2c738f8"sv)
-              << "the raster semantic header must retain its canonical "
-                 "little-endian field order";
-          expect(eq(raster_semantic_header_byte_size, 192u));
+        expect(header.semantic_header_md5.to_string(false) ==
+               "7d75ff344ef6d8ffc1b0871b871829c8"sv)
+            << "the raster semantic header must retain its canonical "
+               "little-endian field order";
+        expect(eq(raster_semantic_header_byte_size, 192u));
 
         auto rejects = [&](luisa::string_view field, auto mutate) {
             auto tampered = header;
@@ -1456,6 +1456,18 @@ int main(int argc, char *argv[]) {
              .block_size = {1u, 1u, 1u},
              .spirv = spirv,
              .codegen_dialect = ShaderCodegenDialect::HLSL_SPIRV});
+
+        // A self-consistent artifact from the preceding XIR pipeline
+        // must miss, independently of its checksums and source identity.
+        auto stale = bytes;
+        auto old_header = compute_header(stale);
+        expect(old_header.pipeline_ver == luisa::compute::xir::pipeline_revision);
+        --old_header.pipeline_ver;
+        old_header.semantic_header_md5 = shader_semantic_header_md5(old_header);
+        replace_compute_header(stale, old_header);
+        MemoryBinaryStream old_stream{stale};
+        auto old = decode_compute_shader_artifact(old_stream, shader_md5, type_md5);
+        expect(old.error == ShaderArtifactCodecError::INVALID_HEADER);
 
         MemoryBinaryStream truncated{
             luisa::span<const std::byte>{bytes.data(), bytes.size() - 1u}};

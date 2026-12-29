@@ -178,26 +178,6 @@ struct AssumeFact {
     }
 }
 
-[[nodiscard]] static bool function_has_coro_instructions(
-    FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            if (inst == nullptr) { continue; }
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE:
-                    return true;
-                default:
-                    break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] static bool constants_equal(
     const Constant *a, const Constant *b) noexcept {
     if (a == b) { return true; }
@@ -335,7 +315,7 @@ static void collect_condition_facts(
     }
     if (!has_executable_assume) { return 0u; }
     if (contains_structured_control_flow(def) ||
-        function_has_coro_instructions(def)) {
+        function_has_coro_ops(def)) {
         return 0u;
     }
     auto dom_tree = compute_dom_tree(def);

@@ -1,5 +1,5 @@
 //
-// Out-of-line multi-domain ($spawn / $job) side-domain compilation and step
+// Out-of-line multi-domain ($await / $async) side-domain compilation and step
 // execution methods of WavefrontCoroScheduler. Domain 0 always runs on
 // WavefrontCoroScheduler's full production pipeline; child domains (1..G)
 // execute through these side-domain ring queues and synchronize back into
@@ -316,9 +316,7 @@ void WavefrontCoroScheduler<Args...>::_compile_side_domain_shaders(
                 const luisa::unordered_map<size_t, Expr<ByteBuffer>> &buf_exprs,
                 const luisa::vector<luisa::vector<detail::WavefrontResolvedField>> &r_seeds,
                 const luisa::vector<luisa::vector<std::pair<size_t, detail::WavefrontResolvedField>>> &r_shared) noexcept {
-                if (site.needs_join_counter) {
-                    join_counters.write(site.join_counter_offset + parent_slot, site.initial_join_count);
-                }
+                join_counters.write(site.join_counter_offset + parent_slot, site.initial_join_count);
                 const auto &pdom = _md_plan.domains[pd];
                 const auto &pbuf = buf_exprs.at(pd);
                 luisa::unordered_map<size_t, UInt> cached_anc_slots;
@@ -360,12 +358,10 @@ void WavefrontCoroScheduler<Args...>::_compile_side_domain_shaders(
                                 cbuf, child_slot, cdom.capacity, cdom.layout, soa, r, rval);
                         }
                     }
-                    if (jg.is_joined) {
-                        const size_t ps_field = *cdom.parent_slot_field;
-                        _write_physical_field_expr(
-                            cbuf, child_slot, cdom.capacity, cdom.layout, soa, ps_field,
-                            luisa::compute::detail::extract_expression(parent_slot));
-                    }
+                    const size_t ps_field = *cdom.parent_slot_field;
+                    _write_physical_field_expr(
+                        cbuf, child_slot, cdom.capacity, cdom.layout, soa, ps_field,
+                        luisa::compute::detail::extract_expression(parent_slot));
                     for (size_t mi = 0u; mi < jg.seed_mappings.size(); ++mi) {
                         copy_resolved_field(cd, child_slot, jg.seed_mappings[mi].child_field_index,
                                             r_seeds[j][mi]);
@@ -381,9 +377,7 @@ void WavefrontCoroScheduler<Args...>::_compile_side_domain_shaders(
         if (pd == 0u) {
             const uint target_tok = site.has_stolen_job ?
                                         static_cast<uint>(*site.stolen_entry_node_index) :
-                                        (site.is_joined ?
-                                             site.d0_join_wait_token :
-                                             static_cast<uint>(site.after_spawn_node_index));
+                                        site.d0_join_wait_token;
             Kernel1D d0_admit_k =
                 [emit_spawn_children_body,
                  needed_bufs = std::move(needed_bufs),
@@ -423,7 +417,7 @@ void WavefrontCoroScheduler<Args...>::_compile_side_domain_shaders(
                     _config.shader_option, luisa::format("wavefront_spawn_admit_{}", se_i)),
                 luisa::format("wavefront_spawn_admit_{}/{}", se_i, s_name));
 
-            if (site.has_stolen_job && site.is_joined) {
+            if (site.has_stolen_job) {
                 Kernel1D d0_join_arrive_k =
                     [d0_frame_buffer, resume_count_buffer,
                      layout0 = _frame_layout, soa, incremental,
@@ -478,9 +472,6 @@ void WavefrontCoroScheduler<Args...>::_compile_side_domain_shaders(
                     if (site.has_stolen_job) {
                         const auto &st_q = _md_plan.side_queues[_md_plan.nodes[*site.stolen_entry_node_index].side_queue_id];
                         _emit_side_enqueue(rings, tails, st_q, parent_slot);
-                    } else if (!site.is_joined) {
-                        const auto &af_q = _md_plan.side_queues[_md_plan.nodes[site.after_spawn_node_index].side_queue_id];
-                        _emit_side_enqueue(rings, tails, af_q, parent_slot);
                     }
                 };
             enqueue_compile(
@@ -660,7 +651,7 @@ void WavefrontCoroScheduler<Args...>::_compile_side_domain_shaders(
                     };
                 }
 
-                // 3. Nested $spawn admit inside child domain.
+                // 3. Nested $await admit inside child domain.
                 for (const auto &site : _md_plan.spawn_sites) {
                     if (site.parent_domain_id != d) { continue; }
                     const size_t admit_target = site.has_stolen_job ?
@@ -900,20 +891,6 @@ void WavefrontCoroScheduler<Args...>::_finalize_side_extension_handlers() noexce
         if (reg.next_queue_id != detail::kWavefrontInvalidQueue && reg.next_queue_id < canonical.size()) {
             reg.next_queue_id = canonical[reg.next_queue_id];
         }
-    }
-    bool any_filtered = false;
-    for (const auto &reg : _side_extension_stages) {
-        if (reg.handler != nullptr &&
-            reg.execution != WavefrontCoroExtensionExecution::before_resume &&
-            reg.handler->supports_filtered_advance()) {
-            any_filtered = true;
-            break;
-        }
-    }
-    if (any_filtered && _device != nullptr &&
-        (!_advance_ready_flags || _advance_ready_flags.size() < _md_plan.max_side_capacity)) {
-        const size_t cap = std::max<size_t>(_config.thread_count, _md_plan.max_side_capacity);
-        _advance_ready_flags = _device->create_buffer<uint>(cap);
     }
 }
 

@@ -687,6 +687,10 @@ struct NativeClosestHandlerAnalysisContext {
                 case xir::DerivedInstructionTag::RASTER_DISCARD:
                 case xir::DerivedInstructionTag::AUTODIFF_SCOPE:
                 case xir::DerivedInstructionTag::AUTODIFF_INTRINSIC:
+                case xir::DerivedInstructionTag::AWAIT:
+                case xir::DerivedInstructionTag::ASYNC:
+                case xir::DerivedInstructionTag::SPAWN:
+                case xir::DerivedInstructionTag::JOIN:
                 case xir::DerivedInstructionTag::CORO_SUSPEND:
                 case xir::DerivedInstructionTag::CORO_RESUME:
                 case xir::DerivedInstructionTag::CORO_TERMINATE:

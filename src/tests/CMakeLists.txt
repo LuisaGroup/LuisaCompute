@@ -2190,6 +2190,25 @@ luisa_compute_add_test(test_coro_wavefront_auxiliary_admission
 luisa_compute_add_test(test_coro_radix_sort     unit/coro/test_coro_radix_sort.cpp)
 luisa_compute_add_test(test_coro_all_schedulers unit/coro/test_coro_all_schedulers.cpp)
 luisa_compute_add_test(test_coro_packed_word unit/coro/test_coro_packed_word.cpp)
+foreach(_hint_target IN ITEMS test_coro_wavefront test_coro_packed_word)
+    foreach(_hint_backend IN ITEMS fallback vk)
+        if(_hint_backend STREQUAL "vk")
+            set(_hint_option VULKAN)
+        else()
+            string(TOUPPER "${_hint_backend}" _hint_option)
+        endif()
+        if(NOT LUISA_COMPUTE_ENABLE_${_hint_option})
+            continue()
+        endif()
+        set(_hint_test "${_hint_target}_${_hint_backend}")
+        add_test(NAME ${_hint_test} COMMAND ${_hint_target} ${_hint_backend})
+        set_tests_properties(${_hint_test} PROPERTIES LABELS "unit;unit_coro;unit_coro_runtime")
+        if(_hint_backend STREQUAL "vk")
+            set_tests_properties(${_hint_test} PROPERTIES ENVIRONMENT
+                "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
+        endif()
+    endforeach()
+endforeach()
 foreach (_target test_coro_soa_layout test_coro_wavefront test_coro_all_schedulers
                  test_coro_wavefront_resume_annotation)
     target_compile_options(${_target} PRIVATE
@@ -2778,13 +2797,16 @@ luisa_compute_add_test(test_coro_shared_callable unit/coro/test_coro_shared_call
 target_compile_options(test_coro_shared_callable PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 
-if (TARGET luisa-compute-backend-metal)
-    add_test(NAME test_coro_shared_callable_metal COMMAND test_coro_shared_callable metal)
-    set_tests_properties(test_coro_shared_callable_metal PROPERTIES TIMEOUT 600 LABELS "integration;integration_metal;integration_coro")
-endif ()
-if (TARGET luisa-compute-backend-metal4)
-    add_test(NAME test_coro_shared_callable_metal4 COMMAND test_coro_shared_callable metal4)
-    set_tests_properties(test_coro_shared_callable_metal4 PROPERTIES TIMEOUT 600 LABELS "integration;integration_metal4;integration_coro")
+foreach (backend fallback vk metal metal4)
+    if (TARGET luisa-compute-backend-${backend})
+        add_test(NAME test_coro_shared_callable_${backend} COMMAND test_coro_shared_callable ${backend})
+        set_tests_properties(test_coro_shared_callable_${backend} PROPERTIES TIMEOUT 600
+                LABELS "integration;integration_${backend};integration_coro;unit_coro_runtime")
+    endif ()
+endforeach ()
+if (TEST test_coro_shared_callable_vk)
+    set_tests_properties(test_coro_shared_callable_vk PROPERTIES ENVIRONMENT
+        "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
 endif ()
 
 luisa_compute_add_test(test_coro_callable_rendering integration/runtime/test_coro_callable_rendering.cpp)

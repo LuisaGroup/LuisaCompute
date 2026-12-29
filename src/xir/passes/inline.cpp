@@ -259,6 +259,10 @@ static void accumulate_inline_barrier(
         case DerivedInstructionTag::RAY_QUERY_LOOP:
         case DerivedInstructionTag::RAY_QUERY_DISPATCH:
         case DerivedInstructionTag::OUTLINE:
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:
@@ -558,8 +562,7 @@ struct InlineFunctionSummary {
         case DerivedMetadataTag::REG2MEM_SPILL:
         case DerivedMetadataTag::NO_INLINE:
         case DerivedMetadataTag::STRIDED_MMA:
-        case DerivedMetadataTag::CONTIGUOUS_COPY:
-        case DerivedMetadataTag::CORO_SPAWN: return false;
+        case DerivedMetadataTag::CONTIGUOUS_COPY: return false;
     }
     return false;
 }

@@ -216,7 +216,7 @@ void reg_pass_entry_totality() {
             (void)dead_store_elimination_pass_run_on_module(
                 nullptr, report);
         });
-        check_zero_report(10u, [](PassReport *report) noexcept {
+        check_zero_report(11u, [](PassReport *report) noexcept {
             (void)destructure_cfg_pass_run_on_module(nullptr, report);
         });
         check_zero_report(1u, [](PassReport *report) noexcept {
@@ -322,7 +322,7 @@ void reg_pass_entry_totality() {
         // A null module publishes the complete zero-valued operation schema,
         // including sparse postdom, remaining-divergent indexing, and exact
         // construct-region enumeration work.
-        check_zero_report(104u, [](PassReport *report) noexcept {
+        check_zero_report(105u, [](PassReport *report) noexcept {
             (void)restructure_cfg_pass_run_on_module(nullptr, report);
         });
         check_zero_report(1u, [](PassReport *report) noexcept {

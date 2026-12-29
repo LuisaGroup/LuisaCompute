@@ -532,6 +532,10 @@ struct PassContext {
 [[nodiscard]] static bool splits_scheduling_segment(Instruction *inst) noexcept {
     if (inst == nullptr) { return true; }
     switch (inst->derived_instruction_tag()) {
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:

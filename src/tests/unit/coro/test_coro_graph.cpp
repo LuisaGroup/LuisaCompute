@@ -190,6 +190,11 @@ void reg_coro_graph() {
             auto &stage_output = boundary.bindings[1u];
             auto &debug_watch = boundary.bindings[2u];
             expect(stage_input.type() == Type::of<uint64_t>());
+            expect(stage_input.direct_field(Type::of<uint64_t>()).has_value());
+            expect(!stage_input.direct_field(Type::of<uint>()).has_value());
+            auto saved = stage_input;
+            expect(saved == stage_input);
+            expect(!(saved == stage_output));
             expect(stage_input.readable());
             expect(!stage_input.writable());
             expect(stage_input.materialized());
@@ -367,6 +372,7 @@ void reg_coro_graph() {
         }
         auto &access = graph.boundary(0u).bindings[0u];
         expect(access.type() == Type::of<float3>());
+        expect(!access.direct_field(Type::of<float3>()).has_value());
         expect(access.writable());
         expect(!access.readable());
         expect(access.pieces().size() == 3u);

@@ -126,21 +126,6 @@ namespace loop_strength_reduce_detail {
     }
 }
 
-[[nodiscard]] bool contains_coro_control_flow(FunctionDefinition *def) noexcept {
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] luisa::string type_key(const Type *type) noexcept {
     if (type == nullptr) { return "?"; }
     auto sign = type->is_int() ? "i" : type->is_uint() ? "u" : "x";
@@ -1021,7 +1006,7 @@ struct BlockRewritePlan {
     LoopStrengthReduceInfo info;
     if (def == nullptr || def->body_block() == nullptr) { return info; }
     if (contains_structured_control_flow(def) ||
-        contains_coro_control_flow(def)) {
+        function_has_coro_ops(def)) {
         return info;
     }
     if (!function_may_have_loops(def)) { return info; }

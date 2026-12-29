@@ -164,24 +164,24 @@ public:
     }
 };
 
-/// Build structured coroutine spawn statement ($spawn / dsl::spawn_)
-class SpawnStmtBuilder {
+/// Record a structured coroutine task group ($await / dsl::await_)
+class AwaitStmtBuilder {
 
 private:
     SpawnStmt *_stmt;
 
 public:
-    SpawnStmtBuilder() noexcept
+    AwaitStmtBuilder() noexcept
         : _stmt{FunctionBuilder::current()->spawn_()} {}
 
     template<typename S>
     [[nodiscard]] static auto create_with_comment(S &&s) noexcept {
         luisa::compute::detail::comment(std::forward<S>(s));
-        return SpawnStmtBuilder{};
+        return AwaitStmtBuilder{};
     }
 
     template<typename Body>
-    auto job(luisa::string_view name, Body &&job_body) && noexcept {
+    auto async(luisa::string_view name, Body &&task_body) && noexcept {
         auto *f = FunctionBuilder::current();
         f->push_spawn_scope(_stmt);
         struct PopGuard {
@@ -190,7 +190,7 @@ public:
             ~PopGuard() noexcept { fb->pop_spawn_scope(stmt); }
         } guard{f, _stmt};
         auto *body_scope = f->spawn_job_(luisa::string{name});
-        f->with(body_scope, std::forward<Body>(job_body));
+        f->with(body_scope, std::forward<Body>(task_body));
         return *this;
     }
 
@@ -207,21 +207,21 @@ public:
     }
 };
 
-/// Build single child coroutine job inside $spawn ($job / dsl::job_)
-class SpawnJobStmtBuilder {
+/// Record one named task inside $await ($async / dsl::async_)
+class AsyncStmtBuilder {
 
 private:
     ScopeStmt *_body;
 
 public:
-    explicit SpawnJobStmtBuilder(luisa::string_view name) noexcept
+    explicit AsyncStmtBuilder(luisa::string_view name) noexcept
         : _body{FunctionBuilder::current()->spawn_job_(luisa::string{name})} {}
 
     template<typename S>
     [[nodiscard]] static auto create_with_comment(
         luisa::string_view name, S &&s) noexcept {
         luisa::compute::detail::comment(std::forward<S>(s));
-        return SpawnJobStmtBuilder{name};
+        return AsyncStmtBuilder{name};
     }
 
     template<typename Body>
@@ -602,13 +602,13 @@ inline void device_log(FMT &&fmt, Args &&...args) noexcept {
             detail::extract_expression(std::forward<Args>(args))...});
 }
 
-[[nodiscard]] inline auto spawn_() noexcept {
-    return detail::SpawnStmtBuilder{};
+[[nodiscard]] inline auto await_() noexcept {
+    return detail::AwaitStmtBuilder{};
 }
 
 template<typename Body>
-inline void job_(luisa::string_view name, Body &&body) noexcept {
-    detail::SpawnJobStmtBuilder{name} % std::forward<Body>(body);
+inline void async_(luisa::string_view name, Body &&body) noexcept {
+    detail::AsyncStmtBuilder{name} % std::forward<Body>(body);
 }
 
 }// namespace dsl

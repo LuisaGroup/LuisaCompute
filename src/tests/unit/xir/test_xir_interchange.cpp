@@ -23,7 +23,8 @@
 #include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
-#include <luisa/xir/metadata/coro_spawn.h>
+#include <luisa/xir/passes/destructure_cfg.h>
+#include <luisa/xir/passes/restructure_cfg.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/translators/xir2text.h>
 #include <luisa/xir/translators/xir_interchange.h>
@@ -196,7 +197,7 @@ void test_append_uleb(luisa::vector<std::byte> &bytes, uint64_t value) {
 }
 
 [[nodiscard]] luisa::vector<std::byte>
-make_test_bitcode(luisa::span<const std::byte> payload, uint32_t version = 2u) {
+make_test_bitcode(luisa::span<const std::byte> payload, uint32_t version = 3u) {
     constexpr std::array magic{
         std::byte{'L'}, std::byte{'X'}, std::byte{'I'}, std::byte{'R'},
         std::byte{'B'}, std::byte{'C'}, std::byte{0u}, std::byte{1u}};
@@ -270,7 +271,7 @@ void reg_malformed_bitcode() {
         expect(!truncated_result.succeeded());
 
         auto wrong_version = encoded.bitcode;
-        wrong_version[8u] = std::byte{3u};
+        wrong_version[8u] = std::byte{2u};// pre-task-CFG bitcode
         auto wrong_version_result = xir_from_bitcode(wrong_version);
         expect(!wrong_version_result.succeeded());
 
@@ -1400,45 +1401,25 @@ void reg_remaining_misc_instruction_round_trip() {
         }
     };
 
-    "xir_interchange_and_verifier_coro_spawn_and_dedicated_slots"_test = [] {
+    "xir_interchange_parallel_control_flow_and_dedicated_slots"_test = [] {
         Module module;
         auto *root = module.create_callable(nullptr);
-        auto *site = module.create_callable(nullptr);
-        auto *job0 = module.create_callable(nullptr);
-        auto *job1 = module.create_callable(nullptr);
-
-        auto attach_spawn_attrs = [](Function *f, CoroSpawnRole role, uint32_t idx, luisa::string name) {
-            static_cast<void>(f->create_metadata<NoInlineMD>());
-            static_cast<void>(f->create_metadata<SignatureConstraintMD>());
-            f->create_metadata<CoroSpawnMD>()->descriptor = CoroSpawnDescriptor{
-                .role = role, .job_index = idx, .name = std::move(name)};
-        };
-        attach_spawn_attrs(site, CoroSpawnRole::SITE, 0u, "");
-        attach_spawn_attrs(job0, CoroSpawnRole::JOB, 0u, "first");
-        attach_spawn_attrs(job1, CoroSpawnRole::JOB, 1u, "second");
-
-        auto *sa = site->create_value_argument(Type::of<uint>());
-        auto *j0a = job0->create_value_argument(Type::of<uint>());
-        static_cast<void>(j0a);
         {
-            XIRBuilder jb0;
-            jb0.set_insertion_point(job0->create_body_block());
-            jb0.return_void();
-            XIRBuilder jb1;
-            jb1.set_insertion_point(job1->create_body_block());
-            jb1.return_void();
-            XIRBuilder sb;
-            sb.set_insertion_point(site->create_body_block());
-            sb.call(nullptr, job0, {sa});
-            sb.call(nullptr, job1, {});
-            sb.return_void();
             XIRBuilder rb;
             rb.set_insertion_point(root->create_body_block());
             auto *ded = rb.alloca_local(Type::of<uint>());
             ded->set_coro_dedicated_slot(true);
             auto *sr = rb.alloca_local(Type::of<uint>());
             sr->set_coro_dedicated_slot_kind(CoroDedicatedSlotKind::SHARED_READ);
-            rb.call(nullptr, site, {rb.load(Type::of<uint>(), ded)});
+            auto *group = rb.await_();
+            auto *merge = group->create_merge_block();
+            for (auto name : {"first", "second"}) {
+                auto *child = root->create_basic_block();
+                group->add_task(name, child);
+                rb.set_insertion_point(child);
+                rb.async_(merge);
+            }
+            rb.set_insertion_point(merge);
             const std::array bridge_acc{
                 CoroSuspendBridgeAccess::READ_WRITE,
                 CoroSuspendBridgeAccess::READ};
@@ -1451,21 +1432,31 @@ void reg_remaining_misc_instruction_round_trip() {
         }
         expect(xir_verify_module(&module).succeeded());
 
+        bool structured = true;
         auto verify_roundtrip = [&](const Module *decoded) {
+            expect(decoded->function_list().count_size() == 1u);
             expect(xir_verify_module(decoded).succeeded());
             size_t found_ded = 0u, found_sr = 0u, found_site = 0u, found_job = 0u, found_bridge = 0u;
             for (auto *f : decoded->function_list()) {
-                if (auto *md = f->find_metadata<CoroSpawnMD>()) {
-                    if (md->descriptor.role == CoroSpawnRole::SITE) {
-                        ++found_site;
-                        expect(md->descriptor.name.empty());
-                    } else {
-                        ++found_job;
-                    }
-                }
                 for (auto *bb : f->basic_blocks()) {
                     for (auto *inst : bb->instructions()) {
-                        if (inst->isa<AllocaInst>()) {
+                        if (inst->isa<AwaitInst>() || inst->isa<SpawnInst>()) {
+                            auto *group = static_cast<const TaskGroupTerminator *>(inst);
+                            expect(inst->isa<AwaitInst>() == structured);
+                            expect(group->task_count() == 2u) << fatal;
+                            expect(group->task_name(0u) == "first");
+                            expect(group->task_name(1u) == "second");
+                            expect(group->task_block(0u) != group->task_block(1u));
+                            for (auto i = 0u; i < 2u; ++i) {
+                                auto *arrival = group->task_block(i)->terminator();
+                                expect(arrival->isa<AsyncInst>() == structured);
+                                expect(arrival->isa<JoinInst>() != structured);
+                                expect(arrival->operand(0u) == group->merge_block());
+                            }
+                            ++found_site;
+                        } else if (inst->isa<AsyncInst>() || inst->isa<JoinInst>()) {
+                            ++found_job;
+                        } else if (inst->isa<AllocaInst>()) {
                             auto k = static_cast<const AllocaInst *>(inst)->coro_dedicated_slot_kind();
                             if (k == CoroDedicatedSlotKind::DEDICATED) { ++found_ded; }
                             if (k == CoroDedicatedSlotKind::SHARED_READ) { ++found_sr; }
@@ -1488,25 +1479,36 @@ void reg_remaining_misc_instruction_round_trip() {
             expect(found_bridge == 1u);
         };
 
-        auto text = xir_to_interchange_text(&module);
-        expect(text.succeeded());
-        if (text.succeeded()) {
-            auto dec_text = xir_from_interchange_text(text.text);
-            expect(dec_text.succeeded());
-            if (dec_text.succeeded()) {
-                verify_roundtrip(dec_text.module.get());
-                expect(xir_to_interchange_text(dec_text.module.get()).text == text.text);
+        auto round_trip = [&] {
+            auto text = xir_to_interchange_text(&module);
+            expect(text.succeeded());
+            if (text.succeeded()) {
+                auto dec_text = xir_from_interchange_text(text.text);
+                expect(dec_text.succeeded());
+                if (dec_text.succeeded()) {
+                    verify_roundtrip(dec_text.module.get());
+                    expect(xir_to_interchange_text(dec_text.module.get()).text == text.text);
+                }
             }
-        }
-        auto bc = xir_to_bitcode(&module);
-        expect(bc.succeeded());
-        if (bc.succeeded()) {
-            auto dec_bc = xir_from_bitcode(bc.bitcode);
-            expect(dec_bc.succeeded());
-            if (dec_bc.succeeded()) {
-                verify_roundtrip(dec_bc.module.get());
+            auto bc = xir_to_bitcode(&module);
+            expect(bc.succeeded());
+            if (bc.succeeded()) {
+                auto dec_bc = xir_from_bitcode(bc.bitcode);
+                expect(dec_bc.succeeded());
+                if (dec_bc.succeeded()) {
+                    verify_roundtrip(dec_bc.module.get());
+                }
             }
-        }
+        };
+        round_trip();
+        auto split = destructure_cfg_pass_run_on_function(root);
+        expect(split.succeeded() && split.destructured_await_count == 1u) << fatal;
+        structured = false;
+        round_trip();
+        auto recovered = restructure_cfg_pass_run_on_function(root);
+        expect(recovered.succeeded() && recovered.restructured_await_count == 1u) << fatal;
+        structured = true;
+        round_trip();
 
         // Negative 1: SHARED alloca cannot carry coro_dedicated_slot.
         {
@@ -1519,57 +1521,7 @@ void reg_remaining_misc_instruction_round_trip() {
             b.return_void();
             expect(!xir_verify_module(&bad).succeeded());
         }
-        // Negative 2: CoroSpawnMD invalid on non-void callable or without NoInlineMD.
-        {
-            Module bad;
-            auto *f = bad.create_callable(Type::of<uint>());
-            f->create_metadata<CoroSpawnMD>()->descriptor =
-                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = ""};
-            XIRBuilder b;
-            b.set_insertion_point(f->create_body_block());
-            b.return_(bad.create_constant_zero(Type::of<uint>()));
-            expect(!xir_verify_module(&bad).succeeded());
-        }
-        // Negative 3: SITE body containing non-call instruction.
-        {
-            Module bad;
-            auto *site_b = bad.create_callable(nullptr);
-            auto *job_b = bad.create_callable(nullptr);
-            attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "");
-            attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "j0");
-            XIRBuilder jb;
-            jb.set_insertion_point(job_b->create_body_block());
-            jb.return_void();
-            XIRBuilder sb;
-            sb.set_insertion_point(site_b->create_body_block());
-            static_cast<void>(sb.alloca_local(Type::of<uint>()));
-            sb.call(nullptr, job_b, {});
-            sb.return_void();
-            expect(!xir_verify_module(&bad).succeeded());
-        }
-        // Negative 4: Direct call to JOB callable outside SITE.
-        {
-            Module bad;
-            auto *caller = bad.create_callable(nullptr);
-            auto *job_b = bad.create_callable(nullptr);
-            attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "j0");
-            XIRBuilder jb;
-            jb.set_insertion_point(job_b->create_body_block());
-            jb.return_void();
-            XIRBuilder cb;
-            cb.set_insertion_point(caller->create_body_block());
-            cb.call(nullptr, job_b, {});
-            cb.return_void();
-            expect(!xir_verify_module(&bad).succeeded());
-        }
-        // Negative 5: CoroSpawnMD attached to Module metadata is rejected.
-        {
-            Module bad;
-            bad.create_metadata<CoroSpawnMD>()->descriptor =
-                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = ""};
-            expect(!xir_verify_module(&bad).succeeded());
-        }
-        // Negative 6: CoroSuspendInst bridge slot must be a dedicated local AllocaInst.
+        // Negative 2: CoroSuspendInst bridge slot must be a dedicated local AllocaInst.
         {
             Module bad;
             auto *f = bad.create_callable(nullptr);
@@ -1581,41 +1533,34 @@ void reg_remaining_misc_instruction_round_trip() {
             b.coro_suspend(1u, "bad_bridge", nullptr, {}, {}, {}, {}, acc, vals);
             expect(!xir_verify_module(&bad).succeeded());
         }
-        // Negative 7: CoroSpawnRole::JOB with empty name is rejected.
-        {
-            expect(!is_valid_coro_spawn_descriptor(
-                CoroSpawnDescriptor{.role = CoroSpawnRole::JOB, .job_index = 0u, .name = ""}));
+        for (auto fault : {0, 1, 2, 3, 4, 5}) {
             Module bad;
-            auto *site_b = bad.create_callable(nullptr);
-            auto *job_b = bad.create_callable(nullptr);
-            attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "");
-            attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "");
-            XIRBuilder jb;
-            jb.set_insertion_point(job_b->create_body_block());
-            jb.return_void();
-            XIRBuilder sb;
-            sb.set_insertion_point(site_b->create_body_block());
-            sb.call(nullptr, job_b, {});
-            sb.return_void();
-            expect(!xir_verify_module(&bad).succeeded());
-        }
-        // Negative 8: CoroSpawnRole::SITE with non-empty name is rejected.
-        {
-            expect(!is_valid_coro_spawn_descriptor(
-                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = "named_site"}));
-            Module bad;
-            auto *site_b = bad.create_callable(nullptr);
-            auto *job_b = bad.create_callable(nullptr);
-            attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "named_site");
-            attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "j0");
-            XIRBuilder jb;
-            jb.set_insertion_point(job_b->create_body_block());
-            jb.return_void();
-            XIRBuilder sb;
-            sb.set_insertion_point(site_b->create_body_block());
-            sb.call(nullptr, job_b, {});
-            sb.return_void();
-            expect(!xir_verify_module(&bad).succeeded());
+            auto *f = bad.create_callable(nullptr);
+            XIRBuilder b;
+            b.set_insertion_point(f->create_body_block());
+            auto *group = b.await_();
+            auto *merge = group->create_merge_block();
+            auto *left = f->create_basic_block();
+            auto *right = f->create_basic_block();
+            group->add_task(fault == 0 ? "" : "left", left);
+            group->add_task("right", fault == 1 ? left : right);
+            b.set_insertion_point(left);
+            if (fault == 2) { b.br(right); }
+            else if (fault == 3) { b.join(merge); }
+            else if (fault == 4) { b.br(merge); }
+            else { b.async_(merge); }
+            b.set_insertion_point(right);
+            b.async_(merge);
+            b.set_insertion_point(merge);
+            if (fault == 5) {
+                auto *phi = b.phi(Type::of<uint>());
+                phi->add_incoming(bad.create_constant_zero(Type::of<uint>()), left);
+                phi->add_incoming(bad.create_constant_one(Type::of<uint>()), right);
+            }
+            b.return_void();
+            expect(!xir_verify_module(&bad).succeeded()) << fault;
+            expect(!destructure_cfg_pass_run_on_function(f).succeeded()) << fault;
+            expect(f->body_block()->terminator() == group);
         }
     };
 
@@ -3256,7 +3201,7 @@ void reg_compact_binary_codec() {
         constexpr std::array golden{
             std::byte{0x4c}, std::byte{0x58}, std::byte{0x49}, std::byte{0x52},
             std::byte{0x42}, std::byte{0x43}, std::byte{0x00}, std::byte{0x01},
-            std::byte{0x02}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+            std::byte{0x03}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
             std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
             std::byte{0x04}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
             std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
@@ -3327,7 +3272,7 @@ void reg_compact_binary_codec() {
         constexpr std::array golden{
             std::byte{0x4c}, std::byte{0x58}, std::byte{0x49}, std::byte{0x52},
             std::byte{0x42}, std::byte{0x43}, std::byte{0x00}, std::byte{0x01},
-            std::byte{0x02}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
+            std::byte{0x03}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
             std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
             std::byte{0x3a}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},
             std::byte{0x00}, std::byte{0x00}, std::byte{0x00}, std::byte{0x00},

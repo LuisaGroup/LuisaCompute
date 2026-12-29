@@ -88,6 +88,43 @@ void reg_coro_cfg_distill() {
         expect(suspend_count == 0u);
     };
 
+    "shared_callable_clones_token_only_resumes_and_nested_calls"_test = [] {
+        Module m;
+        XIRBuilder b;
+        auto *leaf = m.create_callable(nullptr);
+        b.set_insertion_point(leaf->create_body_block());
+        b.coro_suspend(2u, "leaf", nullptr);
+        b.set_insertion_point(leaf->create_basic_block());
+        b.coro_resume(2u, nullptr);
+        b.return_void();
+
+        // CFG simplification has removed the constant-false resume arms.
+        // Neither call to leaf is reachable by following branch operands.
+        auto *outer = m.create_callable(nullptr);
+        b.set_insertion_point(outer->create_body_block());
+        for (auto token : {11u, 73u}) {
+            b.coro_suspend(token, "outer", nullptr);
+            b.set_insertion_point(outer->create_basic_block());
+            b.coro_resume(token, nullptr);
+            static_cast<void>(b.call(nullptr, leaf, {}));
+        }
+        b.return_void();
+
+        BasicBlock *entry;
+        auto *kernel = make_kernel_with_body(m, entry);
+        b.set_insertion_point(entry);
+        static_cast<void>(b.call(nullptr, outer, {}));
+        b.return_void();
+        expect(xir_verify_module(&m).succeeded());
+        auto info = coro_call_pass_run_on_function(kernel);
+        expect(info.callable_count == 2u);
+        expect(info.call_site_count == 3u);
+        expect(xir_verify_module(&m).succeeded());
+        auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+        expect(cfg.succeeded());
+        expect(cfg.scopes.size() == 4u);
+    };
+
     "shared_callable_tokens_preserve_sparse_root_ids_and_call_site_independence"_test = [] {
         for (auto root_token : {1u, 0xfffffffeu}) {
             for (auto call_sites : {1u, 8u}) {

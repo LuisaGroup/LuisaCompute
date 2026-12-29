@@ -132,6 +132,10 @@ namespace {
         case DerivedInstructionTag::DEBUG_BREAK:
         case DerivedInstructionTag::OUTLINE:
         case DerivedInstructionTag::RASTER_DISCARD:
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:
@@ -156,13 +160,7 @@ namespace {
 [[nodiscard]] bool block_has_coro_boundary(const BasicBlock *block) noexcept {
     if (block == nullptr) { return false; }
     for (auto *inst : block->instructions()) {
-        switch (inst->derived_instruction_tag()) {
-            case DerivedInstructionTag::CORO_SUSPEND:
-            case DerivedInstructionTag::CORO_RESUME:
-            case DerivedInstructionTag::CORO_TERMINATE:
-                return true;
-            default: break;
-        }
+        if (is_coro_control_flow(inst->derived_instruction_tag())) { return true; }
     }
     return false;
 }
@@ -176,6 +174,10 @@ namespace {
         case DerivedInstructionTag::UNREACHABLE:
         case DerivedInstructionTag::DEBUG_BREAK:
         case DerivedInstructionTag::RETURN:
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:

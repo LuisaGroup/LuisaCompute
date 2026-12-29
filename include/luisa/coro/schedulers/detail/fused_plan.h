@@ -16,6 +16,7 @@
 #include <luisa/core/stl/vector.h>
 #include <luisa/coro/coro_frame_storage.h>
 #include <luisa/coro/coro_graph.h>
+#include <luisa/coro/coro_scheduler.h>
 #include <luisa/dsl/coro_frame.h>
 
 namespace luisa::compute::coro {
@@ -79,9 +80,7 @@ struct FusedSpawnSitePlan {
     luisa::optional<size_t> stolen_entry_node_index;
     uint32_t spawn_token{0u};
     uint32_t join_token{0u};
-    bool is_joined{true};
     bool has_stolen_job{false};
-    bool needs_join_counter{false};
     uint32_t spawner_queue_id{kFusedInvalidQueue};
     uint32_t join_counter_offset{0u};
     uint32_t initial_join_count{0u};
@@ -148,6 +147,36 @@ struct FusedCoroPlan {
     bool soa,
     luisa::span<const size_t> fields,
     luisa::span<const size_t> exclude = {}) noexcept;
+
+struct FusedActiveDomains {
+    luisa::vector<uint8_t> domain_active;
+    luisa::vector<uint8_t> site_needs_cut;
+};
+
+struct FusedCoroBufferSpec {
+    bool uses_cut_runtime{false};
+    luisa::vector<size_t> frame_buffer_bytes;
+    size_t ring_slots_count{0u};
+    size_t tails_count{0u};
+    size_t join_counters_count{0u};
+    size_t ext_scratch_indices_count{0u};
+    size_t admit_child_heads_count{0u};
+    size_t advance_ready_flags_count{0u};
+    CoroSchedulerDeviceMemoryUsage usage{};
+};
+
+[[nodiscard]] LUISA_CORO_API FusedActiveDomains fused_plan_active_domains(
+    const FusedCoroPlan &plan,
+    luisa::span<const uint8_t> domain_has_cut) noexcept;
+
+[[nodiscard]] LUISA_CORO_API FusedCoroBufferSpec build_fused_coro_buffer_spec(
+    const FusedCoroPlan &plan,
+    luisa::span<const uint8_t> domain_active,
+    bool uses_cut_runtime,
+    bool any_filtered_advance,
+    luisa::span<const CoroAsyncTransientStageInfo> async_stages = {},
+    luisa::span<const uint> async_domain_caps = {},
+    uint global_async_max_slots = 0u) noexcept;
 
 [[nodiscard]] LUISA_CORO_API luisa::vector<size_t> fused_plan_live_fields_for_node(
     const FusedCoroPlan &plan,

@@ -681,8 +681,7 @@ void verify_coro_xir_or_error(
     xir::Function *coro_func,
     LoweredJobPlan *owner_job_plan,
     luisa::span<const TopRootArgumentSpec> top_root_arguments,
-    SpawnTokenAllocator &token_allocator,
-    luisa::unordered_set<uint32_t> &reserved_elsewhere,
+    xir::CoroTokenAllocator &token_allocator,
     const xir::XIRPassVerificationTransaction *nested_pass_verification_transaction,
     bool verify_intermediate_xir,
     size_t &next_site_global_id,
@@ -749,7 +748,7 @@ void verify_coro_xir_or_error(
     if (domain_id == 0u) {
         profiler.checkpoint("ordinary callable reference promotion");
     }
-    auto call_info = xir::coro_call_pass_run_on_function(coro_func);
+    auto call_info = xir::coro_call_pass_run_on_function(coro_func, token_allocator);
     if (domain_id == 0u) {
         profiler.checkpoint("shared callable lowering");
     }
@@ -773,8 +772,6 @@ void verify_coro_xir_or_error(
     nested_pass_boundary_verifier_count +=
         spawn_lowering.nested_pass_boundary_verifier_count;
     call_info.callable_count += spawn_lowering.extra_coro_call_count;
-    coro_spawn_ensure_unique_domain_tokens(
-        coro_func, token_allocator, reserved_elsewhere);
 
     auto ordinary_callable_snapshots =
         verify_coro_pass_domain_enabled() ?
@@ -1222,9 +1219,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
             .name = arg->name().has_value() ? luisa::string{*arg->name()} : luisa::string{}});
     }
 
-    SpawnTokenAllocator token_allocator;
-    token_allocator.reserve_existing_tokens(root_module.get());
-    luisa::unordered_set<uint32_t> reserved_elsewhere;
+    xir::CoroTokenAllocator token_allocator;
     size_t next_site_global_id = 0u;
 
     luisa::vector<CompiledCoroDomainData> domains;
@@ -1233,14 +1228,14 @@ CoroutineCompileResult compile_coroutine_pipeline(
         std::move(root_module), coro_func,
         nullptr,
         top_root_arguments,
-        token_allocator, reserved_elsewhere,
+        token_allocator,
         nested_pass_verification_transaction,
         verify_intermediate_xir,
         next_site_global_id,
         nested_pass_boundary_verifier_count,
         profiler));
 
-    // Recursively compile child $job/$jobs domains in BFS order.
+    // Recursively compile child $async domains in BFS order.
     for (size_t di = 0u; di < domains.size(); ++di) {
         const size_t parent_depth = domains[di].depth;
         const size_t num_sites = domains[di].spawn_lowering.sites.size();
@@ -1259,7 +1254,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
                     std::move(child_mod), child_root,
                     &jp,
                     top_root_arguments,
-                    token_allocator, reserved_elsewhere,
+                    token_allocator,
                     verify_intermediate_xir ? nullptr : &child_tx,
                     verify_intermediate_xir,
                     next_site_global_id,

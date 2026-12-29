@@ -424,6 +424,74 @@ auto some_shader = device.compile(some_kernel);
 
 Most backends support caching the compiled shaders to accelerate future compilations of the same shader. The cache files are at `<build-folder>/bin/.cache`.
 
+### Coroutine task groups
+
+Use `$await` to delimit a group of independent tasks. Give each `$async`
+task a nonempty name at recording time. The example below computes two
+values from a common input. Both tasks can suspend inside an ordinary
+`Callable`.
+
+```cpp
+using namespace luisa::compute;
+Callable<luisa::uint(luisa::uint)> work = [](UInt x) {
+    $suspend("step");
+    return x + 1u;
+};
+Coroutine<void(Buffer<luisa::uint>)> kernel = [&](BufferUInt out) {
+    UInt i = dispatch_id().x;
+    UInt a = 0u;
+    UInt b = 0u;
+    $await {
+        $async("left")  { a = work(i); };
+        $async("right") { b = work(2u * i); };
+    };
+    out.write(i, a + b);
+};
+```
+
+Finish preparing shared inputs before entering the group. Each task should own
+its outputs. At the end of the group the parent lane waits for every task it
+started, including nested work and tasks that only write buffers. When the
+parent resumes, all writebacks are visible. Other parent lanes can continue
+independently. The compiler can execute the first task in the parent when
+safe. A group can be nested inside a task. A
+recording-time loop can generate names with `luisa::format("shift_{}", i)`.
+
+With `LUISA_COMPUTE_DESUGAR`, the same group has two equivalent spellings.
+
+```cpp
+dsl::await_()
+    .async("left",  [&] { a = work(i); })
+    .async("right", [&] { b = work(2u * i); });
+
+dsl::await_() % [&] {
+    dsl::async_("left",  [&] { a = work(i); });
+    dsl::async_("right", [&] { b = work(2u * i); });
+};
+```
+
+#### Task groups in XIR
+
+The AST translator places each named async region in its enclosing function.
+An **await** has one executable successor per task and a separate continuation.
+Each region ends with an **async** completion edge, including local returns.
+The raw CFG spells these operations **spawn** and **join**. Every successor
+runs. Every arrival belongs to the parent lane and the current iteration of
+its group. The last arrival releases the continuation once. Store results in
+separate enclosing variables so the continuation can consume all of them.
+An ordinary selection phi cannot represent this operation.
+
+Coroutine lowering discovers captures from region operands and follows real
+calls when computing the scalar read and write sets. It can run the first
+region in the parent and outline the remaining regions into independently
+scheduled domains. The same callable in two siblings has separate activations.
+
+Bump `xir::pipeline_revision` in `include/luisa/xir/revision.h` before reusing
+cached code after changes to XIR semantics. Both the coroutine compilation
+key and the Vulkan artifact header include this revision. Changes confined
+to coroutine lowering also have a dedicated lowering revision. Changes to
+serialized layouts require updating the corresponding file format version.
+
 ### Backends, Context, Devices and Resources<a name="devices-and-resources"/>
 
 LuisaCompute currently supports these backends:

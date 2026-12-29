@@ -60,6 +60,10 @@ public:
 public:
     Instruction *append(ManagedPtr<Instruction> inst) noexcept;
 
+    AwaitInst *await_() noexcept;
+    AsyncInst *async_(BasicBlock *continuation) noexcept;
+    SpawnInst *spawn() noexcept;
+    JoinInst *join(BasicBlock *continuation) noexcept;
     IfInst *if_(Value *cond) noexcept;
     SwitchInst *switch_(Value *value) noexcept;
     IndexedBranchInst *indexed_branch(Value *value) noexcept;

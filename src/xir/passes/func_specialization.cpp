@@ -71,23 +71,6 @@ namespace func_specialization_detail {
     return count;
 }
 
-[[nodiscard]] static bool has_coroutine_ops(const FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return false; }
-    auto found = false;
-    def->traverse_instructions([&](const Instruction *inst) noexcept {
-        switch (inst->derived_instruction_tag()) {
-            case DerivedInstructionTag::CORO_SUSPEND:
-            case DerivedInstructionTag::CORO_RESUME:
-            case DerivedInstructionTag::CORO_TERMINATE:
-                found = true;
-                break;
-            default:
-                break;
-        }
-    });
-    return found;
-}
-
 [[nodiscard]] static bool is_specializable_scalar_type(const Type *type) noexcept {
     if (type == nullptr) { return false; }
     switch (type->tag()) {
@@ -370,7 +353,7 @@ FuncSpecializationInfo func_specialization_pass_run_on_module(
             if (def == nullptr || def->body_block() == nullptr) { continue; }
             if (def->derived_function_tag() != DerivedFunctionTag::CALLABLE) { continue; }
             if (!def->isa<CallableFunction>()) { continue; }
-            if (has_coroutine_ops(def)) { continue; }
+            if (function_has_coro_ops(def)) { continue; }
             if (has_cycle_reaching_self(def, call_edges)) { continue; }
             if (def->arguments().empty()) { continue; }
             const auto inst_count = count_function_instructions(def);

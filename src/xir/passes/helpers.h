@@ -107,6 +107,21 @@ struct InstructionMemoryInfo {
     return count == expected;
 }
 
+// Entering and completing a task can both move execution to another
+// continuation, even for an otherwise suspension-free group.
+[[nodiscard]] constexpr bool is_coro_control_flow(DerivedInstructionTag tag) noexcept {
+    switch (tag) {
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
+        case DerivedInstructionTag::CORO_SUSPEND:
+        case DerivedInstructionTag::CORO_RESUME:
+        case DerivedInstructionTag::CORO_TERMINATE: return true;
+        default: return false;
+    }
+}
+
 [[nodiscard]] LUISA_XIR_API bool function_has_coro_ops(
     const FunctionDefinition *def) noexcept;
 [[nodiscard]] LUISA_XIR_API bool function_has_any_call(

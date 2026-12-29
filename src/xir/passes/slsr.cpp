@@ -157,15 +157,6 @@ struct IntTypeInfo {
     }
 }
 
-[[nodiscard]] bool is_coro_boundary_tag(DerivedInstructionTag tag) noexcept {
-    switch (tag) {
-        case DerivedInstructionTag::CORO_SUSPEND:
-        case DerivedInstructionTag::CORO_RESUME:
-        case DerivedInstructionTag::CORO_TERMINATE: return true;
-        default: return false;
-    }
-}
-
 struct CandidateKey {
     const Type *type{nullptr};
     Value *base{nullptr};
@@ -887,7 +878,7 @@ void process_block(const DomTreeNode *node, SLSRState &state) noexcept {
     }
     for (auto *inst : instructions) {
         if (inst == nullptr || !inst->is_linked()) { continue; }
-        if (is_coro_boundary_tag(inst->derived_instruction_tag())) {
+        if (is_coro_control_flow(inst->derived_instruction_tag())) {
             state.current_epoch = state.next_epoch++;
             continue;
         }
@@ -934,7 +925,7 @@ void slsr_on_function(Function *function, SLSROptions options,
     luisa::unordered_set<const BasicBlock *> coro_blocks;
     for (auto *block : definition->basic_blocks()) {
         for (auto *inst : block->instructions()) {
-            if (is_coro_boundary_tag(inst->derived_instruction_tag())) {
+            if (is_coro_control_flow(inst->derived_instruction_tag())) {
                 coro_blocks.insert(block);
                 break;
             }

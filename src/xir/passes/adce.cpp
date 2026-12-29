@@ -33,22 +33,6 @@ namespace luisa::compute::xir {
 
 namespace adce_detail {
 
-[[nodiscard]] bool contains_coro_control_flow(FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] bool is_implicit_lod_sample(ResourceQueryOp op) noexcept {
     switch (op) {
         case ResourceQueryOp::TEXTURE2D_SAMPLE:
@@ -83,6 +67,10 @@ namespace adce_detail {
         case DerivedInstructionTag::DEBUG_BREAK:
         case DerivedInstructionTag::CLOCK:
         case DerivedInstructionTag::OUTLINE:
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:
@@ -914,7 +902,7 @@ ADCEInfo adce_pass_run_on_function(Function *function) noexcept {
     auto *def = static_cast<FunctionDefinition *>(function);
     if (def->body_block() == nullptr) { return info; }
     if (contains_structured_control_flow(def) ||
-        adce_detail::contains_coro_control_flow(def)) {
+        function_has_coro_ops(def)) {
         return info;
     }
     for (auto *block : def->basic_blocks()) {

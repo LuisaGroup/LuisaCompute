@@ -14,6 +14,8 @@
 #include <luisa/core/concepts.h>
 #include <luisa/core/stl/format.h>
 #include <luisa/core/stl/functional.h>
+#include <luisa/core/stl/memory.h>
+#include <luisa/core/stl/string.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/runtime/shader.h>
 #include <luisa/runtime/stream.h>
@@ -52,10 +54,52 @@ struct CoroSchedulerDeviceMemoryUsage {
         const CoroSchedulerDeviceMemoryUsage &) const noexcept = default;
 };
 
+/// Host-visible handler requirements for an allocation-free scheduler quote.
+/// Unlisted schemas have no active handler. An explicit synchronous binding
+/// overrides an asynchronous annotation (e.g. when no worker is available).
+/// Names are borrowed only for the duration of quote_device_memory().
+struct CoroExtensionMemoryBinding {
+    luisa::string_view schema;
+    bool filtered_advance{false};
+    bool blocking_async{false};
+    luisa::string_view async_domain{};
+    uint max_in_flight{std::numeric_limits<uint>::max()};
+};
+
+struct CoroExtensionMemoryBindings {
+    luisa::span<const CoroExtensionMemoryBinding> handlers;
+
+    [[nodiscard]] const CoroExtensionMemoryBinding *
+    find(luisa::string_view schema) const noexcept {
+        for (const auto &h : handlers) {
+            if (h.schema == schema) { return &h; }
+        }
+        return nullptr;
+    }
+};
+
 template<typename... Args>
 class CoroScheduler;
 
 namespace detail {
+
+/// Root and child stages can refer to the same async domain. The strictest
+/// bound applies to all users regardless of registration or traversal order.
+[[nodiscard]] inline size_t coro_intern_async_domain(
+    luisa::vector<luisa::string> &names, luisa::vector<uint> &limits,
+    luisa::string_view handler_name, luisa::string_view stage_name,
+    luisa::string_view prefix, size_t index, uint global_limit, uint handler_limit) noexcept {
+    const auto name = handler_name.empty() ? stage_name : handler_name;
+    auto key = name.empty() ? luisa::format("__{}_{}", prefix, index) : luisa::string{name};
+    const auto it = std::find(names.begin(), names.end(), key);
+    const auto domain = static_cast<size_t>(it - names.begin());
+    if (it == names.end()) {
+        names.emplace_back(std::move(key));
+        limits.emplace_back(std::max(1u, global_limit));
+    }
+    limits[domain] = std::min(limits[domain], std::max(1u, handler_limit));
+    return domain;
+}
 
 [[nodiscard]] constexpr uint64_t coro_saturating_add(uint64_t a, uint64_t b) noexcept {
     return b > std::numeric_limits<uint64_t>::max() - a ?
@@ -79,68 +123,73 @@ struct CoroAsyncTransientStageInfo {
 // - Every live batch in frame domain `d` holds disjoint slots of `d`, so total
 //   live bytes in `d` cannot exceed `C_d * sizeof(uint)`.
 // - Each async domain `a` allows at most `domain_max_slots[a]` concurrent
-//   batches; if every blocking-async stage of frame domain `d` uses a single
-//   async domain `a`, at most `domain_max_slots[a]` such frame domains can hold
-//   live buffers concurrently.
-// - Globally, at most `global_max_slots` batches can be live concurrently
-//   (retired buffers are cleared at the next sync before new submissions).
+//   batches, and globally at most `global_max_slots` batches can be live
+//   concurrently (retired buffers are cleared at the next sync before new
+//   submissions).
+// - A feasible set of active frame pools forms a transversal matroid matched to
+//   distinct async-domain slots, so sorting pools by descending weight and
+//   greedily augmenting via bipartite matching yields the exact maximum weight.
 [[nodiscard]] inline uint64_t coro_compute_async_transient_peak_bytes(
     luisa::span<const CoroAsyncTransientStageInfo> stages,
     luisa::span<const uint> domain_max_slots,
     uint global_max_slots) noexcept {
     if (stages.empty() || global_max_slots == 0u) { return 0ull; }
-    struct FrameDomainAsync {
-        uint32_t frame_domain_id{0u};
-        uint64_t bytes{0ull};
-        size_t single_async_domain{0u};
-        bool has_multiple_async_domains{false};
+    struct Pool {
+        uint32_t id;
+        uint64_t bytes;
+        luisa::vector<size_t> domains;
     };
-    luisa::vector<FrameDomainAsync> fdoms;
-    for (const auto &st : stages) {
-        if (st.domain_buffer_bytes == 0ull) { continue; }
-        auto it = std::find_if(fdoms.begin(), fdoms.end(), [&](const FrameDomainAsync &fd) {
-            return fd.frame_domain_id == st.frame_domain_id;
+    luisa::vector<Pool> pools;
+    for (const auto &s : stages) {
+        if (!s.domain_buffer_bytes) { continue; }
+        auto it = std::find_if(pools.begin(), pools.end(), [&](const Pool &p) {
+            return p.id == s.frame_domain_id;
         });
-        if (it == fdoms.end()) {
-            fdoms.push_back(FrameDomainAsync{
-                .frame_domain_id = st.frame_domain_id,
-                .bytes = st.domain_buffer_bytes,
-                .single_async_domain = st.async_domain_index,
-                .has_multiple_async_domains = false});
-        } else {
-            it->bytes = std::max(it->bytes, st.domain_buffer_bytes);
-            if (it->single_async_domain != st.async_domain_index) {
-                it->has_multiple_async_domains = true;
+        if (it == pools.end()) {
+            pools.emplace_back(Pool{s.frame_domain_id, s.domain_buffer_bytes, {}});
+            it = pools.end() - 1;
+        }
+        it->bytes = std::max(it->bytes, s.domain_buffer_bytes);
+        auto &domains = it->domains;
+        if (std::find(domains.begin(), domains.end(), s.async_domain_index) == domains.end()) {
+            domains.emplace_back(s.async_domain_index);
+        }
+    }
+    if (pools.empty()) { return 0ull; }
+    std::sort(pools.begin(), pools.end(), [](const Pool &a, const Pool &b) {
+        return a.bytes > b.bytes;
+    });
+    luisa::vector<luisa::vector<size_t>> owners(domain_max_slots.size());
+    luisa::vector<size_t> seen(domain_max_slots.size());
+    size_t epoch = 0u;
+    auto assign = [&](auto &&self, size_t pool) noexcept -> bool {
+        for (auto d : pools[pool].domains) {
+            if (d >= owners.size()) { return true; } // Unknown cap, stay conservative.
+            if (seen[d] == epoch) { continue; }
+            seen[d] = epoch;
+            if (owners[d].size() < domain_max_slots[d]) {
+                owners[d].emplace_back(pool);
+                return true;
+            }
+            for (auto &owner : owners[d]) {
+                if (self(self, owner)) {
+                    owner = pool;
+                    return true;
+                }
             }
         }
-    }
-    if (fdoms.empty()) { return 0ull; }
-    luisa::vector<uint64_t> candidates;
-    candidates.reserve(fdoms.size());
-    luisa::vector<luisa::vector<uint64_t>> by_adom(domain_max_slots.size());
-    for (const auto &fd : fdoms) {
-        if (!fd.has_multiple_async_domains && fd.single_async_domain < by_adom.size()) {
-            by_adom[fd.single_async_domain].push_back(fd.bytes);
-        } else {
-            candidates.push_back(fd.bytes);
+        return false;
+    };
+    uint64_t peak = 0ull;
+    uint batches = 0u;
+    for (size_t i = 0u; i < pools.size() && batches < global_max_slots; ++i) {
+        ++epoch;
+        if (assign(assign, i)) {
+            peak = coro_saturating_add(peak, pools[i].bytes);
+            ++batches;
         }
     }
-    for (size_t a = 0u; a < by_adom.size(); ++a) {
-        auto &v = by_adom[a];
-        if (v.empty()) { continue; }
-        std::sort(v.begin(), v.end(), std::greater<uint64_t>{});
-        const size_t cap = std::min<size_t>(v.size(), domain_max_slots[a]);
-        for (size_t i = 0u; i < cap; ++i) {
-            candidates.push_back(v[i]);
-        }
-    }
-    std::sort(candidates.begin(), candidates.end(), std::greater<uint64_t>{});
-    const size_t limit = std::min<size_t>(candidates.size(), global_max_slots);
-    uint64_t total = 0ull;
-    for (size_t i = 0u; i < limit; ++i) {
-        total = coro_saturating_add(total, candidates[i]);
-    }
-    return total;
+    return peak;
 }
 
 // Sanitize a stage label for use in file paths: keep [A-Za-z0-9_-] and
@@ -317,6 +366,14 @@ public:
     /// than silently returning zero.
     [[nodiscard]] virtual CoroSchedulerDeviceMemoryUsage
     device_memory_usage() const noexcept = 0;
+
+    /// Reports the exact scheduler-owned device memory usage expected once
+    /// `finalize()` completes, computed from the same layout/buffer plan used to
+    /// allocate the device buffers. Before `finalize()`, lets callers budget
+    /// memory accurately before allocations happen; after `finalize()`, matches
+    /// `device_memory_usage()` identically.
+    [[nodiscard]] virtual CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept = 0;
 
     /// Binds coroutine arguments. Returns an invoker on which
     /// `.dispatch(size)` is called, yielding a `CoroSchedulerDispatch`

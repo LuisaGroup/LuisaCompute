@@ -18,8 +18,6 @@
 
 namespace luisa::compute::detail {
 
-[[nodiscard]] bool is_spawn_helper_function(const xir::Function *f) noexcept;
-
 struct ScalarLeafDesc {
     luisa::vector<uint32_t> access_chain;
     const Type *logical_type{nullptr};
@@ -28,6 +26,7 @@ struct ScalarLeafDesc {
 };
 
 struct SpawnCaptureDesc {
+    xir::Value *value{nullptr};
     luisa::string name;
     const Type *type{nullptr};
     bool is_lvalue{false};
@@ -36,18 +35,20 @@ struct SpawnCaptureDesc {
 
 struct SpawnJobDesc {
     luisa::string name;
-    xir::Function *job_callable{nullptr};
-    uint32_t job_index{0u};
+    xir::BasicBlock *entry{nullptr};
+    luisa::vector<xir::BasicBlock *> blocks;
+    luisa::unordered_set<const xir::BasicBlock *> members;
+    luisa::vector<xir::AllocaInst *> locals;
     luisa::vector<uint32_t> capture_indices;
 };
 
 struct SpawnSiteDesc {
-    xir::Function *site_callable{nullptr};
+    xir::SpawnInst *group{nullptr};
     luisa::vector<SpawnCaptureDesc> captures;
     luisa::vector<SpawnJobDesc> jobs;
 };
 
-[[nodiscard]] SpawnSiteDesc inspect_spawn_site_callable(xir::Function *site_fn) noexcept;
+[[nodiscard]] SpawnSiteDesc find_spawn_site(xir::FunctionDefinition *def) noexcept;
 
 [[nodiscard]] luisa::vector<ScalarLeafDesc> flatten_type_leaves(const Type *type) noexcept;
 
@@ -94,26 +95,21 @@ struct ResolvedLvalueTarget {
 struct CaptureLeafAccess {
     luisa::vector<uint8_t> read_leaves;
     luisa::vector<uint8_t> write_leaves;
-    bool read_resource{false};
-    bool write_resource{false};
 };
 
 void analyze_job_capture_accesses(
-    xir::Function *job_fn,
+    const SpawnJobDesc &job,
     luisa::span<const SpawnCaptureDesc> site_captures,
-    luisa::span<const uint32_t> job_capture_indices,
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves,
     luisa::vector<CaptureLeafAccess> &out_access_by_capture) noexcept;
 
 struct PostSpawnUsage {
     luisa::unordered_map<const xir::AllocaInst *, luisa::vector<uint8_t>> leaf_used_after;
-    luisa::unordered_set<const xir::Value *> used_resources;
-    luisa::unordered_set<const xir::Value *> written_resources;
 };
 
 [[nodiscard]] PostSpawnUsage analyze_post_spawn_usage(
     xir::FunctionDefinition *parent_def,
-    xir::CallInst *site_call,
+    xir::BasicBlock *continuation,
     luisa::span<const SpawnCaptureDesc> captures,
     luisa::span<xir::Value *const> parent_operands,
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves) noexcept;
@@ -121,7 +117,7 @@ struct PostSpawnUsage {
 struct XIRModuleCloneContext {
     xir::Module *src_module{nullptr};
     xir::Module *dst_module{nullptr};
-    SpawnTokenAllocator *token_allocator{nullptr};
+    xir::CoroTokenAllocator *token_allocator{nullptr};
     luisa::unordered_map<const xir::Function *, xir::Function *> func_map;
     luisa::unordered_map<const xir::Constant *, xir::Constant *> const_map;
     luisa::unordered_map<const xir::Undefined *, xir::Undefined *> undef_map;
@@ -139,25 +135,16 @@ struct LocalCloneResolver final : xir::InstructionCloneValueResolver {
     xir::Value *resolve(const xir::Value *value) noexcept override;
 };
 
-void clone_block_instructions_with_remap(
+void clone_task_region(
     XIRModuleCloneContext &ctx,
     LocalCloneResolver &resolver,
     xir::FunctionDefinition *dst_fn,
-    const xir::FunctionDefinition *src_fn,
-    xir::BasicBlock *dst_entry_bb,
-    xir::BasicBlock *return_target_bb,
-    luisa::span<xir::Value *const> arg_replacements,
-    bool clone_allocas_to_body_head) noexcept;
+    const SpawnJobDesc &job,
+    xir::BasicBlock *continuation,
+    xir::BasicBlock *entry,
+    xir::BasicBlock *exit) noexcept;
 
-[[nodiscard]] xir::CoroSuspendInst *clone_suspend_with_token(
-    xir::CoroSuspendInst *sp,
-    uint32_t new_token) noexcept;
-
-[[nodiscard]] xir::CoroResumeInst *clone_resume_with_token(
-    xir::CoroResumeInst *rs,
-    uint32_t new_token) noexcept;
-
-void erase_spawn_helpers_and_dead_callables(
+void erase_dead_callables(
     xir::Module *module,
     xir::Function *root_func) noexcept;
 

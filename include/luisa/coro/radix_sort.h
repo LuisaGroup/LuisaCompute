@@ -27,7 +27,7 @@ static constexpr uint bin_local_mask = 0x40000000u;
 static constexpr uint bin_global_mask = 0x80000000u;
 static constexpr uint bin_value_mask = 0x3fffffffu;
 
-[[nodiscard]] static inline auto ceil_div(uint x, uint y) noexcept {
+[[nodiscard]] static constexpr auto ceil_div(uint x, uint y) noexcept {
     return (x + y - 1u) / y;
 }
 
@@ -36,12 +36,27 @@ struct temp_storage {
     Buffer<uint> launch_count;
     Buffer<uint> hist_buffer;
 
+    [[nodiscard]] static constexpr size_t bin_buffer_count(uint max_count, uint max_digit) noexcept {
+        return static_cast<size_t>(
+                   ceil_div(max_count, onesweep_block_size * onesweep_item_count)) *
+               static_cast<size_t>(max_digit);
+    }
+    [[nodiscard]] static constexpr size_t hist_buffer_count(uint max_digit) noexcept {
+        return 32ull * static_cast<size_t>(max_digit);
+    }
+    [[nodiscard]] static constexpr uint64_t required_bytes(uint max_count, uint max_digit) noexcept {
+        return detail::coro_saturating_add(
+            detail::coro_saturating_add(
+                static_cast<uint64_t>(bin_buffer_count(max_count, max_digit)) * sizeof(uint),
+                static_cast<uint64_t>(sizeof(uint))),
+            static_cast<uint64_t>(hist_buffer_count(max_digit)) * sizeof(uint));
+    }
+
     temp_storage() noexcept = default;
     temp_storage(Device &device, uint max_count, uint max_digit) noexcept
-        : bin_buffer{device.create_buffer<uint>(
-              ceil_div(max_count, onesweep_block_size * onesweep_item_count) * max_digit)},
+        : bin_buffer{device.create_buffer<uint>(bin_buffer_count(max_count, max_digit))},
           launch_count{device.create_buffer<uint>(1u)},
-          hist_buffer{device.create_buffer<uint>(32u * max_digit)} {}
+          hist_buffer{device.create_buffer<uint>(hist_buffer_count(max_digit))} {}
 
     [[nodiscard]] uint64_t size_bytes() const noexcept {
         return detail::coro_saturating_add(

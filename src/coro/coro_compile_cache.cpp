@@ -16,6 +16,7 @@
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/version.h>
+#include <luisa/xir/revision.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/translators/xir_interchange.h>
@@ -44,15 +45,18 @@ namespace coro_compile_cache_detail {
 constexpr std::array<std::byte, 8u> kCacheMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'C'}, std::byte{'O'},
     std::byte{'R'}, std::byte{'O'}, std::byte{'C'}, std::byte{0u}};
-constexpr uint32_t kCacheFormatVersion = 2u;
+constexpr uint32_t kCacheFormatVersion = 4u;
 // Also key on lowering semantics. The file format did not change, but
 // cached subroutines from earlier lowering passes must not be reused after
 // semantic fixes (merge-phi normalization, loop-redefined SSA spilling,
 // default full-XIR retention, xir2ast structured exit lowering,
 // scope-local return-dispatch reachability pruning, AST coro-feature propagation,
-// structured $spawn multi-domain CoroGraph, and per-capture/path reference alias
-// tracking inside $spawn capture analysis).
-constexpr uint32_t kCoroLoweringRevision = 10u;
+// structured $await multi-domain CoroGraph, per-capture/path reference alias
+// tracking inside $await capture analysis, dominance-checked replayable
+// value resolution across in-scope loop back-edges in coro-split, and
+// callable cloning through token-only resume edges and reservation of
+// shared callable IDs before assigning spawn tokens, and structured joins).
+constexpr uint32_t kCoroLoweringRevision = 15u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
@@ -433,6 +437,7 @@ public:
     const FunctionBuilder &source, uint64_t &out_hi, uint64_t &out_lo) noexcept {
     KeyHasher hasher;
     hasher.add_u64(kCacheFormatVersion);
+    hasher.add_u64(xir::pipeline_revision);
     hasher.add_u64(kCoroLoweringRevision);
     hasher.add_u64(static_cast<uint64_t>(LUISA_COMPUTE_VERSION));
     hasher.add_u64(static_cast<uint64_t>(sizeof(size_t)));
@@ -777,6 +782,9 @@ struct CoroCompileCacheCodec {
             if (!intern_mapping_types(je.writeback_mappings)) { return false; }
         }
         for (auto const &b : result.graph._boundaries) {
+            for (auto const &e : b.exports) {
+                if (!collect_slot_access_types(e.value, body)) { return false; }
+            }
             for (auto const &acc : b.bindings) {
                 if (!collect_slot_access_types(acc, body)) { return false; }
             }
@@ -901,6 +909,11 @@ struct CoroCompileCacheCodec {
                     }, attr.value);
                 }
             }
+            body.write<uint32_t>(static_cast<uint32_t>(b.exports.size()));
+            for (auto const &e : b.exports) {
+                body.write_string(e.name);
+                if (!write_slot_access(e.value, body)) { return false; }
+            }
             body.write<uint32_t>(static_cast<uint32_t>(b.bindings.size()));
             for (auto const &acc : b.bindings) {
                 if (!write_slot_access(acc, body)) { return false; }
@@ -966,7 +979,6 @@ struct CoroCompileCacheCodec {
             body.write<uint64_t>(static_cast<uint64_t>(se.after_spawn_token));
             write_opt_u64(se.stolen_entry_token);
             write_opt_u64(se.join_token);
-            body.write<uint8_t>(se.is_joined ? 1u : 0u);
             body.write<uint8_t>(se.has_stolen_job ? 1u : 0u);
             write_opt_u64(se.join_counter_field);
             body.write<uint32_t>(static_cast<uint32_t>(se.jobs.size()));
@@ -976,7 +988,6 @@ struct CoroCompileCacheCodec {
                 body.write<uint64_t>(static_cast<uint64_t>(j.child_entry_node_index));
                 body.write<uint64_t>(static_cast<uint64_t>(j.child_entry_token));
                 body.write_string(j.name);
-                body.write<uint8_t>(j.is_joined ? 1u : 0u);
                 write_mappings(j.shared_read_mappings);
                 write_mappings(j.seed_mappings);
             }
@@ -1275,6 +1286,18 @@ struct CoroCompileCacheCodec {
                             std::move(bindings), std::move(attributes)));
             }
 
+            uint32_t export_count = 0u;
+            if (!r.read(export_count) || export_count > coro_compile_cache_detail::kMaxMetaCount) {
+                return false;
+            }
+            luisa::unordered_set<luisa::string> exported;
+            for (uint32_t j = 0u; j < export_count; ++j) {
+                auto &e = b.exports.emplace_back();
+                if (!r.read_string(e.name) || e.name.empty() || !exported.emplace(e.name).second ||
+                    !read_slot_access(e.value, r) || e.value.pieces().size() != 1u ||
+                    e.value.access() != CoroSuspendBindingAccess::read ||
+                    e.value.lifetime() != CoroSuspendBindingLifetime::queued) { return false; }
+            }
             uint32_t bind_count = 0u;
             if (!r.read(bind_count) || bind_count > coro_compile_cache_detail::kMaxMetaCount) {
                 return false;
@@ -1378,7 +1401,7 @@ struct CoroCompileCacheCodec {
         for (uint32_t si = 0u; si < spawn_edge_count; ++si) {
             auto &se = out_result.graph._spawn_edges[si];
             uint64_t sidx = 0u, fni = 0u, asni = 0u, pdid = 0u, dep = 0u, stok = 0u, astok = 0u;
-            uint8_t is_j = 0u, has_st = 0u;
+            uint8_t has_st = 0u;
             uint32_t job_count = 0u;
             if (!r.read(sidx) || !r.read(fni) || !r.read(asni) ||
                 !read_opt_u64(se.stolen_entry_node_index) ||
@@ -1386,7 +1409,7 @@ struct CoroCompileCacheCodec {
                 !r.read(pdid) || !r.read(dep) || !r.read(stok) || !r.read(astok) ||
                 !read_opt_u64(se.stolen_entry_token) ||
                 !read_opt_u64(se.join_token) ||
-                !r.read(is_j) || !r.read(has_st) ||
+                !r.read(has_st) ||
                 !read_opt_u64(se.join_counter_field) ||
                 !r.read(job_count) || job_count > coro_compile_cache_detail::kMaxMetaCount) {
                 return false;
@@ -1398,16 +1421,13 @@ struct CoroCompileCacheCodec {
             se.depth = static_cast<size_t>(dep);
             se.spawn_token = static_cast<size_t>(stok);
             se.after_spawn_token = static_cast<size_t>(astok);
-            se.is_joined = is_j != 0u;
             se.has_stolen_job = has_st != 0u;
             se.jobs.resize(job_count);
             for (uint32_t ji = 0u; ji < job_count; ++ji) {
                 auto &j = se.jobs[ji];
                 uint64_t jidx = 0u, cdid = 0u, ceni = 0u, cetok = 0u;
-                uint8_t jj = 0u;
                 if (!r.read(jidx) || !r.read(cdid) || !r.read(ceni) || !r.read(cetok) ||
                     !r.read_string(j.name) ||
-                    !r.read(jj) ||
                     !read_mappings(j.shared_read_mappings) ||
                     !read_mappings(j.seed_mappings)) {
                     return false;
@@ -1416,7 +1436,6 @@ struct CoroCompileCacheCodec {
                 j.child_domain_id = static_cast<size_t>(cdid);
                 j.child_entry_node_index = static_cast<size_t>(ceni);
                 j.child_entry_token = static_cast<size_t>(cetok);
-                j.is_joined = jj != 0u;
             }
         }
 

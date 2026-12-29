@@ -8,6 +8,7 @@
 #include <luisa/core/stl/memory.h>
 #include <luisa/xir/basic_block.h>
 #include <luisa/xir/builder.h>
+#include "task_control_flow.h"
 #include <luisa/xir/debug_printer.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/instructions/alloca.h>
@@ -10386,6 +10387,7 @@ restructure_cfg_on_definition_in_place(
             info.irreducible_region_count);
         return info;
     }
+    info.restructured_await_count += detail::convert_task_control_flow<true>(def);
     luisa::unordered_set<BasicBlock *> all_created_structural_merges;
     luisa::unordered_map<BasicBlock *, BasicBlock *> sm_to_header;
     luisa::unordered_set<BasicBlock *> exit_dispatch_headers;
@@ -11223,6 +11225,7 @@ RestructureCFGInfo restructure_cfg_pass_run_on_module(
     auto set_report = [&](const RestructureCFGInfo &info) noexcept {
         if (report == nullptr) { return; }
         report->set("restructured_loop", info.restructured_loop_count);
+        report->set("restructured_await", info.restructured_await_count);
         report->set("restructured_if", info.restructured_if_count);
         report->set(
             "restructured_switch", info.restructured_switch_count);
@@ -11549,6 +11552,7 @@ RestructureCFGInfo restructure_cfg_pass_run_on_module(
                           const RestructureCFGInfo &src) noexcept {
         dst.restructured_loop_count +=
             src.restructured_loop_count;
+        dst.restructured_await_count += src.restructured_await_count;
         dst.restructured_if_count +=
             src.restructured_if_count;
         dst.restructured_switch_count +=

@@ -42,24 +42,6 @@ struct Candidate {
     bool const_one{false};
 };
 
-[[nodiscard]] bool contains_coro_control_flow(
-    FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE:
-                    return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] bool is_supported_integer_type(const Type *type) noexcept {
     return type != nullptr &&
            (type->is_int32() || type->is_uint32() ||
@@ -431,7 +413,7 @@ void run_on_definition(
         return;
     }
     if (contains_structured_control_flow(definition) ||
-        contains_coro_control_flow(definition)) {
+        function_has_coro_ops(definition)) {
         return;
     }
     for (auto *block : definition->basic_blocks()) {

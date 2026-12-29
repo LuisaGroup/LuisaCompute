@@ -552,6 +552,10 @@ public:
         case DerivedInstructionTag::OUTLINE:
         case DerivedInstructionTag::RAY_QUERY_OBJECT_READ:
         case DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE:
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:
@@ -1337,21 +1341,6 @@ void build_block_snapshots(
         snapshots.instructions.emplace_back(std::move(instructions));
         snapshots.positions.emplace_back(std::move(positions));
     }
-}
-
-[[nodiscard]] bool function_has_coro_ops(FunctionDefinition *def) noexcept {
-    for (auto *block : def->basic_blocks()) {
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE:
-                    return true;
-                default: break;
-            }
-        }
-    }
-    return false;
 }
 
 [[nodiscard]] bool collect_alloca_accesses(

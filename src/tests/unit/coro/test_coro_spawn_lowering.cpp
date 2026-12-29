@@ -1,4 +1,4 @@
-// Structured $spawn/$job/$jobs lowering, multi-domain CoroGraph, .lcc cache,
+// Structured $await/$async lowering, multi-domain CoroGraph, .lcc cache,
 // and StateMachine vs PersistentThreads parity tests.
 #include "ut/ut.hpp"
 #include "coro_test_utils.h"
@@ -17,6 +17,7 @@
 #include <luisa/coro/schedulers/persistent_threads.h>
 #include <luisa/coro/schedulers/state_machine.h>
 #include <luisa/coro/schedulers/wavefront.h>
+#include <luisa/coro/schedulers/graph_wavefront.h>
 #include <luisa/dsl/coro_func.h>
 #include <luisa/dsl/sugar.h>
 
@@ -126,13 +127,13 @@ int main(int argc, char *argv[]) {
         Coroutine<void(Buffer<uint>)> c = [](BufferUInt out) {
             UInt tid = dispatch_id().x;
             UInt x = tid + 1u;
-            dsl::spawn_() % [&] {
-                $job("worker_0") {
+            dsl::await_() % [&] {
+                $async("worker_0") {
                     $if (x > 10u) { $break; };
                     out.write(tid, x * 2u);
                 };
                 for (uint i = 0u; i < 3u; ++i) {
-                    $job(luisa::format("unroll_{}", i)) {
+                    $async(luisa::format("unroll_{}", i)) {
                         $if (i == 2u) { $break; };
                         out.atomic(tid).fetch_add(i + 1u);
                     };
@@ -162,47 +163,46 @@ int main(int argc, char *argv[]) {
         expect(spawn_stmt->job_name(3u) == "unroll_2");
     };
 
-    "spawn_graph_detach_steal_widening_partial_and_nested"_test = [] {
+    "spawn_graph_join_steal_widening_partial_and_nested"_test = [] {
         ScopedEnvVar disable_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
 
-        // 1. Automatic detach: written buffer + unused local after $spawn, while domain 0 holds 4 live buffers loads
-        Coroutine<void(Buffer<uint>, Buffer<uint>)> detached_coro =
-            [](BufferUInt parent_only_buf, BufferUInt detached_out) {
+        // Buffer-only work still joins. The parent also keeps four scalar loads live.
+        Coroutine<void(Buffer<uint>, Buffer<uint>)> side_effect_coro =
+            [](BufferUInt parent_only_buf, BufferUInt side_effect_out) {
                 UInt base = dispatch_id().x;
                 UInt p0 = parent_only_buf.read(base * 4u + 0u);
                 UInt p1 = parent_only_buf.read(base * 4u + 1u);
                 UInt p2 = parent_only_buf.read(base * 4u + 2u);
                 UInt p3 = parent_only_buf.read(base * 4u + 3u);
-                $suspend("before_detach");
+                $suspend("before_side_effect");
                 UInt local_seed = base + 3u;
-                dsl::spawn_() % [&] {
-                    $job("det_job") {
-                        $suspend("inner_detached");
-                        detached_out.write(base, local_seed + 99u);
+                dsl::await_() % [&] {
+                    $async("side_effect") {
+                        $suspend("inner_side_effect");
+                        side_effect_out.write(base, local_seed + 99u);
                     };
                 };
                 parent_only_buf.write(base, p0 + p1 + p2 + p3);
             };
         {
-            const auto &g = detached_coro.graph();
+            const auto &g = side_effect_coro.graph();
             expect(g.spawn_edge_count() == 1u) << fatal;
             const auto &se = g.spawn_edge(0u);
-            expect(!se.is_joined);
             expect(!se.has_stolen_job);
             expect(se.jobs.size() == 1u) << fatal;
-            expect(se.jobs[0].name == "det_job");
-            expect(!se.jobs[0].is_joined);
+            expect(se.jobs[0].name == "side_effect");
             expect(g.frame_domain_count() == 2u) << fatal;
             expect(g.frame_domain(0u).name == "root");
-            expect(g.frame_domain(1u).name == "det_job");
-            expect(g.domain_by_name("det_job") == &g.frame_domain(1u));
-            expect(!g.frame_domain(1u).parent_slot_field.has_value());
-            expect(g.join_edge_count() == 0u);
+            expect(g.frame_domain(1u).name == "side_effect");
+            expect(g.domain_by_name("side_effect") == &g.frame_domain(1u));
+            expect(g.frame_domain(1u).parent_slot_field.has_value());
+            expect(g.join_edge_count() == 1u) << fatal;
+            expect(g.join_edges().front().writeback_mappings.empty());
             expect(g.frame_domain(1u).frame_desc.total_size() <
                    g.frame_domain(0u).frame_desc.total_size());
         }
 
-        // 2. Non-sugar chained spawn_().job(...) + First-Job Continuation Stealing + bool widening + partial struct writebacks
+        // 2. Non-sugar chained await_().async(...) + First-Job Continuation Stealing + bool widening + partial struct writebacks
         Coroutine<void(Buffer<uint>, Buffer<float>)> joined_coro =
             [](BufferUInt out_u, BufferFloat out_f) {
                 UInt tid = dispatch_id().x;
@@ -213,16 +213,16 @@ int main(int argc, char *argv[]) {
                 pair.a = 0.0f;
                 pair.b = 0u;
                 UInt out0 = 0u;
-                dsl::spawn_()
-                    .job("walk_cam", [&] {
+                dsl::await_()
+                    .async("walk_cam", [&] {
                         out0 = shared_val * 2u;
                     })
-                    .job("walk_light", [&] {
+                    .async("walk_light", [&] {
                         flag_a = (shared_val & 1u) == 0u;
                         flag3.x = true;
                         pair.a = cast<float>(shared_val) + 0.5f;
                     })
-                    .job("connect", [&] {
+                    .async("connect", [&] {
                         flag3.z = (shared_val > 5u);
                         pair.b = shared_val + 77u;
                     });
@@ -234,7 +234,6 @@ int main(int argc, char *argv[]) {
             const auto &g = joined_coro.graph();
             expect(g.spawn_edge_count() == 1u) << fatal;
             const auto &se = g.spawn_edge(0u);
-            expect(se.is_joined);
             expect(se.has_stolen_job);
             expect(se.stolen_entry_node_index.has_value());
             expect(se.join_token.has_value());
@@ -263,18 +262,18 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // 3. Nested $spawn (depth == 2) & same-name suspend across domains keeps domain 0 priority
+        // 3. Nested $await (depth == 2) & same-name suspend across domains keeps domain 0 priority
         Coroutine<void(Buffer<uint>)> nested_coro = [](BufferUInt out) {
             UInt tid = dispatch_id().x;
             UInt base = tid * 4u;
             UInt s = 0u;
-            $spawn {
-                $job("outer_worker") {
+            $await {
+                $async("outer_worker") {
                     $suspend("same_name");
                     UInt inner_acc = base;
-                    $spawn {
+                    $await {
                         for (uint k = 0u; k < 2u; ++k) {
-                            $job(luisa::format("inner_k{}", k)) {
+                            $async(luisa::format("inner_k{}", k)) {
                                 out.atomic(tid).fetch_add(inner_acc + k);
                             };
                         }
@@ -300,6 +299,453 @@ int main(int argc, char *argv[]) {
         }
     };
 
+
+    "await_joins_values_and_buffer_only_work"_test = [&] {
+        Coroutine<void(Buffer<uint>, Buffer<uint>)> tasks = [](BufferUInt out, BufferUInt side) {
+            UInt lane = dispatch_id().x;
+            UInt left = 0u;
+            UInt right = 0u;
+            $await {
+                $async("left") {
+                    $suspend("left_step");
+                    left = lane + 7u;
+                };
+                $async("right") {
+                    $suspend("right_step");
+                    right = lane * 3u;
+                };
+                $async("independent") {
+                    $suspend("side_step");
+                    side.write(lane, 5u * lane + 11u);
+                };
+            };
+            // Both values are live across another suspension. Delaying a join
+            // until the first read would change the graph at this point.
+            $suspend("after_group");
+            out.write(lane, left + right);
+        };
+        const auto &graph = tasks.graph();
+        expect(graph.spawn_edge_count() == 1u) << fatal;
+        const auto &edge = graph.spawn_edge(0u);
+        expect(edge.has_stolen_job);
+        expect(edge.jobs.size() == 2u) << fatal;
+        expect(edge.jobs[0].name == "right");
+        expect(edge.jobs[1].name == "independent");
+        expect(graph.join_edge_count() == 2u) << fatal;
+        for (const auto &join : graph.join_edges()) {
+            const bool writes_parent = join.child_domain_id == edge.jobs[0].child_domain_id;
+            expect(join.writeback_mappings.empty() == !writes_parent);
+        }
+        constexpr uint count = 53u;
+        auto output = device.create_buffer<uint>(count);
+        auto auxiliary = device.create_buffer<uint>(count);
+        luisa::vector<uint> sums(count, ~0u), values(count, ~0u);
+        WavefrontCoroSchedulerConfig config;
+        config.thread_count = 11u;
+        config.child_frame_capacity = 3u;
+        WavefrontCoroScheduler scheduler{device, tasks, config};
+        stream << output.copy_from(luisa::span{sums})
+               << auxiliary.copy_from(luisa::span{values});
+        stream << scheduler(output, auxiliary).dispatch(count);
+        stream << output.copy_to(luisa::span{sums})
+               << auxiliary.copy_to(luisa::span{values}) << synchronize();
+        for (uint i = 0u; i < count; ++i) {
+            expect(sums[i] == 4u * i + 7u) << "joined lane " << i;
+            expect(values[i] == 5u * i + 11u) << "buffer-only lane " << i;
+        }
+    };
+
+
+    "await_nested_side_effects_are_visible_through_another_view"_test = [&] {
+        constexpr uint count = 53u;
+        constexpr uint offset = 64u;
+        Coroutine<void(Buffer<uint>, Buffer<uint>, Buffer<uint>)> tasks =
+            [offset](BufferUInt writer, BufferUInt reader, BufferUInt observed) {
+                UInt lane = dispatch_id().x;
+                $await {
+                    $async("outer") {
+                        $await {
+                            $async("write") {
+                                $suspend("before_write");
+                                writer.atomic(lane).fetch_add(1u);
+                            };
+                        };
+                        $suspend("after_write");
+                        writer.atomic(lane).fetch_add(2u);
+                    };
+                };
+                observed.write(lane, reader.read(lane + offset));
+            };
+        const auto &graph = tasks.graph();
+        expect(graph.spawn_edge_count() == 2u) << fatal;
+        expect(graph.join_edge_count() == 2u) << fatal;
+        for (const auto &join : graph.join_edges()) {
+            expect(join.writeback_mappings.empty());
+        }
+        auto data = device.create_buffer<uint>(offset + count);
+        auto out = device.create_buffer<uint>(count);
+        auto verify = [&](auto &scheduler) {
+            luisa::vector<uint> host(offset + count, 0u), observed(count, ~0u);
+            stream << data.copy_from(host.data()) << out.copy_from(observed.data());
+            stream << scheduler(data.view(offset, count), data.view(), out).dispatch(count);
+            stream << out.copy_to(observed.data()) << data.copy_to(host.data()) << synchronize();
+            for (uint i = 0u; i < count; ++i) {
+                expect(observed[i] == 3u) << "early parent resume in lane " << i;
+                expect(host[i + offset] == 3u) << "incorrect side effect in lane " << i;
+            }
+        };
+        WavefrontCoroScheduler wf{
+            device, tasks, WavefrontCoroSchedulerConfig{
+                               .thread_count = 11u,
+                               .execution_block_size = 64u,
+                               .child_frame_capacity = 2u}};
+        verify(wf);
+        StateMachineCoroScheduler sm{device, tasks};
+        verify(sm);
+        PersistentThreadsCoroScheduler pt{
+            device, tasks, PersistentThreadsCoroSchedulerConfig{.thread_count = 64u, .block_size = 64u}};
+        verify(pt);
+    };
+
+    "await_reenters_callable_with_independent_sibling_activations"_test = [&] {
+        Callable<uint(uint)> step = [](UInt x) {
+            UInt before = x * 3u;
+            $suspend("inside_step");
+            return before + 2u;
+        };
+        Callable<void(uint &, uint &)> update = [&](UInt &left, UInt &right) {
+            $await {
+                $async("advance_left") { left = step(left); };
+                $async("advance_right") { right = step(right + 1u); };
+            };
+        };
+        Coroutine<void(Buffer<uint>)> task = [&](BufferUInt out) {
+            const UInt i = dispatch_x();
+            UInt a = i;
+            UInt b = 2u * i + 1u;
+            $for (iteration, 0u, 3u) {
+                update(a, b);
+                // Observe both results before the next dynamic group starts.
+                out.write(3u * i + iteration, a * 65537u + b);
+            };
+        };
+        constexpr uint count = 37u;
+        const auto &graph = task.graph();
+        expect(graph.spawn_edge_count() == 1u) << fatal;
+        auto out = device.create_buffer<uint>(3u * count);
+        auto check = [&](auto &scheduler) {
+            luisa::vector<uint> values(3u * count, ~0u);
+            stream << out.copy_from(values.data());
+            stream << scheduler(out).dispatch(count);
+            stream << out.copy_to(values.data()) << synchronize();
+            for (uint i = 0u; i < count; ++i) {
+                uint a = i, b = 2u * i + 1u;
+                for (uint j = 0u; j < 3u; ++j) {
+                    a = a * 3u + 2u;
+                    b = (b + 1u) * 3u + 2u;
+                    expect(values[3u * i + j] == a * 65537u + b) << i << j;
+                }
+            }
+        };
+        WavefrontCoroScheduler wf{
+            device, task, WavefrontCoroSchedulerConfig{
+                              .thread_count = 7u,
+                              .execution_block_size = 64u,
+                              .child_frame_capacity = 1u}};
+        check(wf);
+        StateMachineCoroScheduler sm{device, task};
+        check(sm);
+        PersistentThreadsCoroScheduler pt{
+            device, task, PersistentThreadsCoroSchedulerConfig{.thread_count = 64u, .block_size = 64u}};
+        check(pt);
+    };
+
+    "spawn_reserves_ids_assigned_by_shared_callable_lowering"_test = [&] {
+        ScopedEnvVar disable_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
+        // The input module contains token 1 in two helpers. When lowered
+        // into the same root they need tokens 1 and 2. The spawn allocator
+        // cannot reuse 2 even though it was absent in the input module.
+        Callable<uint(uint)> first = [](UInt x) {
+            $suspend(1u, "first");
+            return x + 3u;
+        };
+        Callable<uint(uint)> second = [](UInt x) {
+            $suspend(1u, "second");
+            return 2u * x;
+        };
+        Coroutine<void(Buffer<uint>)> task = [&](BufferUInt out) {
+            const UInt i = dispatch_x();
+            const UInt from_helper = second(first(i));
+            UInt child = 0u;
+            $await {
+                $async("use_result") {
+                    $suspend(17u, "child");
+                    child = from_helper + 5u;
+                };
+            };
+            out.write(i, child + from_helper);
+        };
+        const auto &graph = task.graph();
+        expect(graph.spawn_edge_count() == 1u);
+        expect(graph.node_by_name("first") != nullptr);
+        expect(graph.node_by_name("second") != nullptr);
+        expect(graph.node_by_name("child") != nullptr);
+        constexpr uint count = 37u;
+        auto output = device.create_buffer<uint>(count);
+        luisa::vector<uint> values(count, 0xdeadbeefu);
+        WavefrontCoroSchedulerConfig config;
+        config.thread_count = 13u;
+        config.child_frame_capacity = 3u;
+        WavefrontCoroScheduler scheduler{device, task, config};
+        stream << output.copy_from(luisa::span{values});
+        stream << scheduler(output).dispatch(count);
+        stream << output.copy_to(luisa::span{values}) << synchronize();
+        for (uint i = 0u; i < count; ++i) {
+            expect(values[i] == (i + 3u) * 4u + 5u) << "lane " << i;
+        }
+    };
+
+    "await_takeover_call_tokens_cannot_alias_uncompiled_children"_test = [&] {
+        ScopedTempDir dir{"takeover_tokens"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache_dir{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        // Each function owns tokens 1 and 2. Lowering the parent-taken
+        // task expands this to four continuations after allocating the
+        // second task's entry and exit, before compiling its domain.
+        auto record = [] {
+            Callable<uint(uint)> first = [](UInt x) {
+                $suspend(1u, "first.a");
+                UInt y = x + 3u;
+                $suspend(2u, "first.b");
+                return y * 2u;
+            };
+            Callable<uint(uint)> second = [](UInt x) {
+                $suspend(1u, "second.a");
+                UInt y = x + 7u;
+                $suspend(2u, "second.b");
+                return y * 3u;
+            };
+            return Coroutine<void(Buffer<uint>)>{[&](BufferUInt out) {
+                const UInt i = dispatch_x();
+                UInt left = 0u, right = 0u;
+                $await {
+                    $async("left_path") { left = second(first(i)); };
+                    $async("right_path") { right = first(i + 1u); };
+                };
+                out.write(i, left + right);
+            }};
+        };
+        for (uint run = 0u; run < 2u; run++) {
+            auto task = record();
+            const auto &graph = task.graph();
+            expect(graph.spawn_edge_count() == 1u);
+            expect(graph.frame_domain_count() == 2u);
+            expect(graph.spawn_edges().front().has_stolen_job);
+            expect(graph.node_by_name("right_path", 1u) != nullptr);
+            expect(graph.node_by_name("first.a", 0u) != nullptr);
+            expect(graph.node_by_name("first.a", 1u) != nullptr);
+            expect(graph.node_by_name("second.b", 0u) != nullptr);
+            constexpr uint count = 37u;
+            auto output = device.create_buffer<uint>(count);
+            luisa::vector<uint> values(count, 0xdeadbeefu);
+            WavefrontCoroSchedulerConfig config;
+            config.thread_count = 13u;
+            config.child_frame_capacity = 3u;
+            WavefrontCoroScheduler scheduler{device, task, config};
+            stream << output.copy_from(luisa::span{values});
+            stream << scheduler(output).dispatch(count);
+            stream << output.copy_to(luisa::span{values}) << synchronize();
+            for (uint i = 0u; i < count; ++i) {
+                expect(values[i] == ((i + 3u) * 2u + 7u) * 3u + (i + 4u) * 2u) << "lane " << i;
+            }
+        }
+    };
+
+    "queue_hints_follow_boundary_exports_through_calls_and_cache"_test = [&] {
+        ScopedTempDir dir{"boundary_hints"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache_dir{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+
+        auto record = [](bool siblings) {
+            Callable<uint(uint)> helper = [](UInt x) {
+                Expr<uint> hint = (x * 3u) & 7u;
+                $suspend("nested_key", coro_frame_export("second_value", hint),
+                         coro_frame_export("coro_hint", hint));
+                return x + hint;
+            };
+            return Coroutine<void(Buffer<uint>)>{[&](BufferUInt out) {
+                UInt i = dispatch_x();
+                UInt key = (7u - i) & 7u;
+                $suspend("root_key", coro_frame_export("coro_hint", key));
+                UInt v = helper(i);
+                // Both keys can be physically live here. Neither was exported
+                // at this suspension, and a debug label must not authorize it.
+                UInt debug = v + 2u;
+                debug.set_name("coro_hint");
+                $suspend("no_key");
+                UInt extra = 0u;
+                if (siblings) {
+                    $await {
+                        $async("use_debug") { extra = debug; };
+                        $async("use_key") {
+                            $suspend("after_fork");
+                            out.write(i, key + v);
+                        };
+                    };
+                } else {
+                    extra = debug;
+                    out.write(i, key + v);
+                }
+                out.write(i, out.read(i) + extra);
+            }};
+        };
+        constexpr uint n = 73u;
+        auto out = device.create_buffer<uint>(n);
+        auto verify = [&](auto &scheduler) {
+            std::array<uint, n> got{};
+            stream << out.copy_from(got.data());
+            stream << scheduler(out).dispatch(n);
+            stream << out.copy_to(got.data()) << synchronize();
+            for (uint i = 0u; i < n; ++i) {
+                auto v = i + ((i * 3u) & 7u);
+                expect(got[i] == ((7u - i) & 7u) + 2u * v + 2u) << i;
+            }
+        };
+        for (auto siblings : {false, true}) {
+            for (uint round = 0u; round < 2u; ++round) {
+                auto task = record(siblings);
+                auto &g = task.graph();
+                auto index = [&](auto name) {
+                    auto *node = g.node_by_name(name, 0u);
+                    expect(node != nullptr) << fatal;
+                    return node->index;
+                };
+                auto outer = index("root_key");
+                auto inner = index("nested_key");
+                auto plain = index("no_key");
+                auto a = g.exported_field(outer, "coro_hint", Type::of<uint>());
+                auto b = g.exported_field(inner, "coro_hint", Type::of<uint>());
+                expect(a.has_value() && b.has_value()) << fatal;
+                expect(*a != *b);
+                expect(b == g.exported_field(inner, "second_value", Type::of<uint>()));
+                expect(!g.exported_field(inner, "coro_hint", Type::of<float>()).has_value());
+                expect(!g.exported_field(plain, "coro_hint", Type::of<uint>()).has_value());
+                WavefrontCoroSchedulerConfig cfg;
+                cfg.thread_count = 37u;
+                cfg.child_frame_capacity = 3u;
+                cfg.hint_range = 8u;
+                cfg.hint_fields = {"root_key", "nested_key", "no_key", "nested_key"};
+                cfg.report_stats = true;
+                cfg.global_memory_soa = true;
+                using Wave = WavefrontCoroScheduler<Buffer<uint>>;
+                auto quote = Wave::quote_device_memory(device, task, cfg);
+                Wave wave{device, task, cfg};
+                expect(wave.config().hint_fields.size() == 2u);
+                expect(quote == wave.planned_device_memory_usage());
+                verify(wave);
+                expect(quote == wave.device_memory_usage());
+                auto &&stats = wave.last_dispatch_stats().continuations;
+                expect(stats[outer].hint_sort_count > 0u);
+                expect(stats[inner].hint_sort_count > 0u);
+                expect(stats[plain].hint_sort_count == 0u);
+                if (siblings) { continue; }
+                using Graph = GraphWavefrontCoroScheduler<Buffer<uint>>;
+                GraphWavefrontCoroSchedulerConfig policy;
+                policy.thread_count = cfg.thread_count;
+                policy.hint_fields = cfg.hint_fields;
+                policy.hint_range = cfg.hint_range;
+                policy.tail_megakernel_threshold = 0u;
+                policy.selective_scheduling = true;
+                policy.counter_readback_batch_size = 1u;
+                policy.counter_readback_pipeline_depth = 1u;
+                auto graph_quote = Graph::quote_device_memory(device, task, policy);
+                Graph graph{device, task, policy};
+                expect(graph.config().hint_fields.size() == 2u);
+                verify(graph);
+                expect(graph_quote == graph.device_memory_usage());
+                auto &&counts = graph.last_dispatch_stats().continuation_hint_sort_count;
+                expect(counts[outer] > 0u);
+                expect(counts[inner] > 0u);
+                expect(counts[plain] == 0u);
+            }
+        }
+    };
+
+    "queue_hints_check_all_root_sites_with_the_same_name"_test = [&] {
+        ScopedTempDir dir{"repeated_hints"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache_dir{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        auto record = [] {
+            Callable<uint(uint)> plain = [](UInt i) {
+                $suspend("shade");
+                return i + 1u;
+            };
+            Callable<uint(uint)> keyed = [](UInt v) {
+                $suspend("shade", coro_frame_export("coro_hint", v & 7u));
+                return v * 3u;
+            };
+            return Coroutine<void(Buffer<uint>)>{[&](BufferUInt out) {
+                UInt i = dispatch_x();
+                UInt a = plain(i);
+                UInt b = keyed(a);
+                $suspend("shade", coro_frame_export("coro_hint", (b + 2u) & 7u));
+                UInt x = 0u, y = 0u;
+                $await {
+                    $async("first") { x = b + i; };
+                    $async("child") {
+                        $suspend("shade", coro_frame_export("coro_hint", i & 7u));
+                        y = i + 5u;
+                    };
+                };
+                out.write(i, x + y);
+            }};
+        };
+        std::array<uint, 73u> result{};
+        auto out = device.create_buffer<uint>(result.size());
+        for (auto round = 0u; round < 2u; ++round) {
+            auto task = record();
+            auto &g = task.graph();
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 23u;
+            cfg.child_frame_capacity = 3u;
+            cfg.hint_range = 8u;
+            cfg.hint_fields = {"shade", "shade"};
+            cfg.report_stats = true;
+            using Wave = WavefrontCoroScheduler<Buffer<uint>>;
+            auto quote = Wave::quote_device_memory(device, task, cfg);
+            Wave wave{device, task, cfg};
+            expect(quote == wave.planned_device_memory_usage());
+            stream << wave(out).dispatch(static_cast<uint>(result.size()));
+            stream << out.copy_to(result.data()) << synchronize();
+            expect(quote == wave.device_memory_usage());
+            auto &stats = wave.last_dispatch_stats().continuations;
+            uint sorted = 0u, disabled = 0u, child = 0u;
+            for (auto *node : g.nodes_by_name("shade")) {
+                auto key = g.exported_field(node->index, "coro_hint", Type::of<uint>());
+                if (node->domain_id != 0u) {
+                    ++child;
+                    expect(key.has_value());
+                    expect(stats[node->index].hint_sort_count == 0u);
+                } else if (key) {
+                    ++sorted;
+                    expect(stats[node->index].hint_sort_count != 0u)
+                        << "unsorted same-name queue " << node->index;
+                } else {
+                    ++disabled;
+                    expect(stats[node->index].hint_sort_count == 0u);
+                }
+            }
+            expect(sorted == 2u && disabled == 1u && child == 1u);
+            expect(wave.config().hint_fields.size() == 1u);
+            for (uint i = 0u; i < result.size(); ++i) {
+                expect(result[i] == (i + 1u) * 3u + i + i + 5u) << i;
+            }
+        }
+    };
+
     "spawn_lcc_cold_and_warm_cache_roundtrip"_test = [&] {
         ScopedTempDir dir{"spawn_cache"};
         auto dir_str = dir.narrow();
@@ -310,12 +756,12 @@ int main(int argc, char *argv[]) {
             return Coroutine<void(Buffer<uint>, uint)>{[](BufferUInt out, UInt n) {
                 UInt tid = dispatch_id().x;
                 UInt s1 = 0u;
-                $spawn {
-                    $job("cached_s1") {
+                $await {
+                    $async("cached_s1") {
                         $suspend("child_step");
                         s1 = tid + 10u;
                     };
-                    $job("cached_loop") {
+                    $async("cached_loop") {
                         $for (k, 0u, n) {
                             out.atomic(tid).fetch_add(k + 1u);
                         };
@@ -395,12 +841,12 @@ int main(int argc, char *argv[]) {
         Callable leaf_spawn = [](UInt &io_val, BufferUInt aux, UInt tid, UInt extra) {
             UInt local_k = io_val + extra;
             UInt wb = io_val;
-            $spawn {
-                $job("callable_stolen") {
+            $await {
+                $async("callable_stolen") {
                     $suspend("callable_job0");
                     wb = local_k * 3u + 1u;
                 };
-                $job("callable_aux") {
+                $async("callable_aux") {
                     $for (i, 0u, tid & 3u) {
                         aux.atomic(tid).fetch_add(i + local_k);
                     };
@@ -425,13 +871,13 @@ int main(int argc, char *argv[]) {
                 $for (step, 0u, 2u) {
                     UInt base = acc + step * 3u;
                     Int signed_cnt = cast<int>(tid % 5u) - 2;// -2, -1, 0, 1, 2 (tests negative clamp & count==0)
-                    $spawn {
-                        $job("stolen_branch") {
+                    $await {
+                        $async("stolen_branch") {
                             $if (tid == 999999u) { $break; };
                             $suspend("stolen_inner");
                             stolen_out = base + 7u;
                         };
-                        $job("sib_branch") {
+                        $async("sib_branch") {
                             $suspend("sib_inner");
                             $if ((tid & 1u) == 0u) {
                                 b3.x = true;
@@ -441,19 +887,19 @@ int main(int argc, char *argv[]) {
                             $if (tid == 0u) { $break; };
                             b3.z = true;
                         };
-                        $job("nested_parent") {
+                        $async("nested_parent") {
                             pair.b = pair.b + base;
-                            // Nested $spawn inside $job with C++ recording-time unrolling
-                            $spawn {
+                            // Nested $await inside $async with C++ recording-time unrolling
+                            $await {
                                 for (uint k = 0u; k < 2u; ++k) {
-                                    $job(luisa::format("nested_k{}", k)) {
+                                    $async(luisa::format("nested_k{}", k)) {
                                         aux.atomic(N + tid).fetch_add(k + 10u);
                                     };
                                 }
                             };
                         };
                         for (uint r = 0u; r < 2u; ++r) {
-                            $job(luisa::format("unroll_r{}", r)) {
+                            $async(luisa::format("unroll_r{}", r)) {
                                 UInt cnt = ite(signed_cnt > 0, cast<uint>(signed_cnt), 0u);
                                 $if (cnt == 0u) { $break; };
                                 $for (j, 0u, cnt) {
@@ -468,10 +914,10 @@ int main(int argc, char *argv[]) {
                 UInt callable_io = tid;
                 mid_call(callable_io, aux, tid);
 
-                // Verify dispatch_id inside detached job
+                // Verify dispatch_id inside side_effect job
                 UInt captured_tid = tid;
-                $spawn {
-                    $job("detached_dispatch_id") {
+                $await {
+                    $async("side_effect_dispatch_id") {
                         aux.write(3u * N + dispatch_id().x, captured_tid + 1u);
                     };
                 };
@@ -589,7 +1035,7 @@ int main(int argc, char *argv[]) {
         auto desugared = make_desugared_spawn_coro();
         const auto &g = desugared.graph();
         expect(g.domain_by_name("sib") != nullptr);
-        expect(g.domain_by_name("detached_j") != nullptr);
+        expect(g.domain_by_name("side_effect_j") != nullptr);
         expect(g.node_by_name("stolen") != nullptr);
         expect(g.spawn_edge_count() == 3u);
 
@@ -668,12 +1114,12 @@ int main(int argc, char *argv[]) {
                 UInt4 tags = tag_buf.read(tid);
                 UInt stolen_out = 0u;
                 UInt worker_out = 0u;
-                $spawn {
-                    $job("stolen") {
+                $await {
+                    $async("stolen") {
                         $suspend("stolen_step");
                         stolen_out = tid + 5u;
                     };
-                    $job("worker") {
+                    $async("worker") {
                         UInt child_acc = tid * 3u + 1u;
                         $suspend("child_ext_step",
                                  coro_stage("luisa.test.child_spawn.add")
@@ -804,22 +1250,22 @@ int main(int argc, char *argv[]) {
                     UInt base = acc + iter * 5u;
                     UInt j0_res = 0u;
                     UInt j1_res = 0u;
-                    $spawn {
-                        $job("j0_stolen") {
+                    $await {
+                        $async("j0_stolen") {
                             $suspend("d0_stolen");
                             j0_res = base + 3u;
                         };
-                        $job("j1_nested") {
+                        $async("j1_nested") {
                             UInt inner_acc = base * 2u;
                             $for (r, 0u, 2u) {
                                 $suspend("d1_step");
                                 UInt sub_out = 0u;
-                                $spawn {
-                                    $job("inner_stolen") {
+                                $await {
+                                    $async("inner_stolen") {
                                         $suspend("d1_stolen");
                                         sub_out = inner_acc + r + 7u;
                                     };
-                                    $job("inner_leaf") {
+                                    $async("inner_leaf") {
                                         $suspend("d2_step");
                                         inner_acc = inner_acc + 11u;
                                     };
@@ -832,8 +1278,8 @@ int main(int argc, char *argv[]) {
                     acc = j0_res + j1_res;
                 };
                 UInt det_val = acc + 17u;
-                $spawn {
-                    $job("fire") {
+                $await {
+                    $async("fire") {
                         $suspend("det_step");
                         det.write(dispatch_id().x, det_val);
                     };
@@ -908,14 +1354,14 @@ int main(int argc, char *argv[]) {
                     UInt shared_val = tid * 13u + 7u;
                     UInt r0 = 0u;
                     UInt r1 = 0u;
-                    $spawn {
-                        $job("stolen_half") {
+                    $await {
+                        $async("stolen_half") {
                             $suspend("d0_stolen_a");
                             UInt tmp = shared_val + 50u;
                             $suspend("d0_stolen_b");
                             r0 = tmp + 50u;
                         };
-                        $job("child_half") {
+                        $async("child_half") {
                             $suspend("child_a");
                             UInt c = shared_val * 2u;
                             $suspend("child_b");
@@ -1039,8 +1485,8 @@ int main(int argc, char *argv[]) {
                 $suspend("d0_pre_spawn", coro_frame_export("coro_hint", sort_hint));
                 UInt shared_v = tid * 3u + sort_hint;
                 UInt c_res = 0u;
-                $spawn {
-                    $job("policy_child") {
+                $await {
+                    $async("policy_child") {
                         $suspend("policy_child_mid");
                         c_res = shared_v * 2u + 11u;
                     };
@@ -1124,8 +1570,8 @@ int main(int argc, char *argv[]) {
                              .read_write("val", d0_val)
                              .blocking_async());
                 UInt child_res = 0u;
-                $spawn {
-                    $job("async_child") {
+                $await {
+                    $async("async_child") {
                         UInt c_val = d0_val * 2u;
                         $suspend("child_async_cut",
                                  coro_stage("luisa.test.spawn.child_async")
@@ -1283,8 +1729,8 @@ int main(int argc, char *argv[]) {
                 UInt a = tid + 1u;
                 UInt b = tid + 100u;
                 UInt2 pair = make_uint2(tid + 200u, tid + 300u);
-                $spawn {
-                    $job("update_all") {
+                $await {
+                    $async("update_all") {
                         $suspend("child_mid");
                         bump(a);
                         bump(b);
@@ -1407,8 +1853,8 @@ int main(int argc, char *argv[]) {
                         value = payload + 3u;
                     };
                     if (use_spawn) {
-                        $spawn {
-                            $job("delayed") {
+                        $await {
+                            $async("delayed") {
                                 body();
                             };
                         };
@@ -1524,7 +1970,7 @@ int main(int argc, char *argv[]) {
         constexpr uint N = 73u;
         auto out_buf = device.create_buffer<uint>(N);
 
-        // (a) Two stages in same domain (both domain-0 and $spawn child) sharing a 1-slot async_domain.
+        // (a) Two stages in same domain (both domain-0 and $await child) sharing a 1-slot async_domain.
         for (bool use_spawn : {false, true}) {
             Coroutine<void(Buffer<uint>)> coro = [use_spawn](BufferUInt out) {
                 UInt tid = dispatch_id().x;
@@ -1547,8 +1993,8 @@ int main(int argc, char *argv[]) {
                     val = p + 3u;
                 };
                 if (use_spawn) {
-                    $spawn {
-                        $job("shared_child") { body(); };
+                    $await {
+                        $async("shared_child") { body(); };
                     };
                 } else {
                     body();
@@ -1588,7 +2034,7 @@ int main(int argc, char *argv[]) {
             for (uint t = 0u; t < N; ++t) { expect(got[t] == 2u * (t + 10u) + 3u); }
         }
 
-        // (b) Cross-frame-domain: Domain 0 stage + $spawn child-domain stage sharing 1-slot async_domain.
+        // (b) Cross-frame-domain: Domain 0 stage + $await child-domain stage sharing 1-slot async_domain.
         {
             Coroutine<void(Buffer<uint>)> cross_coro = [](BufferUInt out) {
                 UInt tid = dispatch_id().x;
@@ -1599,8 +2045,8 @@ int main(int argc, char *argv[]) {
                              .blocking_async()
                              .async_domain("luisa.test.cross_vt_cache"));
                 UInt c_res = 0u;
-                $spawn {
-                    $job("cross_child") {
+                $await {
+                    $async("cross_child") {
                         UInt cv = d0_v * 3u;
                         $suspend("child_shared",
                                  coro_stage("luisa.test.cross.child")
@@ -1726,7 +2172,7 @@ int main(int argc, char *argv[]) {
                         val = p + 3u;
                     };
                     if (use_spawn) {
-                        $spawn { $job("wfcap_child") { body(); }; };
+                        $await { $async("wfcap_child") { body(); }; };
                     } else {
                         body();
                     }

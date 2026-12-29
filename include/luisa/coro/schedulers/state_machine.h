@@ -106,8 +106,16 @@ private:
     }
 
 public:
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage
+    quote_device_memory(const Coro &, const Config & = Config{}) noexcept {
+        return {};
+    }
     [[nodiscard]] CoroSchedulerDeviceMemoryUsage
     device_memory_usage() const noexcept override {
+        return {};
+    }
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept override {
         return {};
     }
 

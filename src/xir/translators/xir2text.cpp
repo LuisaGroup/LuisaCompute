@@ -6,7 +6,6 @@
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/string_scratch.h>
 #include <luisa/ast/type.h>
-#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/constant.h>
 #include <luisa/xir/special_register.h>
 #include <luisa/xir/undefined.h>
@@ -656,6 +655,27 @@ private:
             case DerivedInstructionTag::CORO_TERMINATE:
                 _emit_coro_terminate_inst(static_cast<const CoroTerminateInst *>(inst));
                 break;
+            case DerivedInstructionTag::AWAIT:
+            case DerivedInstructionTag::SPAWN: {
+                auto *group = static_cast<const TaskGroupTerminator *>(inst);
+                _main << (inst->isa<AwaitInst>() ? "await {" : "spawn {");
+                for (auto i = 0u; i < group->task_count(); ++i) {
+                    if (i != 0u) { _main << ", "; }
+                    if (inst->isa<AwaitInst>()) { _main << "async "; }
+                    _emit_string_escaped(_main, group->task_name(i));
+                    _main << " ";
+                    _flat_blocks ? _emit_basic_block_ref(group->task_block(i)) : _emit_basic_block(group->task_block(i), indent);
+                }
+                _main << "}, merge ";
+                _flat_blocks ? _emit_basic_block_ref(group->merge_block()) : _emit_basic_block(group->merge_block(), indent);
+                break;
+            }
+            case DerivedInstructionTag::ASYNC:
+            case DerivedInstructionTag::JOIN: {
+                _main << (inst->isa<AsyncInst>() ? "async_end " : "join ");
+                _emit_basic_block_ref(static_cast<const BranchTerminatorInstruction *>(inst)->target_block());
+                break;
+            }
             case DerivedInstructionTag::IF:
                 _emit_if_inst(static_cast<const IfInst *>(inst), indent);
                 break;
@@ -1084,16 +1104,6 @@ private:
                 case DerivedMetadataTag::CONTIGUOUS_COPY: {
                     auto &&d = static_cast<const ContiguousCopyMD *>(item)->descriptor;
                     s << luisa::format("contiguous_copy = {{count = {}, width = {}}}", d.element_count, d.vector_width);
-                    break;
-                }
-                case DerivedMetadataTag::CORO_SPAWN: {
-                    auto &&d = static_cast<const CoroSpawnMD *>(item)->descriptor;
-                    if (d.role == CoroSpawnRole::SITE) {
-                        s << "coro_spawn = {role = site}";
-                    } else {
-                        s << luisa::format("coro_spawn = {{role = job, job_index = {}, name = \"{}\"}}",
-                                           d.job_index, d.name);
-                    }
                     break;
                 }
             }

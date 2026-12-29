@@ -17,7 +17,7 @@
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/switch.h>
 #include <luisa/xir/instructions/unreachable.h>
-#include <luisa/xir/metadata/coro_spawn.h>
+#include <luisa/xir/passes/task_regions.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/algorithm.h>
@@ -26,6 +26,7 @@
 #include <limits>
 #include <utility>
 #include "coro_call_alias.h"
+#include "coro_semantic_cfg.h"
 #include "helpers.h"
 
 namespace luisa::compute::xir {
@@ -57,46 +58,90 @@ struct Region final : InstructionCloneValueResolver {
     }
 };
 
+[[nodiscard]] luisa::vector<BasicBlock *> coroutine_reverse_post_order(FunctionDefinition *def) {
+    detail::CoroTransferGraph transfers{def};
+    luisa::unordered_set<BasicBlock *> visited;
+    luisa::vector<BasicBlock *> order;
+    luisa::vector<std::pair<BasicBlock *, bool>> stack;
+    luisa::vector<BasicBlock *> successors;
+    stack.emplace_back(def->body_block(), false);
+    while (!stack.empty()) {
+        auto [block, expanded] = stack.back();
+        stack.pop_back();
+        if (expanded) {
+            order.emplace_back(block);
+            continue;
+        }
+        if (!visited.emplace(block).second) { continue; }
+        stack.emplace_back(block, true);
+        successors.clear();
+        if (block->is_terminated()) {
+            if (block->terminator()->isa<CoroSuspendInst>()) {
+                transfers.traverse_successors(block, [&](BasicBlock *next) noexcept {
+                    successors.emplace_back(next);
+                });
+            } else {
+                block->traverse_successors(false, [&](BasicBlock *next) noexcept {
+                    successors.emplace_back(next);
+                });
+            }
+        }
+        for (auto it = successors.rbegin(); it != successors.rend(); ++it) {
+            stack.emplace_back(*it, false);
+        }
+    }
+    std::reverse(order.begin(), order.end());
+    return order;
+}
+
 class Lowering {
     Function *_root;
     luisa::unordered_map<Function *, uint32_t> _state;
     luisa::unordered_map<Function *, bool> _suspending;
     luisa::vector<Function *> _order;
     luisa::unordered_map<Function *, luisa::unique_ptr<Region>> _regions;
-    luisa::unordered_set<uint32_t> _used_tokens;
-    uint32_t _next_token{1u};
+    CoroTokenAllocator &_tokens;
     CoroCallInfo _info;
     luisa::unordered_map<CallInst *, uint32_t> _call_owners;
 
-    uint32_t _allocate_token() {
-        // Root IDs belong to the public coroutine ABI and can be sparse,
-        // including TERMINAL_TOKEN - 1. Allocate from the unused IDs instead
-        // of incrementing the largest source ID into the reserved terminal.
-        while (_next_token != TERMINAL_TOKEN && _used_tokens.contains(_next_token)) {
-            ++_next_token;
+    // Sibling tasks have distinct activations. Sharing a call region across
+    // them would turn its return dispatch into a control-flow edge between
+    // siblings. Only lower calls in this domain. A child (or the first
+    // task taken by the parent) lowers its own calls after extraction.
+    static auto _child_blocks(FunctionDefinition *def) {
+        luisa::unordered_set<const BasicBlock *> children;
+        auto regions = collect_task_regions(def);
+        LUISA_ASSERT(regions.succeeded(), "Invalid coroutine task group: {}", regions.error);
+        for (auto &&region : regions.groups) {
+            for (auto &&task : region.tasks) {
+                for (auto *bb : task) { children.emplace(bb); }
+            }
         }
-        LUISA_ASSERT(_next_token != TERMINAL_TOKEN,
-                     "Coroutine suspend token space is exhausted.");
-        auto token = _next_token++;
-        _used_tokens.emplace(token);
-        return token;
-    }
-
-    static bool _is_spawn_helper(const Function *f) noexcept {
-        return f != nullptr && f->find_metadata<CoroSpawnMD>() != nullptr;
+        return children;
     }
 
     bool _visit(Function *f) {
-        if (_is_spawn_helper(f)) { return true; }
         auto &state = _state[f];
         LUISA_ASSERT(state != 1u, "Recursive coroutine calls are unsupported.");
         if (state == 2u) { return _suspending.at(f); }
         state = 1u;
         bool suspends = false;
         if (auto *def = f->definition()) {
+            auto children = _child_blocks(def);
+            suspends = !children.empty();
             for (auto *bb : def->basic_blocks()) {
+                const bool child = children.contains(bb);
+                if (child && f != _root) { continue; }
                 for (auto *inst : bb->instructions()) {
-                    suspends |= inst->isa<CoroSuspendInst>();
+                    if (inst->isa<CoroSuspendInst>()) {
+                        // Reserve every source ID even if no callees are
+                        // lowered yet. Child regions may be taken over later.
+                        if (f == _root) {
+                            _tokens.reserve(static_cast<CoroSuspendInst *>(inst)->token());
+                        }
+                        suspends = true;
+                    }
+                    if (child) { continue; }
                     if (inst->isa<CallInst>()) {
                         suspends |= _visit(static_cast<CallInst *>(inst)->callee());
                     } else {
@@ -118,7 +163,8 @@ class Lowering {
     }
 
 public:
-    explicit Lowering(Function *root) noexcept : _root{root} {}
+    Lowering(Function *root, CoroTokenAllocator &tokens) noexcept
+        : _root{root}, _tokens{tokens} {}
 
     CoroCallInfo run() {
         _visit(_root);
@@ -140,7 +186,6 @@ public:
                 if (inst->isa<CoroSuspendInst>()) {
                     auto token = static_cast<CoroSuspendInst *>(inst)->token();
                     _info.graph.functions.front().resume_tokens.emplace_back(token);
-                    _used_tokens.emplace(token);
                 }
             }
         }
@@ -185,7 +230,7 @@ public:
                         auto local_token = static_cast<CoroSuspendInst *>(inst)->token();
                         LUISA_ASSERT(!r.tokens.contains(local_token),
                                      "Duplicate suspend token in a coroutine callable.");
-                        r.tokens.emplace(local_token, _allocate_token());
+                        r.tokens.emplace(local_token, _tokens.allocate());
                     }
                 }
             }
@@ -207,8 +252,9 @@ public:
             _info.graph.functions.emplace_back(std::move(function));
             _regions.emplace(f, std::move(region));
         }
-        // Clone each definition once. RPO includes the synthetic resume edge
-        // emitted by AST-to-XIR; all allocas and blocks are already mapped.
+        // A resume is still live after simplification removes its synthetic
+        // branch. Visit the token edges as well as ordinary successors to
+        // resolve each definition before cloning its uses.
         for (auto *f : _order) {
             auto &r = *_regions.at(f);
             XIRBuilder b;
@@ -217,7 +263,7 @@ public:
             for (auto *arg : f->arguments()) {
                 if (auto *slot = r.parameters[index++]) { r.values[arg] = b.load(arg->type(), slot); }
             }
-            f->definition()->traverse_basic_blocks(BasicBlockTraversalOrder::REVERSE_POST_ORDER, [&](BasicBlock *bb) noexcept {
+            for (auto *bb : coroutine_reverse_post_order(f->definition())) {
                 b.set_insertion_point(static_cast<BasicBlock *>(r.resolve(bb)));
                 for (auto *inst : bb->instructions()) {
                     if (inst->isa<AllocaInst>()) { continue; }
@@ -227,11 +273,9 @@ public:
                         b.br(r.return_dispatch->parent_block());
                     } else if (inst->isa<CoroSuspendInst>()) {
                         auto *s = static_cast<CoroSuspendInst *>(inst);
-                        luisa::vector<luisa::string> names;
                         luisa::vector<Value *> exports, bindings;
                         luisa::vector<CoroSuspendExtensionPtr> extensions;
                         for (size_t i = 0u; i < s->frame_export_count(); ++i) {
-                            names.emplace_back(luisa::format("callable{}.{}", r.id, s->frame_export_name(i)));
                             exports.emplace_back(r.resolve(s->frame_export_value(i)));
                         }
                         for (auto &&extension : s->extensions()) { extensions.emplace_back(extension->clone()); }
@@ -239,7 +283,7 @@ public:
                         luisa::vector<Value *> bridge_vals;
                         bridge_vals.reserve(s->bridge_slot_count());
                         for (size_t i = 0u; i < s->bridge_slot_count(); ++i) { bridge_vals.emplace_back(r.resolve(s->bridge_slot_value(i))); }
-                        b.coro_suspend(r.tokens.at(s->token()), s->name(), nullptr, names, exports, std::move(extensions), bindings,
+                        b.coro_suspend(r.tokens.at(s->token()), s->name(), nullptr, s->frame_export_names(), exports, std::move(extensions), bindings,
                                        s->bridge_slot_accesses(), bridge_vals);
                     } else if (inst->isa<CoroResumeInst>()) {
                         b.coro_resume(r.tokens.at(static_cast<CoroResumeInst *>(inst)->token()), nullptr);
@@ -251,7 +295,7 @@ public:
                         }
                     }
                 }
-            });
+            }
         }
         for (auto *f : _order) {
             auto &r = *_regions.at(f);
@@ -265,7 +309,9 @@ public:
             }
         }
         luisa::vector<CallInst *> calls;
+        auto children = _child_blocks(_root->definition());
         for (auto *bb : _root->definition()->basic_blocks()) {
+            if (children.contains(bb)) { continue; }
             for (auto *inst : bb->instructions()) {
                 if (inst->isa<CallInst>() && _regions.contains(static_cast<CallInst *>(inst)->callee())) {
                     calls.emplace_back(static_cast<CallInst *>(inst));
@@ -357,8 +403,8 @@ public:
         aliases.lower_uses(prologue);
         // The original definitions are private to this compilation module;
         // erase only after every shared region and call operand was resolved,
-        // keeping any definition still reachable from surviving spawn helpers
-        // or other non-root module functions alive for later child extraction.
+        // keeping definitions referenced by unextracted task regions or
+        // other functions alive until their own domains are compiled.
         luisa::unordered_set<Function *> order_set;
         order_set.reserve(_order.size());
         for (auto *f : _order) { order_set.emplace(f); }
@@ -366,7 +412,7 @@ public:
         if (auto *module = _root->parent_module()) {
             luisa::vector<Function *> worklist;
             for (auto *fn : module->function_list()) {
-                if (fn != _root && !order_set.contains(fn)) {
+                if (!order_set.contains(fn)) {
                     worklist.emplace_back(fn);
                 }
             }
@@ -1241,7 +1287,22 @@ void coro_call_structure_continuation(Function *function) {
     }
 }
 
+uint32_t CoroTokenAllocator::allocate() noexcept {
+    // The public root may use sparse IDs right up to TERMINAL_TOKEN - 1.
+    // Fill unused IDs rather than incrementing the largest source token.
+    while (_next != TERMINAL_TOKEN && _used.contains(_next)) { ++_next; }
+    LUISA_ASSERT(_next != TERMINAL_TOKEN, "Coroutine suspend token space is exhausted.");
+    auto token = _next++;
+    _used.emplace(token);
+    return token;
+}
+
+CoroCallInfo coro_call_pass_run_on_function(Function *root, CoroTokenAllocator &tokens) {
+    return Lowering{root, tokens}.run();
+}
+
 CoroCallInfo coro_call_pass_run_on_function(Function *root) {
-    return Lowering{root}.run();
+    CoroTokenAllocator tokens;
+    return coro_call_pass_run_on_function(root, tokens);
 }
 }// namespace luisa::compute::xir

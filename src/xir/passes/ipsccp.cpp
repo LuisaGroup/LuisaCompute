@@ -600,23 +600,6 @@ struct ScalarNumber {
     return nullptr;
 }
 
-[[nodiscard]] static bool has_coroutine_ops(const FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return false; }
-    auto found = false;
-    def->traverse_instructions([&](const Instruction *inst) noexcept {
-        switch (inst->derived_instruction_tag()) {
-            case DerivedInstructionTag::CORO_SUSPEND:
-            case DerivedInstructionTag::CORO_RESUME:
-            case DerivedInstructionTag::CORO_TERMINATE:
-                found = true;
-                break;
-            default:
-                break;
-        }
-    });
-    return found;
-}
-
 struct IPSCCPSolver {
 
     Module *module{nullptr};
@@ -1051,7 +1034,7 @@ struct IPSCCPSolver {
         for (auto *fn : module->function_list()) {
             auto *def = fn->definition();
             if (def == nullptr || def->body_block() == nullptr) { continue; }
-            if (contains_structured_control_flow(def) || has_coroutine_ops(def)) {
+            if (contains_structured_control_flow(def) || function_has_coro_ops(def)) {
                 continue;
             }
             analyzable.emplace(def);

@@ -10,7 +10,7 @@
 #include <luisa/core/stl/vector.h>
 #include <luisa/coro/coro_frame_storage.h>
 #include <luisa/coro/coro_scheduler.h>
-#include <luisa/coro/radix_sort.h>
+#include <luisa/coro/schedulers/detail/wavefront_hint.h>
 #include <luisa/coro/schedulers/detail/token_index.h>
 #include <luisa/coro/schedulers/graph_wavefront_policy.h>
 #include <luisa/dsl/coro_func.h>
@@ -189,8 +189,8 @@ private:
     Buffer<uint> _sort_key[2];
     Buffer<uint> _sort_index;
     radix_sort::temp_storage _sort_temp_storage;
-    radix_sort::instance<Buffer<uint>, ByteBuffer, uint, uint, uint>
-        _sort_hint;
+    detail::WavefrontHintPlan _hint_plan;
+    luisa::vector<detail::WavefrontHintPlan::Sort> _hint_sorts;
     luisa::vector<uint> _host_snapshots;
     luisa::vector<uint64_t> _shader_structure_hashes;
     GraphWavefrontCoroDispatchStats _last_dispatch_stats;
@@ -198,41 +198,21 @@ private:
     luisa::vector<uint> _max_transition_output_field_count;
     luisa::vector<luisa::string> _continuation_names;
     luisa::vector<uint> _refill_nodes;
-    luisa::vector<bool> _have_hint;
-    size_t _hint_field_index{static_cast<size_t>(-1)};
-    uint _hint_key_range{0u};
     uint _node_count{};
     uint _snapshot_stride{};
     uint _active_frame_capacity{};
-    bool _has_hint_sort{false};
 
 private:
-    [[nodiscard]] static auto _find_frame_field_index(
-        const CoroFrameDesc &desc, luisa::string_view name) noexcept {
-        auto index = desc.field_index(name);
-        return index == static_cast<size_t>(-1) ?
-                   index :
-                   CoroFrameDesc::reserved_field_count + index;
-    }
-
-    [[nodiscard]] auto _valid_hint_field_count() const noexcept {
-        auto count = 0u;
-        for (auto hint : _have_hint) {
-            if (hint) { count++; }
-        }
-        return count;
-    }
-
     [[nodiscard]] auto _sort_hint_range(
-        Stream &stream, BufferView<uint> source_indices,
+        Stream &stream, size_t node, BufferView<uint> source_indices,
         uint count) noexcept {
         LUISA_ASSERT(
-            _has_hint_sort && count != 0u &&
+            _hint_plan.at(node) && count != 0u &&
                 count <= _config.thread_count &&
                 source_indices.size() >= count,
             "Invalid graph-wavefront hint-sort range: enabled={} count={} "
             "capacity={} source_size={}.",
-            _has_hint_sort, count, _config.thread_count,
+            _hint_plan.enabled(), count, _config.thread_count,
             source_indices.size());
         BufferView<uint> indices[2] = {
             source_indices.subview(0u, count),
@@ -240,7 +220,7 @@ private:
         BufferView<uint> keys[2] = {
             _sort_key[0].view().subview(0u, count),
             _sort_key[1].view().subview(0u, count)};
-        auto output = _sort_hint.sort_switch(
+        auto output = _hint_sorts[_hint_plan.sort_by_node[node]].sort_switch(
             stream, keys, indices, count,
             source_indices.subview(0u, count),
             _frame_buffer, _config.thread_count,
@@ -1010,8 +990,7 @@ private:
                         auto resume_indices = source_indices;
                         auto selected_count = static_cast<uint>(
                             latest_population.queues[action.selected_node]);
-                        if (_has_hint_sort &&
-                            _have_hint[action.selected_node]) {
+                        if (_hint_plan.at(action.selected_node)) {
                             LUISA_ASSERT(
                                 selected_count != 0u &&
                                     selected_count <= _active_frame_capacity,
@@ -1020,7 +999,7 @@ private:
                                 action.selected_node, selected_count,
                                 _active_frame_capacity);
                             resume_indices = _sort_hint_range(
-                                stream, source_indices, selected_count);
+                                stream, action.selected_node, source_indices, selected_count);
                             _last_dispatch_stats
                                 .continuation_hint_sort_count[
                                     action.selected_node]++;
@@ -1213,10 +1192,36 @@ private:
         }
     }
 
-public:
-    GraphWavefrontCoroScheduler(
-        Device &device, const Coro &coro, const Config &config) noexcept
-        : _config{config} {
+private:
+    struct AllocationPlan {
+        uint queue_elements;
+        uint queues;
+        uint work_words;
+        uint snapshots;
+        uint tail_offsets;
+        uint sort_count;
+        uint max_digit;
+
+        [[nodiscard]] uint64_t other_resident_bytes() const noexcept {
+            // The dispatch state uses one uint. Sorting owns three arrays
+            // (indices and a pair of keys), plus the radix scratch buffers.
+            auto words = static_cast<uint64_t>(queue_elements) + queues +
+                         work_words + 1u + snapshots + tail_offsets +
+                         3ull * sort_count;
+            return words * sizeof(uint) +
+                   (sort_count ? radix_sort::temp_storage::required_bytes(
+                                     sort_count, max_digit) :
+                                 0ull);
+        }
+    };
+
+    explicit GraphWavefrontCoroScheduler(const Config &config) noexcept
+        : _config{config} {}
+
+    // Validate the graph, normalize optional hints, and compute the exact
+    // layout before creating any device resources or compiling shaders.
+    [[nodiscard]] AllocationPlan _prepare_layout(
+        const Device &device, const Coro &coro) noexcept {
         LUISA_ASSERT(_config.thread_count != 0u,
                      "Graph wavefront frame capacity must be positive.");
         LUISA_ASSERT(
@@ -1261,219 +1266,75 @@ public:
             "node count (got {}).",
             coro.subroutine_count());
         _node_count = static_cast<uint>(coro.subroutine_count());
-        _have_hint.resize(_node_count, false);
-        luisa::vector<luisa::string> valid_hint_fields;
-        valid_hint_fields.reserve(_config.hint_fields.size());
-        for (auto &&name : _config.hint_fields) {
-            if (auto *node = coro.graph().node_by_name(name)) {
-                if (node->index == 0u || node->index >= _node_count) {
-                    LUISA_WARNING(
-                        "Graph-wavefront hint continuation '{}' resolves to "
-                        "invalid node {}; hint disabled.",
-                        name, node->index);
-                } else {
-                    _have_hint[node->index] = true;
-                    valid_hint_fields.emplace_back(name);
-                }
-            } else {
-                LUISA_WARNING(
-                    "Graph-wavefront hint continuation '{}' does not match a "
-                    "suspend name; hint disabled.",
-                    name);
-            }
-        }
-        _config.hint_fields = std::move(valid_hint_fields);
-        if (_valid_hint_field_count() != 0u) {
-            _hint_field_index = _find_frame_field_index(
-                coro.frame(), "coro_hint");
-            if (_hint_field_index == static_cast<size_t>(-1)) {
-                LUISA_WARNING(
-                    "GraphWavefrontCoroSchedulerConfig::hint_fields requires "
-                    "a uint frame value explicitly exported as 'coro_hint'; "
-                    "hint sorting is disabled.");
-                std::fill(_have_hint.begin(), _have_hint.end(), false);
-                _config.hint_fields.clear();
-            } else if (coro.frame().frame_field_type(_hint_field_index) !=
-                       Type::of<uint>()) {
-                LUISA_WARNING(
-                    "Graph-wavefront coroutine frame export 'coro_hint' must "
-                    "be uint; hint sorting is disabled.");
-                std::fill(_have_hint.begin(), _have_hint.end(), false);
-                _config.hint_fields.clear();
-            } else {
-                // A scheduler observes a queued frame by target token. The
-                // exported field is valid for that token iff CoroGraph's
-                // relocation certificate contains it; cfg distillation has
-                // already proved this as a must property over every incoming
-                // edge. Merely finding the same physical field globally would
-                // permit a misconfigured continuation to read a stale slot.
-                luisa::vector<luisa::string> frame_valid_hint_fields;
-                frame_valid_hint_fields.reserve(_config.hint_fields.size());
-                for (auto &&name : _config.hint_fields) {
-                    auto *node = coro.graph().node_by_name(name);
-                    LUISA_ASSERT(node != nullptr && node->index < _node_count,
-                                 "Validated graph-wavefront hint node '{}' "
-                                 "disappeared from CoroGraph.",
-                                 name);
-                    auto &&fields = node->relocation_fields;
-                    if (std::find(fields.begin(), fields.end(),
-                                  _hint_field_index) != fields.end()) {
-                        frame_valid_hint_fields.emplace_back(name);
-                    } else {
-                        _have_hint[node->index] = false;
-                        LUISA_WARNING(
-                            "Graph-wavefront hint continuation '{}' does not "
-                            "carry the exported 'coro_hint' field on every "
-                            "incoming edge; hint disabled for this node.",
-                            name);
-                    }
-                }
-                _config.hint_fields =
-                    std::move(frame_valid_hint_fields);
-            }
-        }
-        // Queue-local sorting is semantics preserving, but encoding a sort
-        // requires the exact source cardinality on the host. The selective
-        // policy's one-snapshot/one-slot contract supplies that cardinality;
-        // speculative or all-node sweeps deliberately do not synchronize for
-        // it. Disable only the optimization when this proof precondition is
-        // absent.
-        if (_valid_hint_field_count() != 0u &&
-            (!_config.selective_scheduling ||
-             _config.counter_readback_batch_size != 1u ||
-             _config.counter_readback_pipeline_depth != 1u)) {
-            LUISA_WARNING(
-                "Graph-wavefront hint sorting requires exact selective "
-                "scheduling with one snapshot and one readback slot; hint "
-                "sorting is disabled.");
-            std::fill(_have_hint.begin(), _have_hint.end(), false);
-            _config.hint_fields.clear();
-        }
-        if (_valid_hint_field_count() != 0u) {
-            LUISA_ASSERT(
-                _config.hint_range != 0u,
-                "Graph-wavefront hint range must be a positive exclusive "
-                "bound.");
-            auto partition_count = 1u;
-            if (_config.hint_partition_size != 0u) {
-                partition_count =
-                    _config.thread_count /
-                        _config.hint_partition_size +
-                    static_cast<uint>(
-                        _config.thread_count %
-                            _config.hint_partition_size !=
-                        0u);
-            }
-            auto key_range =
-                static_cast<uint64_t>(std::max(_config.hint_range, 1u)) *
-                partition_count;
-            LUISA_ASSERT(
-                key_range <= std::numeric_limits<uint>::max(),
-                "Graph-wavefront composite hint range {} x {} exceeds uint.",
-                _config.hint_range, partition_count);
-            _hint_key_range = static_cast<uint>(key_range);
-        }
-        // Small ranges use subgroup-independent bucket sorting. Larger ranges
-        // use one-sweep radix ranking, whose contract requires 32-lane waves.
-        if (_valid_hint_field_count() != 0u &&
-            _hint_key_range > radix_sort::hist_block_size &&
-            device.compute_warp_size() != radix_sort::warp_size) {
-            LUISA_WARNING(
-                "Graph-wavefront hint sorting over range {} requires "
-                "{}-lane subgroups, but the device reports {}; hint sorting "
-                "is disabled.",
-                _hint_key_range, radix_sort::warp_size,
-                device.compute_warp_size());
-            std::fill(_have_hint.begin(), _have_hint.end(), false);
-            _config.hint_fields.clear();
-        }
-        _has_hint_sort = _valid_hint_field_count() != 0u;
-        _snapshot_stride = _node_count + 1u;
+        auto exact_counts = _config.selective_scheduling &&
+                            _config.counter_readback_batch_size == 1u &&
+                            _config.counter_readback_pipeline_depth == 1u;
+        _hint_plan = detail::WavefrontHintPlan::resolve(
+            coro.graph(), coro.frame(), _node_count, _config,
+            device.compute_warp_size(), exact_counts);
+        _config.hint_fields = std::move(_hint_plan.names);
         auto active_node_count = _node_count - 1u;
         auto queue_count = 2ull + 2ull * active_node_count;
-        auto queue_element_count =
-            queue_count * _config.thread_count;
+        constexpr auto max_count = std::numeric_limits<uint>::max();
         LUISA_ASSERT(
-            queue_element_count <= std::numeric_limits<uint>::max(),
-            "Graph wavefront indirect queue index domain (2 + 2 x {}) x {} "
-            "exceeds uint.",
+            queue_count <= max_count / _config.thread_count,
+            "Graph wavefront queue index domain (2 + 2 x {}) x {} exceeds uint.",
             active_node_count, _config.thread_count);
+        _snapshot_stride = _node_count + 1u;
+        auto snapshot_slots =
+            static_cast<uint64_t>(_config.counter_readback_batch_size) *
+            _config.counter_readback_pipeline_depth;
+        LUISA_ASSERT(snapshot_slots <= max_count / _snapshot_stride,
+                     "Graph wavefront counter snapshot ring is too large.");
         _frame_layout = _config.global_memory_soa ?
                             CoroFrameStorageLayout::make_runtime_soa(
                                 coro.frame(), _config.thread_count) :
                             CoroFrameStorageLayout::make_aos(
                                 coro.frame(), _config.thread_count);
+        return AllocationPlan{
+            .queue_elements = static_cast<uint>(queue_count * _config.thread_count),
+            .queues = static_cast<uint>(queue_count),
+            .work_words = _work_node_count_base + active_node_count,
+            .snapshots = static_cast<uint>(_snapshot_stride * snapshot_slots),
+            .tail_offsets = _config.tail_megakernel_threshold ? _node_count : 0u,
+            .sort_count = _hint_plan.enabled() ? _config.thread_count : 0u,
+            .max_digit = std::max(1u, std::min(_hint_plan.key_range, radix_sort::hist_block_size))};
+    }
+
+public:
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const Device &device, const Coro &coro, const Config &config = Config{}) noexcept {
+        GraphWavefrontCoroScheduler probe{config};
+        auto plan = probe._prepare_layout(device, coro);
+        return CoroSchedulerDeviceMemoryUsage{
+            .frame_bytes = probe._frame_layout.size_bytes,
+            .other_resident_bytes = plan.other_resident_bytes(),
+            .dispatch_transient_peak_bytes = 0ull};
+    }
+
+    GraphWavefrontCoroScheduler(
+        Device &device, const Coro &coro, const Config &config) noexcept
+        : GraphWavefrontCoroScheduler{config} {
+        auto plan = _prepare_layout(device, coro);
         _frame_buffer = device.create_byte_buffer(_frame_layout.size_bytes);
-        if (_has_hint_sort) {
-            _sort_index = device.create_buffer<uint>(_config.thread_count);
-            _sort_key[0] = device.create_buffer<uint>(_config.thread_count);
-            _sort_key[1] = device.create_buffer<uint>(_config.thread_count);
-            auto max_digit = std::max(
-                1u, std::min(_hint_key_range,
-                             radix_sort::hist_block_size));
+        if (plan.sort_count) {
+            _sort_index = device.create_buffer<uint>(plan.sort_count);
+            _sort_key[0] = device.create_buffer<uint>(plan.sort_count);
+            _sort_key[1] = device.create_buffer<uint>(plan.sort_count);
             _sort_temp_storage = radix_sort::temp_storage{
-                device, _config.thread_count, max_digit};
-            Callable<uint(uint, Buffer<uint>, ByteBuffer, uint, uint, uint)>
-                keep_index =
-                    [](UInt index, BufferUInt values, ByteBufferVar,
-                       UInt, UInt, UInt) noexcept { return values.read(index); };
-            Callable<uint(uint, Buffer<uint>, ByteBuffer, uint, uint, uint)>
-                get_hint =
-                    [layout = _frame_layout,
-                     soa = _config.global_memory_soa,
-                     hint_field_index = static_cast<uint>(_hint_field_index)](
-                        UInt index, BufferUInt values, ByteBufferVar frame_buffer,
-                        UInt frame_capacity, UInt hint_range,
-                        UInt partition_size) noexcept {
-                        auto frame_index = values.read(index);
-                        auto hint = coro_frame_read_field<uint>(
-                            frame_buffer, frame_index, frame_capacity,
-                            layout, soa, hint_field_index);
-                        auto partition = def(0u);
-                        $if (partition_size != 0u) {
-                            partition = frame_index / partition_size;
-                        };
-                        return hint + partition * hint_range;
-                    };
-            if (_hint_key_range <= radix_sort::hist_block_size) {
-                auto hint_digit = std::max(_hint_key_range, 1u);
-                _sort_hint = radix_sort::instance<
-                    Buffer<uint>, ByteBuffer, uint, uint, uint>{
-                    device, _config.thread_count, _sort_temp_storage,
-                    &get_hint, &keep_index, &get_hint, 1u, hint_digit,
-                    0u, 31u, "graph_wavefront_hint_sort", true,
-                    _config.shader_option};
-            } else {
-                auto high_bit = 0u;
-                while ((_hint_key_range >> high_bit) != 1u) {
-                    high_bit++;
-                }
-                _sort_hint = radix_sort::instance<
-                    Buffer<uint>, ByteBuffer, uint, uint, uint>{
-                    device, _config.thread_count, _sort_temp_storage,
-                    &get_hint, &keep_index, &get_hint, 0u,
-                    radix_sort::hist_block_size, 0u, high_bit,
-                    "graph_wavefront_hint_sort", true,
-                    _config.shader_option};
-            }
+                device, plan.sort_count, plan.max_digit};
+            _hint_sorts = _hint_plan.compile(device, _frame_layout, _config,
+                                             _sort_temp_storage, "graph_wavefront_hint_sort");
         }
-        _queue_indices = device.create_buffer<uint>(queue_element_count);
-        _queue_counts = device.create_buffer<uint>(queue_count);
-        _work_state = device.create_buffer<uint>(
-            _work_node_count_base + active_node_count);
+        _queue_indices = device.create_buffer<uint>(plan.queue_elements);
+        _queue_counts = device.create_buffer<uint>(plan.queues);
+        _work_state = device.create_buffer<uint>(plan.work_words);
         _dispatch_state = device.create_buffer<uint>(1u);
-        auto snapshot_count =
-            static_cast<uint64_t>(_snapshot_stride) *
-            _config.counter_readback_batch_size *
-            _config.counter_readback_pipeline_depth;
-        LUISA_ASSERT(
-            snapshot_count <= std::numeric_limits<uint>::max(),
-            "Graph wavefront counter snapshot ring is too large.");
-        _counter_snapshots = device.create_buffer<uint>(snapshot_count);
-        if (_config.tail_megakernel_threshold != 0u) {
-            _tail_offsets = device.create_buffer<uint>(_node_count);
+        _counter_snapshots = device.create_buffer<uint>(plan.snapshots);
+        if (plan.tail_offsets) {
+            _tail_offsets = device.create_buffer<uint>(plan.tail_offsets);
         }
-        _host_snapshots.resize(snapshot_count);
+        _host_snapshots.resize(plan.snapshots);
         if (!_config.read_counters_on_compute_stream) {
             _counter_readback_stream = device.create_stream(StreamTag::COPY);
             _counter_snapshot_ready_event = device.create_event();
@@ -1507,6 +1368,10 @@ public:
             .frame_bytes = detail::coro_buffer_device_bytes(_frame_buffer),
             .other_resident_bytes = other,
             .dispatch_transient_peak_bytes = 0ull};
+    }
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept override {
+        return device_memory_usage();
     }
     [[nodiscard]] uint node_count() const noexcept { return _node_count; }
     [[nodiscard]] uint active_frame_capacity() const noexcept {

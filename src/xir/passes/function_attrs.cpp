@@ -863,6 +863,10 @@ static void scan_function_body(const ScanContext &ctx, FunctionEffects &fx) noex
                     fx.memory_effects = fx.memory_effects | MemoryEffects::READ_WRITE;
                     break;
                 }
+                case DerivedInstructionTag::AWAIT:
+                case DerivedInstructionTag::ASYNC:
+                case DerivedInstructionTag::SPAWN:
+                case DerivedInstructionTag::JOIN:
                 case DerivedInstructionTag::CORO_SUSPEND: {
                     fx.is_volatile_or_sync = true;
                     fx.may_not_return = true;

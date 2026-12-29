@@ -12,6 +12,7 @@ class Module;
 class Function;
 
 struct DestructureCFGInfo {
+    size_t destructured_await_count{0u};
     size_t destructured_if_count{0u};
     size_t destructured_switch_count{0u};
     size_t destructured_loop_count{0u};
@@ -25,7 +26,8 @@ struct DestructureCFGInfo {
     // transform-specific validation is not included.
     size_t boundary_verifier_count{0u};
     [[nodiscard]] bool changed() const noexcept {
-        return destructured_if_count != 0u ||
+        return destructured_await_count != 0u ||
+               destructured_if_count != 0u ||
                destructured_switch_count != 0u ||
                destructured_loop_count != 0u ||
                destructured_simple_loop_count != 0u ||

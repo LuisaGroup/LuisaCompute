@@ -13,6 +13,7 @@ class Function;
 
 struct RestructureCFGInfo {
     size_t restructured_loop_count{0u};
+    size_t restructured_await_count{0u};
     size_t restructured_if_count{0u};
     size_t restructured_switch_count{0u};
     // Number of successful auxiliary CFG-canonicalization phases. These
@@ -249,6 +250,7 @@ struct RestructureCFGInfo {
     size_t post_restructure_dispatch_clear_round_count{0u};
     [[nodiscard]] bool changed() const noexcept {
         return restructured_loop_count != 0u ||
+               restructured_await_count != 0u ||
                restructured_if_count != 0u ||
                restructured_switch_count != 0u ||
                canonicalized_cfg_count != 0u;

@@ -550,9 +550,7 @@ void process_block(const DomTreeNode *node, IterationState &state) noexcept {
     for (auto *inst : instructions) {
         if (inst == nullptr || !inst->is_linked()) { continue; }
         auto tag = inst->derived_instruction_tag();
-        if (tag == DerivedInstructionTag::CORO_RESUME ||
-            tag == DerivedInstructionTag::CORO_SUSPEND ||
-            tag == DerivedInstructionTag::CORO_TERMINATE) {
+        if (is_coro_control_flow(tag)) {
             state.current_epoch = state.next_epoch++;
             continue;
         }

@@ -2182,6 +2182,11 @@ private:
             case xir::DerivedInstructionTag::AUTODIFF_SCOPE:
             case xir::DerivedInstructionTag::AUTODIFF_INTRINSIC:
             case xir::DerivedInstructionTag::RASTER_DISCARD:
+            case xir::DerivedInstructionTag::INDEXED_BRANCH:
+            case xir::DerivedInstructionTag::AWAIT:
+            case xir::DerivedInstructionTag::ASYNC:
+            case xir::DerivedInstructionTag::SPAWN:
+            case xir::DerivedInstructionTag::JOIN:
             case xir::DerivedInstructionTag::CORO_SUSPEND:
             case xir::DerivedInstructionTag::CORO_RESUME:
             case xir::DerivedInstructionTag::CORO_TERMINATE:
@@ -3325,11 +3330,15 @@ spirv_xir_dialect_support(xir::DerivedInstructionTag tag) noexcept {
             return unsupported(
                 "the native code generator emits compute entry points and has "
                 "no raster-discard execution mode");
+        case xir::DerivedInstructionTag::AWAIT:
+        case xir::DerivedInstructionTag::ASYNC:
+        case xir::DerivedInstructionTag::SPAWN:
+        case xir::DerivedInstructionTag::JOIN:
         case xir::DerivedInstructionTag::CORO_SUSPEND:
         case xir::DerivedInstructionTag::CORO_RESUME:
         case xir::DerivedInstructionTag::CORO_TERMINATE:
             return unsupported(
-                "SPIR-V coroutine state-machine lowering is not implemented");
+                "coroutine tasks and suspension must be lowered before SPIR-V emission");
         case xir::DerivedInstructionTag::CLOCK: return supported();
         case xir::DerivedInstructionTag::DEBUG_BREAK:
             return unsupported(

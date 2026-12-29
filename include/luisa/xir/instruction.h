@@ -75,11 +75,19 @@ enum struct DerivedInstructionTag {
 
     // Appended to preserve the numeric values of all existing public tags.
     INDEXED_BRANCH,// basic block terminator: raw multi-way branches
+    AWAIT,         // structured group of named asynchronous regions
+    ASYNC,         // completion edge of one structured region
+    SPAWN,         // raw parallel fan-out (all successors run)
+    JOIN,          // raw arrival at the barrier of a dynamic spawn instance
 };
 
 [[nodiscard]] constexpr luisa::string_view to_string(DerivedInstructionTag tag) noexcept {
     using namespace std::string_view_literals;
     switch (tag) {
+        case DerivedInstructionTag::AWAIT: return "await"sv;
+        case DerivedInstructionTag::ASYNC: return "async"sv;
+        case DerivedInstructionTag::SPAWN: return "spawn"sv;
+        case DerivedInstructionTag::JOIN: return "join"sv;
         case DerivedInstructionTag::IF: return "if"sv;
         case DerivedInstructionTag::SWITCH: return "switch"sv;
         case DerivedInstructionTag::INDEXED_BRANCH: return "indexed_branch"sv;

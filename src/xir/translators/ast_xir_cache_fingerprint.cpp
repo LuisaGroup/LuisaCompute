@@ -6,7 +6,6 @@
 #include <luisa/xir/builder.h>
 #include <luisa/xir/metadata/comment.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
-#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/metadata/curve_basis.h>
 #include <luisa/xir/metadata/location.h>
 #include <luisa/xir/metadata/name.h>
@@ -69,13 +68,6 @@ public:
                     add(d.vector_width);
                     break;
                 }
-                case DerivedMetadataTag::CORO_SPAWN: {
-                    auto &d = static_cast<const CoroSpawnMD *>(md)->descriptor;
-                    add(d.role);
-                    add(d.job_index);
-                    add(hash_value(d.name));
-                    break;
-                }
                 case DerivedMetadataTag::STRIDED_MMA: {
                     auto &d = static_cast<const StridedMmaMD *>(md)->descriptor;
                     array(d.output_extents);
@@ -122,6 +114,17 @@ public:
             case ASSUME: add(hash_value(static_cast<const AssumeInst *>(inst)->message())); break;
             case PRINT: add(hash_value(static_cast<const PrintInst *>(inst)->format())); break;
             case UNREACHABLE: add(hash_value(static_cast<const UnreachableInst *>(inst)->message())); break;
+            case AWAIT:
+            case SPAWN: {
+                auto *group = static_cast<const TaskGroupTerminator *>(inst);
+                add(group->task_count());
+                for (auto i = 0u; i < group->task_count(); ++i) {
+                    add(hash_value(group->task_name(i)));
+                }
+                break;
+            }
+            case ASYNC:
+            case JOIN: break;
             case SWITCH:
             case INDEXED_BRANCH: array(static_cast<const IndexedBranchTerminatorInstruction *>(inst)->case_values()); break;
             case LOOP: {

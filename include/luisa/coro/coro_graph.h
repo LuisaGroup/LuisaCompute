@@ -52,7 +52,7 @@ public:
         luisa::string name;                            // suspend name (empty for entry)
         size_t token{0u};                              // suspend token value (0 for entry)
         size_t domain_id{0u};                          // owning FrameDomain index (0 = root)
-        size_t depth{0u};                              // static $spawn nesting depth (0 = root)
+        size_t depth{0u};                              // static $await nesting depth (0 = root)
         Role role{Role::continuation};                 // execution role in multi-domain scheduler
         bool is_terminal{false};                       // terminal scope (no outgoing transitions)
         const xir::CallableFunction *callable{nullptr};// pointer to the continuation callable
@@ -72,14 +72,14 @@ public:
         [[nodiscard]] auto target_span() const noexcept { return luisa::span{targets}; }
     };
 
-    /// One frame storage domain (0 = root coroutine, 1..G = child $job).
+    /// One frame storage domain (0 = root coroutine, 1..G = child $async).
     struct FrameDomain {
         size_t domain_id{0u};
         size_t depth{0u};
         size_t entry_node_index{0u};
         luisa::string name;
         CoroFrameDesc frame_desc;
-        // For child domains when needed by shared_read or join tracking.
+        // Every child domain references its parent slot until it arrives at the join.
         luisa::optional<size_t> parent_slot_field;
     };
 
@@ -96,21 +96,20 @@ public:
         luisa::optional<uint32_t> bit_offset;
     };
 
-    /// One static child job group launched by a $spawn statement.
+    /// One static child job group launched by a $await statement.
     struct SpawnJobGroup {
         size_t job_index{0u};
         size_t child_domain_id{0u};
         size_t child_entry_node_index{0u};
         size_t child_entry_token{0u};
         luisa::string name;
-        bool is_joined{true};
         // Joined read-only inputs (wavefront omits from child SOA and reads parent via parent_slot).
         luisa::vector<SpawnFieldMapping> shared_read_mappings;
-        // Seed inputs copied into child frame at spawn admit (used for detached jobs or RMW inputs).
+        // Seed read-modify-write inputs before starting the child.
         luisa::vector<SpawnFieldMapping> seed_mappings;
     };
 
-    /// Cross-domain 1-to-many fork edge produced by lowering a $spawn statement.
+    /// Cross-domain 1-to-many fork edge produced by lowering a $await statement.
     struct SpawnEdge {
         size_t site_index{0u};
         size_t from_node_index{0u};
@@ -123,7 +122,6 @@ public:
         size_t after_spawn_token{0u};
         luisa::optional<size_t> stolen_entry_token;
         luisa::optional<size_t> join_token;
-        bool is_joined{true};
         bool has_stolen_job{false};
         luisa::optional<size_t> join_counter_field;
         luisa::vector<SpawnJobGroup> jobs;
@@ -203,6 +201,11 @@ public:
     /// complete extension objects and their typed slot projections remain
     /// one-to-one with the source suspension site.
     struct Boundary {
+        struct Export {
+            luisa::string name;
+            CoroSlotAccess value;
+        };
+        luisa::vector<Export> exports;
         size_t index{0u};
         size_t from_index{0u};
         size_t to_index{0u};
@@ -277,6 +280,10 @@ public:
     [[nodiscard]] size_t boundary_count() const noexcept {
         return _boundaries.size();
     }
+    /// A queue observes a field only when every incoming suspension
+    /// exports the same name, logical type and physical projection.
+    [[nodiscard]] luisa::optional<size_t> exported_field(
+        size_t node_index, luisa::string_view name, const Type *type) const noexcept;
     [[nodiscard]] const Boundary &boundary(size_t index) const noexcept {
         return _boundaries[index];
     }

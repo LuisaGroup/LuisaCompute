@@ -23,24 +23,6 @@ namespace luisa::compute::xir {
 
 namespace speculative_execution_detail {
 
-[[nodiscard]] bool contains_coro_control_flow(
-    FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE:
-                    return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] bool is_transcendental_op(ArithmeticOp op) noexcept {
     switch (op) {
         case ArithmeticOp::SIN:
@@ -329,7 +311,7 @@ void run_on_definition(FunctionDefinition *def,
                        SpeculativeExecutionInfo &info) noexcept {
     if (def == nullptr || def->body_block() == nullptr) { return; }
     if (contains_structured_control_flow(def) ||
-        contains_coro_control_flow(def)) {
+        function_has_coro_ops(def)) {
         return;
     }
     for (auto *block : def->basic_blocks()) {

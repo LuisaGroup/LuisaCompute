@@ -17,7 +17,7 @@
 #include <luisa/coro/schedulers/detail/token_index.h>
 #include <luisa/coro/schedulers/detail/wavefront_multidomain.h>
 #include <luisa/coro/coro_scheduler.h>
-#include <luisa/coro/radix_sort.h>
+#include <luisa/coro/schedulers/detail/wavefront_hint.h>
 #include <luisa/coro/schedulers/wavefront_auxiliary.h>
 #include <luisa/coro/schedulers/wavefront_extension.h>
 #include <luisa/coro/schedulers/wavefront_extension_batch.h>
@@ -174,7 +174,7 @@ struct WavefrontCoroSchedulerConfig {
     uint successor_chain_steps = 0u;
     uint successor_chain_min_count = 1u;
     bool successor_chain_allow_split = false;
-    // Optional child-domain frame pool capacity for multi-domain $spawn coroutines.
+    // Optional child-domain frame pool capacity for multi-domain $await coroutines.
     // Zero defaults to `thread_count`.
     uint child_frame_capacity = 0u;
 };
@@ -191,6 +191,7 @@ struct WavefrontCoroContinuationStats {
     uint64_t dispatch_count{0u};
     uint64_t executed_count{0u};
     uint peak_queued_count{0u};
+    uint64_t hint_sort_count{0u};
 };
 
 struct WavefrontCoroAuxiliaryStats {
@@ -405,11 +406,10 @@ private:
     Buffer<uint> _sort_index;
     radix_sort::temp_storage _sort_temp_storage;
     radix_sort::instance<ByteBuffer, uint> _sort_token;
-    radix_sort::instance<Buffer<uint>, ByteBuffer, uint, uint, uint>
-        _sort_hint;
+    detail::WavefrontHintPlan _hint_plan;
+    luisa::vector<detail::WavefrontHintPlan::Sort> _hint_sorts;
     luisa::vector<uint> _host_count;
     luisa::vector<uint> _host_offset;
-    luisa::vector<bool> _have_hint;
     luisa::vector<bool> _block_local_sort_at;
     luisa::vector<bool> _refill_at;
     luisa::vector<bool> _collect_at;
@@ -495,8 +495,6 @@ private:
     luisa::vector<luisa::vector<ExtensionRoute>> _side_extension_routes;
     luisa::vector<RegisteredAuxiliaryWork> _auxiliary_work;
     Device *_device{nullptr};
-    size_t _hint_field_index{static_cast<size_t>(-1)};
-    uint _hint_key_range{0u};
     uint _continuation_count{0u};
     uint _d0_ext_queue_end{0u};
     uint _queue_count{0u};
@@ -508,7 +506,6 @@ private:
     uint _initialized_frame_capacity{0u};
     uint _identity_initialized_count{0u};
     uint _deterministic_entry_target{0u};
-    bool _has_hint_sort{false};
     bool _has_block_local_sort{false};
     bool _gather_selected_4x{false};
     bool _tail_unroll_supported{false};
@@ -550,21 +547,6 @@ private:
         value |= value >> 8u;
         value |= value >> 16u;
         return value + 1u;
-    }
-
-    [[nodiscard]] static auto _find_frame_field_index(const CoroFrameDesc &desc, luisa::string_view name) noexcept {
-        auto index = desc.field_index(name);
-        return index == static_cast<size_t>(-1) ?
-                   index :
-                   CoroFrameDesc::reserved_field_count + index;
-    }
-
-    [[nodiscard]] auto _valid_hint_field_count() const noexcept {
-        auto count = 0u;
-        for (auto hint : _have_hint) {
-            if (hint) { count++; }
-        }
-        return count;
     }
 
     [[nodiscard]] static bool _is_target_token_member(
@@ -1168,7 +1150,6 @@ private:
         _resume_kernels.resize(nc);
         _host_count.resize(_total_token_count);
         _host_offset.resize(_total_token_count);
-        _have_hint.resize(_queue_count, false);
         _block_local_sort_at.resize(_queue_count, false);
         _refill_at.resize(_queue_count, false);
         _collect_at.resize(_queue_count, false);
@@ -1209,21 +1190,9 @@ private:
             _collect_at[node->index] = true;
         }
 
-        luisa::vector<luisa::string> valid_hint_fields;
-        valid_hint_fields.reserve(_config.hint_fields.size());
-        for (auto &name : _config.hint_fields) {
-            if (auto node = coro.graph().node_by_name(name)) {
-                if (node->index == 0u || node->index >= nc) {
-                    LUISA_WARNING("Coroutine hint field '{}' resolves to invalid node {}; hint disabled.", name, node->index);
-                } else {
-                    _have_hint[node->index] = true;
-                    valid_hint_fields.emplace_back(name);
-                }
-            } else {
-                LUISA_WARNING("Coroutine hint field '{}' does not match a suspend name; hint disabled.", name);
-            }
-        }
-        _config.hint_fields = std::move(valid_hint_fields);
+        _hint_plan = detail::WavefrontHintPlan::resolve(
+            coro.graph(), coro.frame(), nc, _config, device.compute_warp_size());
+        _config.hint_fields = std::move(_hint_plan.names);
         using BucketBuilder = decltype(WavefrontCoroBlockSort::bucket);
         luisa::vector<std::pair<uint, BucketBuilder>> bucket_builders;
         if (device.compute_warp_size() == 32u && _config.incremental_continuation_counts) {
@@ -1242,64 +1211,10 @@ private:
         _has_block_local_sort = !bucket_builders.empty();
         const auto slots = std::clamp(_config.block_local_sort_tile_slots, 1024u, 32768u);
         _config.block_local_sort_tile_slots = (slots + 1023u) & ~1023u;
-        if (auto hint_count = _valid_hint_field_count(); hint_count != 0u) {
-            _hint_field_index = _find_frame_field_index(coro.frame(), "coro_hint");
-            if (_hint_field_index == static_cast<size_t>(-1)) {
-                LUISA_WARNING("WavefrontCoroSchedulerConfig hint requires a uint frame value explicitly exported as 'coro_hint'; disabled.");
-                std::fill(_have_hint.begin(), _have_hint.end(), false);
-                _config.hint_fields.clear();
-            } else if (coro.frame().frame_field_type(_hint_field_index) != Type::of<uint>()) {
-                LUISA_WARNING("Coroutine frame export 'coro_hint' must be uint; disabled.");
-                std::fill(_have_hint.begin(), _have_hint.end(), false);
-                _config.hint_fields.clear();
-            }
-        }
-        // Small hint ranges use the subgroup-independent bucket path. Larger
-        // ranges use one-sweep radix sorting, whose rank construction is
-        // explicitly defined for 32-lane subgroups. Hint sorting is only a
-        // scheduling optimization, so disable that hint when the device does
-        // not satisfy the algorithmic precondition; coroutine semantics and
-        // token gathering remain unchanged.
-        if (_valid_hint_field_count() != 0u) {
-            LUISA_ASSERT(
-                _config.hint_range != 0u,
-                "Wavefront hint range must be a positive exclusive bound.");
-            auto partition_count = 1u;
-            if (_config.hint_partition_size != 0u) {
-                partition_count =
-                    _config.thread_count /
-                        _config.hint_partition_size +
-                    static_cast<uint>(
-                        _config.thread_count %
-                            _config.hint_partition_size !=
-                        0u);
-            }
-            auto key_range =
-                static_cast<uint64_t>(std::max(_config.hint_range, 1u)) *
-                partition_count;
-            LUISA_ASSERT(
-                key_range <= std::numeric_limits<uint>::max(),
-                "Wavefront composite hint range {} x {} exceeds uint.",
-                _config.hint_range, partition_count);
-            _hint_key_range = static_cast<uint>(key_range);
-        }
-        if (_valid_hint_field_count() != 0u &&
-            _hint_key_range > radix_sort::hist_block_size &&
-            device.compute_warp_size() != radix_sort::warp_size) {
-            LUISA_WARNING(
-                "Wavefront coroutine hint sorting over range {} requires "
-                "{}-lane subgroups, but the device reports {}; hint sorting "
-                "is disabled.",
-                _hint_key_range, radix_sort::warp_size,
-                device.compute_warp_size());
-            std::fill(_have_hint.begin(), _have_hint.end(), false);
-            _config.hint_fields.clear();
-        }
-        _has_hint_sort = _valid_hint_field_count() != 0u;
         auto use_token_sort =
             _config.gather_by_sorting &&
             !_config.incremental_continuation_counts;
-        auto use_sort = use_token_sort || _has_hint_sort;
+        auto use_sort = use_token_sort || _hint_plan.enabled();
 
         auto queue_relocation_fields = _frame_io_plan.relocation_fields;
         queue_relocation_fields.resize(nc);
@@ -1339,10 +1254,8 @@ private:
                     coro.frame(), _config.thread_count);
             } else {
                 luisa::vector<size_t> standalone_fields{6u};
-                if (_has_hint_sort &&
-                    _hint_field_index != static_cast<size_t>(-1)) {
-                    coro_frame_append_unique(
-                        standalone_fields, _hint_field_index);
+                for (auto field : _hint_plan.fields) {
+                    coro_frame_append_unique(standalone_fields, field);
                 }
                 if (has_spawn) {
                     for (size_t f : _md_plan.d0_extra_standalone_fields) {
@@ -1445,29 +1358,53 @@ private:
             }
         }
 
-        _frame_buffer = device.create_byte_buffer(_frame_layout.size_bytes);
+        auto relocation_partition =
+            coro_frame_partition_relocation_fields(
+                std::move(queue_relocation_fields),
+                _config.global_memory_soa ? &_frame_layout : nullptr);
+        auto reloc_table_plan = coro_frame_make_relocation_table_plan(
+            &coro.frame(), _frame_layout, _config.global_memory_soa,
+            relocation_partition.residual_fields);
+        const uint sort_max_digit = std::max<uint>(
+            _total_token_count,
+            std::min<uint>(_hint_plan.key_range, radix_sort::hist_block_size));
+        const auto buf_spec = detail::build_wavefront_coro_buffer_spec(
+            detail::WavefrontCoroBufferSpecInput{
+                .md_plan = _md_plan,
+                .d0_frame_bytes = _frame_layout.size_bytes,
+                .thread_count = _config.thread_count,
+                .incremental_continuation_counts = _config.incremental_continuation_counts,
+                .total_token_count = _total_token_count,
+                .boundary_count = coro.graph().boundary_count(),
+                .has_d0_ext = !_extension_stages.empty(),
+                .has_side_ext = !_side_extension_stages.empty(),
+                .async_slot_count = _async_slot_count,
+                .use_sort = use_sort,
+                .sort_max_digit = sort_max_digit,
+                .compact_reloc_count =
+                    reloc_table_plan.has_ops() ? reloc_table_plan.table.size() : 0u,
+                .advance_filters = {}});
+
+        _frame_buffer = device.create_byte_buffer(buf_spec.frame_buffer_bytes);
         if (has_spawn) {
             _md_plan.domains[0].layout = _frame_layout;
             const size_t G = _md_plan.domains.size();
             _side_frame_buffers.resize(G);
             for (size_t d = 1u; d < G; ++d) {
-                _side_frame_buffers[d] = device.create_byte_buffer(
-                    std::max<size_t>(_md_plan.domains[d].layout.size_bytes, 16u));
+                _side_frame_buffers[d] =
+                    device.create_byte_buffer(buf_spec.side_frame_buffer_bytes[d]);
             }
-            _side_ring_slots = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.side_ring_size, 1u));
-            _side_tails = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.side_queues.size(), 1u));
-            _spawn_join_counters = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.total_join_counter_slots, 1u));
-            _d0_slot_reloc = device.create_buffer<uint>(_config.thread_count);
-            _side_ext_scratch_indices = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.max_side_capacity, 1u));
-            _side_admit_child_heads = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.total_spawn_jobs, 1u));
-            if (!_side_extension_stages.empty()) {
-                _side_ext_route_buffer = device.create_buffer<uint>(
-                    std::max<size_t>(coro.graph().boundary_count(), 1u));
+            _side_ring_slots = device.create_buffer<uint>(buf_spec.side_ring_slots_count);
+            _side_tails = device.create_buffer<uint>(buf_spec.side_tails_count);
+            _spawn_join_counters = device.create_buffer<uint>(buf_spec.spawn_join_counters_count);
+            _d0_slot_reloc = device.create_buffer<uint>(buf_spec.d0_slot_reloc_count);
+            _side_ext_scratch_indices =
+                device.create_buffer<uint>(buf_spec.side_ext_scratch_indices_count);
+            _side_admit_child_heads =
+                device.create_buffer<uint>(buf_spec.side_admit_child_heads_count);
+            if (buf_spec.side_ext_route_buffer_count != 0u) {
+                _side_ext_route_buffer =
+                    device.create_buffer<uint>(buf_spec.side_ext_route_buffer_count);
             }
         }
         // The scheduler owns this complete allocation for the lifetime of all
@@ -1476,11 +1413,11 @@ private:
         // to prove the frame base alignment without weakening arbitrary
         // ByteBufferView semantics for user arguments.
         auto *frame_buffer = &_frame_buffer;
-        _resume_index = device.create_buffer<uint>(_config.thread_count);
-        if (_config.incremental_continuation_counts) {
-            _identity_index = device.create_buffer<uint>(_config.thread_count);
+        _resume_index = device.create_buffer<uint>(buf_spec.resume_index_count);
+        if (buf_spec.identity_index_count != 0u) {
+            _identity_index = device.create_buffer<uint>(buf_spec.identity_index_count);
         }
-        _resume_count = device.create_buffer<uint>(_total_token_count);
+        _resume_count = device.create_buffer<uint>(buf_spec.resume_count_count);
         auto *resume_count_buffer = &_resume_count;
         auto fuse_continuation_counts =
             _config.incremental_continuation_counts &&
@@ -1498,26 +1435,24 @@ private:
         // The default policy binds this buffer only in scheduler-owned
         // publication kernels. The explicitly fused policy instead binds it
         // in producers so their transition atomics need no second pass.
-        _resume_offset = device.create_buffer<uint>(_total_token_count);
-        _global_buffer = device.create_buffer<uint>(2u);
+        _resume_offset = device.create_buffer<uint>(buf_spec.resume_offset_count);
+        _global_buffer = device.create_buffer<uint>(buf_spec.global_buffer_count);
         auto *global_buffer = &_global_buffer;
-        if (!_extension_stages.empty()) {
-            _extension_route_buffer = device.create_buffer<uint>(
-                coro.graph().boundary_count());
+        if (buf_spec.extension_route_buffer_count != 0u) {
+            _extension_route_buffer =
+                device.create_buffer<uint>(buf_spec.extension_route_buffer_count);
         }
-        if (_async_slot_count != 0u) {
-            _async_slot_source_queue = device.create_buffer<uint>(_async_slot_count);
+        if (buf_spec.async_slot_source_queue_count != 0u) {
+            _async_slot_source_queue =
+                device.create_buffer<uint>(buf_spec.async_slot_source_queue_count);
         }
         auto *extension_route_buffer = &_extension_route_buffer;
         if (use_sort) {
-            _sort_index = device.create_buffer<uint>(_config.thread_count);
-            _sort_key[0] = device.create_buffer<uint>(_config.thread_count);
-            _sort_key[1] = device.create_buffer<uint>(_config.thread_count);
-            auto max_digit = std::max<uint>(
-                _total_token_count,
-                std::min<uint>(_hint_key_range,
-                               radix_sort::hist_block_size));
-            _sort_temp_storage = radix_sort::temp_storage{device, _config.thread_count, max_digit};
+            _sort_index = device.create_buffer<uint>(buf_spec.sort_index_count);
+            _sort_key[0] = device.create_buffer<uint>(buf_spec.sort_key_count);
+            _sort_key[1] = device.create_buffer<uint>(buf_spec.sort_key_count);
+            _sort_temp_storage =
+                radix_sort::temp_storage{device, _config.thread_count, buf_spec.sort_temp_max_digit};
         }
 
         auto token_to_index = detail::make_coro_token_index_callable(coro, nc);
@@ -1545,49 +1480,9 @@ private:
                 1u, _total_token_count, 0u, 31u,
                 "wavefront_token_sort", true, _config.shader_option};
         }
-        if (_has_hint_sort) {
-            Callable<uint(uint, Buffer<uint>, ByteBuffer, uint, uint, uint)>
-                keep_index = [](
-                                 UInt index, BufferUInt values,
-                                 ByteBufferVar, UInt, UInt, UInt) noexcept {
-                    return values.read(index);
-                };
-            Callable<uint(uint, Buffer<uint>, ByteBuffer, uint, uint, uint)>
-                get_coro_hint =
-                    [layout = _frame_layout,
-                     soa = _config.global_memory_soa,
-                     hint_field_index = static_cast<uint>(_hint_field_index)](
-                        UInt index, BufferUInt values,
-                        ByteBufferVar frame_buf, UInt frame_capacity,
-                        UInt hint_range, UInt partition_size) noexcept {
-                        auto frame_index = values.read(index);
-                        auto hint = coro_frame_read_field<uint>(
-                            frame_buf, frame_index, frame_capacity,
-                            layout, soa, hint_field_index);
-                        auto partition = def(0u);
-                        $if (partition_size != 0u) {
-                            partition = frame_index / partition_size;
-                        };
-                        return hint + partition * hint_range;
-                    };
-            if (_hint_key_range <= radix_sort::hist_block_size) {
-                auto hint_digit = std::max<uint>(_hint_key_range, 1u);
-                _sort_hint = radix_sort::instance<
-                    Buffer<uint>, ByteBuffer, uint, uint, uint>{
-                    device, _config.thread_count, _sort_temp_storage,
-                    &get_coro_hint, &keep_index, &get_coro_hint,
-                    1u, hint_digit, 0u, 31u,
-                    "wavefront_hint_sort", true, _config.shader_option};
-            } else {
-                auto high_bit = 0u;
-                while ((_hint_key_range >> high_bit) != 1u) { high_bit++; }
-                _sort_hint = radix_sort::instance<
-                    Buffer<uint>, ByteBuffer, uint, uint, uint>{
-                    device, _config.thread_count, _sort_temp_storage,
-                    &get_coro_hint, &keep_index, &get_coro_hint,
-                    0u, radix_sort::hist_block_size, 0u, high_bit,
-                    "wavefront_hint_sort", true, _config.shader_option};
-            }
+        if (_hint_plan.enabled()) {
+            _hint_sorts = _hint_plan.compile(device, _frame_layout, _config,
+                                             _sort_temp_storage, "wavefront_hint_sort");
         }
 
         const auto warp_aggregate_counts = device.compute_warp_size() == 32u;
@@ -1620,7 +1515,7 @@ private:
                             candidates.emplace_back(site.d0_admit_token);
                         }
                     }
-                    if (site.has_stolen_job && site.is_joined &&
+                    if (site.has_stolen_job &&
                         std::find(targets.begin(), targets.end(), site.after_spawn_node_index) != targets.end()) {
                         if (std::find(candidates.begin(), candidates.end(), site.d0_join_arrive_token) ==
                             candidates.end()) {
@@ -1661,7 +1556,7 @@ private:
                         .next_queue = site.d0_admit_token,
                         .store_fields = std::move(fields)});
                 }
-                if (site.has_stolen_job && site.is_joined &&
+                if (site.has_stolen_job &&
                     std::find(targets.begin(), targets.end(), site.after_spawn_node_index) != targets.end()) {
                     luisa::vector<size_t> fields;
                     for (size_t f : _frame_io_plan.transition_output_fields[node_index][site.after_spawn_node_index]) {
@@ -2616,18 +2511,10 @@ private:
             }
         }
 
-        auto relocation_partition =
-            coro_frame_partition_relocation_fields(
-                std::move(queue_relocation_fields),
-                _config.global_memory_soa ? &_frame_layout : nullptr);
-        auto reloc_table_plan = coro_frame_make_relocation_table_plan(
-            &coro.frame(), _frame_layout, _config.global_memory_soa,
-            relocation_partition.residual_fields);
         _compact_reloc_uploaded = false;
-        if (reloc_table_plan.has_ops()) {
+        if (buf_spec.compact_reloc_count != 0u) {
             _compact_reloc_table = std::move(reloc_table_plan.table);
-            _compact_reloc_buffer = device.create_buffer<uint4>(
-                _compact_reloc_table.size());
+            _compact_reloc_buffer = device.create_buffer<uint4>(buf_spec.compact_reloc_count);
         } else {
             _compact_reloc_table.clear();
         }
@@ -2638,7 +2525,7 @@ private:
         luisa::vector<uint32_t> d0_jc_offsets;
         if (has_spawn) {
             for (const auto &site : _md_plan.spawn_sites) {
-                if (site.parent_domain_id == 0u && site.needs_join_counter) {
+                if (site.parent_domain_id == 0u) {
                     d0_jc_offsets.emplace_back(site.join_counter_offset);
                 }
             }
@@ -2936,36 +2823,38 @@ private:
         // enqueued during preparation can still reference its owned resources.
     }
 
+    [[nodiscard]] size_t _resolve_async_domain(
+        const WavefrontCoroExtensionStage &stage,
+        const ExtensionHandler *handler,
+        luisa::string_view fallback_prefix,
+        size_t fallback_index,
+        luisa::vector<luisa::string> &names,
+        luisa::vector<uint> &limits) const noexcept {
+        return detail::coro_intern_async_domain(
+            names, limits, handler ? handler->async_domain() : luisa::string_view{},
+            stage.dataflow ? stage.dataflow->async_domain : luisa::string_view{},
+            fallback_prefix, fallback_index, _global_async_max_slots,
+            handler ? handler->max_async_in_flight_batches() : _global_async_max_slots);
+    }
+
     [[nodiscard]] size_t _intern_async_domain(
         const WavefrontCoroExtensionStage &stage,
         const ExtensionHandler *handler,
         luisa::string_view fallback_prefix,
         size_t fallback_index) noexcept {
-        luisa::string domain_name;
-        if (handler != nullptr && !handler->async_domain().empty()) {
-            domain_name = luisa::string{handler->async_domain()};
-        } else if (stage.dataflow != nullptr && !stage.dataflow->async_domain.empty()) {
-            domain_name = stage.dataflow->async_domain;
-        } else {
-            domain_name = luisa::format("__{}_{}", fallback_prefix, fallback_index);
-        }
-        auto it = std::find(_async_domain_names.begin(),
-                            _async_domain_names.end(), domain_name);
-        size_t dom_idx = 0u;
-        if (it == _async_domain_names.end()) {
-            dom_idx = _async_domain_names.size();
-            _async_domain_names.emplace_back(std::move(domain_name));
-            const uint global_cap = std::max<uint>(1u, _global_async_max_slots);
-            _domain_max_async_slots.emplace_back(global_cap);
-        } else {
-            dom_idx = static_cast<size_t>(it - _async_domain_names.begin());
-        }
-        if (handler != nullptr) {
-            const uint handler_max = std::max<uint>(1u, handler->max_async_in_flight_batches());
-            _domain_max_async_slots[dom_idx] =
-                std::min(_domain_max_async_slots[dom_idx], handler_max);
-        }
-        return dom_idx;
+        return _resolve_async_domain(stage, handler, fallback_prefix, fallback_index,
+                                     _async_domain_names, _domain_max_async_slots);
+    }
+
+    [[nodiscard]] detail::WavefrontAdvanceFilters _advance_filters() const noexcept {
+        const auto filtered = [](const auto &reg) noexcept {
+            return reg.handler != nullptr &&
+                   reg.handler->execution() != WavefrontCoroExtensionExecution::before_resume &&
+                   reg.handler->supports_filtered_advance();
+        };
+        return {
+            std::any_of(_extension_stages.begin(), _extension_stages.end(), filtered),
+            std::any_of(_side_extension_stages.begin(), _side_extension_stages.end(), filtered)};
     }
 
     void _finalize_extension_handlers() noexcept {
@@ -2980,6 +2869,11 @@ private:
         _queue_is_async_consumer.assign(_queue_count, 0u);
         if (_md_plan.has_spawn) {
             _finalize_side_extension_handlers();
+        }
+        const auto filters = _advance_filters();
+        const auto ready_count = filters.ready_count(_config.thread_count, _md_plan.max_side_capacity);
+        if (ready_count != 0u && _device != nullptr) {
+            _advance_ready_flags = _device->create_buffer<uint>(ready_count);
         }
         if (_extension_stages.empty()) {
             _extension_route_table.clear();
@@ -3184,21 +3078,7 @@ private:
                     _domain_max_async_slots[registered.async_domain_index], slot_cap);
             }
         }
-        bool any_filtered_advance = false;
-        for (const auto &registered : _extension_stages) {
-            if (registered.handler != nullptr &&
-                registered.handler->execution() !=
-                    WavefrontCoroExtensionExecution::before_resume &&
-                registered.handler->supports_filtered_advance()) {
-                any_filtered_advance = true;
-                break;
-            }
-        }
-        if (any_filtered_advance && _device != nullptr) {
-            if (!_advance_ready_flags) {
-                _advance_ready_flags =
-                    _device->create_buffer<uint>(_config.thread_count);
-            }
+        if (filters.root && _device != nullptr) {
             if (!_advance_extension_stage_filtered_shader) {
                 auto *frame_buffer = &_frame_buffer;
                 auto *resume_count_buffer = &_resume_count;
@@ -3355,14 +3235,16 @@ private:
         }
     }
 
-    [[nodiscard]] auto _encode_sort_hint_range(CommandList &commands, uint offset, uint count) noexcept {
+    [[nodiscard]] auto _encode_sort_hint_range(CommandList &commands, size_t node, uint offset, uint count) noexcept {
         BufferView<uint> indices[2] = {
             _resume_index.view().subview(offset, count),
             _sort_index.view().subview(offset, count)};
         BufferView<uint> keys[2] = {
             _sort_key[0].view().subview(offset, count),
             _sort_key[1].view().subview(offset, count)};
-        return _sort_hint.encode_sort_switch(commands, keys, indices, count,
+        ++_last_dispatch_stats.continuations[node].hint_sort_count;
+        auto &sort = _hint_sorts[_hint_plan.sort_by_node[node]];
+        return sort.encode_sort_switch(commands, keys, indices, count,
                                              _resume_index.view().subview(offset, count),
                                              _frame_buffer, _config.thread_count,
                                              _config.hint_range,
@@ -3600,6 +3482,7 @@ private:
         _last_dispatch_stats.time_budget_overlap_waits = 0u;
         for (auto &continuation : _last_dispatch_stats.continuations) {
             continuation.dispatch_count = 0u;
+            continuation.hint_sort_count = 0u;
             continuation.executed_count = 0u;
             continuation.peak_queued_count = 0u;
         }
@@ -4025,7 +3908,7 @@ private:
             if (is_queue_async_unavailable(q)) { return false; }
             const auto owner = queue_owner(q);
             if (owner >= nc || logical_members[owner] != 1u || !drain_dependencies[owner].empty()) { return false; }
-            if (_has_hint_sort && owner < _have_hint.size() && _have_hint[owner]) {
+            if (_hint_plan.at(owner)) {
                 return false;
             }
             if (q >= nc) {
@@ -4049,7 +3932,7 @@ private:
             _config.largest_continuation_first &&
             _config.incremental_continuation_counts &&
             _config.fused_continuation_counts &&
-            !_has_hint_sort;
+            !_hint_plan.enabled();
         if (tail_unroll_graph_eligible) {
             for (const auto &reg : _extension_stages) {
                 if (reg.handler != nullptr &&
@@ -4180,9 +4063,7 @@ private:
             if (q >= nc && q < nq_ext_end) {
                 const auto &ext_stage = _extension_stages[q - nc];
                 if (!ext_stage.before_resume_chain.empty()) {
-                    const bool has_hint = _has_hint_sort &&
-                                          continuation < _have_hint.size() &&
-                                          _have_hint[continuation];
+                    const bool has_hint = _hint_plan.at(continuation);
                     if (!has_hint) {
                         const auto &first_handler =
                             *_extension_stages[ext_stage.before_resume_chain.front()].handler;
@@ -4192,7 +4073,7 @@ private:
                     }
                 }
             } else if (count == cur_scan_count &&
-                       !(_has_hint_sort && q < _have_hint.size() && _have_hint[q]) &&
+                       !_hint_plan.at(q) &&
                        (!(_has_block_local_sort && q < _block_local_sort_at.size() && _block_local_sort_at[q]) ||
                         (iteration_count == 0u && q == _deterministic_entry_target))) {
                 if (_identity_initialized_count < _config.thread_count) {
@@ -6498,7 +6379,7 @@ private:
                                 if (fq < _queue_deferred.size() && _queue_deferred[fq] != 0u) {
                                     continue;
                                 }
-                                if (_has_hint_sort && fq < _have_hint.size() && _have_hint[fq]) {
+                                if (_hint_plan.at(fq)) {
                                     continue;
                                 }
                                 const bool is_hub =
@@ -6657,7 +6538,7 @@ private:
                                         if (fed_by_prev[fq] == 0u) { continue; }
                                         if (!_resume_kernels[fq]) { continue; }
                                         if (fq < _queue_deferred.size() && _queue_deferred[fq] != 0u) { continue; }
-                                        if (_has_hint_sort && fq < _have_hint.size() && _have_hint[fq]) { continue; }
+                                        if (_hint_plan.at(fq)) { continue; }
                                         if (logical_members[fq] > 1u ||
                                             (logical_members[fq] == 1u && _host_count[fq] == 0u)) {
                                             continue;
@@ -6824,9 +6705,7 @@ private:
                             const auto &ext_stage = _extension_stages[selected - nc];
                             if (!ext_stage.before_resume_chain.empty()) {
                                 auto continuation = _queue_continuation[selected];
-                                bool has_hint = _has_hint_sort &&
-                                                continuation < _have_hint.size() &&
-                                                _have_hint[continuation];
+                                bool has_hint = _hint_plan.at(continuation);
                                 if (!has_hint) {
                                     const auto &first_handler =
                                         *_extension_stages[ext_stage.before_resume_chain.front()].handler;
@@ -6836,7 +6715,7 @@ private:
                                 }
                             }
                         } else if (selected < nc && selected_count == scan_count &&
-                                   !(_has_hint_sort && selected < _have_hint.size() && _have_hint[selected]) &&
+                                   !_hint_plan.at(selected) &&
                                    (!(_has_block_local_sort && selected < _block_local_sort_at.size() && _block_local_sort_at[selected]) ||
                                     (selected == _deterministic_entry_target))) {
                             if (_identity_initialized_count < _config.thread_count) {
@@ -7149,8 +7028,8 @@ private:
                         };
                         if (!registered.before_resume_chain.empty()) {
                             auto continuation = _queue_continuation[i];
-                            if (_has_hint_sort && _have_hint[continuation]) {
-                                auto sorted = _encode_sort_hint_range(pending_commands, _host_offset[i], count);
+                            if (_hint_plan.at(continuation)) {
+                                auto sorted = _encode_sort_hint_range(pending_commands, continuation, _host_offset[i], count);
                                 if (sorted != 0u) {
                                     indices = _sort_index.view().subview(_host_offset[i], count);
                                 }
@@ -7254,8 +7133,8 @@ private:
                     }
                     auto count = _host_count[i];
                     if (count == 0u) { continue; }
-                    if (_has_hint_sort && _have_hint[i]) {
-                        auto sorted_index = _encode_sort_hint_range(pending_commands, _host_offset[i], count);
+                    if (_hint_plan.at(i)) {
+                        auto sorted_index = _encode_sort_hint_range(pending_commands, i, _host_offset[i], count);
                         BufferView<uint> indices[2] = {
                             _resume_index.view().subview(_host_offset[i], count),
                             _sort_index.view().subview(_host_offset[i], count)};
@@ -7402,8 +7281,21 @@ private:
 
 public:
     [[nodiscard]] const Config &config() const noexcept { return _config; }
-    [[nodiscard]] const CoroFrameIOPlan &frame_io_plan() const noexcept {
-        return _frame_io_plan;
+    /// Indexed by graph domain. Node and transition indices remain global.
+    [[nodiscard]] const CoroFrameIOPlan &frame_io_plan(size_t domain = 0u) const noexcept {
+        if (domain == 0u) { return _frame_io_plan; }
+        LUISA_ASSERT(domain < _md_plan.domains.size(), "Invalid frame domain {}.", domain);
+        return _md_plan.domains[domain].io_plan;
+    }
+    [[nodiscard]] uint domain_frame_capacity(size_t domain) const noexcept {
+        if (domain == 0u) { return _config.thread_count; }
+        LUISA_ASSERT(domain < _md_plan.domains.size(), "Invalid frame domain {}.", domain);
+        return _md_plan.domains[domain].capacity;
+    }
+    [[nodiscard]] uint64_t domain_frame_bytes(size_t domain) const noexcept {
+        if (domain == 0u) { return detail::coro_buffer_device_bytes(_frame_buffer); }
+        LUISA_ASSERT(domain < _side_frame_buffers.size(), "Invalid frame domain {}.", domain);
+        return detail::coro_buffer_device_bytes(_side_frame_buffers[domain]);
     }
     [[nodiscard]] const CoroFrameStorageLayout &domain_frame_layout(
         size_t domain_id) const noexcept;
@@ -7432,7 +7324,7 @@ public:
     void register_auxiliary_work(
         luisa::shared_ptr<AuxiliaryWork> work) noexcept {
         LUISA_ASSERT(!_md_plan.has_spawn,
-                     "Wavefront auxiliary work is not supported on multi-domain $spawn coroutines.");
+                     "Wavefront auxiliary work is not supported on multi-domain $await coroutines.");
         LUISA_ASSERT(work != nullptr,
                      "Cannot register null wavefront auxiliary work.");
         LUISA_ASSERT(!_has_dispatched,
@@ -7572,27 +7464,8 @@ public:
                         reg.domain_id >= _md_plan.domains.size()) {
                         continue;
                     }
-                    luisa::string name;
-                    if (!reg.handler->async_domain().empty()) {
-                        name = luisa::string{reg.handler->async_domain()};
-                    } else if (reg.stage.dataflow != nullptr &&
-                               !reg.stage.dataflow->async_domain.empty()) {
-                        name = reg.stage.dataflow->async_domain;
-                    } else {
-                        name = luisa::format("__side_stage_{}", si);
-                    }
-                    auto it = std::find(adom_names.begin(), adom_names.end(), name);
-                    size_t adom = 0u;
-                    if (it == adom_names.end()) {
-                        adom = adom_names.size();
-                        adom_names.emplace_back(std::move(name));
-                        adom_caps.emplace_back(std::max<uint>(1u, _global_async_max_slots));
-                    } else {
-                        adom = static_cast<size_t>(it - adom_names.begin());
-                    }
-                    const uint hmax = std::max<uint>(
-                        1u, reg.handler->max_async_in_flight_batches());
-                    adom_caps[adom] = std::min(adom_caps[adom], hmax);
+                    const auto adom = _resolve_async_domain(
+                        reg.stage, reg.handler.get(), "side_stage", si, adom_names, adom_caps);
                     stages.push_back(detail::CoroAsyncTransientStageInfo{
                         .frame_domain_id = reg.domain_id,
                         .domain_buffer_bytes =
@@ -7600,10 +7473,56 @@ public:
                             sizeof(uint),
                         .async_domain_index = adom});
                 }
+                // Root stages own no transient side buffer, but can lower
+                // the quota of an async domain shared with a child.
+                for (size_t i = 0u; i < _extension_stages.size(); ++i) {
+                    const auto &reg = _extension_stages[i];
+                    if (reg.handler == nullptr ||
+                        reg.handler->execution() != WavefrontCoroExtensionExecution::blocking_async) {
+                        continue;
+                    }
+                    const auto adom = _resolve_async_domain(
+                        reg.stage, reg.handler.get(), "stage", i, adom_names, adom_caps);
+                    adom_caps[adom] = std::min(adom_caps[adom], std::max(_async_slot_count, 1u));
+                }
                 mem.dispatch_transient_peak_bytes =
                     detail::coro_compute_async_transient_peak_bytes(
                         stages, adom_caps, _global_async_max_slots);
             }
+        }
+        return mem;
+    }
+
+    /// Without registered handlers the filter flag covers all extension domains.
+    /// After registration, planned_device_memory_usage() uses the actual filters.
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const Device &device,
+        const Coro &coro,
+        const Config &config = Config{},
+        bool assume_filtered_advance = false,
+        bool assume_side_blocking_async = false) noexcept {
+        return detail::quote_wavefront_coro_device_memory(
+            device.backend_name(), device.compute_warp_size(),
+            coro.graph(), coro.frame(), config,
+            assume_filtered_advance, assume_side_blocking_async);
+    }
+
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const Device &device, const Coro &coro, const Config &config,
+        CoroExtensionMemoryBindings bindings) noexcept {
+        return detail::quote_wavefront_coro_device_memory(
+            device.backend_name(), device.compute_warp_size(), coro.graph(), coro.frame(),
+            config, false, false, &bindings);
+    }
+
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept override {
+        auto mem = device_memory_usage();
+        if (!_extension_handlers_finalized && !_advance_ready_flags) {
+            const auto count = _advance_filters().ready_count(
+                _config.thread_count, _md_plan.max_side_capacity);
+            mem.other_resident_bytes = detail::coro_saturating_add(
+                mem.other_resident_bytes, static_cast<uint64_t>(count) * sizeof(uint));
         }
         return mem;
     }

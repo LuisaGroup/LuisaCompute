@@ -43,25 +43,6 @@ namespace assume_simplify_detail {
     return true;
 }
 
-[[nodiscard]] static bool function_has_coro_control_flow(
-    FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE:
-                    return true;
-                default:
-                    break;
-            }
-        }
-    }
-    return false;
-}
-
 // Bounded iterative cleanup of newly-unused pure value chains that only fed
 // erased / decomposed assumes.
 class EphemeralCleanup {
@@ -445,7 +426,7 @@ static AssumeSimplifyInfo assume_simplify_pass_on_function(
         return info;
     }
     auto has_structured = contains_structured_control_flow(def);
-    auto has_coro = assume_simplify_detail::function_has_coro_control_flow(def);
+    auto has_coro = function_has_coro_ops(def);
     auto cleanup = assume_simplify_detail::EphemeralCleanup{};
 
     if (options.decompose_conjunctions) {

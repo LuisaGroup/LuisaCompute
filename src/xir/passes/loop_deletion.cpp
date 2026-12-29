@@ -479,6 +479,10 @@ enum struct LoopExitOp {
             case DerivedInstructionTag::RETURN:
             case DerivedInstructionTag::UNREACHABLE:
             case DerivedInstructionTag::RASTER_DISCARD:
+            case DerivedInstructionTag::AWAIT:
+            case DerivedInstructionTag::ASYNC:
+            case DerivedInstructionTag::SPAWN:
+            case DerivedInstructionTag::JOIN:
             case DerivedInstructionTag::CORO_SUSPEND:
             case DerivedInstructionTag::CORO_RESUME:
             case DerivedInstructionTag::CORO_TERMINATE:
@@ -1092,6 +1096,10 @@ void apply_loop_removal(FunctionDefinition *def, LoopRemovalPlan &plan) noexcept
                 }
                 break;
             }
+            case DerivedInstructionTag::AWAIT:
+            case DerivedInstructionTag::ASYNC:
+            case DerivedInstructionTag::SPAWN:
+            case DerivedInstructionTag::JOIN:
             case DerivedInstructionTag::CORO_SUSPEND:
             case DerivedInstructionTag::CORO_RESUME:
             case DerivedInstructionTag::CORO_TERMINATE:

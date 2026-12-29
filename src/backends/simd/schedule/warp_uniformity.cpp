@@ -560,6 +560,10 @@ void WarpUniformityAnalysis::_analyze(
             case Tag::CONTINUE:
             case Tag::RETURN:
             case Tag::RASTER_DISCARD:
+            case Tag::AWAIT:
+            case Tag::ASYNC:
+            case Tag::SPAWN:
+            case Tag::JOIN:
             case Tag::CORO_SUSPEND:
             case Tag::CORO_RESUME:
             case Tag::CORO_TERMINATE:

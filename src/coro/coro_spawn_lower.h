@@ -25,20 +25,6 @@ struct CoroMaterializeInfo;
 
 namespace luisa::compute::detail {
 
-class SpawnTokenAllocator {
-
-private:
-    luisa::unordered_set<uint32_t> _used;
-    uint32_t _next{1u};
-
-public:
-    void reserve_existing_tokens(const xir::Module *module) noexcept;
-    void reserve_existing_tokens(const xir::Function *function) noexcept;
-    void reserve(uint32_t token) noexcept;
-    [[nodiscard]] bool is_reserved(uint32_t token) const noexcept;
-    [[nodiscard]] uint32_t allocate() noexcept;
-};
-
 struct TopRootArgumentSpec {
     const Type *type{nullptr};
     bool is_reference{false};
@@ -62,7 +48,6 @@ struct LoweredJobPlan {
     size_t child_domain_id{0u};
     luisa::string job_name;
     luisa::string domain_name;
-    bool is_joined{true};
     luisa::string child_entry_suspend_name;
     luisa::string child_join_suspend_name;
     uint32_t child_entry_token{0u};
@@ -84,7 +69,6 @@ struct LoweredSpawnSite {
     luisa::string join_suspend_name;
     uint32_t spawn_token{0u};
     uint32_t join_token{0u};
-    bool is_joined{true};
     bool has_stolen_job{false};
     xir::AllocaInst *join_counter_alloca{nullptr};
     luisa::optional<size_t> join_counter_field;
@@ -117,25 +101,18 @@ struct CompiledCoroDomainData {
     DomainSpawnLoweringResult spawn_lowering;
 };
 
-// Lower all live $spawn sites inside `coro_func` for one FrameDomain, carving out
-// each non-stolen $job/$jobs body into its own independent child `xir::Module`
+// Lower all live $await sites inside `coro_func` for one FrameDomain, carving out
+// each non-stolen $async body into its own independent child `xir::Module`
 // and replacing parent call sites with explicit `spawn.admit` / `spawn.join`
 // suspending boundaries.
 [[nodiscard]] DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
     xir::Module *module,
     xir::Function *coro_func,
     luisa::span<const TopRootArgumentSpec> top_root_arguments,
-    SpawnTokenAllocator &token_allocator,
+    xir::CoroTokenAllocator &token_allocator,
     const xir::XIRPassVerificationTransaction *verification_transaction,
     bool verify_intermediate_xir,
     size_t &next_site_global_id) noexcept;
-
-// Ensure no child-domain suspend token collides with already-compiled domains
-// (e.g. from `coro_call` allocating tokens locally within `coro_func`).
-void coro_spawn_ensure_unique_domain_tokens(
-    xir::Function *coro_func,
-    SpawnTokenAllocator &token_allocator,
-    luisa::unordered_set<uint32_t> &reserved_elsewhere) noexcept;
 
 // Keep `shared_read` loads strictly local to each continuation basic block so
 // Wavefront can lazily load omitted columns from the parent SOA domain without
@@ -162,7 +139,7 @@ void coro_spawn_resolve_domain_slots(
 // with populated `FrameDomain`s, `SpawnEdge`s, and `JoinEdge`s.
 [[nodiscard]] MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
     luisa::vector<CompiledCoroDomainData> &domains,
-    SpawnTokenAllocator &token_allocator) noexcept;
+    xir::CoroTokenAllocator &token_allocator) noexcept;
 
 // Clone a compiled domain's continuation definitions (plus their transitive
 // callee callables and external declarations) into `root_module`.

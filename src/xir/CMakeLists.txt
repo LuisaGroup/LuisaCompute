@@ -81,6 +81,7 @@ set(LUISA_COMPUTE_XIR_SOURCES
         passes/call_graph.cpp
         passes/resource_origin.cpp
         passes/convergence_region.cpp
+        passes/task_regions.cpp
         passes/coro_call.cpp
         passes/coro_call_alias.cpp
         passes/coro_cfg_distill.cpp

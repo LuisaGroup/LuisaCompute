@@ -355,6 +355,11 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
         h.add(edge.token);
         h.add_pointer(edge.exit_block);
         h.add(edge.is_suspend);
+        h.add(edge.exports.size());
+        for (auto &item : edge.exports) {
+            h.add_string(item.name);
+            h.add(item.frame_value_index);
+        }
         hash_coro_suspend_extension_owner(
             h, edge.extension_owner);
         auto hash_values = [&](auto &values) noexcept {
@@ -439,8 +444,6 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
         def->find_metadata<SignatureConstraintMD>() != nullptr) {
         return false;
     }
-    luisa::unordered_map<luisa::string, const Value *>
-        designated_values;
     for (auto *block : def->basic_blocks()) {
         auto resume_count = 0u;
         for (auto *inst : block->instructions()) {
@@ -459,14 +462,6 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
                         value == nullptr || value->type() == nullptr ||
                         value->is_lvalue() ||
                         !value->type()->is_basic()) {
-                        return false;
-                    }
-                    auto inserted =
-                        designated_values.try_emplace(name, value).second;
-                    if (!inserted) {
-                        // An ABI alias is declared exactly once. Reusing it at
-                        // another boundary would make its validity interval
-                        // path-dependent and scheduler reads ambiguous.
                         return false;
                     }
                 }
@@ -886,8 +881,7 @@ static void analyze_live_variables(
     // or always available even though the host needs a concrete frame field.
     luisa::vector<Value *> designated_values;
     luisa::vector<Value *> legacy_designated_values;
-    luisa::unordered_map<luisa::string, Value *>
-        designated_values_by_name;
+    luisa::unordered_map<luisa::string, size_t> export_counts;
     luisa::unordered_map<Value *, luisa::vector<luisa::string>>
         designated_aliases_by_value;
     luisa::unordered_set<BasicBlock *> executable_suspends;
@@ -907,14 +901,7 @@ static void analyze_live_variables(
                  i < suspend->frame_export_count(); ++i) {
                 auto *value = suspend->frame_export_value(i);
                 auto &name = suspend->frame_export_name(i);
-                auto name_inserted =
-                    designated_values_by_name.try_emplace(name, value)
-                        .second;
-                LUISA_ASSERT(
-                    name_inserted,
-                    "Validated coroutine designated-value alias '{}' "
-                    "appeared more than once.",
-                    name);
+                ++export_counts[name];
                 auto [alias_iter, value_inserted] =
                     designated_aliases_by_value.try_emplace(value);
                 if (value_inserted) {
@@ -960,6 +947,13 @@ static void analyze_live_variables(
     luisa::unordered_map<size_t, luisa::vector<luisa::string>>
         designated_aliases_by_atom;
     for (auto *value : legacy_designated_values) {
+        // The unqualified frame ABI exposes only globally unique names. A
+        // repeated label remains available at each declaring boundary.
+        auto &aliases = designated_aliases_by_value.at(value);
+        aliases.erase(std::remove_if(aliases.begin(), aliases.end(), [&](auto &name) {
+                          return export_counts.at(name) != 1u;
+                      }),
+                      aliases.end());
         auto atom_index = value_domain.ssa_index(value);
         LUISA_ASSERT(
             atom_index.has_value(),
@@ -1506,7 +1500,7 @@ static void analyze_live_variables(
                             frame_value_name(
                                 atom.root, field.access_chain,
                                 result.frame_values.size());
-            if (!is_designated &&
+            if (aliases.empty() &&
                 !used_names.emplace(name).second) {
                 auto base = name;
                 auto suffix = result.frame_values.size();
@@ -1594,6 +1588,21 @@ static void analyze_live_variables(
         };
         normalize_frame_indices(
             edge.target_live_frame_value_indices);
+        if (edge.is_suspend) {
+            auto *suspend = static_cast<CoroSuspendInst *>(edge.exit_block->terminator());
+            edge.exports.reserve(suspend->frame_export_count());
+            for (size_t i = 0u; i < suspend->frame_export_count(); ++i) {
+                auto atom = value_domain.ssa_index(suspend->frame_export_value(i));
+                LUISA_ASSERT(atom.has_value(), "Missing exported frame value.");
+                auto [first, count] = atom_to_frame_value_range[*atom];
+                if (count != 1u || first >= result.frame_values.size()) {
+                    ++result.invalid_cfg_error_count;
+                    return;
+                }
+                edge.exports.emplace_back(CoroCfgDistillResult::Edge::Export{
+                    suspend->frame_export_name(i), first});
+            }
+        }
         edge.extension_binding_frame_value_indices.clear();
         edge.extension_binding_frame_value_indices.resize(
             dense.extension_binding_atoms.size());

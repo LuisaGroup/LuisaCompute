@@ -762,6 +762,10 @@ MemoryAccessRole memory_ssa_classify_access(Instruction *inst,
         case DerivedInstructionTag::DEBUG_BREAK:
         case DerivedInstructionTag::ASSERT:
         case DerivedInstructionTag::RASTER_DISCARD:
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:
@@ -868,20 +872,7 @@ bool memory_ssa_is_implicit_lod_texture_sample(Instruction *inst) noexcept {
 }
 
 bool memory_ssa_function_has_coro_ops(FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return false; }
-    for (auto *block : def->basic_blocks()) {
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE:
-                    return true;
-                default:
-                    break;
-            }
-        }
-    }
-    return false;
+    return function_has_coro_ops(def);
 }
 
 bool memory_ssa_is_dedup_candidate_read(Instruction *inst,

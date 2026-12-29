@@ -41,22 +41,6 @@ namespace loop_nest_opts_detail {
 // Generic helpers
 // ---------------------------------------------------------------------------
 
-[[nodiscard]] bool contains_coro_ops(FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return false; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] bool is_supported_integer_type(const Type *type) noexcept {
     return type != nullptr &&
            (type->is_int32() || type->is_uint32() ||
@@ -2301,7 +2285,7 @@ void run_on_definition(
             "destructure_cfg first. IR was left unchanged.");
         return;
     }
-    if (contains_coro_ops(definition)) {
+    if (function_has_coro_ops(definition)) {
         LUISA_WARNING_WITH_LOCATION(
             "Loop nest transforms rejected coroutine control flow; IR was "
             "left unchanged.");
@@ -2368,7 +2352,7 @@ void run_on_definition(
                 "CFG; the entire module was left unchanged.");
             return false;
         }
-        if (contains_coro_ops(definition)) {
+        if (function_has_coro_ops(definition)) {
             LUISA_WARNING_WITH_LOCATION(
                 "Loop nest transforms rejected a module containing coroutine "
                 "control flow; the entire module was left unchanged.");

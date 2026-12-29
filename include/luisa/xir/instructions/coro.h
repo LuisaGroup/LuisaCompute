@@ -5,6 +5,53 @@
 
 namespace luisa::compute::xir {
 
+// A group launches *all* its named regions. Its only CFG successors are
+// the region entries. The continuation is not an extra executable edge.
+// Mutable captures are ordinary enclosing lvalues. Results become visible
+// together on completion, never through a phi selecting one sibling.
+class LUISA_XIR_API TaskGroupTerminator : public ControlFlowMergeMixin<TerminatorInstruction> {
+private:
+    luisa::vector<luisa::string> _names;
+
+public:
+    using Super::Super;
+    [[nodiscard]] auto task_count() const noexcept { return _names.size(); }
+    [[nodiscard]] const auto &task_name(size_t i) const noexcept { return _names[i]; }
+    [[nodiscard]] BasicBlock *task_block(size_t i) noexcept;
+    [[nodiscard]] const BasicBlock *task_block(size_t i) const noexcept;
+    void add_task(luisa::string name, BasicBlock *entry) noexcept;
+    void copy_tasks_from(const TaskGroupTerminator &other, InstructionCloneValueResolver *resolver = nullptr) noexcept;
+};
+
+// Each async region has one entry. All normal exits, including local early
+// returns, terminate in AsyncInst targeting this await's merge block.
+class LUISA_XIR_API AwaitInst final : public DerivedInstruction<AwaitInst, DerivedInstructionTag::AWAIT, TaskGroupTerminator> {
+public:
+    using Super::Super;
+    [[nodiscard]] AwaitInst *clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept override;
+};
+
+class LUISA_XIR_API AsyncInst final : public DerivedBranchInstruction<AsyncInst, DerivedInstructionTag::ASYNC> {
+public:
+    using Super::Super;
+    [[nodiscard]] AsyncInst *clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept override;
+};
+
+// Raw CFG retains the non-edge continuation for pairing and validation.
+// Each JoinInst contributes one arrival for its task. Only the final
+// arrival of this parent invocation releases its continuation.
+class LUISA_XIR_API SpawnInst final : public DerivedInstruction<SpawnInst, DerivedInstructionTag::SPAWN, TaskGroupTerminator> {
+public:
+    using Super::Super;
+    [[nodiscard]] SpawnInst *clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept override;
+};
+
+class LUISA_XIR_API JoinInst final : public DerivedBranchInstruction<JoinInst, DerivedInstructionTag::JOIN> {
+public:
+    using Super::Super;
+    [[nodiscard]] JoinInst *clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept override;
+};
+
 enum struct CoroSuspendBridgeAccess : uint8_t {
     READ = 0u,
     WRITE = 1u,
@@ -29,7 +76,7 @@ private:
     // bindings are only one part of each extension's schema.
     luisa::vector<CoroSuspendExtensionPtr> _extensions;
     size_t _extension_binding_value_count{0u};
-    // Strongly-typed cross-domain scheduler bridge slots (e.g. $spawn/$job
+    // Strongly-typed cross-domain scheduler bridge slots (e.g. $await/$async
     // join counter, parent_slot, shared_read/seed/writeback dedicated allocas).
     // Trailing operands after extension bindings; never fabricated as user
     // CoroSuspendExtension objects.
