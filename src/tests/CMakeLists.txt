@@ -2106,6 +2106,26 @@ if(TEST test_coro_spawn_lowering_vk)
     set_tests_properties(test_coro_spawn_lowering_vk PROPERTIES ENVIRONMENT
         "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
 endif()
+luisa_compute_add_test(test_coro_fused_scheduler unit/coro/test_coro_fused_scheduler.cpp)
+target_compile_options(test_coro_fused_scheduler PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+foreach(_fused_backend IN ITEMS fallback vk)
+    string(TOUPPER "${_fused_backend}" _fused_backend_option)
+    if(_fused_backend STREQUAL "vk")
+        set(_fused_backend_option VULKAN)
+    endif()
+    if(NOT LUISA_COMPUTE_ENABLE_${_fused_backend_option})
+        continue()
+    endif()
+    add_test(NAME test_coro_fused_scheduler_${_fused_backend}
+        COMMAND test_coro_fused_scheduler ${_fused_backend})
+    set_tests_properties(test_coro_fused_scheduler_${_fused_backend}
+        PROPERTIES LABELS "unit;unit_coro;unit_coro_runtime")
+endforeach()
+if(TEST test_coro_fused_scheduler_vk)
+    set_tests_properties(test_coro_fused_scheduler_vk PROPERTIES ENVIRONMENT
+        "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
+endif()
 luisa_compute_add_test(test_coro_suspend         unit/dsl/test_coro_suspend.cpp         LABELS "unit;unit_xir;unit_coro")
 luisa_compute_add_test(test_coro_graph unit/coro/test_coro_graph.cpp LABELS "unit;unit_coro")
 luisa_compute_add_test(test_coro_transition_predicates unit/coro/test_coro_transition_predicates.cpp

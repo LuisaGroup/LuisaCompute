@@ -6,6 +6,7 @@ set(LUISA_COMPUTE_CORO_SOURCES
         coro_spawn_extract.cpp
         coro_spawn_merge.cpp
         coro_stub.cpp
+        schedulers/fused.cpp
         schedulers/graph_wavefront_policy.cpp
         schedulers/state_machine.cpp
         schedulers/wavefront.cpp

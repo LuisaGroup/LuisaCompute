@@ -1,0 +1,1725 @@
+//
+// Single-responsibility FusedCoroScheduler:
+//   - Zero active external extension handlers: compiles a single 3D
+//     register-resident shader (reusing detail::run_register_spawn_jobs for
+//     $spawn/$job) with zero global frame buffers and zero ring queues.
+//   - One or more active external extension handlers: executes non-cut
+//     continuations (and cut-free $spawn subtrees) inline in registers inside
+//     a fused per-domain loop, spilling to packed SOA global storage and
+//     ring queues ONLY when a lane hits an active external extension boundary
+//     or a cut-bearing $spawn site.
+//
+
+#pragma once
+
+#include <algorithm>
+#include <cstdlib>
+#include <limits>
+#include <utility>
+
+#include <luisa/core/clock.h>
+#include <luisa/core/dll_export.h>
+#include <luisa/core/logging.h>
+#include <luisa/core/stl/format.h>
+#include <luisa/core/stl/functional.h>
+#include <luisa/core/stl/memory.h>
+#include <luisa/core/stl/string.h>
+#include <luisa/core/stl/unordered_map.h>
+#include <luisa/core/stl/vector.h>
+#include <luisa/coro/coro_frame_storage.h>
+#include <luisa/coro/coro_scheduler.h>
+#include <luisa/coro/schedulers/detail/fused_plan.h>
+#include <luisa/coro/schedulers/detail/register_spawn.h>
+#include <luisa/coro/schedulers/wavefront_extension.h>
+#include <luisa/dsl/coro_frame.h>
+#include <luisa/dsl/coro_func.h>
+#include <luisa/dsl/sugar.h>
+#include <luisa/runtime/buffer.h>
+#include <luisa/runtime/byte_buffer.h>
+#include <luisa/runtime/command_list.h>
+#include <luisa/runtime/device.h>
+#include <luisa/runtime/shader.h>
+#include <luisa/runtime/stream.h>
+
+namespace luisa::compute::coro {
+
+namespace detail {
+LUISA_CORO_API void coro_scheduler_compile_shaders(
+    luisa::span<luisa::move_only_function<void()>> jobs,
+    uint max_threads);
+}// namespace detail
+
+struct FusedCoroSchedulerConfig {
+    uint thread_count = 65536u;
+    uint child_frame_capacity = 0u;
+    uint3 block_size = luisa::make_uint3(128u, 1u, 1u);
+    uint execution_block_size = 256u;
+    bool global_memory_soa = true;
+    uint frame_pack_min_jaccard_pct = 100u;
+    uint shader_compile_threads = 1u;
+    bool report_stats = false;
+    ShaderOption shader_option{};
+};
+
+struct FusedCoroDispatchStats {
+    bool collected{false};
+    bool used_zero_cut_kernel{false};
+    uint64_t iteration_count{0u};
+    uint64_t entry_dispatched{0u};
+    uint64_t cut_spills{0u};
+    uint64_t resumed_count{0u};
+    uint64_t extension_count{0u};
+    double elapsed_ms{0.0};
+};
+
+template<typename... Args>
+class FusedCoroScheduler : public CoroScheduler<Args...> {
+
+public:
+    using Coro = Coroutine<void(Args...)>;
+    using Config = FusedCoroSchedulerConfig;
+    using ExtensionHandler = WavefrontCoroSchedulerExtensionHandler;
+
+private:
+    struct RegisteredExtStage {
+        WavefrontCoroExtensionStage stage;
+        luisa::unique_ptr<ExtensionHandler> handler;
+        uint32_t domain_id{0u};
+        uint32_t depth{0u};
+        uint32_t queue_id{detail::kFusedInvalidQueue};
+        uint32_t next_queue_id{detail::kFusedInvalidQueue};
+        WavefrontCoroExtensionExecution execution{WavefrontCoroExtensionExecution::stage};
+        bool is_blocking_async{false};
+        luisa::vector<size_t> before_resume_chain;
+    };
+
+    struct RegisterSpawnGraphView {
+        const detail::FusedCoroPlan *plan{nullptr};
+        const luisa::vector<typename Coro::Subroutine> *subroutines{nullptr};
+
+        struct GraphProxy {
+            const detail::FusedCoroPlan *p{nullptr};
+            [[nodiscard]] size_t node_count() const noexcept { return p->nodes.size(); }
+            [[nodiscard]] const CoroGraph::Node &node(size_t i) const noexcept { return p->nodes[i]; }
+            [[nodiscard]] const CoroGraph::FrameDomain &frame_domain(size_t d) const noexcept {
+                return p->frame_domains[d];
+            }
+            [[nodiscard]] size_t spawn_edge_count() const noexcept { return p->spawn_edges.size(); }
+            [[nodiscard]] const CoroGraph::SpawnEdge &spawn_edge(size_t i) const noexcept {
+                return p->spawn_edges[i];
+            }
+            [[nodiscard]] luisa::span<const CoroGraph::SpawnEdge> spawn_edges() const noexcept {
+                return p->spawn_edges;
+            }
+            [[nodiscard]] luisa::span<const CoroGraph::JoinEdge> join_edges() const noexcept {
+                return p->join_edges;
+            }
+        };
+
+        [[nodiscard]] GraphProxy graph() const noexcept { return GraphProxy{plan}; }
+        [[nodiscard]] const typename Coro::Subroutine &operator[](size_t i) const noexcept {
+            return (*subroutines)[i];
+        }
+    };
+
+    Config _config;
+    Device *_device{nullptr};
+    detail::FusedCoroPlan _plan;
+    luisa::vector<typename Coro::Subroutine> _subroutines;
+    luisa::vector<uint32_t> _trigger_tokens;
+    luisa::vector<CoroGraph::Boundary> _boundaries;
+    luisa::vector<RegisteredExtStage> _ext_stages;
+    luisa::vector<uint32_t> _boundary_entry_queue;
+    luisa::vector<uint8_t> _domain_active;
+    luisa::vector<uint8_t> _site_needs_cut;
+
+    bool _finalized{false};
+    bool _uses_cut_runtime{false};
+    bool _has_dispatched{false};
+    luisa::vector<uint64_t> _shader_structure_hashes;
+    FusedCoroDispatchStats _last_dispatch_stats;
+
+    // Zero-cut single register-resident kernel (compiled only when 0 active cuts).
+    Shader3D<Args...> _zero_cut_shader;
+
+    // Cut-capable fused runtime resources (allocated only when >= 1 active cuts).
+    luisa::vector<ByteBuffer> _frame_buffers;
+    Buffer<uint> _ring_slots;
+    Buffer<uint> _tails;
+    Buffer<uint> _join_counters;
+    Buffer<uint> _ext_scratch_indices;
+    Buffer<uint> _admit_child_heads;
+    Buffer<uint> _advance_ready_flags;
+
+    Shader1D<Buffer<uint>, Buffer<uint>, uint> _init_shader;
+    Shader1D<Buffer<uint>, Buffer<uint>, uint4> _unwrap_ring_shader;
+    Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, uint4> _enqueue_contiguous_shader;
+    Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>, uint4, uint4> _enqueue_filtered_shader;
+    Shader1D<Buffer<uint>, Buffer<uint>, uint, uint, uint3, Args...> _entry_shader;
+    luisa::vector<Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, uint4, Args...>> _resume_shaders;
+    luisa::vector<Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>, uint, uint>> _admit_shaders;
+
+    [[nodiscard]] static auto _dispatch_id_from_linear_index(UInt global_index, UInt3 shape) noexcept {
+        auto index_z = global_index / (shape.x * shape.y);
+        auto index_xy = global_index - index_z * shape.x * shape.y;
+        auto index_y = index_xy / shape.x;
+        auto index_x = index_xy - index_y * shape.x;
+        return make_uint3(index_x, index_y, index_z);
+    }
+
+    [[nodiscard]] static const Expression *_read_physical_field_expr(
+        const Expr<ByteBuffer> &buffer,
+        const Expr<uint> &frame_index,
+        const Expr<uint> &capacity,
+        const CoroFrameDesc &desc,
+        const CoroFrameStorageLayout &layout,
+        bool soa,
+        size_t field_index) noexcept {
+        auto *fb = luisa::compute::detail::FunctionBuilder::current();
+        const Type *type = desc.frame_field_type(field_index);
+        UInt offset = def(0u);
+        if (soa) {
+            LUISA_ASSERT(layout.field_strides[field_index] != 0u,
+                         "FusedCoroScheduler reading unallocated field {}.", field_index);
+            offset = coro_frame_runtime_soa_offset(frame_index, capacity, layout, field_index);
+        } else {
+            offset = static_cast<uint>(layout.field_offsets[field_index]) +
+                     frame_index * static_cast<uint>(layout.frame_stride);
+        }
+        coro_frame_mark_raw_access(layout);
+        return fb->call(
+            type, CallOp::BYTE_BUFFER_READ,
+            {buffer.expression(), luisa::compute::detail::extract_expression(offset)});
+    }
+
+    static void _write_physical_field_expr(
+        const Expr<ByteBuffer> &buffer,
+        const Expr<uint> &frame_index,
+        const Expr<uint> &capacity,
+        const CoroFrameStorageLayout &layout,
+        bool soa,
+        size_t field_index,
+        const Expression *value_expr) noexcept {
+        auto *fb = luisa::compute::detail::FunctionBuilder::current();
+        UInt offset = def(0u);
+        if (soa) {
+            LUISA_ASSERT(layout.field_strides[field_index] != 0u,
+                         "FusedCoroScheduler writing unallocated field {}.", field_index);
+            offset = coro_frame_runtime_soa_offset(frame_index, capacity, layout, field_index);
+        } else {
+            offset = static_cast<uint>(layout.field_offsets[field_index]) +
+                     frame_index * static_cast<uint>(layout.frame_stride);
+        }
+        coro_frame_mark_raw_access(layout);
+        fb->call(
+            CallOp::BYTE_BUFFER_WRITE,
+            {buffer.expression(), luisa::compute::detail::extract_expression(offset), value_expr});
+    }
+
+    static void _emit_enqueue(
+        const Expr<Buffer<uint>> &rings,
+        const Expr<Buffer<uint>> &tails,
+        const detail::FusedQueueInfo &q,
+        const Expr<uint> &slot) noexcept {
+        auto pos = tails.atomic(q.tail_index).fetch_add(1u);
+        rings.write(q.ring_base + (pos % q.ring_cap), slot);
+    }
+
+    [[nodiscard]] UInt _resolve_ancestor_slot(
+        luisa::span<const size_t> hop_domains,
+        const UInt &base_slot,
+        const luisa::unordered_map<size_t, Expr<ByteBuffer>> &buf_exprs,
+        luisa::unordered_map<size_t, UInt> &cached_slots) const noexcept {
+        UInt cur = def(base_slot);
+        for (size_t hd : hop_domains) {
+            const size_t target_anc = _plan.domains[hd].parent_domain_id;
+            auto [it, inserted] = cached_slots.try_emplace(target_anc, def(0u));
+            if (inserted) {
+                const auto &hd_dom = _plan.domains[hd];
+                const size_t ps_field = *hd_dom.parent_slot_field;
+                auto *expr = _read_physical_field_expr(
+                    buf_exprs.at(hd), cur, hd_dom.capacity, hd_dom.frame_desc,
+                    hd_dom.layout, _config.global_memory_soa, ps_field);
+                it->second = Expr<uint>{expr};
+            }
+            cur = it->second;
+        }
+        return cur;
+    }
+
+    void _compile_zero_cut_shader() noexcept {
+        _uses_cut_runtime = false;
+        RegisterSpawnGraphView view{&_plan, &_subroutines};
+        const auto &root_desc = _plan.domains[0].frame_desc;
+        Kernel3D kernel = [this, view, root_desc](Var<Args>... args) noexcept {
+            set_block_size(_config.block_size);
+            auto frame = CoroFrame::create(&root_desc);
+            auto id = dispatch_id();
+            auto sz = dispatch_size();
+            frame.coro_id = id;
+            frame.dispatch_size_x = sz.x;
+            frame.dispatch_size_y = sz.y;
+            frame.dispatch_size_z = sz.z;
+            frame.target_token = 0u;
+            _subroutines[0u](frame, args...);
+            if (!_plan.has_spawn) {
+                $while (!frame.is_terminated()) {
+                    auto dispatch = switch_(frame.target_token);
+                    for (size_t i = 1u; i < _subroutines.size(); ++i) {
+                        if (!_subroutines[i]) { continue; }
+                        dispatch = std::move(dispatch).case_(
+                            _trigger_tokens[i], [&, i] {
+                                _subroutines[i](frame, args...);
+                            });
+                    }
+                    std::move(dispatch).default_([] {});
+                };
+            } else {
+                $while (!frame.is_terminated()) {
+                    auto dispatch = switch_(frame.target_token);
+                    for (size_t i = 1u; i < _plan.nodes.size(); ++i) {
+                        const auto &n = _plan.nodes[i];
+                        if (n.domain_id != 0u ||
+                            n.role != CoroGraph::Node::Role::continuation ||
+                            !_subroutines[i]) {
+                            continue;
+                        }
+                        const size_t matched_se = [&]() noexcept -> size_t {
+                            for (size_t se_i = 0u; se_i < _plan.spawn_edges.size(); ++se_i) {
+                                const auto &se = _plan.spawn_edges[se_i];
+                                if (se.parent_domain_id == 0u &&
+                                    se.after_spawn_node_index == n.index) {
+                                    return se_i;
+                                }
+                            }
+                            return _plan.spawn_edges.size();
+                        }();
+                        dispatch = std::move(dispatch).case_(
+                            static_cast<uint>(n.token), [&, i, matched_se] {
+                                if (matched_se < _plan.spawn_edges.size()) {
+                                    detail::run_register_spawn_jobs<RegisterSpawnGraphView, Args...>(
+                                        view, matched_se, frame, args...);
+                                }
+                                _subroutines[i](frame, args...);
+                            });
+                    }
+                    std::move(dispatch).default_([] {});
+                };
+            }
+        };
+        if (kernel.function()->name().empty()) {
+            kernel.function()->set_name("fused_register_megakernel");
+        }
+        _shader_structure_hashes.emplace_back(kernel.function()->function().hash());
+        _zero_cut_shader = detail::coro_scheduler_label_shader(
+            _device->compile(
+                kernel,
+                detail::coro_scheduler_shader_option(
+                    _config.shader_option, "fused_register_megakernel")),
+            "fused_register_megakernel");
+        _subroutines.clear();
+        _finalized = true;
+    }
+
+    void _compile_cut_runtime() noexcept {
+        _uses_cut_runtime = true;
+        const size_t G = _plan.domains.size();
+        const size_t total_nodes = _plan.nodes.size();
+        const bool soa = _config.global_memory_soa;
+        RegisterSpawnGraphView view{&_plan, &_subroutines};
+
+        // 1. Allocate buffers only for active domains and shared ring/join state.
+        _frame_buffers.resize(G);
+        for (size_t d = 0u; d < G; ++d) {
+            if (!_domain_active[d]) { continue; }
+            _frame_buffers[d] = _device->create_byte_buffer(
+                std::max<size_t>(_plan.domains[d].layout.size_bytes, 16u));
+        }
+        _ring_slots = _device->create_buffer<uint>(std::max<size_t>(_plan.ring_size, 1u));
+        _tails = _device->create_buffer<uint>(std::max<size_t>(_plan.total_tail_slots, 1u));
+        _join_counters = _device->create_buffer<uint>(
+            std::max<size_t>(_plan.total_join_counter_slots, 1u));
+        _ext_scratch_indices = _device->create_buffer<uint>(
+            std::max<size_t>(_plan.max_domain_capacity, 1u));
+        _admit_child_heads = _device->create_buffer<uint>(
+            std::max<size_t>(_plan.total_spawn_jobs, 1u));
+
+        bool any_filtered = false;
+        for (const auto &reg : _ext_stages) {
+            if (reg.handler != nullptr &&
+                reg.execution != WavefrontCoroExtensionExecution::before_resume &&
+                reg.handler->supports_filtered_advance()) {
+                any_filtered = true;
+                break;
+            }
+        }
+        if (any_filtered) {
+            _advance_ready_flags = _device->create_buffer<uint>(
+                std::max<size_t>(_plan.max_domain_capacity, 1u));
+        }
+
+        luisa::vector<luisa::move_only_function<void()>> pending_compilations;
+        auto enqueue_compile = [&]<typename ShaderT, typename KernelT>(
+                                   ShaderT &slot, KernelT &&kernel,
+                                   ShaderOption option, luisa::string stage) {
+            if (kernel.function()->name().empty()) {
+                kernel.function()->set_name(stage);
+            }
+            const auto h = kernel.function()->function().hash();
+            _shader_structure_hashes.emplace_back(h);
+            if (_config.shader_compile_threads <= 1u) {
+                slot = detail::coro_scheduler_label_shader(
+                    _device->compile(kernel, std::move(option)), stage);
+            } else {
+                pending_compilations.emplace_back(
+                    [dev = _device, &slot,
+                     kernel = std::forward<KernelT>(kernel),
+                     option = std::move(option),
+                     stage = std::move(stage)]() mutable {
+                        slot = detail::coro_scheduler_label_shader(
+                            dev->compile(kernel, std::move(option)), stage);
+                    });
+            }
+        };
+
+        // 2. Utility shaders.
+        {
+            const auto &d0_fq = _plan.queues[_plan.domains[0].free_queue_id];
+            luisa::vector<uint32_t> child_free_bases;
+            luisa::vector<uint32_t> child_free_caps;
+            for (size_t d = 1u; d < G; ++d) {
+                if (!_domain_active[d]) { continue; }
+                const auto &fq = _plan.queues[_plan.domains[d].free_queue_id];
+                child_free_bases.emplace_back(fq.ring_base);
+                child_free_caps.emplace_back(fq.capacity);
+            }
+            Kernel1D init_k = [d0_base = d0_fq.ring_base,
+                               child_free_bases = std::move(child_free_bases),
+                               child_free_caps = std::move(child_free_caps),
+                               total_jc = _plan.total_join_counter_slots](
+                                  BufferUInt rings, BufferUInt join_counters,
+                                  UInt active_cap0) noexcept {
+                auto x = dispatch_x();
+                $if (x < active_cap0) {
+                    rings.write(d0_base + x, x);
+                };
+                $if (x < total_jc) {
+                    join_counters.write(x, 0u);
+                };
+                for (size_t i = 0u; i < child_free_bases.size(); ++i) {
+                    $if (x < child_free_caps[i]) {
+                        rings.write(child_free_bases[i] + x, x);
+                    };
+                }
+            };
+            enqueue_compile(
+                _init_shader, std::move(init_k),
+                detail::coro_scheduler_shader_option(_config.shader_option, "fused_init"),
+                "fused_init");
+
+            Kernel1D unwrap_k = [](BufferUInt rings, BufferUInt dst, UInt4 src_desc) noexcept {
+                auto x = dispatch_x();
+                $if (x >= src_desc.w) { $return(); };
+                auto rcap = compute::max(src_desc.y, 1u);
+                auto slot = rings.read(src_desc.x + ((src_desc.z + x) % rcap));
+                dst.write(x, slot);
+            };
+            enqueue_compile(
+                _unwrap_ring_shader, std::move(unwrap_k),
+                detail::coro_scheduler_shader_option(_config.shader_option, "fused_unwrap_ring"),
+                "fused_unwrap_ring");
+
+            Kernel1D enq_k = [](BufferUInt src, BufferUInt rings, BufferUInt tails,
+                                UInt4 dst_desc) noexcept {
+                auto x = dispatch_x();
+                $if (x >= dst_desc.w) { $return(); };
+                auto slot = src.read(x);
+                auto pos = tails.atomic(dst_desc.z).fetch_add(1u);
+                rings.write(dst_desc.x + (pos % compute::max(dst_desc.y, 1u)), slot);
+            };
+            enqueue_compile(
+                _enqueue_contiguous_shader, std::move(enq_k),
+                detail::coro_scheduler_shader_option(_config.shader_option, "fused_enqueue"),
+                "fused_enqueue");
+
+            if (any_filtered) {
+                Kernel1D enq_filt_k = [](BufferUInt src, BufferUInt flags,
+                                         BufferUInt rings, BufferUInt tails,
+                                         UInt4 ready_desc, UInt4 unready_desc) noexcept {
+                    auto x = dispatch_x();
+                    $if (x >= ready_desc.w) { $return(); };
+                    auto slot = src.read(x);
+                    auto ready = flags.read(x) != 0u;
+                    $if (ready) {
+                        auto pos = tails.atomic(ready_desc.z).fetch_add(1u);
+                        rings.write(ready_desc.x + (pos % compute::max(ready_desc.y, 1u)), slot);
+                    } $else {
+                        auto pos = tails.atomic(unready_desc.z).fetch_add(1u);
+                        rings.write(unready_desc.x + (pos % compute::max(unready_desc.y, 1u)), slot);
+                    };
+                };
+                enqueue_compile(
+                    _enqueue_filtered_shader, std::move(enq_filt_k),
+                    detail::coro_scheduler_shader_option(
+                        _config.shader_option, "fused_enqueue_filtered"),
+                    "fused_enqueue_filtered");
+            }
+        }
+
+        // Precompute per-node active extension cuts (from_ni -> list of (token, to_ni, ext_q, spill_fields)).
+        struct CutEdge {
+            uint32_t raw_token{0u};
+            uint32_t resume_token{0u};
+            uint32_t queue_id{detail::kFusedInvalidQueue};
+            luisa::vector<size_t> spill_fields;
+        };
+        luisa::vector<luisa::vector<CutEdge>> node_ext_cuts(total_nodes);
+        luisa::vector<luisa::vector<size_t>> domain_cut_entry_nodes(G);
+        auto append_unique_node = [](luisa::vector<size_t> &v, size_t n) {
+            if (std::find(v.begin(), v.end(), n) == v.end()) { v.emplace_back(n); }
+        };
+        for (size_t bi = 0u; bi < _boundaries.size(); ++bi) {
+            const uint32_t eq = _boundary_entry_queue[bi];
+            if (eq == detail::kFusedInvalidQueue) { continue; }
+            const auto &b = _boundaries[bi];
+            const size_t d = _plan.boundary_domains[bi];
+            luisa::vector<size_t> extra;
+            extra.emplace_back(6u);
+            for (size_t f : b.source_store.slots) { extra.emplace_back(f); }
+            for (size_t f : b.target_live.slots) { extra.emplace_back(f); }
+            for (const auto &st : b.stages) {
+                for (size_t f : st.reconstruct_slots) { extra.emplace_back(f); }
+                for (size_t f : st.def.slots) { extra.emplace_back(f); }
+                for (size_t f : st.required_def.slots) { extra.emplace_back(f); }
+            }
+            for (const auto &bind : b.bindings) {
+                for (size_t f : bind.reconstruct_slots()) { extra.emplace_back(f); }
+            }
+            auto spill = detail::fused_plan_live_fields_for_node(
+                _plan, d, b.to_index, soa, extra);
+            node_ext_cuts[b.from_index].emplace_back(CutEdge{
+                .raw_token = static_cast<uint32_t>(b.token),
+                .resume_token = _trigger_tokens[b.to_index],
+                .queue_id = eq,
+                .spill_fields = std::move(spill)});
+            append_unique_node(domain_cut_entry_nodes[d], b.to_index);
+        }
+
+        // Precompute per-spawn-site spill fields & domain cut-entry nodes for cut-bearing spawns.
+        for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
+            if (!_site_needs_cut[se_i]) { continue; }
+            const auto &site = _plan.spawn_sites[se_i];
+            const auto &se = _plan.spawn_edges[se_i];
+            const size_t pd = site.parent_domain_id;
+            if (site.has_stolen_job) {
+                append_unique_node(domain_cut_entry_nodes[pd], *site.stolen_entry_node_index);
+            }
+            append_unique_node(domain_cut_entry_nodes[pd], site.after_spawn_node_index);
+            for (const auto &jg : se.jobs) {
+                append_unique_node(domain_cut_entry_nodes[jg.child_domain_id], jg.child_entry_node_index);
+            }
+        }
+
+        // 3. Per-cut-bearing SpawnEdge admit shaders.
+        _admit_shaders.resize(_plan.spawn_sites.size());
+        for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
+            if (!_site_needs_cut[se_i]) { continue; }
+            const auto &se = _plan.spawn_edges[se_i];
+            const auto &site = _plan.spawn_sites[se_i];
+            const size_t pd = site.parent_domain_id;
+            const auto &sp_q = _plan.queues[site.spawner_queue_id];
+
+            luisa::unordered_map<size_t, ByteBuffer *> needed_bufs;
+            needed_bufs.emplace(pd, &_frame_buffers[pd]);
+            luisa::vector<luisa::vector<detail::FusedResolvedField>> r_seeds(se.jobs.size());
+            luisa::vector<luisa::vector<std::pair<size_t, detail::FusedResolvedField>>> r_shared(se.jobs.size());
+            for (size_t j = 0u; j < se.jobs.size(); ++j) {
+                const auto &jg = se.jobs[j];
+                const size_t cd = jg.child_domain_id;
+                needed_bufs.emplace(cd, &_frame_buffers[cd]);
+                for (const auto &m : jg.seed_mappings) {
+                    auto rf = detail::fused_plan_resolve_field(_plan, pd, m.parent_field_index, soa);
+                    needed_bufs.emplace(rf.domain_id, &_frame_buffers[rf.domain_id]);
+                    for (size_t hd : rf.hop_domains) {
+                        needed_bufs.emplace(hd, &_frame_buffers[hd]);
+                        needed_bufs.emplace(_plan.domains[hd].parent_domain_id,
+                                            &_frame_buffers[_plan.domains[hd].parent_domain_id]);
+                    }
+                    r_seeds[j].emplace_back(std::move(rf));
+                }
+                for (const auto &m : jg.shared_read_mappings) {
+                    if (!detail::fused_plan_is_field_omitted(_plan, cd, m.child_field_index, soa)) {
+                        auto rf = detail::fused_plan_resolve_field(_plan, pd, m.parent_field_index, soa);
+                        needed_bufs.emplace(rf.domain_id, &_frame_buffers[rf.domain_id]);
+                        for (size_t hd : rf.hop_domains) {
+                            needed_bufs.emplace(hd, &_frame_buffers[hd]);
+                            needed_bufs.emplace(_plan.domains[hd].parent_domain_id,
+                                                &_frame_buffers[_plan.domains[hd].parent_domain_id]);
+                        }
+                        r_shared[j].emplace_back(m.child_field_index, std::move(rf));
+                    }
+                }
+            }
+
+            Kernel1D admit_k =
+                [this, se_i, pd, sp_q, soa,
+                 needed_bufs = std::move(needed_bufs),
+                 r_seeds = std::move(r_seeds),
+                 r_shared = std::move(r_shared)](
+                    BufferUInt rings, BufferUInt tails,
+                    BufferUInt join_counters, BufferUInt child_heads,
+                    UInt spawner_head, UInt count) noexcept {
+                    auto x = dispatch_x();
+                    $if (x >= count) { $return(); };
+                    const auto &se_ref = _plan.spawn_edges[se_i];
+                    const auto &site_ref = _plan.spawn_sites[se_i];
+                    const auto &pdom = _plan.domains[pd];
+                    luisa::unordered_map<size_t, Expr<ByteBuffer>> buf_exprs;
+                    for (auto [di, bptr] : needed_bufs) {
+                        buf_exprs.emplace(di, Expr<ByteBuffer>{*bptr});
+                    }
+                    auto parent_slot = rings.read(sp_q.ring_base + ((spawner_head + x) % sp_q.ring_cap));
+                    if (site_ref.needs_join_counter) {
+                        join_counters.write(site_ref.join_counter_offset + parent_slot,
+                                            site_ref.initial_join_count);
+                    }
+                    const auto &pbuf = buf_exprs.at(pd);
+                    luisa::unordered_map<size_t, UInt> cached_anc;
+                    auto copy_resolved = [&](size_t target_cd, const UInt &child_slot,
+                                             size_t child_field_idx,
+                                             const detail::FusedResolvedField &rf) {
+                        const auto &cdom = _plan.domains[target_cd];
+                        const auto &anc_dom = _plan.domains[rf.domain_id];
+                        UInt src_slot = rf.hop_domains.empty() ?
+                                            parent_slot :
+                                            _resolve_ancestor_slot(
+                                                rf.hop_domains, parent_slot, buf_exprs, cached_anc);
+                        auto *val = _read_physical_field_expr(
+                            buf_exprs.at(rf.domain_id), src_slot, anc_dom.capacity,
+                            anc_dom.frame_desc, anc_dom.layout, soa, rf.field_index);
+                        _write_physical_field_expr(
+                            buf_exprs.at(target_cd), child_slot, cdom.capacity,
+                            cdom.layout, soa, child_field_idx, val);
+                    };
+
+                    for (size_t j = 0u; j < se_ref.jobs.size(); ++j) {
+                        const auto &jg = se_ref.jobs[j];
+                        const size_t cd = jg.child_domain_id;
+                        const auto &cdom = _plan.domains[cd];
+                        const auto &cbuf = buf_exprs.at(cd);
+                        const auto &cfq = _plan.queues[cdom.free_queue_id];
+                        auto chead = child_heads.read(static_cast<uint>(j));
+                        auto child_slot = rings.read(cfq.ring_base + ((chead + x) % cfq.ring_cap));
+
+                        for (size_t r = 0u; r < CoroFrameDesc::reserved_field_count - 1u; ++r) {
+                            if (cdom.needed_reserved[r]) {
+                                auto *rval = _read_physical_field_expr(
+                                    pbuf, parent_slot, pdom.capacity, pdom.frame_desc,
+                                    pdom.layout, soa, r);
+                                _write_physical_field_expr(
+                                    cbuf, child_slot, cdom.capacity, cdom.layout, soa, r, rval);
+                            }
+                        }
+                        if (jg.is_joined) {
+                            _write_physical_field_expr(
+                                cbuf, child_slot, cdom.capacity, cdom.layout,
+                                soa, *cdom.parent_slot_field,
+                                luisa::compute::detail::extract_expression(parent_slot));
+                        }
+                        for (size_t mi = 0u; mi < jg.seed_mappings.size(); ++mi) {
+                            copy_resolved(cd, child_slot, jg.seed_mappings[mi].child_field_index,
+                                          r_seeds[j][mi]);
+                        }
+                        for (const auto &[cf, rf] : r_shared[j]) {
+                            copy_resolved(cd, child_slot, cf, rf);
+                        }
+                        coro_frame_write_field(
+                            cbuf, child_slot, cdom.capacity, cdom.layout, soa, 6u,
+                            _trigger_tokens[jg.child_entry_node_index]);
+                        _emit_enqueue(rings, tails, _plan.queues[cdom.resume_queue_id], child_slot);
+                    }
+                    if (site_ref.has_stolen_job || !site_ref.is_joined) {
+                        _emit_enqueue(rings, tails, _plan.queues[pdom.resume_queue_id], parent_slot);
+                    }
+                };
+            enqueue_compile(
+                _admit_shaders[se_i], std::move(admit_k),
+                detail::coro_scheduler_shader_option(
+                    _config.shader_option, luisa::format("fused_admit_{}", se_i)),
+                luisa::format("fused_admit_{}", se_i));
+        }
+
+        // Helper emitting the in-register continuation loop for domain `d`,
+        // shared between `_entry_shader` (domain 0, on-demand slot alloc) and
+        // `_resume_shaders[d]` (domains 0..G-1, pre-owned slot).
+        auto emit_domain_body =
+            [this, &node_ext_cuts, view, soa](
+                size_t d,
+                bool is_entry,
+                CoroFrame &frame,
+                UInt &slot,
+                Bool &has_slot,
+                Bool &spilled,
+                const Expr<Buffer<uint>> &rings,
+                const Expr<Buffer<uint>> &tails,
+                const Expr<Buffer<uint>> &join_counters,
+                const luisa::unordered_map<size_t, Expr<ByteBuffer>> &buf_exprs,
+                const Var<Args> &...k_args) noexcept {
+                const auto &dom = _plan.domains[d];
+                const auto &dom_buf = buf_exprs.at(d);
+                const auto &d0_free_q = _plan.queues[_plan.domains[0].free_queue_id];
+                const CoroGraph::JoinEdge *owner_je =
+                    (d > 0u && dom.owner_join_edge_idx < _plan.join_edges.size()) ?
+                        &_plan.join_edges[dom.owner_join_edge_idx] :
+                        nullptr;
+
+                auto ensure_slot = [&]() noexcept {
+                    if (is_entry) {
+                        $if (!has_slot) {
+                            auto fpos = tails.atomic(_plan.d0_free_head_tail_index).fetch_add(1u);
+                            slot = rings.read(d0_free_q.ring_base + (fpos % d0_free_q.ring_cap));
+                            has_slot = true;
+                        };
+                    }
+                };
+
+                auto emit_after_step = [&](size_t from_ni) noexcept {
+                    auto raw_next = def(frame.target_token);
+                    // 1. Active extension cuts outgoing from `from_ni`.
+                    for (const auto &ce : node_ext_cuts[from_ni]) {
+                        $if ((!spilled) & (raw_next == ce.raw_token)) {
+                            ensure_slot();
+                            frame.target_token = ce.resume_token;
+                            coro_frame_store(
+                                dom_buf, slot, dom.capacity, frame, dom.layout, soa,
+                                luisa::span{ce.spill_fields}, false, false);
+                            _emit_enqueue(rings, tails, _plan.queues[ce.queue_id], slot);
+                            spilled = true;
+                        };
+                    }
+                    // 2. Cut-bearing $spawn admit / stolen-job join in domain `d`.
+                    const auto &gn = _plan.nodes[from_ni];
+                    for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
+                        if (!_site_needs_cut[se_i]) { continue; }
+                        const auto &site = _plan.spawn_sites[se_i];
+                        if (site.parent_domain_id != d) { continue; }
+                        const size_t admit_target = site.has_stolen_job ?
+                                                        *site.stolen_entry_node_index :
+                                                        site.after_spawn_node_index;
+                        if (std::find(gn.targets.begin(), gn.targets.end(), admit_target) !=
+                            gn.targets.end()) {
+                            luisa::vector<size_t> extra{6u};
+                            auto admit_fields = detail::fused_plan_live_fields_for_node(
+                                _plan, d, admit_target, soa, extra);
+                            const uint32_t resume_tok = _trigger_tokens[admit_target];
+                            $if ((!spilled) & (raw_next == site.spawn_token)) {
+                                ensure_slot();
+                                frame.target_token = resume_tok;
+                                coro_frame_store(
+                                    dom_buf, slot, dom.capacity, frame, dom.layout, soa,
+                                    luisa::span{admit_fields}, false, false);
+                                _emit_enqueue(
+                                    rings, tails, _plan.queues[site.spawner_queue_id], slot);
+                                spilled = true;
+                            };
+                        }
+                        if (site.has_stolen_job && site.is_joined &&
+                            std::find(gn.targets.begin(), gn.targets.end(),
+                                      site.after_spawn_node_index) != gn.targets.end()) {
+                            luisa::vector<size_t> extra{6u};
+                            auto join_fields = detail::fused_plan_live_fields_for_node(
+                                _plan, d, site.after_spawn_node_index, soa,
+                                extra, site.sibling_wb_parent_fields);
+                            const uint32_t after_tok = _trigger_tokens[site.after_spawn_node_index];
+                            $if ((!spilled) & (raw_next == site.join_token)) {
+                                frame.target_token = after_tok;
+                                coro_frame_store(
+                                    dom_buf, slot, dom.capacity, frame, dom.layout, soa,
+                                    luisa::span{join_fields}, false, false);
+                                auto old = join_counters.atomic(
+                                                            site.join_counter_offset + slot)
+                                               .fetch_sub(1u);
+                                $if (old == 1u) {
+                                    _emit_enqueue(
+                                        rings, tails, _plan.queues[dom.resume_queue_id], slot);
+                                };
+                                spilled = true;
+                            };
+                        }
+                    }
+                    // 3. Joined child exit in child domains (`d > 0`).
+                    if (owner_je != nullptr &&
+                        std::find(gn.targets.begin(), gn.targets.end(),
+                                  owner_je->child_exit_node_index) != gn.targets.end()) {
+                        const size_t pd = owner_je->parent_domain_id;
+                        const auto &pdom = _plan.domains[pd];
+                        const auto &pbuf = buf_exprs.at(pd);
+                        const auto &site = _plan.spawn_sites[dom.owner_spawn_edge_idx];
+                        const auto &free_q = _plan.queues[dom.free_queue_id];
+                        const uint32_t exit_tok = static_cast<uint32_t>(owner_je->child_exit_token);
+                        const uint32_t after_tok = _trigger_tokens[owner_je->after_spawn_node_index];
+                        $if ((!spilled) & (raw_next == exit_tok)) {
+                            auto *fb = luisa::compute::detail::FunctionBuilder::current();
+                            auto *ps_expr = _read_physical_field_expr(
+                                dom_buf, slot, dom.capacity, dom.frame_desc,
+                                dom.layout, soa, *dom.parent_slot_field);
+                            UInt parent_slot = Expr<uint>{ps_expr};
+                            for (const auto &wb : owner_je->writeback_mappings) {
+                                const Type *wb_type =
+                                    dom.frame_desc.frame_field_type(wb.child_field_index);
+                                const Expression *val_expr = fb->member(
+                                    wb_type, frame.expression(), wb.child_field_index);
+                                _write_physical_field_expr(
+                                    pbuf, parent_slot, pdom.capacity, pdom.layout, soa,
+                                    wb.parent_field_index, val_expr);
+                            }
+                            _emit_enqueue(rings, tails, free_q, slot);
+                            auto old = join_counters.atomic(
+                                                        site.join_counter_offset + parent_slot)
+                                           .fetch_sub(1u);
+                            $if (old == 1u) {
+                                coro_frame_write_field(
+                                    pbuf, parent_slot, pdom.capacity, pdom.layout,
+                                    soa, 6u, after_tok);
+                                _emit_enqueue(
+                                    rings, tails, _plan.queues[pdom.resume_queue_id], parent_slot);
+                            };
+                            spilled = true;
+                        };
+                    }
+                };
+
+                if (is_entry) {
+                    _subroutines[0u](frame, k_args...);
+                    emit_after_step(0u);
+                }
+
+                $while ((!spilled) & (!frame.is_terminated())) {
+                    auto dispatch = switch_(frame.target_token);
+                    for (size_t ni = 0u; ni < _plan.nodes.size(); ++ni) {
+                        const auto &n = _plan.nodes[ni];
+                        if (n.domain_id != d ||
+                            ni == dom.entry_node_index ||
+                            n.role != CoroGraph::Node::Role::continuation ||
+                            !_subroutines[ni]) {
+                            continue;
+                        }
+                        const size_t reg_se = [&]() noexcept -> size_t {
+                            for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
+                                if (_site_needs_cut[se_i]) { continue; }
+                                const auto &se = _plan.spawn_edges[se_i];
+                                if (se.parent_domain_id == d &&
+                                    se.after_spawn_node_index == ni) {
+                                    return se_i;
+                                }
+                            }
+                            return _plan.spawn_sites.size();
+                        }();
+                        dispatch = std::move(dispatch).case_(
+                            _trigger_tokens[ni], [&, ni, reg_se] {
+                                if (reg_se < _plan.spawn_sites.size()) {
+                                    detail::run_register_spawn_jobs<RegisterSpawnGraphView, Args...>(
+                                        view, reg_se, frame, k_args...);
+                                }
+                                frame.target_token = CoroFrame::TERMINAL_TOKEN;
+                                _subroutines[ni](frame, k_args...);
+                                emit_after_step(ni);
+                            });
+                    }
+                    std::move(dispatch).default_([&] {
+                        frame.target_token = CoroFrame::TERMINAL_TOKEN;
+                    });
+                };
+            };
+
+        // 4. Domain-0 fused entry kernel.
+        {
+            auto *d0_buf_ptr = &_frame_buffers[0];
+            auto *jc_ptr = &_join_counters;
+            const auto &root_desc = _plan.domains[0].frame_desc;
+            Kernel1D entry_k =
+                [this, emit_domain_body, d0_buf_ptr, jc_ptr, root_desc](
+                    BufferUInt rings, BufferUInt tails,
+                    UInt global_start, UInt count, UInt3 dispatch_shape,
+                    Var<Args>... k_args) noexcept {
+                    set_block_size(_config.execution_block_size);
+                    auto x = dispatch_x();
+                    $if (x >= count) { $return(); };
+                    auto logical_id = _dispatch_id_from_linear_index(
+                        global_start + x, dispatch_shape);
+                    auto frame = CoroFrame::create(&root_desc);
+                    frame.coro_id = logical_id;
+                    frame.dispatch_size_x = dispatch_shape.x;
+                    frame.dispatch_size_y = dispatch_shape.y;
+                    frame.dispatch_size_z = dispatch_shape.z;
+                    frame.target_token = 0u;
+
+                    luisa::unordered_map<size_t, Expr<ByteBuffer>> buf_exprs;
+                    buf_exprs.emplace(0u, Expr<ByteBuffer>{*d0_buf_ptr});
+                    auto slot = def(0u);
+                    auto has_slot = def(false);
+                    auto spilled = def(false);
+                    emit_domain_body(
+                        0u, true, frame, slot, has_slot, spilled,
+                        rings, tails, Expr<Buffer<uint>>{*jc_ptr},
+                        buf_exprs, k_args...);
+                };
+            enqueue_compile(
+                _entry_shader, std::move(entry_k),
+                detail::coro_scheduler_shader_option(_config.shader_option, "fused_entry"),
+                "fused_entry");
+        }
+
+        // 5. One fused resume kernel per active domain `d` (0..G-1).
+        _resume_shaders.resize(G);
+        for (size_t d = 0u; d < G; ++d) {
+            if (!_domain_active[d]) { continue; }
+            const auto &dom = _plan.domains[d];
+            luisa::unordered_map<size_t, ByteBuffer *> needed_bufs;
+            needed_bufs.emplace(d, &_frame_buffers[d]);
+
+            // Collect all omitted shared_read fields of child domain `d` to load once at entry.
+            luisa::vector<std::pair<size_t, detail::FusedResolvedField>> anc_reads;
+            if (d > 0u) {
+                for (size_t f = 0u; f < dom.omitted_field_flags.size(); ++f) {
+                    if (!detail::fused_plan_is_field_omitted(_plan, d, f, soa)) { continue; }
+                    auto rf = detail::fused_plan_resolve_field(_plan, d, f, soa);
+                    needed_bufs.emplace(rf.domain_id, &_frame_buffers[rf.domain_id]);
+                    for (size_t hd : rf.hop_domains) {
+                        needed_bufs.emplace(hd, &_frame_buffers[hd]);
+                        needed_bufs.emplace(_plan.domains[hd].parent_domain_id,
+                                            &_frame_buffers[_plan.domains[hd].parent_domain_id]);
+                    }
+                    anc_reads.emplace_back(f, std::move(rf));
+                }
+                if (dom.owner_join_edge_idx < _plan.join_edges.size()) {
+                    const size_t pd = _plan.join_edges[dom.owner_join_edge_idx].parent_domain_id;
+                    needed_bufs.emplace(pd, &_frame_buffers[pd]);
+                }
+            }
+
+            // Collect per-entry-node local load fields.
+            luisa::vector<std::pair<uint32_t, luisa::vector<size_t>>> entry_loads;
+            for (size_t ni : domain_cut_entry_nodes[d]) {
+                auto fields = detail::fused_plan_live_fields_for_node(_plan, d, ni, soa);
+                entry_loads.emplace_back(_trigger_tokens[ni], std::move(fields));
+            }
+
+            auto *jc_ptr = &_join_counters;
+            Kernel1D resume_k =
+                [this, emit_domain_body, d, soa, jc_ptr,
+                 needed_bufs = std::move(needed_bufs),
+                 anc_reads = std::move(anc_reads),
+                 entry_loads = std::move(entry_loads)](
+                    BufferUInt external_indices, BufferUInt rings,
+                    BufferUInt tails, UInt4 index_desc,
+                    Var<Args>... k_args) noexcept {
+                    set_block_size(_config.execution_block_size);
+                    auto x = dispatch_x();
+                    $if (x >= index_desc.w) { $return(); };
+                    auto slot = def(0u);
+                    $if (index_desc.y != 0u) {
+                        auto rcap = compute::max(index_desc.y, 1u);
+                        slot = rings.read(index_desc.x + ((index_desc.z + x) % rcap));
+                    } $else {
+                        slot = external_indices.read(index_desc.x + x);
+                    };
+
+                    const auto &dom_ref = _plan.domains[d];
+                    luisa::unordered_map<size_t, Expr<ByteBuffer>> buf_exprs;
+                    for (auto [di, bptr] : needed_bufs) {
+                        buf_exprs.emplace(di, Expr<ByteBuffer>{*bptr});
+                    }
+                    const auto &dom_buf = buf_exprs.at(d);
+                    auto start_tok = coro_frame_read_field<uint>(
+                        dom_buf, slot, dom_ref.capacity, dom_ref.layout, soa, 6u);
+
+                    auto frame = CoroFrame::create(&dom_ref.frame_desc);
+                    if (entry_loads.size() == 1u) {
+                        if (!entry_loads.front().second.empty()) {
+                            coro_frame_load_into(
+                                frame, dom_buf, slot, dom_ref.capacity, dom_ref.layout, soa,
+                                luisa::span{entry_loads.front().second}, false, false);
+                        }
+                    } else if (!entry_loads.empty()) {
+                        auto sw = switch_(start_tok);
+                        for (const auto &[tok, fields] : entry_loads) {
+                            if (fields.empty()) { continue; }
+                            sw = std::move(sw).case_(tok, [&, fields = fields] {
+                                coro_frame_load_into(
+                                    frame, dom_buf, slot, dom_ref.capacity, dom_ref.layout, soa,
+                                    luisa::span{fields}, false, false);
+                            });
+                        }
+                        std::move(sw).default_([] {});
+                    }
+                    if (!anc_reads.empty()) {
+                        auto *fb = luisa::compute::detail::FunctionBuilder::current();
+                        luisa::unordered_map<size_t, UInt> cached_anc;
+                        for (const auto &[child_f, rf] : anc_reads) {
+                            const auto &anc_dom = _plan.domains[rf.domain_id];
+                            const Type *ftype = dom_ref.frame_desc.frame_field_type(child_f);
+                            UInt anc_slot = _resolve_ancestor_slot(
+                                rf.hop_domains, slot, buf_exprs, cached_anc);
+                            auto *val_expr = _read_physical_field_expr(
+                                buf_exprs.at(rf.domain_id), anc_slot, anc_dom.capacity,
+                                anc_dom.frame_desc, anc_dom.layout, soa, rf.field_index);
+                            auto *member = fb->member(ftype, frame.expression(), child_f);
+                            fb->assign(member, val_expr);
+                        }
+                    }
+                    frame.target_token = start_tok;
+
+                    auto has_slot = def(true);
+                    auto spilled = def(false);
+                    emit_domain_body(
+                        d, false, frame, slot, has_slot, spilled,
+                        rings, tails, Expr<Buffer<uint>>{*jc_ptr},
+                        buf_exprs, k_args...);
+                    $if ((!spilled) & frame.is_terminated()) {
+                        _emit_enqueue(rings, tails, _plan.queues[dom_ref.free_queue_id], slot);
+                    };
+                };
+            enqueue_compile(
+                _resume_shaders[d], std::move(resume_k),
+                detail::coro_scheduler_shader_option(
+                    _config.shader_option, luisa::format("fused_resume_d{}", d)),
+                luisa::format("fused_resume_d{}", d));
+        }
+
+        detail::coro_scheduler_compile_shaders(
+            pending_compilations, _config.shader_compile_threads);
+        _subroutines.clear();
+        _finalized = true;
+    }
+
+    void _finalize_handlers_and_compile() noexcept {
+        if (_finalized) { return; }
+        const size_t G = _plan.domains.size();
+        _boundary_entry_queue.assign(_boundaries.size(), detail::kFusedInvalidQueue);
+        luisa::vector<uint8_t> domain_has_cut(G, 0u);
+        bool any_active_handler = false;
+
+        for (size_t bi = 0u; bi < _boundaries.size(); ++bi) {
+            const auto &b = _boundaries[bi];
+            if (b.extensions.empty()) { continue; }
+            luisa::vector<size_t> active;
+            for (size_t si = 0u; si < _ext_stages.size(); ++si) {
+                auto &reg = _ext_stages[si];
+                if (reg.stage.boundary != &b) { continue; }
+                const auto *ext = reg.stage.extension;
+                if (reg.handler != nullptr) {
+                    active.emplace_back(si);
+                    continue;
+                }
+                LUISA_ASSERT(ext != nullptr, "Coroutine Extension stage is null.");
+                LUISA_ASSERT(
+                    ext->is_annotation(),
+                    "FusedCoroScheduler has no handler for semantic Extension '{}' v{} at boundary {}.",
+                    ext->schema(), ext->version(), b.index);
+                LUISA_ASSERT(
+                    reg.stage.dataflow->def.slots.empty(),
+                    "Unhandled coroutine annotation '{}' at boundary {} writes frame state.",
+                    ext->schema(), b.index);
+                switch (ext->fallback()) {
+                    case CoroSuspendFallback::ignore: break;
+                    case CoroSuspendFallback::warn:
+                        LUISA_WARNING(
+                            "FusedCoroScheduler ignoring annotation '{}' v{} at boundary {}.",
+                            ext->schema(), ext->version(), b.index);
+                        break;
+                    case CoroSuspendFallback::reject:
+                        LUISA_ERROR_WITH_LOCATION(
+                            "FusedCoroScheduler missing required annotation handler '{}' v{} at boundary {}.",
+                            ext->schema(), ext->version(), b.index);
+                }
+            }
+            if (active.empty()) { continue; }
+            any_active_handler = true;
+            const size_t d = _plan.boundary_domains[bi];
+            domain_has_cut[d] = 1u;
+            _boundary_entry_queue[bi] = _ext_stages[active.front()].queue_id;
+            const uint32_t resume_q = _plan.domains[d].resume_queue_id;
+            for (size_t k = 0u; k < active.size(); ++k) {
+                auto &reg = _ext_stages[active[k]];
+                reg.execution = reg.handler->execution();
+                reg.is_blocking_async =
+                    reg.execution == WavefrontCoroExtensionExecution::blocking_async;
+                reg.next_queue_id = (k + 1u < active.size()) ?
+                                        _ext_stages[active[k + 1u]].queue_id :
+                                        resume_q;
+            }
+            size_t suffix = active.size();
+            while (suffix > 0u &&
+                   _ext_stages[active[suffix - 1u]].execution ==
+                       WavefrontCoroExtensionExecution::before_resume) {
+                --suffix;
+            }
+            for (size_t k = 0u; k < suffix; ++k) {
+                LUISA_ASSERT(
+                    _ext_stages[active[k]].execution !=
+                        WavefrontCoroExtensionExecution::before_resume,
+                    "Independent Extension follows a before-resume annotation at boundary {}.",
+                    b.index);
+            }
+            if (suffix < active.size()) {
+                luisa::vector<size_t> chain(
+                    active.begin() + static_cast<std::ptrdiff_t>(suffix),
+                    active.end());
+                _ext_stages[chain.front()].before_resume_chain = std::move(chain);
+            }
+        }
+
+        if (!any_active_handler) {
+            _compile_zero_cut_shader();
+            return;
+        }
+
+        // Propagate cut-bearing domains bottom-up; mark cut-bearing $spawn sites.
+        luisa::vector<uint8_t> subtree_has_cut = domain_has_cut;
+        for (size_t d = G; d-- > 1u;) {
+            if (subtree_has_cut[d] != 0u) {
+                subtree_has_cut[_plan.domains[d].parent_domain_id] = 1u;
+            }
+        }
+        _site_needs_cut.assign(_plan.spawn_sites.size(), 0u);
+        _domain_active.assign(G, 0u);
+        _domain_active[0] = 1u;
+        for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
+            bool any_child_cut = false;
+            for (uint32_t cd : _plan.spawn_sites[se_i].child_domains) {
+                if (subtree_has_cut[cd] != 0u) {
+                    any_child_cut = true;
+                    break;
+                }
+            }
+            if (any_child_cut) {
+                _site_needs_cut[se_i] = 1u;
+                for (uint32_t cd : _plan.spawn_sites[se_i].child_domains) {
+                    _domain_active[cd] = 1u;
+                }
+            }
+        }
+        for (size_t d = 1u; d < G; ++d) {
+            if (subtree_has_cut[d] != 0u) { _domain_active[d] = 1u; }
+        }
+
+        _compile_cut_runtime();
+    }
+
+    void _dispatch(
+        Stream &stream, uint3 dispatch_size,
+        compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept override {
+        _finalize_handlers_and_compile();
+        _has_dispatched = true;
+
+        const bool report_stats =
+            _config.report_stats ||
+            std::getenv("LUISA_CORO_WAVEFRONT_STATS") != nullptr;
+        _last_dispatch_stats = FusedCoroDispatchStats{
+            .collected = report_stats,
+            .used_zero_cut_kernel = !_uses_cut_runtime};
+
+        const uint64_t total_n64 =
+            static_cast<uint64_t>(dispatch_size.x) *
+            static_cast<uint64_t>(dispatch_size.y) *
+            static_cast<uint64_t>(dispatch_size.z);
+        if (total_n64 == 0ull) { return; }
+
+        Clock dispatch_clock;
+        if (!_uses_cut_runtime) {
+            stream << _zero_cut_shader(args...).dispatch(dispatch_size);
+            _last_dispatch_stats.iteration_count = 1u;
+            _last_dispatch_stats.entry_dispatched = total_n64;
+            if (report_stats) {
+                stream.synchronize();
+                _last_dispatch_stats.elapsed_ms = dispatch_clock.toc();
+            }
+            return;
+        }
+
+        LUISA_ASSERT(total_n64 <= std::numeric_limits<uint32_t>::max(),
+                     "FusedCoroScheduler 1D dispatch exceeds uint32 range.");
+        const uint32_t N = static_cast<uint32_t>(total_n64);
+        const uint32_t active_cap0 = std::min<uint32_t>(_plan.domains[0].capacity, N);
+        const size_t Q = _plan.queues.size();
+        const uint32_t d0_free_q = _plan.domains[0].free_queue_id;
+
+        struct AsyncBatch {
+            size_t stage_idx{0u};
+            uint32_t frame_count{0u};
+            WavefrontCoroAsyncBatchTicket ticket{};
+            Buffer<uint> indices_buffer;
+        };
+        luisa::vector<uint32_t> heads(Q, 0u);
+        luisa::vector<uint32_t> tails(_plan.total_tail_slots, 0u);
+        tails[d0_free_q] = active_cap0;
+        tails[_plan.d0_free_head_tail_index] = 0u;
+        for (size_t d = 1u; d < _plan.domains.size(); ++d) {
+            if (_domain_active[d]) {
+                tails[_plan.domains[d].free_queue_id] = _plan.domains[d].capacity;
+            }
+        }
+
+        luisa::vector<AsyncBatch> in_flight_async;
+        luisa::vector<Buffer<uint>> retired_async_buffers;
+        luisa::vector<luisa::vector<uint32_t>> pending_uploads;
+        uint64_t next_async_gen = 1u;
+
+        auto cmds = CommandList::create(16u);
+        auto flush_cmds = [&]() noexcept {
+            if (!cmds.empty()) { stream << cmds.commit(); }
+        };
+        auto sync_cmds = [&]() noexcept {
+            flush_cmds();
+            stream.synchronize();
+            pending_uploads.clear();
+            retired_async_buffers.clear();
+        };
+
+        auto &init_tails = pending_uploads.emplace_back(tails);
+        cmds << _tails.copy_from(luisa::span{init_tails});
+        uint32_t init_n = std::max<uint32_t>(active_cap0, _plan.total_join_counter_slots);
+        for (size_t d = 1u; d < _plan.domains.size(); ++d) {
+            if (_domain_active[d]) {
+                init_n = std::max(init_n, _plan.domains[d].capacity);
+            }
+        }
+        cmds << _init_shader(_ring_slots, _join_counters, active_cap0).dispatch(init_n);
+
+        uint32_t dispatched = 0u;
+        uint32_t prev_d0_free_head = 0u;
+        bool tails_dirty = false;
+        uint64_t iteration = 0u;
+        uint64_t entry_dispatched = 0u;
+        uint64_t cut_spills = 0u;
+        uint64_t resumed_count = 0u;
+        uint64_t extension_count = 0u;
+
+        auto q_count = [&](uint32_t qid) noexcept -> uint32_t {
+            if (qid == d0_free_q) {
+                return tails[d0_free_q] - tails[_plan.d0_free_head_tail_index];
+            }
+            return tails[qid] - heads[qid];
+        };
+
+        auto make_snapshot = [&]() noexcept -> WavefrontCoroSchedulerSnapshot {
+            const uint32_t free0 = q_count(d0_free_q);
+            const uint32_t active0 = active_cap0 >= free0 ? active_cap0 - free0 : 0u;
+            return WavefrontCoroSchedulerSnapshot{
+                .iteration = iteration,
+                .active_frames = active0,
+                .unspawned_threads = N >= dispatched ? N - dispatched : 0u,
+                .empty_frame_slots = free0,
+                .active_frame_capacity = active_cap0,
+                .refill_threshold = active_cap0 / 2u,
+                .valid = true,
+                .in_flight_async_batches = static_cast<uint>(in_flight_async.size()),
+                .max_async_batch_slots = static_cast<uint>(std::max<size_t>(in_flight_async.size(), 1u))};
+        };
+
+        auto poll_async = [&](bool wait_one) noexcept -> bool {
+            if (in_flight_async.empty()) { return false; }
+            const auto snap = make_snapshot();
+            auto complete_batch = [&](size_t idx) noexcept {
+                auto batch = std::move(in_flight_async[idx]);
+                in_flight_async.erase(in_flight_async.begin() + static_cast<std::ptrdiff_t>(idx));
+                auto &reg = _ext_stages[batch.stage_idx];
+                const auto &dom = _plan.domains[reg.domain_id];
+                auto idx_view = batch.indices_buffer.view(0u, batch.frame_count);
+                {
+                    detail::WavefrontCoroSchedulerSnapshotScope scope{snap};
+                    reg.handler->publish_async(WavefrontCoroAsyncPublishContext{
+                        .stream = stream,
+                        .command_list = cmds,
+                        .frame_buffer = _frame_buffers[reg.domain_id].view(),
+                        .frame_indices = idx_view,
+                        .frame_count = batch.frame_count,
+                        .frame_capacity = dom.capacity,
+                        .stage = reg.stage,
+                        .scheduler_snapshot = snap,
+                        .async_ticket = batch.ticket});
+                }
+                const auto &next_q = _plan.queues[reg.next_queue_id];
+                if (reg.handler->supports_filtered_advance() && _advance_ready_flags) {
+                    reg.handler->encode_advance_filter(WavefrontCoroAdvanceFilterContext{
+                        .stream = stream,
+                        .command_list = cmds,
+                        .frame_buffer = _frame_buffers[reg.domain_id].view(),
+                        .frame_indices = idx_view,
+                        .ready_flags = _advance_ready_flags.view(0u, batch.frame_count),
+                        .frame_count = batch.frame_count,
+                        .frame_capacity = dom.capacity,
+                        .stage = reg.stage});
+                    const auto &retry_q = _plan.queues[reg.queue_id];
+                    cmds << _enqueue_filtered_shader(
+                                idx_view, _advance_ready_flags.view(0u, batch.frame_count),
+                                _ring_slots, _tails,
+                                make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, batch.frame_count),
+                                make_uint4(retry_q.ring_base, retry_q.ring_cap, retry_q.tail_index, batch.frame_count))
+                                .dispatch(batch.frame_count);
+                } else {
+                    cmds << _enqueue_contiguous_shader(
+                                idx_view, _ring_slots, _tails,
+                                make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, batch.frame_count))
+                                .dispatch(batch.frame_count);
+                }
+                extension_count += batch.frame_count;
+                retired_async_buffers.emplace_back(std::move(batch.indices_buffer));
+                tails_dirty = true;
+            };
+
+            bool any_completed = false;
+            for (size_t i = 0u; i < in_flight_async.size();) {
+                auto &reg = _ext_stages[in_flight_async[i].stage_idx];
+                WavefrontCoroAsyncBatchTicket ready_ticket{};
+                if (reg.handler->poll_async_ready(ready_ticket)) {
+                    size_t match = i;
+                    if (ready_ticket.valid()) {
+                        for (size_t k = 0u; k < in_flight_async.size(); ++k) {
+                            if (in_flight_async[k].ticket.generation == ready_ticket.generation) {
+                                match = k;
+                                break;
+                            }
+                        }
+                    }
+                    complete_batch(match);
+                    any_completed = true;
+                    continue;
+                }
+                ++i;
+            }
+            if (!any_completed && wait_one && !in_flight_async.empty()) {
+                flush_cmds();
+                auto &reg = _ext_stages[in_flight_async.front().stage_idx];
+                WavefrontCoroAsyncBatchTicket ready_ticket{};
+                if (reg.handler->wait_async_any(ready_ticket)) {
+                    size_t match = 0u;
+                    if (ready_ticket.valid()) {
+                        for (size_t k = 0u; k < in_flight_async.size(); ++k) {
+                            if (in_flight_async[k].ticket.generation == ready_ticket.generation) {
+                                match = k;
+                                break;
+                            }
+                        }
+                    }
+                    complete_batch(match);
+                    any_completed = true;
+                }
+            }
+            return any_completed;
+        };
+
+        auto step_queue = [&](bool allow_deferred) noexcept -> bool {
+            uint32_t best_q = detail::kFusedInvalidQueue;
+            uint32_t best_depth = 0u;
+            uint32_t best_count = 0u;
+            for (size_t qid = 0u; qid < Q; ++qid) {
+                const auto &q = _plan.queues[qid];
+                if (q.kind == detail::FusedQueueInfo::Kind::free_pool) { continue; }
+                const uint32_t c = q_count(static_cast<uint32_t>(qid));
+                if (c == 0u) { continue; }
+                if (q.kind == detail::FusedQueueInfo::Kind::spawner) {
+                    if (allow_deferred) { continue; }
+                    const auto &site = _plan.spawn_sites[q.owner_index];
+                    uint32_t avail = std::numeric_limits<uint32_t>::max();
+                    for (uint32_t cd : site.child_domains) {
+                        avail = std::min(avail, q_count(_plan.domains[cd].free_queue_id));
+                    }
+                    if (avail == 0u) { continue; }
+                } else if (q.kind == detail::FusedQueueInfo::Kind::extension) {
+                    const auto &reg = _ext_stages[q.owner_index];
+                    const bool is_def =
+                        reg.handler != nullptr &&
+                        reg.handler->defer_while_other_queues_nonempty();
+                    if (is_def != allow_deferred) { continue; }
+                    if (reg.is_blocking_async) {
+                        const uint max_slots = std::max<uint>(
+                            1u, reg.handler->current_async_in_flight_limit());
+                        uint cur = 0u;
+                        for (const auto &b : in_flight_async) {
+                            if (b.stage_idx == q.owner_index) { ++cur; }
+                        }
+                        if (cur >= max_slots) { continue; }
+                    }
+                } else if (allow_deferred) {
+                    continue;
+                }
+                if (best_q == detail::kFusedInvalidQueue ||
+                    q.depth > best_depth ||
+                    (q.depth == best_depth && c > best_count)) {
+                    best_q = static_cast<uint32_t>(qid);
+                    best_depth = q.depth;
+                    best_count = c;
+                }
+            }
+            if (best_q == detail::kFusedInvalidQueue) { return false; }
+
+            const auto &q = _plan.queues[best_q];
+            if (q.kind == detail::FusedQueueInfo::Kind::resume) {
+                const uint32_t head = heads[best_q];
+                const uint32_t count = q_count(best_q);
+                heads[best_q] += count;
+                cmds << _resume_shaders[q.domain_id](
+                            _ext_scratch_indices, _ring_slots, _tails,
+                            make_uint4(q.ring_base, q.ring_cap, head, count),
+                            args...)
+                            .dispatch(count);
+                resumed_count += count;
+                tails_dirty = true;
+                return true;
+            }
+            if (q.kind == detail::FusedQueueInfo::Kind::spawner) {
+                const size_t se_i = q.owner_index;
+                const auto &site = _plan.spawn_sites[se_i];
+                uint32_t batch = q_count(best_q);
+                luisa::vector<uint32_t> child_heads;
+                child_heads.reserve(site.child_domains.size());
+                for (uint32_t cd : site.child_domains) {
+                    const uint32_t cfq = _plan.domains[cd].free_queue_id;
+                    batch = std::min(batch, q_count(cfq));
+                    child_heads.emplace_back(heads[cfq]);
+                }
+                const uint32_t sp_head = heads[best_q];
+                heads[best_q] += batch;
+                for (uint32_t cd : site.child_domains) {
+                    heads[_plan.domains[cd].free_queue_id] += batch;
+                }
+                auto &staged = pending_uploads.emplace_back(std::move(child_heads));
+                auto ch_view = _admit_child_heads.view(site.child_heads_offset, staged.size());
+                cmds << ch_view.copy_from(luisa::span{staged})
+                     << _admit_shaders[se_i](
+                            _ring_slots, _tails, _join_counters,
+                            ch_view, sp_head, batch)
+                            .dispatch(batch);
+                tails_dirty = true;
+                return true;
+            }
+
+            // Extension stage.
+            const size_t si = q.owner_index;
+            auto &reg = _ext_stages[si];
+            const auto &dom = _plan.domains[reg.domain_id];
+            const uint32_t head = heads[best_q];
+            const uint32_t count = q_count(best_q);
+            heads[best_q] += count;
+            const auto snap = make_snapshot();
+
+            if (reg.is_blocking_async) {
+                auto indices_buf = _device->create_buffer<uint>(count);
+                cmds << _unwrap_ring_shader(
+                            _ring_slots, indices_buf,
+                            make_uint4(q.ring_base, q.ring_cap, head, count))
+                            .dispatch(count);
+                const WavefrontCoroAsyncBatchTicket ticket{
+                    .slot_index = static_cast<uint>(in_flight_async.size()),
+                    .generation = next_async_gen++};
+                CommandList *h_cmds = reg.handler->supports_command_list() ? &cmds : nullptr;
+                if (h_cmds == nullptr) { flush_cmds(); }
+                bool accepted = false;
+                {
+                    detail::WavefrontCoroSchedulerSnapshotScope scope{snap};
+                    accepted = reg.handler->submit_async(WavefrontCoroExtensionDispatchContext{
+                        .stream = stream,
+                        .frame_buffer = _frame_buffers[reg.domain_id].view(),
+                        .frame_indices = indices_buf.view(0u, count),
+                        .frame_count = count,
+                        .frame_capacity = dom.capacity,
+                        .logical_dispatch_size = dispatch_size,
+                        .stage = reg.stage,
+                        .command_list = h_cmds,
+                        .source_queue_token = reg.queue_id,
+                        .scan_count = dom.capacity,
+                        .ungathered_scan = false,
+                        .scheduler_snapshot = snap,
+                        .async_ticket = ticket});
+                }
+                if (accepted) {
+                    in_flight_async.emplace_back(AsyncBatch{
+                        .stage_idx = si,
+                        .frame_count = count,
+                        .ticket = ticket,
+                        .indices_buffer = std::move(indices_buf)});
+                    return true;
+                }
+                const auto &next_q = _plan.queues[reg.next_queue_id];
+                cmds << _enqueue_contiguous_shader(
+                            indices_buf.view(0u, count), _ring_slots, _tails,
+                            make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, count))
+                            .dispatch(count);
+                extension_count += count;
+                retired_async_buffers.emplace_back(std::move(indices_buf));
+                tails_dirty = true;
+                return true;
+            }
+
+            cmds << _unwrap_ring_shader(
+                        _ring_slots, _ext_scratch_indices,
+                        make_uint4(q.ring_base, q.ring_cap, head, count))
+                        .dispatch(count);
+            auto indices = _ext_scratch_indices.view(0u, count);
+            if (!reg.before_resume_chain.empty()) {
+                for (size_t chain_si : reg.before_resume_chain) {
+                    auto &st = _ext_stages[chain_si];
+                    CommandList *h_cmds = st.handler->supports_command_list() ? &cmds : nullptr;
+                    if (h_cmds == nullptr) { flush_cmds(); }
+                    {
+                        detail::WavefrontCoroSchedulerSnapshotScope scope{snap};
+                        indices = st.handler->dispatch_queue(WavefrontCoroExtensionDispatchContext{
+                            .stream = stream,
+                            .frame_buffer = _frame_buffers[reg.domain_id].view(),
+                            .frame_indices = indices,
+                            .frame_count = count,
+                            .frame_capacity = dom.capacity,
+                            .logical_dispatch_size = dispatch_size,
+                            .stage = st.stage,
+                            .command_list = h_cmds,
+                            .source_queue_token = reg.queue_id,
+                            .scan_count = dom.capacity,
+                            .ungathered_scan = false,
+                            .scheduler_snapshot = snap});
+                    }
+                    extension_count += count;
+                }
+                cmds << _resume_shaders[reg.domain_id](
+                            indices, _ring_slots, _tails,
+                            make_uint4(0u, 0u, 0u, count),
+                            args...)
+                            .dispatch(count);
+                resumed_count += count;
+            } else {
+                CommandList *h_cmds = reg.handler->supports_command_list() ? &cmds : nullptr;
+                if (h_cmds == nullptr) { flush_cmds(); }
+                {
+                    detail::WavefrontCoroSchedulerSnapshotScope scope{snap};
+                    indices = reg.handler->dispatch_queue(WavefrontCoroExtensionDispatchContext{
+                        .stream = stream,
+                        .frame_buffer = _frame_buffers[reg.domain_id].view(),
+                        .frame_indices = indices,
+                        .frame_count = count,
+                        .frame_capacity = dom.capacity,
+                        .logical_dispatch_size = dispatch_size,
+                        .stage = reg.stage,
+                        .command_list = h_cmds,
+                        .source_queue_token = reg.queue_id,
+                        .scan_count = dom.capacity,
+                        .ungathered_scan = false,
+                        .scheduler_snapshot = snap});
+                }
+                const auto &next_q = _plan.queues[reg.next_queue_id];
+                if (reg.handler->supports_filtered_advance() && _advance_ready_flags) {
+                    reg.handler->encode_advance_filter(WavefrontCoroAdvanceFilterContext{
+                        .stream = stream,
+                        .command_list = cmds,
+                        .frame_buffer = _frame_buffers[reg.domain_id].view(),
+                        .frame_indices = indices,
+                        .ready_flags = _advance_ready_flags.view(0u, count),
+                        .frame_count = count,
+                        .frame_capacity = dom.capacity,
+                        .stage = reg.stage});
+                    cmds << _enqueue_filtered_shader(
+                                indices, _advance_ready_flags.view(0u, count),
+                                _ring_slots, _tails,
+                                make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, count),
+                                make_uint4(q.ring_base, q.ring_cap, q.tail_index, count))
+                                .dispatch(count);
+                } else {
+                    cmds << _enqueue_contiguous_shader(
+                                indices, _ring_slots, _tails,
+                                make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, count))
+                                .dispatch(count);
+                }
+                extension_count += count;
+            }
+            tails_dirty = true;
+            return true;
+        };
+
+        while (true) {
+            ++iteration;
+            if (tails_dirty) {
+                cmds << _tails.copy_to(luisa::span{tails});
+                sync_cmds();
+                tails_dirty = false;
+                const uint32_t cur_d0_free_head = tails[_plan.d0_free_head_tail_index];
+                if (cur_d0_free_head >= prev_d0_free_head) {
+                    cut_spills += cur_d0_free_head - prev_d0_free_head;
+                }
+                prev_d0_free_head = cur_d0_free_head;
+            }
+
+            if (poll_async(false)) { continue; }
+
+            uint64_t total_active_queued = 0ull;
+            for (size_t qid = 0u; qid < Q; ++qid) {
+                if (_plan.queues[qid].kind != detail::FusedQueueInfo::Kind::free_pool) {
+                    total_active_queued += q_count(static_cast<uint32_t>(qid));
+                }
+            }
+            for (const auto &b : in_flight_async) {
+                total_active_queued += b.frame_count;
+            }
+            if (dispatched == N && total_active_queued == 0ull) {
+                sync_cmds();
+                break;
+            }
+
+            // 1. Drain any ready non-deferred work (deepest child first).
+            if (step_queue(false)) { continue; }
+
+            // 2. Admit new threads on the fast register-resident entry path whenever
+            //    domain-0 free slots are available, coalescing deferred misses across chunks.
+            const uint32_t free0 = q_count(d0_free_q);
+            if (dispatched < N && free0 > 0u) {
+                const uint32_t batch = std::min<uint32_t>(N - dispatched, free0);
+                cmds << _entry_shader(
+                            _ring_slots, _tails, dispatched, batch, dispatch_size, args...)
+                            .dispatch(batch);
+                dispatched += batch;
+                entry_dispatched += batch;
+                tails_dirty = true;
+                continue;
+            }
+
+            // 3. Flush deferred queues (e.g. OOC/VT miss handlers) once non-deferred work
+            //    and entry batches have coalesced.
+            if (step_queue(true)) { continue; }
+
+            // 4. Wait for one in-flight async batch to complete.
+            if (poll_async(true)) { continue; }
+
+            LUISA_ERROR_WITH_LOCATION(
+                "FusedCoroScheduler stalled at iteration {} (dispatched={}/{}, queued={}, async={}).",
+                iteration, dispatched, N, total_active_queued, in_flight_async.size());
+        }
+
+        _last_dispatch_stats.iteration_count = iteration;
+        _last_dispatch_stats.entry_dispatched = entry_dispatched;
+        _last_dispatch_stats.cut_spills = cut_spills;
+        _last_dispatch_stats.resumed_count = resumed_count;
+        _last_dispatch_stats.extension_count = extension_count;
+        if (report_stats) {
+            _last_dispatch_stats.elapsed_ms = dispatch_clock.toc();
+        }
+    }
+
+public:
+    FusedCoroScheduler(Device &device, const Coro &coro, const Config &config) noexcept
+        : _config{config}, _device{&device} {
+        LUISA_ASSERT(_config.thread_count != 0u,
+                     "FusedCoroScheduler frame capacity must be positive.");
+        LUISA_ASSERT(_config.execution_block_size >= 32u &&
+                         _config.execution_block_size <= 1024u &&
+                         _config.execution_block_size % 32u == 0u,
+                     "FusedCoroScheduler execution block size must be a multiple of 32 in [32, 1024].");
+
+        const auto *disable_packed_env = std::getenv("LUISA_CORO_DISABLE_PACKED_SOA");
+        const bool disable_packed =
+            disable_packed_env != nullptr &&
+            disable_packed_env[0] == '1' && disable_packed_env[1] == '\0';
+        _plan = detail::build_fused_coro_plan(
+            coro.graph(), coro.frame(), _config, disable_packed);
+
+        const size_t total_subs = coro.subroutine_count();
+        _subroutines.reserve(total_subs);
+        _trigger_tokens.reserve(total_subs);
+        for (size_t i = 0u; i < total_subs; ++i) {
+            _subroutines.emplace_back(coro[i]);
+            _trigger_tokens.emplace_back(coro.trigger_token(i));
+        }
+
+        if (_plan.has_extensions) {
+            _boundaries.reserve(coro.graph().boundary_count());
+            for (const auto &src : coro.graph().boundaries()) {
+                auto &dst = _boundaries.emplace_back(CoroGraph::Boundary{
+                    .index = src.index,
+                    .from_index = src.from_index,
+                    .to_index = src.to_index,
+                    .token = src.token,
+                    .bindings = src.bindings,
+                    .source_store = src.source_store,
+                    .target_live = src.target_live,
+                    .stages = src.stages});
+                for (const auto &ext : src.extensions) {
+                    dst.extensions.emplace_back(ext->clone());
+                }
+            }
+            _ext_stages.reserve(_plan.ext_stages.size());
+            for (const auto &sp : _plan.ext_stages) {
+                const auto &b = _boundaries[sp.boundary_index];
+                _ext_stages.emplace_back(RegisteredExtStage{
+                    .stage = WavefrontCoroExtensionStage{
+                        .queue_index = sp.queue_id,
+                        .boundary = &b,
+                        .extension = b.extensions[sp.stage_index_in_boundary].get(),
+                        .dataflow = &b.stages[sp.stage_index_in_boundary]},
+                    .domain_id = sp.domain_id,
+                    .depth = sp.depth,
+                    .queue_id = sp.queue_id});
+            }
+        } else {
+            _compile_zero_cut_shader();
+        }
+    }
+
+    FusedCoroScheduler(Device &device, const Coro &coro) noexcept
+        : FusedCoroScheduler{device, coro, Config{}} {}
+
+    ~FusedCoroScheduler() noexcept override = default;
+
+    template<typename Prepare>
+    void register_extension_handler(Stream &stream, Prepare &&prepare) noexcept {
+        LUISA_ASSERT(!_has_dispatched && !_finalized,
+                     "FusedCoroScheduler extension handlers must be registered before finalize/dispatch.");
+        auto &&prepare_facade = prepare;
+        for (auto &reg : _ext_stages) {
+            if (reg.handler != nullptr) { continue; }
+            const auto &dom = _plan.domains[reg.domain_id];
+            auto ctx = WavefrontCoroExtensionPrepareContext{
+                .device = *_device,
+                .stream = stream,
+                .frame_desc = dom.frame_desc,
+                .frame_layout = dom.layout,
+                .frame_capacity = dom.capacity,
+                .global_memory_soa = _config.global_memory_soa,
+                .shader_option = _config.shader_option};
+            luisa::unique_ptr<ExtensionHandler> handler{
+                prepare_facade(ctx, std::as_const(reg.stage))};
+            if (handler == nullptr) { continue; }
+            LUISA_ASSERT(!handler->name().empty(),
+                         "FusedCoroScheduler extension handler name must be non-empty.");
+            reg.handler = std::move(handler);
+        }
+    }
+
+    void finalize() noexcept { _finalize_handlers_and_compile(); }
+
+    [[nodiscard]] const Config &config() const noexcept { return _config; }
+    [[nodiscard]] bool uses_cut_runtime() const noexcept { return _uses_cut_runtime; }
+    [[nodiscard]] size_t compiled_shader_count() const noexcept {
+        return _shader_structure_hashes.size();
+    }
+    [[nodiscard]] luisa::span<const uint64_t> shader_structure_hashes() const noexcept {
+        return _shader_structure_hashes;
+    }
+    [[nodiscard]] const FusedCoroDispatchStats &last_dispatch_stats() const noexcept {
+        return _last_dispatch_stats;
+    }
+    [[nodiscard]] const CoroFrameStorageLayout &domain_frame_layout(
+        size_t domain_id = 0u) const noexcept {
+        LUISA_ASSERT(domain_id < _plan.domains.size(),
+                     "FusedCoroScheduler has no frame domain {}.", domain_id);
+        return _plan.domains[domain_id].layout;
+    }
+};
+
+template<typename... Args>
+FusedCoroScheduler(Device &, const Coroutine<void(Args...)> &)
+    -> FusedCoroScheduler<Args...>;
+
+template<typename... Args>
+FusedCoroScheduler(Device &, const Coroutine<void(Args...)> &,
+                   const FusedCoroSchedulerConfig &)
+    -> FusedCoroScheduler<Args...>;
+
+}// namespace luisa::compute::coro

@@ -1201,6 +1201,11 @@ end)
         add_files("unit/coro/test_coro_spawn_desugar.cpp")
         add_cxxflags("/bigobj", {tools = "cl"})
     end)
+    test_proj("test_coro_fused_scheduler", "unit/coro/test_coro_fused_scheduler.cpp", false, function()
+        add_defines("LUISA_ENABLE_XIR")
+        add_deps("lc-coro")
+        add_cxxflags("/bigobj", {tools = "cl"})
+    end)
 end
 
 -- integration/runtime
