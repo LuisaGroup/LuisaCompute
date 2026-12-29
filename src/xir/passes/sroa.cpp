@@ -56,7 +56,7 @@ static void collect_elem_types(const Type *type, luisa::vector<const Type *> &el
 }
 
 [[nodiscard]] static bool is_sroa_candidate(AllocaInst *alloca, const SROAOptions &options) noexcept {
-    if (alloca->op() != AllocaOp::LOCAL) return false;
+    if (alloca->op() != AllocaOp::LOCAL || alloca->coro_dedicated_slot()) return false;
     auto type = alloca->type();
     if (type->is_scalar()) return false;
     if (!(type->is_structure() || type->is_array() ||

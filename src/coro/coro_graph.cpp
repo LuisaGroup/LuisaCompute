@@ -936,4 +936,79 @@ void CoroSlotAccess::_write(
     return graph;
 }
 
+CoroGraph CoroGraph::assemble_multi_domain(
+    CoroCallGraph call_graph,
+    luisa::vector<FrameDomain> frame_domains,
+    luisa::vector<Node> nodes,
+    luisa::vector<Edge> edges,
+    luisa::vector<Boundary> boundaries,
+    luisa::vector<SpawnEdge> spawn_edges,
+    luisa::vector<JoinEdge> join_edges) noexcept {
+    CoroGraph graph;
+    graph._call_graph = std::move(call_graph);
+    graph._frame_domains = std::move(frame_domains);
+    graph._nodes = std::move(nodes);
+    graph._edges = std::move(edges);
+    graph._boundaries = std::move(boundaries);
+    graph._spawn_edges = std::move(spawn_edges);
+    graph._join_edges = std::move(join_edges);
+
+    LUISA_ASSERT(!graph._frame_domains.empty() && !graph._nodes.empty(),
+                 "Multi-domain CoroGraph requires at least one domain and node.");
+    for (size_t d = 0u; d < graph._frame_domains.size(); ++d) {
+        auto &fd = graph._frame_domains[d];
+        LUISA_ASSERT(fd.domain_id == d && fd.entry_node_index < graph._nodes.size(),
+                     "Multi-domain CoroGraph domain {} has invalid id or entry node.", d);
+    }
+    graph._token_to_index.clear();
+    graph._name_to_index.clear();
+    for (size_t i = 0u; i < graph._nodes.size(); ++i) {
+        auto &node = graph._nodes[i];
+        node.index = i;
+        LUISA_ASSERT(node.domain_id < graph._frame_domains.size(),
+                     "Multi-domain CoroGraph node {} references out-of-range domain {}.",
+                     i, node.domain_id);
+        const bool inserted = graph._token_to_index.emplace(node.token, i).second;
+        LUISA_ASSERT(inserted,
+                     "Multi-domain CoroGraph has duplicate token {} (node '{}').",
+                     node.token, node.name);
+        if (!node.name.empty()) {
+            graph._name_to_index.try_emplace(node.name, i);
+        }
+    }
+    for (const auto &e : graph._edges) {
+        LUISA_ASSERT(e.from_index < graph._nodes.size() && e.to_index < graph._nodes.size(),
+                     "Multi-domain CoroGraph edge ({} -> {}) out of range.",
+                     e.from_index, e.to_index);
+    }
+    for (size_t bi = 0u; bi < graph._boundaries.size(); ++bi) {
+        auto &b = graph._boundaries[bi];
+        b.index = bi;
+        LUISA_ASSERT(b.from_index < graph._nodes.size() && b.to_index < graph._nodes.size(),
+                     "Multi-domain CoroGraph boundary {} ({} -> {}) out of range.",
+                     bi, b.from_index, b.to_index);
+    }
+    for (const auto &se : graph._spawn_edges) {
+        LUISA_ASSERT(se.parent_domain_id < graph._frame_domains.size() &&
+                         se.from_node_index < graph._nodes.size() &&
+                         se.after_spawn_node_index < graph._nodes.size(),
+                     "Multi-domain CoroGraph SpawnEdge '{}' has out-of-range parent/node.",
+                     se.name);
+        for (const auto &jg : se.jobs) {
+            LUISA_ASSERT(jg.child_domain_id < graph._frame_domains.size() &&
+                             jg.child_entry_node_index < graph._nodes.size(),
+                         "Multi-domain CoroGraph SpawnJobGroup '{}' has out-of-range child domain/node.",
+                         jg.name);
+        }
+    }
+    for (const auto &je : graph._join_edges) {
+        LUISA_ASSERT(je.child_domain_id < graph._frame_domains.size() &&
+                         je.parent_domain_id < graph._frame_domains.size() &&
+                         je.child_exit_node_index < graph._nodes.size() &&
+                         je.after_spawn_node_index < graph._nodes.size(),
+                     "Multi-domain CoroGraph JoinEdge has out-of-range domain/node.");
+    }
+    return graph;
+}
+
 }// namespace luisa::compute::coro

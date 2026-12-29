@@ -1671,6 +1671,8 @@ void apply_alloca_promotion(
     if (new_alloca == nullptr) { return; }
     new_alloca->set_coro_return_selector(
         old_alloca->coro_return_selector());
+    new_alloca->set_coro_dedicated_slot_kind(
+        old_alloca->coro_dedicated_slot_kind());
     for (auto *metadata : old_alloca->metadata_list()) {
         new_alloca->metadata_list().push_front(metadata->clone());
     }

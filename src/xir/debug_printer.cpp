@@ -12,6 +12,7 @@
 #include <luisa/xir/metadata/reg2mem_spill.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/debug_printer.h>
 
 namespace luisa::compute::xir {
@@ -514,6 +515,13 @@ void XIRDebugPrinter::emit_metadata_list(luisa::string &s, const MetadataList &m
                     auto &&d = static_cast<const ContiguousCopyMD *>(md)->descriptor;
                     luisa::format_to(std::back_inserter(s), "contiguous_copy = (count = {}, width = {}), ",
                                      d.element_count, d.vector_width);
+                    break;
+                }
+                case DerivedMetadataTag::CORO_SPAWN: {
+                    auto &&d = static_cast<const CoroSpawnMD *>(md)->descriptor;
+                    luisa::format_to(std::back_inserter(s), "coro_spawn = (role = {}, job_index = {}, name = \"{}\"), ",
+                                     d.role == CoroSpawnRole::SITE ? "site" : "job",
+                                     d.job_index, d.name);
                     break;
                 }
             }

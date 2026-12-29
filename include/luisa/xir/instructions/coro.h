@@ -5,6 +5,12 @@
 
 namespace luisa::compute::xir {
 
+enum struct CoroSuspendBridgeAccess : uint8_t {
+    READ = 0u,
+    WRITE = 1u,
+    READ_WRITE = 2u,
+};
+
 // Note: this instruction must be the terminator of a basic block.
 class LUISA_XIR_API CoroSuspendInst final : public DerivedTerminatorInstruction<CoroSuspendInst, DerivedInstructionTag::CORO_SUSPEND> {
 
@@ -23,6 +29,11 @@ private:
     // bindings are only one part of each extension's schema.
     luisa::vector<CoroSuspendExtensionPtr> _extensions;
     size_t _extension_binding_value_count{0u};
+    // Strongly-typed cross-domain scheduler bridge slots (e.g. $spawn/$job
+    // join counter, parent_slot, shared_read/seed/writeback dedicated allocas).
+    // Trailing operands after extension bindings; never fabricated as user
+    // CoroSuspendExtension objects.
+    luisa::vector<CoroSuspendBridgeAccess> _bridge_slot_accesses;
 
 public:
     static constexpr size_t operand_index_frame = 0u;
@@ -40,7 +51,9 @@ public:
         luisa::span<const luisa::string> frame_export_names,
         luisa::span<Value *const> frame_export_values,
         luisa::vector<CoroSuspendExtensionPtr> extensions,
-        luisa::span<Value *const> extension_binding_values) noexcept;
+        luisa::span<Value *const> extension_binding_values,
+        luisa::span<const CoroSuspendBridgeAccess> bridge_slot_accesses = {},
+        luisa::span<Value *const> bridge_slot_values = {}) noexcept;
 
     [[nodiscard]] auto token() const noexcept { return _token; }
     [[nodiscard]] const luisa::string &name() const noexcept { return _name; }
@@ -76,6 +89,24 @@ public:
     }
     [[nodiscard]] auto extension_binding_value(size_t index) const noexcept {
         return operand(operand_index_extension_binding_offset() + index);
+    }
+    [[nodiscard]] auto bridge_slot_count() const noexcept {
+        return _bridge_slot_accesses.size();
+    }
+    [[nodiscard]] auto bridge_slot_accesses() const noexcept {
+        return luisa::span<const CoroSuspendBridgeAccess>{_bridge_slot_accesses};
+    }
+    [[nodiscard]] auto bridge_slot_access(size_t index) const noexcept {
+        return _bridge_slot_accesses[index];
+    }
+    [[nodiscard]] auto operand_index_bridge_slot_offset() const noexcept {
+        return operand_index_extension_binding_offset() + _extension_binding_value_count;
+    }
+    [[nodiscard]] auto bridge_slot_value(size_t index) noexcept {
+        return operand(operand_index_bridge_slot_offset() + index);
+    }
+    [[nodiscard]] auto bridge_slot_value(size_t index) const noexcept {
+        return operand(operand_index_bridge_slot_offset() + index);
     }
 
     template<typename Visitor>

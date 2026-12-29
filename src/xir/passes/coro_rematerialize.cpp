@@ -106,7 +106,8 @@ struct ReachingValue {
             case DerivedMetadataTag::REG2MEM_SPILL:
             case DerivedMetadataTag::NO_INLINE:
             case DerivedMetadataTag::STRIDED_MMA:
-            case DerivedMetadataTag::CONTIGUOUS_COPY: return false;
+            case DerivedMetadataTag::CONTIGUOUS_COPY:
+            case DerivedMetadataTag::CORO_SPAWN: return false;
         }
     }
     return true;
@@ -139,6 +140,7 @@ struct ReachingValue {
 [[nodiscard]] bool collect_local_state_candidate(
     AllocaInst *alloca, LocalStateCandidate &candidate) noexcept {
     if (alloca == nullptr || !alloca->is_local() || alloca->coro_return_selector() != 0u ||
+        alloca->coro_dedicated_slot() ||
         !has_only_nonsemantic_metadata(*alloca)) {
         return false;
     }

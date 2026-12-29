@@ -371,6 +371,18 @@ void transfer_instruction(Instruction *inst, State &state) noexcept {
                         state);
                 }
             }
+            for (size_t i = 0u; i < suspend->bridge_slot_count(); ++i) {
+                auto *slot = suspend->bridge_slot_value(i);
+                auto access = suspend->bridge_slot_access(i);
+                if (access == CoroSuspendBridgeAccess::READ ||
+                    access == CoroSuspendBridgeAccess::READ_WRITE) {
+                    use_memory(slot, state);
+                }
+                if (access == CoroSuspendBridgeAccess::WRITE ||
+                    access == CoroSuspendBridgeAccess::READ_WRITE) {
+                    define_memory(slot, state);
+                }
+            }
             break;
         }
         case DerivedInstructionTag::CORO_TERMINATE:
@@ -1469,6 +1481,25 @@ CoroCallContextDataflow analyze_coro_call_contexts(
         auto *term = block->terminator();
         if (!term->isa<CoroSuspendInst>()) { return live; }
         auto *suspend = static_cast<CoroSuspendInst *>(term);
+        if (suspend->bridge_slot_count() != 0u) {
+            DenseValueSet uses{count}, defs{count};
+            for (size_t i = 0u; i < suspend->bridge_slot_count(); ++i) {
+                auto *slot = suspend->bridge_slot_value(i);
+                auto access = suspend->bridge_slot_access(i);
+                for (auto mem : domain.memory_accesses(slot)) {
+                    if (access == CoroSuspendBridgeAccess::WRITE ||
+                        access == CoroSuspendBridgeAccess::READ_WRITE) {
+                        defs.set(mem.atom_index);
+                    }
+                    if (access == CoroSuspendBridgeAccess::READ ||
+                        access == CoroSuspendBridgeAccess::READ_WRITE) {
+                        uses.set(mem.atom_index);
+                    }
+                }
+            }
+            live.subtract(defs);
+            live.union_with(uses);
+        }
         auto extensions = suspend->extensions();
         for (size_t reverse = 0; reverse < extensions.size(); ++reverse) {
             auto &extension = extensions[extensions.size() - 1u - reverse];
@@ -1503,6 +1534,15 @@ CoroCallContextDataflow analyze_coro_call_contexts(
                 for (auto &binding : extension->bindings()) {
                     if (binding.lifetime != CoroSuspendBindingLifetime::boundary && binding.access != CoroSuspendBindingAccess::read) {
                         for (auto access : domain.memory_accesses(suspend->extension_binding_value(binding.index))) { effects[i].killed.set(access.atom_index); }
+                    }
+                }
+            }
+            for (size_t bi = 0u; bi < suspend->bridge_slot_count(); ++bi) {
+                auto access = suspend->bridge_slot_access(bi);
+                if (access == CoroSuspendBridgeAccess::WRITE ||
+                    access == CoroSuspendBridgeAccess::READ_WRITE) {
+                    for (auto mem : domain.memory_accesses(suspend->bridge_slot_value(bi))) {
+                        effects[i].killed.set(mem.atom_index);
                     }
                 }
             }

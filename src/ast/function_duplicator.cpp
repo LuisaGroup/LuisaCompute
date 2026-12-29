@@ -97,12 +97,14 @@ private:
             const Expression * /* original */,
             const Expression * /* copy */>
             expr_map{};
+        bool structural_rewrite{false};
     };
 
 private:
+    bool _preserve_clean_xir_cache{false};
     luisa::unordered_map<
         const FunctionBuilder * /* original */,
-        luisa::shared_ptr<const FunctionBuilder> /* copy */>
+        std::pair<luisa::shared_ptr<const FunctionBuilder>, bool /* structural_rewrite */>>
         _duplicated;
     luisa::vector<DupCtx *> _contexts;
 
@@ -209,6 +211,9 @@ private:
             luisa::unordered_map<LeakedRefKey, LeakedRefInfo, LeakedRefKeyHash> collected;
             luisa::unordered_set<const FunctionBuilder *> visited;
             _collect_leaked_refs(collected, visited, f, f);
+            if (!collected.empty()) {
+                _contexts.back()->structural_rewrite = true;
+            }
             _hoist_leaked_refs(collected);
         }
         auto create_dup_arg = [fb](Variable original) noexcept -> const RefExpr * {
@@ -273,6 +278,17 @@ private:
         LUISA_ASSERT(fb->_direct_coro_features == f._direct_coro_features &&
                          fb->_propagated_coro_features == f._propagated_coro_features,
                      "FunctionDuplicator lost coroutine feature bits.");
+        if (_preserve_clean_xir_cache && !_contexts.back()->structural_rewrite && f.has_xir_cache()) {
+            fb->_xir_cache = f._xir_cache;
+            fb->_xir_cache_provider = f._xir_cache_provider;
+            fb->_xir_cache_provider_index = f._xir_cache_provider_index;
+            fb->_xir_cache_hash = f._xir_cache_hash;
+        } else {
+            fb->_xir_cache.reset();
+            fb->_xir_cache_provider.reset();
+            fb->_xir_cache_provider_index = 0u;
+            fb->_xir_cache_hash = 0u;
+        }
     }
 
     [[nodiscard]] const Expression *_dup_expr(const Expression *original) noexcept {
@@ -283,9 +299,13 @@ private:
         }
         auto fb = FunctionBuilder::current();
         auto cache_key = original;
+        if (original->builder() != &_contexts.back()->original) {
+            _contexts.back()->structural_rewrite = true;
+        }
         if (auto leaked = _try_make_leaked_ref(original)) {
             if (auto iter = _hoisted_refs.find(leaked->key);
                 iter != _hoisted_refs.end()) {
+                _contexts.back()->structural_rewrite = true;
                 auto copy = fb->_internalize(iter->second);
                 _contexts.back()->expr_map.emplace(cache_key, copy);
                 return copy;
@@ -354,7 +374,8 @@ private:
                 if (e->is_builtin()) {
                     copy = fb->call(e->type(), e->op(), args, e->curve_basis_set());
                 } else if (e->is_custom()) {
-                    auto callee = _duplicate(*e->custom().builder());
+                    auto [callee, callee_rewrote] = _duplicate_with_status(*e->custom().builder());
+                    if (callee_rewrote) { _contexts.back()->structural_rewrite = true; }
                     copy = fb->call(e->type(), callee->function(), args);
                 } else if (e->is_external()) {
                     auto &o = _contexts.back()->original;
@@ -390,7 +411,8 @@ private:
             case Expression::Tag::GPUCUSTOM: LUISA_NOT_IMPLEMENTED();
             case Expression::Tag::FUNC_REF: {
                 auto e = static_cast<const FuncRefExpr *>(original);
-                auto f = _duplicate(*e->func());
+                auto [f, callee_rewrote] = _duplicate_with_status(*e->func());
+                if (callee_rewrote) { _contexts.back()->structural_rewrite = true; }
                 copy = fb->func_ref(f->function());
                 break;
             }
@@ -588,23 +610,31 @@ private:
     }
 
 private:
-    [[nodiscard]] luisa::shared_ptr<const FunctionBuilder>
-    _duplicate(const FunctionBuilder &f) noexcept {
+    [[nodiscard]] std::pair<luisa::shared_ptr<const FunctionBuilder>, bool>
+    _duplicate_with_status(const FunctionBuilder &f) noexcept {
         if (auto iter = _duplicated.find(&f);
             iter != _duplicated.end()) {
             return iter->second;
         }
-        auto dup = FunctionBuilder::_define(f.tag(), [&f, this] {
-            DupCtx ctx{.original = f, .var_map = {}, .expr_map = {}};
+        bool rewrote = false;
+        auto dup = FunctionBuilder::_define(f.tag(), [&f, &rewrote, this] {
+            DupCtx ctx{.original = f, .var_map = {}, .expr_map = {}, .structural_rewrite = false};
             _contexts.emplace_back(&ctx);
             _dup_function(f);
+            rewrote = ctx.structural_rewrite;
             LUISA_ASSERT(!_contexts.empty() && _contexts.back() == &ctx,
                          "Corrupted context stack.");
             _contexts.pop_back();
         });
-        auto not_predefined = _duplicated.emplace(&f, dup).second;
+        auto entry = std::pair{dup, rewrote};
+        auto not_predefined = _duplicated.emplace(&f, entry).second;
         LUISA_ASSERT(not_predefined, "FunctionBuilder::duplicate() called recursively.");
-        return dup;
+        return entry;
+    }
+
+    [[nodiscard]] luisa::shared_ptr<const FunctionBuilder>
+    _duplicate(const FunctionBuilder &f) noexcept {
+        return _duplicate_with_status(f).first;
     }
 
 private:
@@ -661,14 +691,15 @@ public:
 
 public:
     [[nodiscard]] static luisa::shared_ptr<const FunctionBuilder>
-    duplicate(const FunctionBuilder &f) noexcept {
+    duplicate(const FunctionBuilder &f, bool preserve_clean_xir_cache = false) noexcept {
         FunctionDuplicator d;
+        d._preserve_clean_xir_cache = preserve_clean_xir_cache;
         return d._duplicate(f);
     }
 };
 
 luisa::shared_ptr<const FunctionBuilder> FunctionBuilder::duplicate() const noexcept {
-    return FunctionDuplicator::duplicate(*this);
+    return FunctionDuplicator::duplicate(*this, false);
 }
 
 luisa::shared_ptr<const FunctionBuilder> FunctionBuilder::_duplicate_if_necessary() const noexcept {
@@ -700,7 +731,7 @@ luisa::shared_ptr<const FunctionBuilder> FunctionBuilder::_duplicate_if_necessar
             });
     }
     if (necessary) {
-        auto f = duplicate();
+        auto f = FunctionDuplicator::duplicate(*this, true);
         FunctionDuplicator::deduplicate_custom_callables(f.get());
         return f;
     }

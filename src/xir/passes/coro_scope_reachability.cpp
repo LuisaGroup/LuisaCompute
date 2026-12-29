@@ -118,6 +118,9 @@ constexpr size_t kMaxSelectorReachabilityStates = 65536u;
             for (size_t i = 0u; i < suspend->extension_binding_value_count(); ++i) {
                 found |= suspend->extension_binding_value(i) == slot;
             }
+            for (size_t i = 0u; i < suspend->bridge_slot_count(); ++i) {
+                found |= suspend->bridge_slot_value(i) == slot;
+            }
             if (!found) { return false; }
         } else { return false; }
     }
@@ -179,6 +182,11 @@ struct BooleanTransfer {
                     auto *value = suspend->extension_binding_value(binding.index);
                     if (slots.contains(value)) { state = sets.forget(state, value); }
                 }
+            }
+            for (size_t bi = 0u; bi < suspend->bridge_slot_count(); ++bi) {
+                if (suspend->bridge_slot_access(bi) == CoroSuspendBridgeAccess::READ) { continue; }
+                auto *value = suspend->bridge_slot_value(bi);
+                if (slots.contains(value)) { state = sets.forget(state, value); }
             }
             return state;
         }
@@ -296,6 +304,12 @@ struct BooleanTransfer {
                             auto *value = suspend->extension_binding_value(binding.index);
                             if (slots.contains(value)) { definitions[instruction].emplace_back(value); }
                         }
+                    }
+                }
+                for (size_t bi = 0u; bi < suspend->bridge_slot_count(); ++bi) {
+                    if (suspend->bridge_slot_access(bi) != CoroSuspendBridgeAccess::READ) {
+                        auto *value = suspend->bridge_slot_value(bi);
+                        if (slots.contains(value)) { definitions[instruction].emplace_back(value); }
                     }
                 }
             }

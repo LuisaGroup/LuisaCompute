@@ -17,6 +17,7 @@
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/switch.h>
 #include <luisa/xir/instructions/unreachable.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/algorithm.h>
@@ -82,10 +83,7 @@ class Lowering {
     }
 
     static bool _is_spawn_helper(const Function *f) noexcept {
-        if (f == nullptr) { return false; }
-        auto name = f->name().value_or("");
-        return name.starts_with("__luisa_coro_spawn_site_") ||
-               name.starts_with("__luisa_coro_spawn_job_");
+        return f != nullptr && f->find_metadata<CoroSpawnMD>() != nullptr;
     }
 
     bool _visit(Function *f) {
@@ -238,7 +236,11 @@ public:
                         }
                         for (auto &&extension : s->extensions()) { extensions.emplace_back(extension->clone()); }
                         for (size_t i = 0u; i < s->extension_binding_value_count(); ++i) { bindings.emplace_back(r.resolve(s->extension_binding_value(i))); }
-                        b.coro_suspend(r.tokens.at(s->token()), s->name(), nullptr, names, exports, std::move(extensions), bindings);
+                        luisa::vector<Value *> bridge_vals;
+                        bridge_vals.reserve(s->bridge_slot_count());
+                        for (size_t i = 0u; i < s->bridge_slot_count(); ++i) { bridge_vals.emplace_back(r.resolve(s->bridge_slot_value(i))); }
+                        b.coro_suspend(r.tokens.at(s->token()), s->name(), nullptr, names, exports, std::move(extensions), bindings,
+                                       s->bridge_slot_accesses(), bridge_vals);
                     } else if (inst->isa<CoroResumeInst>()) {
                         b.coro_resume(r.tokens.at(static_cast<CoroResumeInst *>(inst)->token()), nullptr);
                     } else {

@@ -8,6 +8,7 @@
 #include <luisa/xir/metadata/no_inline.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/metadata.h>
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/core/stl/string.h>
@@ -19,6 +20,13 @@ ContiguousCopyMD::ContiguousCopyMD(ContiguousCopyDescriptor value) noexcept
 
 ManagedPtr<Metadata> ContiguousCopyMD::clone() const noexcept {
     return luisa::make_managed<ContiguousCopyMD>(descriptor);
+}
+
+CoroSpawnMD::CoroSpawnMD(CoroSpawnDescriptor value) noexcept
+    : descriptor{std::move(value)} {}
+
+ManagedPtr<Metadata> CoroSpawnMD::clone() const noexcept {
+    return luisa::make_managed<CoroSpawnMD>(descriptor);
 }
 
 StridedMmaMD::StridedMmaMD(StridedMmaDescriptor value) noexcept
@@ -55,6 +63,7 @@ Metadata *luisa_xir_metadata_list_mixin_create_metadata(MetadataList &list, Deri
         LUISA_XIR_MAKE_METADATA_CREATE_CASE(NoInline)
         LUISA_XIR_MAKE_METADATA_CREATE_CASE(StridedMma)
         LUISA_XIR_MAKE_METADATA_CREATE_CASE(ContiguousCopy)
+        LUISA_XIR_MAKE_METADATA_CREATE_CASE(CoroSpawn)
 #undef LUISA_XIR_MAKE_METADATA_CREATE_CASE
     }
     LUISA_ERROR_WITH_LOCATION("Unknown derived metadata tag 0x{:x}.",

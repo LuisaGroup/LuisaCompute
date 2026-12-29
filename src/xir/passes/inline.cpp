@@ -525,7 +525,8 @@ struct InlineFunctionSummary {
         case DerivedMetadataTag::REG2MEM_SPILL:
         case DerivedMetadataTag::NO_INLINE:
         case DerivedMetadataTag::STRIDED_MMA:
-        case DerivedMetadataTag::CONTIGUOUS_COPY: return false;
+        case DerivedMetadataTag::CONTIGUOUS_COPY:
+        case DerivedMetadataTag::CORO_SPAWN: return false;
     }
     return false;
 }

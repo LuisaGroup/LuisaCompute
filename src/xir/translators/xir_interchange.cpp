@@ -24,6 +24,7 @@
 #include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/translators/xir_interchange.h>
 #include <luisa/xir/verifier.h>
 #include <luisa/core/stl/algorithm.h>
@@ -1596,11 +1597,13 @@ struct MetadataRecord {
                        REG2MEM_SPILL,
                        NO_INLINE,
                        STRIDED_MMA,
-                       CONTIGUOUS_COPY } kind;
+                       CONTIGUOUS_COPY,
+                       CORO_SPAWN } kind;
     luisa::string text;
     int64_t number{0};
     StridedMmaDescriptor strided_mma;
     ContiguousCopyDescriptor contiguous_copy;
+    CoroSpawnDescriptor coro_spawn;
 };
 
 constexpr uint64_t reg2mem_spill_phi_wire_kind = 0u;
@@ -1722,6 +1725,28 @@ decode_strided_mma_vectorization(uint64_t value) noexcept {
             if (!is_valid_contiguous_copy_descriptor(d)) {
                 return parser.fail("Invalid XIR contiguous-copy descriptor.");
             }
+        } else if (kind == "coro_spawn") {
+            record.kind = MetadataRecord::Kind::CORO_SPAWN;
+            auto &d = record.coro_spawn;
+            luisa::string role_word;
+            if (!parser.word(role_word)) { return false; }
+            if (role_word == "site") {
+                d.role = CoroSpawnRole::SITE;
+                d.job_index = 0u;
+            } else if (role_word == "job") {
+                d.role = CoroSpawnRole::JOB;
+                uint64_t idx = 0u;
+                if (!parser.unsigned_integer(idx) || idx > std::numeric_limits<uint32_t>::max()) {
+                    return parser.fail("Invalid XIR coro-spawn job index.");
+                }
+                d.job_index = static_cast<uint32_t>(idx);
+            } else {
+                return parser.fail("Unknown XIR coro-spawn metadata role.");
+            }
+            if (!parser.string(d.name)) { return false; }
+            if (!is_valid_coro_spawn_descriptor(d)) {
+                return parser.fail("Invalid XIR coro-spawn descriptor.");
+            }
         } else if (kind == "strided_mma") {
             record.kind = MetadataRecord::Kind::STRIDED_MMA;
             auto &d = record.strided_mma;
@@ -1812,6 +1837,9 @@ void apply_metadata_records(
                 break;
             case MetadataRecord::Kind::CONTIGUOUS_COPY:
                 metadata = luisa::make_managed<ContiguousCopyMD>(iter->contiguous_copy);
+                break;
+            case MetadataRecord::Kind::CORO_SPAWN:
+                metadata = luisa::make_managed<CoroSpawnMD>(iter->coro_spawn);
                 break;
         }
         owner.metadata_list().push_front(std::move(metadata));
@@ -1910,6 +1938,20 @@ void apply_metadata_records(
                 luisa::format_to(std::back_inserter(text), "contiguous_copy {} {}", d.element_count, d.vector_width);
                 break;
             }
+            case DerivedMetadataTag::CORO_SPAWN: {
+                auto &&d = static_cast<const CoroSpawnMD *>(metadata)->descriptor;
+                if (!is_valid_coro_spawn_descriptor(d)) {
+                    error = "XIR coro-spawn metadata has an invalid descriptor.";
+                    return false;
+                }
+                if (d.role == CoroSpawnRole::SITE) {
+                    text.append("coro_spawn site ");
+                } else {
+                    luisa::format_to(std::back_inserter(text), "coro_spawn job {} ", d.job_index);
+                }
+                append_quoted(text, d.name);
+                break;
+            }
             default:
                 error = "XIR contains an unknown metadata kind.";
                 return false;
@@ -1959,6 +2001,7 @@ struct CoroSuspendInterchangeData {
     luisa::vector<luisa::string> frame_export_names;
     size_t extension_binding_value_count{0u};
     luisa::vector<CoroSuspendExtensionPtr> extensions;
+    luisa::vector<CoroSuspendBridgeAccess> bridge_slot_accesses;
 };
 
 [[nodiscard]] luisa::optional<uint64_t>
@@ -2050,7 +2093,7 @@ parse_u64_hex(luisa::string_view text) noexcept {
         frame_export_count > max_record_count - 1u ||
         binding_value_count >
             max_record_count - 1u - frame_export_count ||
-        record.operands.size() !=
+        record.operands.size() <
             1u + frame_export_count + binding_value_count ||
         record.payloads.size() < 1u + frame_export_count) {
         return fail("Coroutine suspend extension counts are inconsistent.");
@@ -2264,7 +2307,28 @@ parse_u64_hex(luisa::string_view text) noexcept {
             }
         }
     }
-    if (auxiliary_index != record.auxiliary.size() ||
+    // Optional strongly-typed cross-domain bridge slot tail (-2, count, access...).
+    if (auxiliary_index < record.auxiliary.size() && record.auxiliary[auxiliary_index] == -2) {
+        ++auxiliary_index;
+        size_t bridge_count = 0u;
+        if (auxiliary_index >= record.auxiliary.size() ||
+            !read_count(record.auxiliary[auxiliary_index++], bridge_count) ||
+            bridge_count == 0u ||
+            auxiliary_index + bridge_count > record.auxiliary.size()) {
+            return fail("Invalid coroutine bridge-slot tail.");
+        }
+        data.bridge_slot_accesses.reserve(bridge_count);
+        for (size_t i = 0u; i < bridge_count; ++i) {
+            auto acc = record.auxiliary[auxiliary_index++];
+            if (acc < 0 || acc > static_cast<int64_t>(CoroSuspendBridgeAccess::READ_WRITE)) {
+                return fail("Invalid coroutine bridge-slot access mode.");
+            }
+            data.bridge_slot_accesses.emplace_back(static_cast<CoroSuspendBridgeAccess>(acc));
+        }
+    }
+    if (record.operands.size() !=
+            1u + frame_export_count + binding_value_count + data.bridge_slot_accesses.size() ||
+        auxiliary_index != record.auxiliary.size() ||
         payload_index != record.payloads.size() ||
         std::find(bound.begin(), bound.end(), false) != bound.end()) {
         return fail("Coroutine suspend extension record has trailing or unbound data.");
@@ -2298,7 +2362,8 @@ void encode_coro_suspend_record(
     payloads.emplace_back(suspend->name());
     if (suspend->frame_export_count() == 0u &&
         suspend->extensions().empty() &&
-        suspend->extension_binding_value_count() == 0u) {
+        suspend->extension_binding_value_count() == 0u &&
+        suspend->bridge_slot_count() == 0u) {
         return;
     }
     auxiliary.emplace_back(
@@ -2353,6 +2418,13 @@ void encode_coro_suspend_record(
                     auxiliary.emplace_back(alternative.condition_index);
                 }
             }
+        }
+    }
+    if (suspend->bridge_slot_count() != 0u) {
+        auxiliary.emplace_back(-2);
+        auxiliary.emplace_back(static_cast<int64_t>(suspend->bridge_slot_count()));
+        for (auto access : suspend->bridge_slot_accesses()) {
+            auxiliary.emplace_back(static_cast<int64_t>(access));
         }
     }
 }
@@ -2464,6 +2536,9 @@ binary_instruction_tag(uint64_t id) noexcept {
                 case MetadataRecord::Kind::LOCATION:
                 case MetadataRecord::Kind::COMMENT:
                     if (!add(item.text)) { return false; }
+                    break;
+                case MetadataRecord::Kind::CORO_SPAWN:
+                    if (!add(item.coro_spawn.name)) { return false; }
                     break;
                 case MetadataRecord::Kind::CURVE_BASIS:
                 case MetadataRecord::Kind::SIGNATURE_CONSTRAINT:
@@ -2641,6 +2716,18 @@ public:
                     integer(8u);
                     integer(d.element_count);
                     integer(d.vector_width);
+                    break;
+                }
+                case MetadataRecord::Kind::CORO_SPAWN: {
+                    auto &&d = record.coro_spawn;
+                    if (!is_valid_coro_spawn_descriptor(d)) {
+                        _error = "XIR binary coro-spawn metadata has an invalid descriptor.";
+                        return false;
+                    }
+                    integer(9u);
+                    integer(static_cast<uint64_t>(d.role));
+                    integer(d.job_index);
+                    if (!string(d.name)) { return false; }
                     break;
                 }
             }
@@ -2934,6 +3021,23 @@ public:
                     d.vector_width = static_cast<uint32_t>(width);
                     if (!is_valid_contiguous_copy_descriptor(d)) {
                         return _reader.fail("Invalid XIR binary contiguous-copy descriptor.");
+                    }
+                    break;
+                }
+                case 9u: {
+                    record.kind = MetadataRecord::Kind::CORO_SPAWN;
+                    auto &d = record.coro_spawn;
+                    uint64_t raw_role = 0u;
+                    uint64_t raw_idx = 0u;
+                    if (!integer(raw_role) || !integer(raw_idx) || !string(d.name)) { return false; }
+                    if (raw_role > static_cast<uint64_t>(CoroSpawnRole::JOB) ||
+                        raw_idx > std::numeric_limits<uint32_t>::max()) {
+                        return _reader.fail("Invalid XIR binary coro-spawn scalar fields.");
+                    }
+                    d.role = static_cast<CoroSpawnRole>(raw_role);
+                    d.job_index = static_cast<uint32_t>(raw_idx);
+                    if (!is_valid_coro_spawn_descriptor(d)) {
+                        return _reader.fail("Invalid XIR binary coro-spawn descriptor.");
                     }
                     break;
                 }
@@ -3251,7 +3355,7 @@ public:
         case DerivedInstructionTag::RETURN: return operand_count == 1u && auxiliary_count == 0u && payload_count == 0u;
         case DerivedInstructionTag::PHI: return operand_count == auxiliary_count && payload_count == 0u;
         case DerivedInstructionTag::ALLOCA: return operand_count == 0u && payload_count == 0u &&
-                                                   auxiliary_count <= 1u;
+                                                   auxiliary_count <= 2u;
         case DerivedInstructionTag::LOAD: return operand_count == 1u && auxiliary_count == 0u && payload_count == 0u;
         case DerivedInstructionTag::STORE: return operand_count == 2u && auxiliary_count == 0u && payload_count == 0u;
         case DerivedInstructionTag::GEP: return operand_count >= 2u && auxiliary_count == 0u && payload_count == 0u;
@@ -5006,8 +5110,13 @@ template<typename OperandSpan>
     };
     switch (record.tag) {
         case DerivedInstructionTag::ALLOCA:
-            return record.auxiliary.empty() || (record.auxiliary.size() == 1u && record.auxiliary[0] > 0 &&
-                                                static_cast<uint64_t>(record.auxiliary[0]) <= std::numeric_limits<uint32_t>::max());
+            return record.auxiliary.empty() ||
+                   (record.auxiliary.size() == 1u && record.auxiliary[0] > 0 &&
+                    static_cast<uint64_t>(record.auxiliary[0]) <= std::numeric_limits<uint32_t>::max()) ||
+                   (record.auxiliary.size() == 2u && record.auxiliary[0] >= 0 &&
+                    static_cast<uint64_t>(record.auxiliary[0]) <= std::numeric_limits<uint32_t>::max() &&
+                    record.auxiliary[1] > 0 &&
+                    record.auxiliary[1] <= static_cast<int64_t>(CoroDedicatedSlotKind::SHARED_READ));
 
         case DerivedInstructionTag::IF:
             return !record.auxiliary.empty() && record.auxiliary.front() >= -1;
@@ -5095,13 +5204,17 @@ template<typename OperandSpan>
                 data.frame_export_names.size(), nullptr);
             auto extension_binding_values = luisa::vector<Value *>(
                 data.extension_binding_value_count, nullptr);
+            auto bridge_slot_values = luisa::vector<Value *>(
+                data.bridge_slot_accesses.size(), nullptr);
             instruction = luisa::make_managed<CoroSuspendInst>(
                 block, static_cast<uint32_t>(record.auxiliary[0u]),
                 record.payloads[0u], nullptr,
                 luisa::span{data.frame_export_names},
                 luisa::span{frame_export_values},
                 std::move(data.extensions),
-                luisa::span{extension_binding_values});
+                luisa::span{extension_binding_values},
+                luisa::span{data.bridge_slot_accesses},
+                luisa::span{bridge_slot_values});
             break;
         }
         case DerivedInstructionTag::CORO_RESUME:
@@ -5123,6 +5236,13 @@ template<typename OperandSpan>
         case DerivedInstructionTag::ALLOCA: {
             auto value = luisa::make_managed<AllocaInst>(block, type, static_cast<AllocaOp>(record.op));
             if (!record.auxiliary.empty()) { value->set_coro_return_selector(static_cast<uint32_t>(record.auxiliary[0])); }
+            if (record.auxiliary.size() >= 2u) {
+                auto raw_kind = record.auxiliary[1];
+                if (raw_kind < 0 || raw_kind > static_cast<int64_t>(CoroDedicatedSlotKind::SHARED_READ)) {
+                    return nullptr;
+                }
+                value->set_coro_dedicated_slot_kind(static_cast<CoroDedicatedSlotKind>(raw_kind));
+            }
             instruction = std::move(value);
             break;
         }
@@ -5878,7 +5998,15 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
                 luisa::vector<int64_t> auxiliary;
                 luisa::vector<luisa::string> payloads;
                 if (instruction->isa<AllocaInst>()) {
-                    if (auto selector = static_cast<const AllocaInst *>(instruction)->coro_return_selector()) { auxiliary.emplace_back(selector); }
+                    auto *a = static_cast<const AllocaInst *>(instruction);
+                    const auto selector = a->coro_return_selector();
+                    const auto slot_kind = a->coro_dedicated_slot_kind();
+                    if (slot_kind != CoroDedicatedSlotKind::NONE) {
+                        auxiliary.emplace_back(selector);
+                        auxiliary.emplace_back(static_cast<int64_t>(slot_kind));
+                    } else if (selector != 0u) {
+                        auxiliary.emplace_back(selector);
+                    }
                 }
                 switch (instruction->derived_instruction_tag()) {
                     case DerivedInstructionTag::RESOURCE_QUERY: {

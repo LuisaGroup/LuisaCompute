@@ -679,8 +679,8 @@ void verify_coro_xir_or_error(
     size_t parent_domain_id,
     luisa::unique_ptr<xir::Module> module,
     xir::Function *coro_func,
+    LoweredJobPlan *owner_job_plan,
     luisa::span<const TopRootArgumentSpec> top_root_arguments,
-    const xir::AST2XIRSpawnTable &spawn_table,
     SpawnTokenAllocator &token_allocator,
     luisa::unordered_set<uint32_t> &reserved_elsewhere,
     const xir::XIRPassVerificationTransaction *nested_pass_verification_transaction,
@@ -767,7 +767,7 @@ void verify_coro_xir_or_error(
     }
 
     auto spawn_lowering = coro_spawn_lower_domain_sites(
-        module.get(), coro_func, top_root_arguments, spawn_table,
+        module.get(), coro_func, top_root_arguments,
         token_allocator, nested_pass_verification_transaction,
         verify_intermediate_xir, next_site_global_id);
     nested_pass_boundary_verifier_count +=
@@ -830,6 +830,7 @@ void verify_coro_xir_or_error(
         cfg.structured_cfg_error_count, cfg.invalid_input_error_count,
         cfg.invalid_cfg_error_count);
     LUISA_ASSERT(!cfg.scopes.empty(), "coro-cfg-distill found no scopes");
+    coro_spawn_resolve_domain_slots(spawn_lowering, owner_job_plan, cfg);
     if (domain_id == 0u) { profiler.checkpoint("CFG distillation"); }
     luisa::vector<const Type *> frame_fields;
     auto frame_alignment = Type::of<uint>()->alignment();
@@ -1187,9 +1188,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
     }
 
     auto ast_func = Function{builder.get()};
-    xir::AST2XIRSpawnTable root_spawn_table;
     xir::AST2XIRConfig config{};
-    config.spawn_table = &root_spawn_table;
     auto *translation = xir::ast_to_xir_translate_begin(config);
     auto *coro_func = xir::ast_to_xir_translate_add_function(
         translation, ast_func);
@@ -1232,7 +1231,8 @@ CoroutineCompileResult compile_coroutine_pipeline(
     domains.emplace_back(compile_single_domain_coro_xir(
         0u, 0u, 0u,
         std::move(root_module), coro_func,
-        top_root_arguments, root_spawn_table,
+        nullptr,
+        top_root_arguments,
         token_allocator, reserved_elsewhere,
         nested_pass_verification_transaction,
         verify_intermediate_xir,
@@ -1252,13 +1252,13 @@ CoroutineCompileResult compile_coroutine_pipeline(
                 jp.child_domain_id = child_domain_id;
                 auto child_mod = std::move(jp.child_module);
                 auto *child_root = jp.child_root;
-                auto child_spawn_table = std::move(jp.child_spawn_table);
                 auto child_tx = xir::begin_xir_pass_verification_transaction(child_mod.get());
                 size_t child_nested_verifiers = 0u;
                 auto child_domain = compile_single_domain_coro_xir(
                     child_domain_id, parent_depth + 1u, di,
                     std::move(child_mod), child_root,
-                    top_root_arguments, child_spawn_table,
+                    &jp,
+                    top_root_arguments,
                     token_allocator, reserved_elsewhere,
                     verify_intermediate_xir ? nullptr : &child_tx,
                     verify_intermediate_xir,

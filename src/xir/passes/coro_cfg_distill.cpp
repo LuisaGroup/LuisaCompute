@@ -251,9 +251,7 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
                     case DerivedInstructionTag::ALLOCA: {
                         auto *alloca = static_cast<const AllocaInst *>(instruction);
                         h.add(alloca->coro_return_selector());
-                        auto *comment_md = alloca->find_metadata<CommentMD>();
-                        h.add(comment_md != nullptr &&
-                              comment_md->comment().starts_with("luisa.coro.dedicated_slot"));
+                        h.add(static_cast<uint8_t>(alloca->coro_dedicated_slot_kind()));
                         break;
                     }
                     case DerivedInstructionTag::CORO_SUSPEND: {
@@ -270,6 +268,10 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
                         for (auto &&extension : suspend->extensions()) {
                             hash_coro_suspend_extension(
                                 h, extension.get());
+                        }
+                        h.add(suspend->bridge_slot_count());
+                        for (auto access : suspend->bridge_slot_accesses()) {
+                            h.add(static_cast<uint8_t>(access));
                         }
                         break;
                     }
@@ -741,9 +743,7 @@ static void color_frame_slots(CoroCfgDistillResult &result) noexcept {
     auto is_dedicated_slot_value = [&](size_t value_index) noexcept -> bool {
         auto *val = result.frame_values[value_index].value;
         if (auto *alloca = detail::trace_local_alloca(val)) {
-            if (auto *md = alloca->find_metadata<CommentMD>()) {
-                return md->comment().starts_with("luisa.coro.dedicated_slot");
-            }
+            return alloca->coro_dedicated_slot();
         }
         return false;
     };
@@ -1072,6 +1072,9 @@ static void analyze_live_variables(
         DenseValueSet touched;
         DenseValueSet designated;
         DenseValueSet extension_live;
+        DenseValueSet bridge_use;
+        DenseValueSet bridge_def;
+        DenseValueSet bridge_live;
         DenseValueSet live;
         DenseValueSet store;
         // Owner binding index -> existing global atom indices. These are
@@ -1088,6 +1091,9 @@ static void analyze_live_variables(
               touched{count},
               designated{count},
               extension_live{count},
+              bridge_use{count},
+              bridge_def{count},
+              bridge_live{count},
               live{count},
               store{count} {}
     };
@@ -1199,6 +1205,27 @@ static void analyze_live_variables(
                     }
                 }
             }
+            for (size_t bi = 0u; bi < suspend->bridge_slot_count(); ++bi) {
+                auto *slot = suspend->bridge_slot_value(bi);
+                auto access = suspend->bridge_slot_access(bi);
+                auto mem_accesses = value_domain.memory_accesses(slot);
+                if (mem_accesses.empty()) {
+                    ++result.invalid_cfg_error_count;
+                    continue;
+                }
+                for (auto mem : mem_accesses) {
+                    dense.bridge_live.set(mem.atom_index);
+                    if (access == CoroSuspendBridgeAccess::READ ||
+                        access == CoroSuspendBridgeAccess::READ_WRITE) {
+                        dense.bridge_use.set(mem.atom_index);
+                    }
+                    if (access == CoroSuspendBridgeAccess::WRITE ||
+                        access == CoroSuspendBridgeAccess::READ_WRITE) {
+                        dense.bridge_def.set(mem.atom_index);
+                        dense.killed.set(mem.atom_index);
+                    }
+                }
+            }
         }
     };
 
@@ -1264,6 +1291,8 @@ static void analyze_live_variables(
         [&](size_t edge_index,
             const DenseValueSet &target_live) noexcept {
             auto live = target_live;
+            live.subtract(edge_data[edge_index].bridge_def);
+            live.union_with(edge_data[edge_index].bridge_use);
             auto &stages = edge_data[edge_index].extension_stages;
             for (size_t reverse = 0u;
                  reverse < stages.size(); ++reverse) {
@@ -1386,6 +1415,8 @@ static void analyze_live_variables(
                 edge_data[edge_index].designated);
             edge_data[edge_index].live.union_with(
                 edge_data[edge_index].extension_live);
+            edge_data[edge_index].live.union_with(
+                edge_data[edge_index].bridge_live);
             store.union_with(edge_data[edge_index].designated);
             edge_data[edge_index].store = std::move(store);
             live_out[s].union_with(edge_data[edge_index].store);
@@ -1402,6 +1433,7 @@ static void analyze_live_variables(
     frame_value_set.union_with(designated_atoms);
     for (auto &dense : edge_data) {
         frame_value_set.union_with(dense.extension_live);
+        frame_value_set.union_with(dense.bridge_live);
     }
 
     struct PlannedFrameAtom {

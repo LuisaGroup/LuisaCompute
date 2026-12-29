@@ -12,9 +12,9 @@
 #include <luisa/xir/passes/coro_call.h>
 #include <luisa/xir/passes/coro_split.h>
 #include <luisa/xir/passes/pass_verification.h>
-#include <luisa/xir/translators/ast2xir.h>
 
 namespace luisa::compute::xir {
+class AllocaInst;
 class Argument;
 class Function;
 class FunctionDefinition;
@@ -46,8 +46,10 @@ struct TopRootArgumentSpec {
 };
 
 struct LoweredFieldBinding {
-    luisa::string parent_binding_name;
-    luisa::string child_binding_name;
+    xir::AllocaInst *parent_alloca{nullptr};
+    xir::AllocaInst *child_alloca{nullptr};
+    size_t parent_field_index{static_cast<size_t>(-1)};
+    size_t child_field_index{static_cast<size_t>(-1)};
     luisa::string logical_name;
     const Type *logical_type{nullptr};
     const Type *carrier_type{nullptr};
@@ -65,13 +67,15 @@ struct LoweredJobPlan {
     luisa::string child_join_suspend_name;
     uint32_t child_entry_token{0u};
     uint32_t child_exit_token{0u};
-    luisa::string parent_slot_binding_name;
+    xir::AllocaInst *parent_slot_alloca{nullptr};
+    luisa::optional<size_t> parent_slot_field;
+    size_t child_entry_to_node_index{static_cast<size_t>(-1)};
+    size_t child_exit_to_node_index{static_cast<size_t>(-1)};
     luisa::vector<LoweredFieldBinding> shared_read_bindings;
     luisa::vector<LoweredFieldBinding> seed_bindings;
     luisa::vector<LoweredFieldBinding> writeback_bindings;
     luisa::unique_ptr<xir::Module> child_module;
     xir::Function *child_root{nullptr};
-    xir::AST2XIRSpawnTable child_spawn_table;
 };
 
 struct LoweredSpawnSite {
@@ -83,7 +87,12 @@ struct LoweredSpawnSite {
     uint32_t join_token{0u};
     bool is_joined{true};
     bool has_stolen_job{false};
-    luisa::string join_counter_binding_name;
+    xir::AllocaInst *join_counter_alloca{nullptr};
+    luisa::optional<size_t> join_counter_field;
+    size_t admit_from_node_index{static_cast<size_t>(-1)};
+    size_t admit_to_node_index{static_cast<size_t>(-1)};
+    size_t join_from_node_index{static_cast<size_t>(-1)};
+    size_t join_to_node_index{static_cast<size_t>(-1)};
     luisa::vector<LoweredJobPlan> jobs;
 };
 
@@ -117,7 +126,6 @@ struct CompiledCoroDomainData {
     xir::Module *module,
     xir::Function *coro_func,
     luisa::span<const TopRootArgumentSpec> top_root_arguments,
-    const xir::AST2XIRSpawnTable &spawn_table,
     SpawnTokenAllocator &token_allocator,
     const xir::XIRPassVerificationTransaction *verification_transaction,
     bool verify_intermediate_xir,
@@ -143,9 +151,16 @@ struct MergedSpawnDomainsResult {
     luisa::vector<luisa::vector<size_t>> subroutine_source_argument_indices;
 };
 
+// Resolve dedicated bridge AllocaInst pointers and spawn/join transition edges
+// directly from the distilled CoroCfgDistillResult before coro_split detaches
+// the source coroutine.
+void coro_spawn_resolve_domain_slots(
+    DomainSpawnLoweringResult &parent_sites,
+    LoweredJobPlan *owner_job_plan,
+    const xir::CoroCfgDistillResult &cfg) noexcept;
+
 // Stitch per-domain `CoroGraph`s into a single unified multi-domain `CoroGraph`
-// with populated `FrameDomain`s, `SpawnEdge`s, and `JoinEdge`s, stripping the
-// internal `"luisa.coro.spawn.*"` boundary annotations.
+// with populated `FrameDomain`s, `SpawnEdge`s, and `JoinEdge`s.
 [[nodiscard]] MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
     luisa::vector<CompiledCoroDomainData> &domains,
     SpawnTokenAllocator &token_allocator) noexcept;

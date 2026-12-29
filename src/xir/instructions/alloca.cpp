@@ -9,6 +9,7 @@ AllocaInst::AllocaInst(BasicBlock *parent_block, const Type *type, AllocaOp op) 
 AllocaInst *AllocaInst::clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept {
     auto *result = b.alloca_(type(), op());
     result->set_coro_return_selector(_coro_return_selector);
+    result->set_coro_dedicated_slot_kind(_coro_dedicated_slot_kind);
     return result;
 }
 

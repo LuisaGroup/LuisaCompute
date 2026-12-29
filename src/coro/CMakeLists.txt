@@ -2,7 +2,9 @@ set(LUISA_COMPUTE_CORO_SOURCES
         coro_compile.cpp
         coro_compile_cache.cpp
         coro_graph.cpp
-        coro_spawn_lower.cpp
+        coro_spawn_analysis.cpp
+        coro_spawn_extract.cpp
+        coro_spawn_merge.cpp
         coro_stub.cpp
         schedulers/graph_wavefront_policy.cpp
         schedulers/state_machine.cpp

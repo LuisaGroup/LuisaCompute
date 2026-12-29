@@ -6,6 +6,7 @@
 #include <luisa/xir/builder.h>
 #include <luisa/xir/metadata/comment.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/metadata/curve_basis.h>
 #include <luisa/xir/metadata/location.h>
 #include <luisa/xir/metadata/name.h>
@@ -68,6 +69,13 @@ public:
                     add(d.vector_width);
                     break;
                 }
+                case DerivedMetadataTag::CORO_SPAWN: {
+                    auto &d = static_cast<const CoroSpawnMD *>(md)->descriptor;
+                    add(d.role);
+                    add(d.job_index);
+                    add(hash_value(d.name));
+                    break;
+                }
                 case DerivedMetadataTag::STRIDED_MMA: {
                     auto &d = static_cast<const StridedMmaMD *>(md)->descriptor;
                     array(d.output_extents);
@@ -98,6 +106,7 @@ public:
                 auto *a = static_cast<const AllocaInst *>(inst);
                 add(a->op());
                 add(a->coro_return_selector());
+                add(a->coro_dedicated_slot_kind());
                 break;
             }
             case ARITHMETIC: add(static_cast<const ArithmeticInst *>(inst)->op()); break;

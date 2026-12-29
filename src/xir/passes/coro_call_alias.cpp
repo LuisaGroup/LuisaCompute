@@ -221,8 +221,11 @@ class CoroCallAliasLowering::Impl {
         }
         luisa::vector<Value *> exports;
         for (size_t i = 0; i < suspend->frame_export_count(); ++i) { exports.emplace_back(suspend->frame_export_value(i)); }
+        luisa::vector<Value *> bridge_vals;
+        bridge_vals.reserve(suspend->bridge_slot_count());
+        for (size_t i = 0; i < suspend->bridge_slot_count(); ++i) { bridge_vals.emplace_back(suspend->bridge_slot_value(i)); }
         b.coro_suspend(suspend->token(), suspend->name(), suspend->frame(), suspend->frame_export_names(), exports,
-                       std::move(extensions), values);
+                       std::move(extensions), values, suspend->bridge_slot_accesses(), bridge_vals);
         suspend->remove_self();
     }
 

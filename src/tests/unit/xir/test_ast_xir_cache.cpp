@@ -7,7 +7,9 @@
 #include <luisa/ast/function_builder.h>
 #include <luisa/dsl/sugar.h>
 #include <luisa/xir/builder.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/metadata/no_inline.h>
+#include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/passes/inline.h>
 #include <luisa/xir/passes/lower_ray_query_to_pipeline.h>
 #include <luisa/xir/translators/ast2xir.h>
@@ -112,14 +114,34 @@ int main(int argc, char *argv[]) {
         expect(legacy.cached_function_imports == 0u);
         expect(legacy.ast_function_translations == 2u);
         expect(xir::xir_verify_module(legacy_module.get()).succeeded());
-        // Duplication can internalize/reorder arguments, so it deliberately
-        // reconstructs AST without blindly propagating an old XIR snapshot.
+        // Duplication can internalize/reorder arguments, so explicit duplicate()
+        // deliberately reconstructs AST without propagating an old XIR snapshot.
         auto duplicate = ast->duplicate();
         xir::AST2XIRTranslationStatistics duplicated_stats;
         auto duplicated = xir::ast_to_xir_translate(duplicate->function(), {.statistics = &duplicated_stats});
         expect(duplicated_stats.cached_function_imports == 0u);
         expect(duplicated_stats.ast_function_translations == 2u);
         expect(xir::xir_verify_module(duplicated.get()).succeeded());
+    };
+    "duplicate_if_necessary_preserves_clean_callee_xir_cache"_test = [] {
+        auto cached_callee = make_cached_callable(true);
+        expect(cached_callee->has_xir_cache());
+        Callable<int(int)> cached_fn{cached_callee};
+
+        // Build a kernel that triggers FunctionBuilder::_duplicate_if_necessary()
+        // via a leaked local reference in a sibling helper callable, while also
+        // calling the unmodified self-contained `cached_fn`.
+        Kernel1D kernel = [&](BufferInt out) {
+            Int bias = def(7);
+            Callable helper = [&]() { return bias + 1; };
+            Int x = cached_fn(helper());
+            out.write(dispatch_x(), x);
+        };
+        auto kf = kernel.function()->function();
+        xir::AST2XIRTranslationStatistics stats;
+        auto ir = xir::ast_to_xir_translate(kf, {.statistics = &stats});
+        expect(stats.cached_function_imports >= 1u);
+        expect(xir::xir_verify_module(ir.get()).succeeded());
     };
     "cache_identity_and_parallel_consumers"_test = [] {
         auto ast = make_cached_callable(true);
@@ -160,7 +182,26 @@ int main(int argc, char *argv[]) {
         auto retained_hash = hash(true);
         slot->set_coro_return_selector(7u);
         expect(hash(false) == ast_hash);
-        expect(hash(true) != retained_hash);
+        auto sel_hash = hash(true);
+        expect(sel_hash != retained_hash);
+        slot->set_coro_dedicated_slot_kind(xir::CoroDedicatedSlotKind::DEDICATED);
+        auto ded_hash = hash(true);
+        expect(ded_hash != sel_hash);
+        slot->set_coro_dedicated_slot_kind(xir::CoroDedicatedSlotKind::SHARED_READ);
+        auto sr_hash = hash(true);
+        expect(sr_hash != ded_hash);
+        static_cast<void>(function->create_metadata<xir::NoInlineMD>());
+        static_cast<void>(function->create_metadata<xir::SignatureConstraintMD>());
+        auto base_spawn_hash = hash(true);
+        auto *spawn_md = function->create_metadata<xir::CoroSpawnMD>();
+        spawn_md->descriptor = xir::CoroSpawnDescriptor{
+            .role = xir::CoroSpawnRole::JOB,
+            .job_index = 2u,
+            .name = "worker"};
+        auto spawn_hash = hash(true);
+        expect(spawn_hash != base_spawn_hash);
+        spawn_md->descriptor.name = "worker_renamed";
+        expect(hash(true) != spawn_hash);
     };
     "bound_argument_sorting_uses_ast_fallback"_test = [] {
         xir::Module module;

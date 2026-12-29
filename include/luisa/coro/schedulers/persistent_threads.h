@@ -5,6 +5,7 @@
 #pragma once
 
 #include <luisa/coro/coro_frame_storage.h>
+#include <luisa/coro/schedulers/detail/register_spawn.h>
 #include <luisa/coro/schedulers/detail/token_index.h>
 #include <luisa/dsl/coro_func.h>
 #include <luisa/coro/coro_scheduler.h>
@@ -635,7 +636,7 @@ private:
                                             false);
                                     }();
                                     if (matched_se != nullptr) {
-                                        coro_frame_run_register_spawn_jobs<Coro, Args...>(
+                                        detail::run_register_spawn_jobs<Coro, Args...>(
                                             coro,
                                             static_cast<size_t>(
                                                 matched_se - coro.graph().spawn_edges().data()),

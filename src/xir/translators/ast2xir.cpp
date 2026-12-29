@@ -8,6 +8,7 @@
 #include <luisa/xir/builder.h>
 #include <luisa/xir/special_register.h>
 #include <luisa/xir/metadata/comment.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/metadata/curve_basis.h>
 #include <luisa/xir/metadata/no_inline.h>
 #include <luisa/xir/metadata/signature_constraint.h>
@@ -2135,11 +2136,7 @@ private:
             _current.comments.clear();
             return _translate_statements(b, cdr);
         }
-        LUISA_ASSERT(_config.spawn_table != nullptr,
-                     "Coroutine $spawn outlining requires AST2XIRConfig::spawn_table.");
-
         const uint32_t site_id = _spawn_counter++;
-        auto *parent_def = _current.f;
         auto *parent_ast = _current.ast;
         auto saved_inline_rq = _current.inline_ray_query_loops;
 
@@ -2234,34 +2231,26 @@ private:
         }
 
         auto *site_fn = _module->create_callable(nullptr);
-        site_fn->set_name(luisa::format("__luisa_coro_spawn_site_{}", site_id));
+        site_fn->set_name(luisa::format("coro_spawn_site_{}", site_id));
         static_cast<void>(site_fn->create_metadata<SignatureConstraintMD>());
         static_cast<void>(site_fn->create_metadata<NoInlineMD>());
+        site_fn->create_metadata<CoroSpawnMD>()->descriptor = CoroSpawnDescriptor{
+            .role = CoroSpawnRole::SITE,
+            .job_index = 0u,
+            .name = luisa::string{ast_spawn->name()}};
 
         luisa::vector<Argument *> site_capture_args;
+        luisa::vector<luisa::string> capture_names;
         site_capture_args.reserve(captures.size());
+        capture_names.reserve(captures.size());
         for (size_t c = 0u; c < captures.size(); ++c) {
             auto &cap = captures[c];
             auto *a = site_fn->create_argument(cap.type, cap.is_lvalue);
             auto vname = parent_ast->get_variable_name(cap.var.uid());
-            a->set_name(vname.empty() ? luisa::format("__spawn_cap_{}", cap.var.uid()) : luisa::string{vname});
+            auto arg_name = vname.empty() ? luisa::format("__spawn_cap_{}", cap.var.uid()) : luisa::string{vname};
+            a->set_name(arg_name);
+            capture_names.emplace_back(std::move(arg_name));
             site_capture_args.emplace_back(a);
-        }
-
-        AST2XIRSpawnSiteRecord site_record{};
-        site_record.name = luisa::string{ast_spawn->name()};
-        site_record.parent_function = parent_def;
-        site_record.site_callable = site_fn;
-        site_record.captures.reserve(captures.size());
-        for (size_t c = 0u; c < captures.size(); ++c) {
-            auto vname = parent_ast->get_variable_name(captures[c].var.uid());
-            site_record.captures.emplace_back(AST2XIRSpawnCapture{
-                .name = vname.empty() ? luisa::format("__spawn_var_{}", captures[c].var.uid()) : luisa::string{vname},
-                .type = captures[c].type,
-                .is_lvalue = captures[c].is_lvalue,
-                .is_reference_arg = captures[c].is_reference_arg,
-                .is_resource = captures[c].is_resource,
-                .is_builtin = captures[c].is_builtin});
         }
 
         XIRBuilder sb;
@@ -2270,14 +2259,13 @@ private:
         for (size_t m = 0u; m < num_jobs; ++m) {
             auto &&job = ast_spawn->job(m);
             auto *job_fn = _module->create_callable(nullptr);
-            job_fn->set_name(luisa::format("__luisa_coro_spawn_job_{}_{}", site_id, m));
+            job_fn->set_name(luisa::format("coro_spawn_job_{}_{}", site_id, m));
             static_cast<void>(job_fn->create_metadata<SignatureConstraintMD>());
             static_cast<void>(job_fn->create_metadata<NoInlineMD>());
-
-            AST2XIRSpawnJobRecord job_record{};
-            job_record.name = job.name;
-            job_record.job_callable = job_fn;
-            job_record.job_index = static_cast<uint32_t>(m);
+            job_fn->create_metadata<CoroSpawnMD>()->descriptor = CoroSpawnDescriptor{
+                .role = CoroSpawnRole::JOB,
+                .job_index = static_cast<uint32_t>(m),
+                .name = job.name};
 
             // Collect per-job captured indices (preserving deterministic order).
             luisa::vector<uint32_t> job_capture_indices;
@@ -2286,7 +2274,6 @@ private:
                     job_capture_indices.emplace_back(it->second);
                 }
             }
-            job_record.capture_indices = job_capture_indices;
 
             luisa::vector<Value *> site_to_job_args;
             luisa::vector<Argument *> job_cap_args;
@@ -2294,7 +2281,7 @@ private:
             for (uint32_t cap_idx : job_capture_indices) {
                 auto &cap = captures[cap_idx];
                 auto *ja = job_fn->create_argument(cap.type, cap.is_lvalue);
-                ja->set_name(site_record.captures[cap_idx].name);
+                ja->set_name(capture_names[cap_idx]);
                 job_cap_args.emplace_back(ja);
                 site_to_job_args.emplace_back(site_capture_args[cap_idx]);
             }
@@ -2313,7 +2300,7 @@ private:
                     auto *ja = job_cap_args[ci];
                     if (cap.is_builtin) {
                         auto *local = jb.alloca_local(cap.type);
-                        local->set_name(site_record.captures[job_capture_indices[ci]].name);
+                        local->set_name(capture_names[job_capture_indices[ci]]);
                         jb.store(local, ja);
                         static_cast<void>(_current.variables.bind(cap.var, local));
                     } else {
@@ -2340,19 +2327,16 @@ private:
             }
 
             sb.call(nullptr, job_fn, site_to_job_args);
-            site_record.jobs.emplace_back(std::move(job_record));
         }
         sb.return_void();
 
         // Restore parent insertion context and call site_fn + stage writebacks.
-        auto *site_call = _commented(b.call(nullptr, site_fn, parent_call_args));
-        site_record.site_call = site_call;
+        static_cast<void>(_commented(b.call(nullptr, site_fn, parent_call_args)));
         for (auto &cap : captures) {
             if (cap.is_reference_arg) {
                 b.store(cap.parent_ref_arg, b.load(cap.type, cap.parent_operand));
             }
         }
-        _config.spawn_table->sites.emplace_back(std::move(site_record));
         _translate_statements(b, cdr);
     }
 

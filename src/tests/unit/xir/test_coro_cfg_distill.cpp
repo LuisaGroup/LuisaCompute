@@ -210,6 +210,52 @@ void reg_coro_cfg_distill() {
         expect(carries_saved(context_free, 0u)) << "oracle must expose the mismatched-return false liveness";
     };
 
+    "dedicated_slot_prevents_frame_slot_coalescing"_test = [] {
+        auto run_case = [](CoroDedicatedSlotKind kind) {
+            Module m;
+            BasicBlock *body;
+            auto *kernel = make_kernel_with_body(m, body);
+            auto *resume1 = kernel->create_basic_block();
+            auto *resume2 = kernel->create_basic_block();
+            XIRBuilder b;
+            auto one = uint{1u}, two = uint{2u};
+            auto *c1 = m.create_constant(Type::of<uint>(), &one);
+            auto *c2 = m.create_constant(Type::of<uint>(), &two);
+            b.set_insertion_point(body);
+            auto *slot_a = b.alloca_local(Type::of<uint>());
+            slot_a->set_coro_dedicated_slot_kind(kind);
+            auto *slot_b = b.alloca_local(Type::of<uint>());
+            b.store(slot_a, c1);
+            b.coro_suspend(1u, "s1", nullptr);
+            b.set_insertion_point(resume1);
+            b.coro_resume(1u, nullptr);
+            b.print("a = {}", {b.load(Type::of<uint>(), slot_a)});
+            b.store(slot_b, c2);
+            b.coro_suspend(2u, "s2", nullptr);
+            b.set_insertion_point(resume2);
+            b.coro_resume(2u, nullptr);
+            b.print("b = {}", {b.load(Type::of<uint>(), slot_b)});
+            b.return_void();
+            auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+            expect(cfg.succeeded());
+            size_t slot_idx_a = static_cast<size_t>(-1);
+            size_t slot_idx_b = static_cast<size_t>(-1);
+            for (const auto &fv : cfg.frame_values) {
+                if (fv.value == slot_a) { slot_idx_a = fv.slot; }
+                if (fv.value == slot_b) { slot_idx_b = fv.slot; }
+            }
+            expect(slot_idx_a != static_cast<size_t>(-1));
+            expect(slot_idx_b != static_cast<size_t>(-1));
+            return std::pair{slot_idx_a, slot_idx_b};
+        };
+        auto [none_a, none_b] = run_case(CoroDedicatedSlotKind::NONE);
+        expect(none_a == none_b) << "non-interfering regular slots should coalesce";
+        auto [ded_a, ded_b] = run_case(CoroDedicatedSlotKind::DEDICATED);
+        expect(ded_a != ded_b) << "DEDICATED slot must not coalesce with another slot";
+        auto [sr_a, sr_b] = run_case(CoroDedicatedSlotKind::SHARED_READ);
+        expect(sr_a != sr_b) << "SHARED_READ slot must not coalesce with another slot";
+    };
+
     "no_suspend_single_scope"_test = [] {
         // given: a function with no coroutine instructions
         Module m;

@@ -4,6 +4,7 @@
 
 #include <luisa/coro/coro_frame_storage.h>
 #include <luisa/coro/coro_scheduler.h>
+#include <luisa/coro/schedulers/detail/register_spawn.h>
 #include <luisa/dsl/coro_frame.h>
 #include <luisa/dsl/coro_func.h>
 #include <luisa/dsl/sugar.h>
@@ -76,7 +77,7 @@ private:
                         dispatch = std::move(dispatch).case_(
                             static_cast<uint>(n.token), [&, i, matched_se] {
                                 if (matched_se != nullptr) {
-                                    coro_frame_run_register_spawn_jobs<Coro, Args...>(
+                                    detail::run_register_spawn_jobs<Coro, Args...>(
                                         coroutine,
                                         static_cast<size_t>(matched_se - graph.spawn_edges().data()),
                                         frame, args...);

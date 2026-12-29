@@ -20,7 +20,6 @@ class CallableFunction;
 
 namespace luisa::compute::detail {
 struct CoroCompileCacheCodec;
-struct CoroGraphSpawnAccessor;
 }// namespace luisa::compute::detail
 
 namespace luisa::compute::coro {
@@ -39,7 +38,6 @@ inline constexpr luisa::string_view kCoroScheduleAsyncDomainAttr =
 /// Built from coro CFG analysis, split feedback, and materialization feedback.
 class LUISA_CORO_API CoroGraph {
     friend struct luisa::compute::detail::CoroCompileCacheCodec;
-    friend struct luisa::compute::detail::CoroGraphSpawnAccessor;
 
 public:
     /// A node in the coroutine graph — one per continuation scope.
@@ -337,6 +335,17 @@ public:
         xir::Module &m, const xir::CoroMaterializeInfo &info,
         const xir::CoroCfgDistillResult &cfg,
         const xir::CoroSplitInfo &split) noexcept;
+
+    /// Construct a validated multi-domain CoroGraph from assembled domain
+    /// descriptors, continuation nodes, edges, boundaries, and spawn/join edges.
+    [[nodiscard]] static CoroGraph assemble_multi_domain(
+        CoroCallGraph call_graph,
+        luisa::vector<FrameDomain> frame_domains,
+        luisa::vector<Node> nodes,
+        luisa::vector<Edge> edges,
+        luisa::vector<Boundary> boundaries,
+        luisa::vector<SpawnEdge> spawn_edges,
+        luisa::vector<JoinEdge> join_edges) noexcept;
 };
 
 }// namespace luisa::compute::coro

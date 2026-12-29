@@ -6,6 +6,7 @@
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/string_scratch.h>
 #include <luisa/ast/type.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/constant.h>
 #include <luisa/xir/special_register.h>
 #include <luisa/xir/undefined.h>
@@ -330,6 +331,11 @@ private:
                     attribute.value);
             }
             _main << "}";
+        }
+        for (size_t i = 0u; i < inst->bridge_slot_count(); ++i) {
+            _main << ", bridge access="
+                  << static_cast<uint32_t>(inst->bridge_slot_access(i))
+                  << " slot=" << _value_ident(inst->bridge_slot_value(i));
         }
     }
 
@@ -1078,6 +1084,13 @@ private:
                 case DerivedMetadataTag::CONTIGUOUS_COPY: {
                     auto &&d = static_cast<const ContiguousCopyMD *>(item)->descriptor;
                     s << luisa::format("contiguous_copy = {{count = {}, width = {}}}", d.element_count, d.vector_width);
+                    break;
+                }
+                case DerivedMetadataTag::CORO_SPAWN: {
+                    auto &&d = static_cast<const CoroSpawnMD *>(item)->descriptor;
+                    s << luisa::format("coro_spawn = {{role = {}, job_index = {}, name = \"{}\"}}",
+                                       d.role == CoroSpawnRole::SITE ? "site" : "job",
+                                       d.job_index, d.name);
                     break;
                 }
             }

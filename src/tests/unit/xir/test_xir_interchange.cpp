@@ -23,6 +23,7 @@
 #include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
+#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/translators/xir2text.h>
 #include <luisa/xir/translators/xir_interchange.h>
@@ -1396,6 +1397,189 @@ void reg_remaining_misc_instruction_round_trip() {
             auto restored = xir_from_bitcode(bitcode.bitcode);
             expect(restored.succeeded());
             if (restored.succeeded()) { expect(xir_to_interchange_text(restored.module.get()).text == encoded.text); }
+        }
+    };
+
+    "xir_interchange_and_verifier_coro_spawn_and_dedicated_slots"_test = [] {
+        Module module;
+        auto *root = module.create_callable(nullptr);
+        auto *site = module.create_callable(nullptr);
+        auto *job0 = module.create_callable(nullptr);
+        auto *job1 = module.create_callable(nullptr);
+
+        auto attach_spawn_attrs = [](Function *f, CoroSpawnRole role, uint32_t idx, luisa::string name) {
+            static_cast<void>(f->create_metadata<NoInlineMD>());
+            static_cast<void>(f->create_metadata<SignatureConstraintMD>());
+            f->create_metadata<CoroSpawnMD>()->descriptor = CoroSpawnDescriptor{
+                .role = role, .job_index = idx, .name = std::move(name)};
+        };
+        attach_spawn_attrs(site, CoroSpawnRole::SITE, 0u, "pair_site");
+        attach_spawn_attrs(job0, CoroSpawnRole::JOB, 0u, "first");
+        attach_spawn_attrs(job1, CoroSpawnRole::JOB, 1u, "second");
+
+        auto *sa = site->create_value_argument(Type::of<uint>());
+        auto *j0a = job0->create_value_argument(Type::of<uint>());
+        static_cast<void>(j0a);
+        {
+            XIRBuilder jb0;
+            jb0.set_insertion_point(job0->create_body_block());
+            jb0.return_void();
+            XIRBuilder jb1;
+            jb1.set_insertion_point(job1->create_body_block());
+            jb1.return_void();
+            XIRBuilder sb;
+            sb.set_insertion_point(site->create_body_block());
+            sb.call(nullptr, job0, {sa});
+            sb.call(nullptr, job1, {});
+            sb.return_void();
+            XIRBuilder rb;
+            rb.set_insertion_point(root->create_body_block());
+            auto *ded = rb.alloca_local(Type::of<uint>());
+            ded->set_coro_dedicated_slot(true);
+            auto *sr = rb.alloca_local(Type::of<uint>());
+            sr->set_coro_dedicated_slot_kind(CoroDedicatedSlotKind::SHARED_READ);
+            rb.call(nullptr, site, {rb.load(Type::of<uint>(), ded)});
+            const std::array bridge_acc{
+                CoroSuspendBridgeAccess::READ_WRITE,
+                CoroSuspendBridgeAccess::READ};
+            const std::array<Value *const, 2u> bridge_vals{ded, sr};
+            rb.coro_suspend(42u, "bridge_point", nullptr, {}, {}, {}, {}, bridge_acc, bridge_vals);
+            auto *res_bb = root->create_basic_block();
+            rb.set_insertion_point(res_bb);
+            rb.coro_resume(42u, nullptr);
+            rb.return_void();
+        }
+        expect(xir_verify_module(&module).succeeded());
+
+        auto verify_roundtrip = [&](const Module *decoded) {
+            expect(xir_verify_module(decoded).succeeded());
+            size_t found_ded = 0u, found_sr = 0u, found_site = 0u, found_job = 0u, found_bridge = 0u;
+            for (auto *f : decoded->function_list()) {
+                if (auto *md = f->find_metadata<CoroSpawnMD>()) {
+                    if (md->descriptor.role == CoroSpawnRole::SITE) {
+                        ++found_site;
+                        expect(md->descriptor.name == "pair_site");
+                    } else {
+                        ++found_job;
+                    }
+                }
+                for (auto *bb : f->basic_blocks()) {
+                    for (auto *inst : bb->instructions()) {
+                        if (inst->isa<AllocaInst>()) {
+                            auto k = static_cast<const AllocaInst *>(inst)->coro_dedicated_slot_kind();
+                            if (k == CoroDedicatedSlotKind::DEDICATED) { ++found_ded; }
+                            if (k == CoroDedicatedSlotKind::SHARED_READ) { ++found_sr; }
+                        } else if (inst->isa<CoroSuspendInst>()) {
+                            auto *sp = static_cast<const CoroSuspendInst *>(inst);
+                            if (sp->bridge_slot_count() == 2u) {
+                                expect(sp->bridge_slot_access(0u) == CoroSuspendBridgeAccess::READ_WRITE);
+                                expect(sp->bridge_slot_access(1u) == CoroSuspendBridgeAccess::READ);
+                                expect(sp->extensions().empty());
+                                ++found_bridge;
+                            }
+                        }
+                    }
+                }
+            }
+            expect(found_ded == 1u);
+            expect(found_sr == 1u);
+            expect(found_site == 1u);
+            expect(found_job == 2u);
+            expect(found_bridge == 1u);
+        };
+
+        auto text = xir_to_interchange_text(&module);
+        expect(text.succeeded());
+        if (text.succeeded()) {
+            auto dec_text = xir_from_interchange_text(text.text);
+            expect(dec_text.succeeded());
+            if (dec_text.succeeded()) {
+                verify_roundtrip(dec_text.module.get());
+                expect(xir_to_interchange_text(dec_text.module.get()).text == text.text);
+            }
+        }
+        auto bc = xir_to_bitcode(&module);
+        expect(bc.succeeded());
+        if (bc.succeeded()) {
+            auto dec_bc = xir_from_bitcode(bc.bitcode);
+            expect(dec_bc.succeeded());
+            if (dec_bc.succeeded()) {
+                verify_roundtrip(dec_bc.module.get());
+            }
+        }
+
+        // Negative 1: SHARED alloca cannot carry coro_dedicated_slot.
+        {
+            Module bad;
+            auto *f = bad.create_callable(nullptr);
+            XIRBuilder b;
+            b.set_insertion_point(f->create_body_block());
+            auto *sh = b.alloca_(Type::of<uint>(), AllocaOp::SHARED);
+            sh->set_coro_dedicated_slot(true);
+            b.return_void();
+            expect(!xir_verify_module(&bad).succeeded());
+        }
+        // Negative 2: CoroSpawnMD invalid on non-void callable or without NoInlineMD.
+        {
+            Module bad;
+            auto *f = bad.create_callable(Type::of<uint>());
+            f->create_metadata<CoroSpawnMD>()->descriptor =
+                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = "bad"};
+            XIRBuilder b;
+            b.set_insertion_point(f->create_body_block());
+            b.return_(bad.create_constant_zero(Type::of<uint>()));
+            expect(!xir_verify_module(&bad).succeeded());
+        }
+        // Negative 3: SITE body containing non-call instruction.
+        {
+            Module bad;
+            auto *site_b = bad.create_callable(nullptr);
+            auto *job_b = bad.create_callable(nullptr);
+            attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "bad_site");
+            attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "j0");
+            XIRBuilder jb;
+            jb.set_insertion_point(job_b->create_body_block());
+            jb.return_void();
+            XIRBuilder sb;
+            sb.set_insertion_point(site_b->create_body_block());
+            static_cast<void>(sb.alloca_local(Type::of<uint>()));
+            sb.call(nullptr, job_b, {});
+            sb.return_void();
+            expect(!xir_verify_module(&bad).succeeded());
+        }
+        // Negative 4: Direct call to JOB callable outside SITE.
+        {
+            Module bad;
+            auto *caller = bad.create_callable(nullptr);
+            auto *job_b = bad.create_callable(nullptr);
+            attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "j0");
+            XIRBuilder jb;
+            jb.set_insertion_point(job_b->create_body_block());
+            jb.return_void();
+            XIRBuilder cb;
+            cb.set_insertion_point(caller->create_body_block());
+            cb.call(nullptr, job_b, {});
+            cb.return_void();
+            expect(!xir_verify_module(&bad).succeeded());
+        }
+        // Negative 5: CoroSpawnMD attached to Module metadata is rejected.
+        {
+            Module bad;
+            bad.create_metadata<CoroSpawnMD>()->descriptor =
+                CoroSpawnDescriptor{.role = CoroSpawnRole::SITE, .job_index = 0u, .name = "mod_site"};
+            expect(!xir_verify_module(&bad).succeeded());
+        }
+        // Negative 6: CoroSuspendInst bridge slot must be a dedicated local AllocaInst.
+        {
+            Module bad;
+            auto *f = bad.create_callable(nullptr);
+            XIRBuilder b;
+            b.set_insertion_point(f->create_body_block());
+            auto *plain_slot = b.alloca_local(Type::of<uint>());
+            const std::array acc{CoroSuspendBridgeAccess::READ};
+            const std::array<Value *const, 1u> vals{plain_slot};
+            b.coro_suspend(1u, "bad_bridge", nullptr, {}, {}, {}, {}, acc, vals);
+            expect(!xir_verify_module(&bad).succeeded());
         }
     };
 

@@ -34,6 +34,9 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
+#include <luisa/xir/metadata/coro_spawn.h>
+#include <luisa/xir/metadata/no_inline.h>
+#include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/special_register.h>
 #include <luisa/xir/undefined.h>
 #include <luisa/xir/verifier.h>
@@ -676,8 +679,8 @@ template<typename Enum>
             auto *suspend =
                 static_cast<const CoroSuspendInst *>(instruction);
             return count ==
-                   suspend->operand_index_extension_binding_offset() +
-                       suspend->extension_binding_value_count();
+                   suspend->operand_index_bridge_slot_offset() +
+                       suspend->bridge_slot_count();
         }
         case DerivedInstructionTag::UNREACHABLE:
         case DerivedInstructionTag::RASTER_DISCARD:
@@ -783,8 +786,8 @@ template<typename Enum>
     if (tag == DerivedInstructionTag::CORO_SUSPEND) {
         auto *suspend =
             static_cast<const CoroSuspendInst *>(instruction);
-        if (suspend->operand_index_extension_binding_offset() +
-                suspend->extension_binding_value_count() !=
+        if (suspend->operand_index_bridge_slot_offset() +
+                suspend->bridge_slot_count() !=
             operands.size()) {
             return false;
         }
@@ -880,14 +883,33 @@ template<typename Enum>
         if (std::find(bound.begin(), bound.end(), false) != bound.end()) {
             return false;
         }
-        // Extension bindings have access-qualified operands and therefore
-        // cannot be checked by the legacy generic coroutine rule, which
-        // assumes that every trailing operand is an rvalue.
+        luisa::unordered_set<const Value *> seen_bridge_slots;
+        for (size_t i = 0u; i < suspend->bridge_slot_count(); ++i) {
+            auto access = suspend->bridge_slot_access(i);
+            auto *slot = suspend->bridge_slot_value(i);
+            if (static_cast<uint8_t>(access) >
+                    static_cast<uint8_t>(CoroSuspendBridgeAccess::READ_WRITE) ||
+                slot == nullptr || !slot->isa<AllocaInst>() ||
+                !typed_value_operand_valid(slot) ||
+                !seen_bridge_slots.emplace(slot).second) {
+                return false;
+            }
+            auto *alloca = static_cast<const AllocaInst *>(slot);
+            if (!alloca->is_local() || !alloca->coro_dedicated_slot()) {
+                return false;
+            }
+        }
+        // Extension bindings and bridge slots have access-qualified operands
+        // and therefore cannot be checked by the legacy generic coroutine rule,
+        // which assumes that every trailing operand is an rvalue.
         return true;
     }
     if (tag == DerivedInstructionTag::ALLOCA) {
         auto *alloca = static_cast<const AllocaInst *>(instruction);
         if (alloca->coro_return_selector() != 0u && (!alloca->is_local() || alloca->type() != Type::of<uint32_t>())) { return false; }
+        if (static_cast<uint8_t>(alloca->coro_dedicated_slot_kind()) >
+            static_cast<uint8_t>(CoroDedicatedSlotKind::SHARED_READ)) { return false; }
+        if (alloca->coro_dedicated_slot() && !alloca->is_local()) { return false; }
     }
     auto bindless_access = [&]() noexcept {
         switch (tag) {
@@ -1237,7 +1259,30 @@ public:
         bool external_function = false) noexcept {
         auto count = size_t{0u};
         auto copy_count = size_t{0u};
+        auto spawn_count = size_t{0u};
+        const CoroSpawnMD *spawn_md = nullptr;
         for (auto metadata : owner.metadata_list()) {
+            if (metadata->isa<CoroSpawnMD>()) {
+                ++spawn_count;
+                spawn_md = static_cast<const CoroSpawnMD *>(metadata);
+                const bool is_owner_function =
+                    function != nullptr && block == nullptr && instruction == nullptr &&
+                    &owner == static_cast<const MetadataListMixin *>(function);
+                if (!is_owner_function) {
+                    _error(function, block, instruction,
+                           "Coro-spawn metadata is only valid on a callable function definition.");
+                } else if (!function->isa<CallableFunction>() ||
+                           function->definition() == nullptr ||
+                           function->type() != nullptr) {
+                    _error(function, block, instruction,
+                           "Coro-spawn metadata requires a void callable function definition.");
+                }
+                if (!is_valid_coro_spawn_descriptor(spawn_md->descriptor)) {
+                    _error(function, block, instruction,
+                           "Coro-spawn metadata has an invalid descriptor.");
+                }
+                continue;
+            }
             if (metadata->isa<ContiguousCopyMD>()) {
                 ++copy_count;
                 if (!external_function) {
@@ -1299,6 +1344,90 @@ public:
         if (count != 0u && copy_count != 0u) {
             _error(function, block, instruction,
                    "An external function cannot combine strided-MMA and contiguous-copy semantics.");
+        }
+        if (spawn_count > 1u) {
+            _error(function, block, instruction,
+                   "Coro-spawn metadata must occur at most once per callable.");
+        }
+        if (spawn_count == 1u && function != nullptr && block == nullptr && instruction == nullptr &&
+            &owner == static_cast<const MetadataListMixin *>(function) &&
+            function->isa<CallableFunction>() && function->definition() != nullptr &&
+            function->type() == nullptr && is_valid_coro_spawn_descriptor(spawn_md->descriptor)) {
+            if (function->find_metadata<NoInlineMD>() == nullptr ||
+                function->find_metadata<SignatureConstraintMD>() == nullptr) {
+                _error(function, nullptr, nullptr,
+                       "Coro-spawn callable must carry NoInlineMD and SignatureConstraintMD.");
+            }
+            auto *def = function->definition();
+            if (spawn_md->descriptor.role == CoroSpawnRole::SITE) {
+                if (def->basic_blocks().count_size() != 1u || def->body_block() == nullptr) {
+                    _error(function, nullptr, nullptr,
+                           "Coro-spawn site callable must have exactly one basic block.");
+                } else {
+                    auto *bb = def->body_block();
+                    size_t expected_job_idx = 0u;
+                    for (auto *inst : bb->instructions()) {
+                        if (inst->is_terminator()) {
+                            if (!inst->isa<ReturnInst>() ||
+                                static_cast<const ReturnInst *>(inst)->return_value() != nullptr) {
+                                _error(function, bb, inst,
+                                       "Coro-spawn site callable must terminate with void return.");
+                            }
+                            continue;
+                        }
+                        if (!inst->isa<CallInst>() || inst->type() != nullptr) {
+                            _error(function, bb, inst,
+                                   "Coro-spawn site callable body may only contain void job calls.");
+                            continue;
+                        }
+                        auto *call = static_cast<const CallInst *>(inst);
+                        auto *callee = call->callee();
+                        auto *job_md = callee != nullptr && callee->isa<CallableFunction>() ?
+                                           callee->find_metadata<CoroSpawnMD>() :
+                                           nullptr;
+                        if (job_md == nullptr ||
+                            job_md->descriptor.role != CoroSpawnRole::JOB ||
+                            job_md->descriptor.job_index != expected_job_idx) {
+                            _error(function, bb, inst,
+                                   "Coro-spawn site calls must target job callables with contiguous job indices starting at 0.");
+                        }
+                        for (size_t ai = 0u; ai < call->argument_count(); ++ai) {
+                            auto *arg_val = call->argument(ai);
+                            if (arg_val == nullptr || !arg_val->isa<Argument>() ||
+                                static_cast<const Argument *>(arg_val)->parent_function() != function) {
+                                _error(function, bb, inst,
+                                       "Coro-spawn site job call arguments must be arguments of the site callable.");
+                            }
+                        }
+                        ++expected_job_idx;
+                    }
+                    if (expected_job_idx == 0u) {
+                        _error(function, bb, nullptr,
+                               "Coro-spawn site callable must invoke at least one job callable.");
+                    }
+                }
+            } else {
+                for (auto *use : function->use_list()) {
+                    auto *user = use == nullptr ? nullptr : use->user();
+                    if (user == nullptr || !user->isa<CallInst>()) {
+                        _error(function, nullptr, nullptr,
+                               "Coro-spawn job callable may only be referenced by a CallInst.");
+                        continue;
+                    }
+                    auto *call = static_cast<const CallInst *>(user);
+                    auto *caller_fn = call->parent_block() != nullptr ?
+                                          call->parent_block()->parent_function() :
+                                          nullptr;
+                    auto *caller_md = caller_fn != nullptr ?
+                                          caller_fn->find_metadata<CoroSpawnMD>() :
+                                          nullptr;
+                    if (use != call->operand_use(CallInst::operand_index_callee) ||
+                        caller_md == nullptr || caller_md->descriptor.role != CoroSpawnRole::SITE) {
+                        _error(caller_fn, call->parent_block(), call,
+                               "Coro-spawn job callable may only be called by a coro-spawn site callable.");
+                    }
+                }
+            }
         }
     }
 
