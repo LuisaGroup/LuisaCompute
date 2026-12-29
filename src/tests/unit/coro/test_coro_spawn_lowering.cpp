@@ -1453,5 +1453,201 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "spawn_wavefront_shared_async_domain_same_and_cross_frame_domains"_test = [&] {
+        struct SharedDomainCounts {
+            uint in_flight{0u};
+            uint peak{0u};
+            uint collisions{0u};
+            uint invalid{0u};
+            uint submitted{0u};
+            uint published{0u};
+            uint even_frames{0u};
+            uint odd_frames{0u};
+            std::array<uint, 4u> slot_owners{};
+        };
+        class SharedDomainProbe final : public WavefrontCoroSchedulerExtensionHandler {
+            SharedDomainCounts &_counts;
+            uint _limit;
+            bool _is_even;
+            luisa::vector<WavefrontCoroAsyncBatchTicket> _pending;
+
+        public:
+            SharedDomainProbe(SharedDomainCounts &counts, uint limit, bool is_even) noexcept
+                : _counts{counts}, _limit{limit}, _is_even{is_even} {}
+            [[nodiscard]] luisa::string_view name() const noexcept override {
+                return _is_even ? "shared-dom-even" : "shared-dom-odd";
+            }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return _limit; }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                ++_counts.submitted;
+                if (_is_even) { _counts.even_frames += ctx.frame_count; }
+                else { _counts.odd_frames += ctx.frame_count; }
+                const auto tk = ctx.async_ticket;
+                if (!tk.valid() || tk.slot_index >= _limit) {
+                    ++_counts.invalid;
+                } else {
+                    if (_counts.slot_owners[tk.slot_index] != 0u) { ++_counts.collisions; }
+                    ++_counts.slot_owners[tk.slot_index];
+                }
+                ++_counts.in_flight;
+                _counts.peak = std::max(_counts.peak, _counts.in_flight);
+                _pending.push_back(tk);
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &) noexcept override {
+                return false;
+            }
+            [[nodiscard]] bool wait_async_any(WavefrontCoroAsyncBatchTicket &tk) noexcept override {
+                if (_pending.empty()) { return false; }
+                tk = _pending.front();
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                ++_counts.published;
+                if (!_pending.empty() && ctx.async_ticket == _pending.front()) {
+                    const uint s = _pending.front().slot_index;
+                    if (s < _counts.slot_owners.size() && _counts.slot_owners[s] > 0u) {
+                        --_counts.slot_owners[s];
+                    }
+                    _pending.erase(_pending.begin());
+                } else {
+                    ++_counts.invalid;
+                }
+                if (_counts.in_flight > 0u) { --_counts.in_flight; }
+            }
+        };
+
+        constexpr uint N = 73u;
+        auto out_buf = device.create_buffer<uint>(N);
+
+        // (a) Two stages in same domain (both domain-0 and $spawn child) sharing a 1-slot async_domain.
+        for (bool use_spawn : {false, true}) {
+            Coroutine<void(Buffer<uint>)> coro = [use_spawn](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt val = tid + 10u;
+                auto body = [&] {
+                    UInt p = val * 2u;
+                    $if ((tid & 1u) == 0u) {
+                        $suspend("even_cut",
+                                 coro_stage("luisa.test.shared.even")
+                                     .read("p", p)
+                                     .blocking_async()
+                                     .async_domain("luisa.test.shared_cache"));
+                    } $else {
+                        $suspend("odd_cut",
+                                 coro_stage("luisa.test.shared.odd")
+                                     .read("p", p)
+                                     .blocking_async()
+                                     .async_domain("luisa.test.shared_cache"));
+                    };
+                    val = p + 3u;
+                };
+                if (use_spawn) {
+                    $spawn {
+                        $job("shared_child") { body(); };
+                    };
+                } else {
+                    body();
+                }
+                out.write(tid, val);
+            };
+            SharedDomainCounts counts{};
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 16u;
+            cfg.child_frame_capacity = 5u;
+            cfg.execution_block_size = 32u;
+            cfg.max_async_in_flight_batches = 1u;
+            WavefrontCoroScheduler wf{device, coro, cfg};
+            wf.register_extension_handler(
+                stream,
+                [&](WavefrontCoroExtensionPrepareContext &,
+                    const WavefrontCoroExtensionStage &stage)
+                    -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (stage.extension == nullptr) { return nullptr; }
+                    if (stage.extension->schema() == "luisa.test.shared.even") {
+                        return luisa::make_unique<SharedDomainProbe>(counts, 1u, true);
+                    }
+                    if (stage.extension->schema() == "luisa.test.shared.odd") {
+                        return luisa::make_unique<SharedDomainProbe>(counts, 1u, false);
+                    }
+                    return nullptr;
+                });
+            std::vector<uint> got(N, 0u);
+            stream << out_buf.copy_from(got.data()) << synchronize();
+            stream << wf(out_buf).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
+            expect(counts.peak == 1u);
+            expect(counts.collisions == 0u);
+            expect(counts.invalid == 0u);
+            expect(counts.submitted == counts.published);
+            expect(counts.even_frames == (N + 1u) / 2u);
+            expect(counts.odd_frames == N / 2u);
+            for (uint t = 0u; t < N; ++t) { expect(got[t] == 2u * (t + 10u) + 3u); }
+        }
+
+        // (b) Cross-frame-domain: Domain 0 stage + $spawn child-domain stage sharing 1-slot async_domain.
+        {
+            Coroutine<void(Buffer<uint>)> cross_coro = [](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt d0_v = tid + 5u;
+                $suspend("d0_shared",
+                         coro_stage("luisa.test.cross.d0")
+                             .read("v", d0_v)
+                             .blocking_async()
+                             .async_domain("luisa.test.cross_vt_cache"));
+                UInt c_res = 0u;
+                $spawn {
+                    $job("cross_child") {
+                        UInt cv = d0_v * 3u;
+                        $suspend("child_shared",
+                                 coro_stage("luisa.test.cross.child")
+                                     .read("v", cv)
+                                     .blocking_async()
+                                     .async_domain("luisa.test.cross_vt_cache"));
+                        c_res = cv + 7u;
+                    };
+                };
+                out.write(tid, d0_v + c_res);
+            };
+            SharedDomainCounts counts{};
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 16u;
+            cfg.child_frame_capacity = 8u;
+            cfg.execution_block_size = 32u;
+            cfg.max_async_in_flight_batches = 2u;
+            WavefrontCoroScheduler wf{device, cross_coro, cfg};
+            wf.register_extension_handler(
+                stream,
+                [&](WavefrontCoroExtensionPrepareContext &,
+                    const WavefrontCoroExtensionStage &stage)
+                    -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (stage.extension == nullptr) { return nullptr; }
+                    if (stage.extension->schema() == "luisa.test.cross.d0") {
+                        return luisa::make_unique<SharedDomainProbe>(counts, 1u, true);
+                    }
+                    if (stage.extension->schema() == "luisa.test.cross.child") {
+                        return luisa::make_unique<SharedDomainProbe>(counts, 1u, false);
+                    }
+                    return nullptr;
+                });
+            std::vector<uint> got(N, 0u);
+            stream << out_buf.copy_from(got.data()) << synchronize();
+            stream << wf(out_buf).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
+            expect(counts.peak == 1u);
+            expect(counts.collisions == 0u);
+            expect(counts.invalid == 0u);
+            expect(counts.submitted == counts.published);
+            expect(counts.even_frames == N);
+            expect(counts.odd_frames == N);
+            for (uint t = 0u; t < N; ++t) {
+                const uint d0 = t + 5u;
+                expect(got[t] == d0 + (d0 * 3u + 7u));
+            }
+        }
+    };
+
     return luisa::test::coro_test::run_tests(argc, argv);
 }

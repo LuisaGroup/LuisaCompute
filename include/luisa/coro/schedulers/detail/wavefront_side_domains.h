@@ -841,6 +841,10 @@ void WavefrontCoroScheduler<Args...>::_finalize_side_extension_handlers() noexce
             reg.execution = reg.handler->execution();
             reg.is_blocking_async =
                 reg.execution == WavefrontCoroExtensionExecution::blocking_async;
+            if (reg.is_blocking_async) {
+                reg.async_domain_index = _intern_async_domain(
+                    reg.stage, reg.handler.get(), "side_stage", active[k]);
+            }
             reg.next_queue_id = (k + 1u < active.size()) ?
                                     _side_extension_stages[active[k + 1u]].queue_id :
                                     target_node_q;
@@ -972,6 +976,15 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
             st.peak_queued_count = std::max(st.peak_queued_count, batch.frame_count);
         }
         _last_dispatch_stats.extension_count += batch.frame_count;
+        const size_t adom = reg.async_domain_index;
+        if (rt.domain_async_in_flight != nullptr && adom < rt.domain_async_in_flight->size() &&
+            (*rt.domain_async_in_flight)[adom] > 0u) {
+            --(*rt.domain_async_in_flight)[adom];
+        }
+        if (rt.domain_slot_busy != nullptr && adom < rt.domain_slot_busy->size() &&
+            batch.ticket.slot_index < (*rt.domain_slot_busy)[adom].size()) {
+            (*rt.domain_slot_busy)[adom][batch.ticket.slot_index] = 0u;
+        }
         rt.retired_async_buffers.emplace_back(std::move(batch.indices_buffer));
         rt.tails_dirty = true;
     };
@@ -1079,13 +1092,18 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
             const bool is_def = reg.handler != nullptr && reg.handler->defer_while_other_queues_nonempty();
             if (is_def != allow_deferred) { continue; }
             if (reg.is_blocking_async) {
-                const uint max_slots = std::max<uint>(
-                    1u, std::min(reg.handler->current_async_in_flight_limit(),
-                                 std::max<uint>(1u, _config.max_async_in_flight_batches)));
-                uint cur_in_flight = 0u;
-                for (const auto &b : rt.in_flight_async) {
-                    if (b.stage_idx == q.owner_index) { ++cur_in_flight; }
-                }
+                const size_t adom = reg.async_domain_index;
+                uint max_slots = (adom < _domain_max_async_slots.size()) ?
+                                     _domain_max_async_slots[adom] :
+                                     std::max<uint>(1u, _config.max_async_in_flight_batches);
+                max_slots = std::min(
+                    max_slots,
+                    std::max<uint>(1u, reg.handler->current_async_in_flight_limit()));
+                const uint cur_in_flight =
+                    (rt.domain_async_in_flight != nullptr &&
+                     adom < rt.domain_async_in_flight->size()) ?
+                        (*rt.domain_async_in_flight)[adom] :
+                        0u;
                 if (cur_in_flight >= max_slots) { continue; }
             }
         } else if (allow_deferred) {
@@ -1169,22 +1187,27 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
                     _side_ring_slots, indices_buf,
                     make_uint4(q.ring_base, q.ring_cap, head, count))
                     .dispatch(count);
-        const uint max_slots = std::max<uint>(
-            1u, std::min(reg.handler->current_async_in_flight_limit(),
-                         std::max<uint>(1u, _config.max_async_in_flight_batches)));
-        uint picked_slot = 0u;
-        for (; picked_slot < max_slots; ++picked_slot) {
-            bool in_use = false;
-            for (const auto &b : rt.in_flight_async) {
-                if (b.stage_idx == si && b.ticket.slot_index == picked_slot) {
-                    in_use = true;
+        const size_t adom = reg.async_domain_index;
+        uint max_slots = (adom < _domain_max_async_slots.size()) ?
+                             _domain_max_async_slots[adom] :
+                             std::max<uint>(1u, _config.max_async_in_flight_batches);
+        max_slots = std::min(
+            max_slots,
+            std::max<uint>(1u, reg.handler->current_async_in_flight_limit()));
+        uint picked_slot = max_slots;
+        if (rt.domain_slot_busy != nullptr && adom < rt.domain_slot_busy->size()) {
+            auto &busy = (*rt.domain_slot_busy)[adom];
+            const uint limit = std::min<uint>(max_slots, static_cast<uint>(busy.size()));
+            for (uint s = 0u; s < limit; ++s) {
+                if (busy[s] == 0u) {
+                    picked_slot = s;
                     break;
                 }
             }
-            if (!in_use) { break; }
         }
         LUISA_ASSERT(picked_slot < max_slots,
-                     "Side-domain async slot table exhausted for stage {}.", si);
+                     "Side-domain async slot table exhausted for stage {} (async_domain={}).",
+                     si, adom);
         const WavefrontCoroAsyncBatchTicket ticket{
             .slot_index = picked_slot,
             .generation = ++_next_async_generation};
@@ -1209,6 +1232,13 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
                 .async_ticket = ticket});
         }
         if (accepted) {
+            if (rt.domain_async_in_flight != nullptr && adom < rt.domain_async_in_flight->size()) {
+                ++(*rt.domain_async_in_flight)[adom];
+            }
+            if (rt.domain_slot_busy != nullptr && adom < rt.domain_slot_busy->size() &&
+                picked_slot < (*rt.domain_slot_busy)[adom].size()) {
+                (*rt.domain_slot_busy)[adom][picked_slot] = 1u;
+            }
             using AsyncBatch = typename SideDispatchRuntime::AsyncBatch;
             rt.in_flight_async.emplace_back(AsyncBatch{
                 .stage_idx = si,

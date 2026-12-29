@@ -469,6 +469,7 @@ private:
         uint32_t next_queue_id{detail::kWavefrontInvalidQueue};
         WavefrontCoroExtensionExecution execution{WavefrontCoroExtensionExecution::stage};
         bool is_blocking_async{false};
+        size_t async_domain_index{0u};
         luisa::vector<size_t> before_resume_chain;
         size_t stats_index{0u};
     };
@@ -486,6 +487,8 @@ private:
         luisa::vector<AsyncBatch> in_flight_async;
         luisa::vector<Buffer<uint>> retired_async_buffers;
         luisa::vector<luisa::vector<uint32_t>> pending_uploads;
+        luisa::vector<uint> *domain_async_in_flight{nullptr};
+        luisa::vector<luisa::vector<uint8_t>> *domain_slot_busy{nullptr};
     };
     luisa::vector<SideExtStage> _side_extension_stages;
     luisa::vector<luisa::vector<ExtensionRoute>> _side_extension_routes;
@@ -2926,6 +2929,38 @@ private:
         // enqueued during preparation can still reference its owned resources.
     }
 
+    [[nodiscard]] size_t _intern_async_domain(
+        const WavefrontCoroExtensionStage &stage,
+        const ExtensionHandler *handler,
+        luisa::string_view fallback_prefix,
+        size_t fallback_index) noexcept {
+        luisa::string domain_name;
+        if (handler != nullptr && !handler->async_domain().empty()) {
+            domain_name = luisa::string{handler->async_domain()};
+        } else if (stage.dataflow != nullptr && !stage.dataflow->async_domain.empty()) {
+            domain_name = stage.dataflow->async_domain;
+        } else {
+            domain_name = luisa::format("__{}_{}", fallback_prefix, fallback_index);
+        }
+        auto it = std::find(_async_domain_names.begin(),
+                            _async_domain_names.end(), domain_name);
+        size_t dom_idx = 0u;
+        if (it == _async_domain_names.end()) {
+            dom_idx = _async_domain_names.size();
+            _async_domain_names.emplace_back(std::move(domain_name));
+            const uint global_cap = std::max<uint>(1u, _config.max_async_in_flight_batches);
+            _domain_max_async_slots.emplace_back(global_cap);
+        } else {
+            dom_idx = static_cast<size_t>(it - _async_domain_names.begin());
+        }
+        if (handler != nullptr) {
+            const uint handler_max = std::max<uint>(1u, handler->max_async_in_flight_batches());
+            _domain_max_async_slots[dom_idx] =
+                std::min(_domain_max_async_slots[dom_idx], handler_max);
+        }
+        return dom_idx;
+    }
+
     void _finalize_extension_handlers() noexcept {
         if (_extension_handlers_finalized) { return; }
         _async_domain_names.clear();
@@ -3033,25 +3068,8 @@ private:
                             !registered.stage.dataflow->def.slots.empty();
                         registered.producer_continuation =
                             static_cast<uint>(boundary.from_index);
-                        luisa::string domain_name;
-                        if (!registered.handler->async_domain().empty()) {
-                            domain_name = luisa::string{
-                                registered.handler->async_domain()};
-                        } else if (registered.stage.dataflow != nullptr &&
-                                   !registered.stage.dataflow->async_domain.empty()) {
-                            domain_name = registered.stage.dataflow->async_domain;
-                        } else {
-                            domain_name = luisa::format("__stage_{}", active[i]);
-                        }
-                        auto it = std::find(_async_domain_names.begin(),
-                                            _async_domain_names.end(), domain_name);
-                        if (it == _async_domain_names.end()) {
-                            registered.async_domain_index = _async_domain_names.size();
-                            _async_domain_names.emplace_back(std::move(domain_name));
-                        } else {
-                            registered.async_domain_index = static_cast<size_t>(
-                                it - _async_domain_names.begin());
-                        }
+                        registered.async_domain_index = _intern_async_domain(
+                            registered.stage, registered.handler.get(), "stage", active[i]);
                     }
                     if (registered.handler->defer_while_other_queues_nonempty() &&
                         registered.stage.queue_index < _queue_deferred.size()) {
@@ -3150,16 +3168,13 @@ private:
             }
         }
         const uint slot_cap = std::max<uint>(_async_slot_count, 1u);
-        _domain_max_async_slots.assign(_async_domain_names.size(), slot_cap);
         for (auto &registered : _extension_stages) {
             if (!registered.is_blocking_async || registered.handler == nullptr) {
                 continue;
             }
             if (registered.async_domain_index < _domain_max_async_slots.size()) {
-                const uint handler_max =
-                    std::max<uint>(1u, registered.handler->max_async_in_flight_batches());
                 _domain_max_async_slots[registered.async_domain_index] = std::min(
-                    _domain_max_async_slots[registered.async_domain_index], handler_max);
+                    _domain_max_async_slots[registered.async_domain_index], slot_cap);
             }
         }
         bool any_filtered_advance = false;
@@ -3807,6 +3822,7 @@ private:
         luisa::vector<uint> deferred_target_count(nc, 0u);
         struct AsyncBatchSlot {
             bool active{false};
+            uint ticket_slot_index{0u};
             uint64_t generation{0u};
             uint64_t submit_seq{0u};
             uint64_t submit_time_ns{0u};
@@ -3822,6 +3838,15 @@ private:
         };
         luisa::vector<AsyncBatchSlot> async_slots(_async_slot_count);
         luisa::vector<uint> domain_async_in_flight(_async_domain_names.size(), 0u);
+        luisa::vector<luisa::vector<uint8_t>> domain_slot_busy(_async_domain_names.size());
+        for (size_t d = 0u; d < _async_domain_names.size(); ++d) {
+            const uint cap = (d < _domain_max_async_slots.size()) ?
+                                 std::max<uint>(1u, _domain_max_async_slots[d]) :
+                                 std::max<uint>(1u, _config.max_async_in_flight_batches);
+            domain_slot_busy[d].assign(cap, 0u);
+        }
+        side_rt.domain_async_in_flight = &domain_async_in_flight;
+        side_rt.domain_slot_busy = &domain_slot_busy;
         if (_domain_async_est_ms.size() < _async_domain_names.size()) {
             _domain_async_est_ms.resize(_async_domain_names.size(), 0.0);
         }
@@ -4711,17 +4736,25 @@ private:
                                                  bool from_wait = false,
                                                  const ExtensionHandler *expected_handler = nullptr) noexcept -> bool {
                 if (used_filtered_out != nullptr) { *used_filtered_out = false; }
-                if (!ticket.valid() || ticket.slot_index >= async_slots.size()) {
+                if (!ticket.valid()) {
                     return false;
                 }
-                auto &slot = async_slots[ticket.slot_index];
-                if (!slot.active || slot.generation != ticket.generation) {
+                size_t matched_idx = async_slots.size();
+                for (size_t s = 0u; s < async_slots.size(); ++s) {
+                    const auto &cand = async_slots[s];
+                    if (cand.active &&
+                        cand.ticket_slot_index == ticket.slot_index &&
+                        cand.generation == ticket.generation &&
+                        (expected_handler == nullptr ||
+                         _extension_stages[cand.stage_index].handler.get() == expected_handler)) {
+                        matched_idx = s;
+                        break;
+                    }
+                }
+                if (matched_idx >= async_slots.size()) {
                     return false;
                 }
-                if (expected_handler != nullptr &&
-                    _extension_stages[slot.stage_index].handler.get() != expected_handler) {
-                    return false;
-                }
+                auto &slot = async_slots[matched_idx];
                 if (online_timing_active &&
                     slot.async_domain_index < domain_async_est_ms.size() &&
                     slot.submit_time_ns != 0ull) {
@@ -4831,6 +4864,10 @@ private:
                     domain_async_in_flight[slot.async_domain_index] > 0u) {
                     --domain_async_in_flight[slot.async_domain_index];
                 }
+                if (slot.async_domain_index < domain_slot_busy.size() &&
+                    slot.ticket_slot_index < domain_slot_busy[slot.async_domain_index].size()) {
+                    domain_slot_busy[slot.async_domain_index][slot.ticket_slot_index] = 0u;
+                }
                 if (slot.blocks_compaction && in_flight_compaction_blocking_count > 0u) {
                     --in_flight_compaction_blocking_count;
                 }
@@ -4911,7 +4948,7 @@ private:
                         }
                         if (!ticket.valid()) {
                             ticket = WavefrontCoroAsyncBatchTicket{
-                                .slot_index = static_cast<uint>(s),
+                                .slot_index = async_slots[s].ticket_slot_index,
                                 .generation = async_slots[s].generation};
                         }
                         bool used_filtered = false;
@@ -4967,7 +5004,7 @@ private:
                 }
                 if (!ticket.valid()) {
                     ticket = WavefrontCoroAsyncBatchTicket{
-                        .slot_index = static_cast<uint>(target_slot),
+                        .slot_index = async_slots[target_slot].ticket_slot_index,
                         .generation = async_slots[target_slot].generation};
                 }
                 bool used_filtered = false;
@@ -6107,8 +6144,13 @@ private:
                             }
                         }
                         if (!launched_async_before_wait) {
-                            wait_and_complete_one_async(
-                                scan_count, scheduler_snapshot, _async_domain_names.size());
+                            if (!wait_and_complete_one_async(
+                                    scan_count, scheduler_snapshot, _async_domain_names.size()) &&
+                                _md_plan.has_spawn && !side_rt.in_flight_async.empty()) {
+                                static_cast<void>(_poll_side_async(
+                                    stream, pending_commands, side_rt, scheduler_snapshot,
+                                    true, report_stats));
+                            }
                             continue;
                         }
                         if (launched_from_aux &&
@@ -6139,8 +6181,13 @@ private:
                         }
                     }
                     if (aux_domain_blocked) {
-                        wait_and_complete_one_async(
-                            scan_count, scheduler_snapshot, blocking_domain);
+                        if (!wait_and_complete_one_async(
+                                scan_count, scheduler_snapshot, blocking_domain) &&
+                            _md_plan.has_spawn && !side_rt.in_flight_async.empty()) {
+                            static_cast<void>(_poll_side_async(
+                                stream, pending_commands, side_rt, scheduler_snapshot,
+                                true, report_stats));
+                        }
                         continue;
                     }
                     const uint aux_stage_count =
@@ -6880,8 +6927,31 @@ private:
                         LUISA_ASSERT(picked_slot < async_slots.size(),
                                      "No free async batch slot available while queue {} appeared eligible.",
                                      i);
+                        const size_t adom = registered.async_domain_index;
+                        uint domain_limit = (adom < _domain_max_async_slots.size()) ?
+                                                _domain_max_async_slots[adom] :
+                                                std::max<uint>(1u, _config.max_async_in_flight_batches);
+                        if (registered.handler != nullptr) {
+                            domain_limit = std::min(
+                                domain_limit,
+                                std::max<uint>(1u, registered.handler->current_async_in_flight_limit()));
+                        }
+                        uint ticket_slot = domain_limit;
+                        if (adom < domain_slot_busy.size()) {
+                            auto &busy = domain_slot_busy[adom];
+                            const uint limit = std::min<uint>(domain_limit, static_cast<uint>(busy.size()));
+                            for (uint s = 0u; s < limit; ++s) {
+                                if (busy[s] == 0u) {
+                                    ticket_slot = s;
+                                    break;
+                                }
+                            }
+                        }
+                        LUISA_ASSERT(ticket_slot < domain_limit,
+                                     "No free async domain slot available for domain {} while queue {} appeared eligible.",
+                                     adom, i);
                         const WavefrontCoroAsyncBatchTicket ticket{
-                            .slot_index = static_cast<uint>(picked_slot),
+                            .slot_index = ticket_slot,
                             .generation = ++next_async_generation};
                         CommandList *handler_commands = nullptr;
                         if (registered.handler->supports_command_list()) {
@@ -6938,6 +7008,7 @@ private:
                             }
                             async_slots[picked_slot] = AsyncBatchSlot{
                                 .active = true,
+                                .ticket_slot_index = ticket_slot,
                                 .generation = ticket.generation,
                                 .submit_seq = ++next_async_submit_seq,
                                 .submit_time_ns = online_timing_active ? steady_now_ns() : 0ull,
@@ -6958,6 +7029,10 @@ private:
                             }
                             if (registered.async_domain_index < domain_async_in_flight.size()) {
                                 ++domain_async_in_flight[registered.async_domain_index];
+                            }
+                            if (registered.async_domain_index < domain_slot_busy.size() &&
+                                ticket_slot < domain_slot_busy[registered.async_domain_index].size()) {
+                                domain_slot_busy[registered.async_domain_index][ticket_slot] = 1u;
                             }
                             if (blocks_compaction) {
                                 ++in_flight_compaction_blocking_count;
