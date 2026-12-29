@@ -1,0 +1,597 @@
+// Structured $spawn/$job/$jobs lowering, multi-domain CoroGraph, .lcc cache,
+// and StateMachine vs PersistentThreads parity tests.
+#include "ut/ut.hpp"
+#include "coro_test_utils.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <string>
+
+#include <luisa/luisa-compute.h>
+#include <luisa/ast/callable_library.h>
+#include <luisa/core/platform.h>
+#include <luisa/core/stl/filesystem.h>
+#include <luisa/coro/schedulers/persistent_threads.h>
+#include <luisa/coro/schedulers/state_machine.h>
+#include <luisa/dsl/coro_func.h>
+#include <luisa/dsl/sugar.h>
+
+using namespace luisa;
+using namespace luisa::compute;
+using namespace luisa::compute::coro;
+using namespace boost::ut;
+using namespace boost::ut::literals;
+
+struct SpawnPair {
+    float a;
+    uint b;
+};
+LUISA_STRUCT(SpawnPair, a, b) {};
+
+namespace {
+
+class ScopedEnvVar {
+    std::string _name;
+    bool _had_prev{false};
+    std::string _prev;
+
+public:
+    ScopedEnvVar(const char *name, const char *value)
+        : _name{name} {
+        if (const char *old = std::getenv(name); old != nullptr) {
+            _had_prev = true;
+            _prev = old;
+        }
+#ifdef _WIN32
+        _putenv_s(name, value == nullptr ? "" : value);
+#else
+        if (value == nullptr) {
+            ::unsetenv(name);
+        } else {
+            ::setenv(name, value, 1);
+        }
+#endif
+    }
+
+    ~ScopedEnvVar() {
+#ifdef _WIN32
+        _putenv_s(_name.c_str(), _had_prev ? _prev.c_str() : "");
+#else
+        if (_had_prev) {
+            ::setenv(_name.c_str(), _prev.c_str(), 1);
+        } else {
+            ::unsetenv(_name.c_str());
+        }
+#endif
+    }
+};
+
+class ScopedTempDir {
+    luisa::filesystem::path _path;
+
+public:
+    explicit ScopedTempDir(luisa::string_view suffix) {
+        std::error_code ec;
+        auto base = luisa::filesystem::temp_directory_path(ec);
+        auto ticks = static_cast<unsigned long long>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        _path = base / luisa::platform::path_from_narrow(
+                           luisa::format("luisa_{}_{}", suffix, ticks));
+        luisa::filesystem::create_directories(_path, ec);
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        luisa::filesystem::remove_all(_path, ec);
+    }
+
+    [[nodiscard]] luisa::string narrow() const {
+        return luisa::platform::path_to_narrow(_path);
+    }
+    [[nodiscard]] const luisa::filesystem::path &path() const noexcept { return _path; }
+};
+
+[[nodiscard]] const Statement *find_first_stmt(const ScopeStmt *scope, Statement::Tag tag) noexcept {
+    if (scope == nullptr) { return nullptr; }
+    for (const Statement *s : scope->statements()) {
+        if (s == nullptr) { continue; }
+        if (s->tag() == tag) { return s; }
+        if (s->tag() == Statement::Tag::IF) {
+            auto *ifs = static_cast<const IfStmt *>(s);
+            if (auto *r = find_first_stmt(ifs->true_branch(), tag)) { return r; }
+            if (auto *r = find_first_stmt(ifs->false_branch(), tag)) { return r; }
+        } else if (s->tag() == Statement::Tag::LOOP) {
+            if (auto *r = find_first_stmt(static_cast<const LoopStmt *>(s)->body(), tag)) { return r; }
+        } else if (s->tag() == Statement::Tag::FOR) {
+            if (auto *r = find_first_stmt(static_cast<const ForStmt *>(s)->body(), tag)) { return r; }
+        }
+    }
+    return nullptr;
+}
+
+}// namespace
+
+int main(int argc, char *argv[]) {
+    auto options = luisa::test::coro_test::parse_options(argc, argv);
+    auto dc = luisa::test::coro_test::create_device(options);
+    auto &device = dc.device;
+    auto stream = device.create_stream();
+
+    "spawn_ast_and_callable_library_roundtrip"_test = [] {
+        ScopedEnvVar disable_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
+        Coroutine<void(Buffer<uint>)> c = [](BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            UInt x = tid + 1u;
+            $spawn_with_name("site_alpha") {
+                $job_with_name("worker_0") {
+                    $if (x > 10u) { $break; };
+                    out.write(tid, x * 2u);
+                };
+                for (uint i = 0u; i < 3u; ++i) {
+                    dsl::job_(luisa::format("unroll_{}", i), [&, i] {
+                        $if (i == 2u) { $break; };
+                        out.atomic(tid).fetch_add(i + 1u);
+                    });
+                }
+            };
+        };
+        expect(c.function().may_spawn());
+        expect(find_first_stmt(c.function_builder()->body(), Statement::Tag::SPAWN) != nullptr);
+
+        CallableLibrary lib;
+        lib.add_callable("spawn_coro", c.function_builder());
+        auto bytes = lib.serialize();
+        expect(!bytes.empty());
+
+        CallableLibrary loaded;
+        loaded.load(bytes);
+        auto fb = loaded.get_function_builder("spawn_coro");
+        expect(fb != nullptr) << fatal;
+        expect(fb->function().may_spawn());
+        auto *sp = find_first_stmt(fb->body(), Statement::Tag::SPAWN);
+        expect(sp != nullptr) << fatal;
+        auto *spawn_stmt = static_cast<const SpawnStmt *>(sp);
+        expect(spawn_stmt->name() == "site_alpha");
+        expect(spawn_stmt->job_count() == 4u);
+        expect(spawn_stmt->job_name(0u) == "worker_0");
+        expect(spawn_stmt->job_name(1u) == "unroll_0");
+        expect(spawn_stmt->job_name(2u) == "unroll_1");
+        expect(spawn_stmt->job_name(3u) == "unroll_2");
+    };
+
+    "spawn_graph_detach_steal_widening_partial_and_nested"_test = [] {
+        ScopedEnvVar disable_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
+
+        // 1. Automatic detach: written buffer + unused local after $spawn, while domain 0 holds 4 live buffers loads
+        Coroutine<void(Buffer<uint>, Buffer<uint>)> detached_coro =
+            [](BufferUInt parent_only_buf, BufferUInt detached_out) {
+                UInt base = dispatch_id().x;
+                UInt p0 = parent_only_buf.read(base * 4u + 0u);
+                UInt p1 = parent_only_buf.read(base * 4u + 1u);
+                UInt p2 = parent_only_buf.read(base * 4u + 2u);
+                UInt p3 = parent_only_buf.read(base * 4u + 3u);
+                $suspend("before_detach");
+                UInt local_seed = base + 3u;
+                $spawn_with_name("det_site") {
+                    $job_with_name("det_job") {
+                        $suspend("inner_detached");
+                        detached_out.write(base, local_seed + 99u);
+                    };
+                };
+                parent_only_buf.write(base, p0 + p1 + p2 + p3);
+            };
+        {
+            const auto &g = detached_coro.graph();
+            expect(g.spawn_edge_count() == 1u) << fatal;
+            const auto &se = g.spawn_edge(0u);
+            expect(se.name == "det_site");
+            expect(!se.is_joined);
+            expect(!se.has_stolen_job);
+            expect(se.jobs.size() == 1u) << fatal;
+            expect(se.jobs[0].name == "det_job");
+            expect(!se.jobs[0].is_joined);
+            expect(g.frame_domain_count() == 2u) << fatal;
+            expect(g.frame_domain(0u).name == "root");
+            expect(g.frame_domain(1u).name == "det_site.det_job");
+            expect(g.domain_by_name("det_site.det_job") == &g.frame_domain(1u));
+            expect(g.domain_by_name("det_job") == &g.frame_domain(1u));
+            expect(!g.frame_domain(1u).parent_slot_field.has_value());
+            expect(g.join_edge_count() == 0u);
+            expect(g.frame_domain(1u).frame_desc.total_size() <
+                   g.frame_domain(0u).frame_desc.total_size());
+        }
+
+        // 2. Non-sugar chained spawn_("bidir").job(...) + First-Job Continuation Stealing + bool widening + partial struct writebacks
+        Coroutine<void(Buffer<uint>, Buffer<float>)> joined_coro =
+            [](BufferUInt out_u, BufferFloat out_f) {
+                UInt tid = dispatch_id().x;
+                UInt shared_val = tid + 10u;
+                Bool flag_a = false;
+                Bool3 flag3 = make_bool3(false, false, false);
+                Var<SpawnPair> pair;
+                pair.a = 0.0f;
+                pair.b = 0u;
+                UInt out0 = 0u;
+                dsl::spawn_("bidir")
+                    .job("walk_cam", [&] {
+                        out0 = shared_val * 2u;
+                    })
+                    .job("walk_light", [&] {
+                        flag_a = (shared_val & 1u) == 0u;
+                        flag3.x = true;
+                        pair.a = cast<float>(shared_val) + 0.5f;
+                    })
+                    .job("connect", [&] {
+                        flag3.z = (shared_val > 5u);
+                        pair.b = shared_val + 77u;
+                    });
+                out_u.write(tid, out0 + ite(flag_a, 1u, 0u) +
+                                     ite(flag3.x, 2u, 0u) + ite(flag3.z, 4u, 0u) + pair.b);
+                out_f.write(tid, pair.a);
+            };
+        {
+            const auto &g = joined_coro.graph();
+            expect(g.spawn_edge_count() == 1u) << fatal;
+            const auto &se = g.spawn_edge(0u);
+            expect(se.name == "bidir");
+            expect(se.is_joined);
+            expect(se.has_stolen_job);
+            expect(se.stolen_entry_node_index.has_value());
+            expect(se.join_token.has_value());
+            expect(g.node_by_name("bidir.walk_cam") != nullptr);
+            expect(g.node_by_name("bidir.walk_light") != nullptr);
+            expect(g.node_by_name("bidir.connect") != nullptr);
+            expect(g.node_by_name("bidir.join") != nullptr);
+            expect(g.domain_by_name("bidir.walk_light") != nullptr);
+            expect(g.domain_by_name("connect") != nullptr);
+            // walk_cam stolen into root; walk_light and connect form 2 child domains.
+            expect(se.jobs.size() == 2u) << fatal;
+            expect(se.jobs[0].name == "walk_light");
+            expect(se.jobs[1].name == "connect");
+            expect(g.frame_domain_count() == 3u) << fatal;
+            expect(g.join_edge_count() == 2u) << fatal;
+            for (const auto &je : g.join_edges()) {
+                for (const auto &m : je.writeback_mappings) {
+                    expect(!m.bit_offset.has_value());
+                    if (m.widened_bool) {
+                        expect(m.carrier_type == Type::of<uint32_t>());
+                    }
+                }
+            }
+            for (const auto &jg : se.jobs) {
+                expect(!jg.shared_read_mappings.empty());
+            }
+        }
+
+        // 3. Nested $spawn (depth == 2) & same-name suspend across domains keeps domain 0 priority
+        Coroutine<void(Buffer<uint>)> nested_coro = [](BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            UInt base = tid * 4u;
+            UInt s = 0u;
+            $spawn {
+                $job {
+                    $suspend("same_name");
+                    UInt inner_acc = base;
+                    $spawn {
+                        for (uint k = 0u; k < 2u; ++k) {
+                            $job {
+                                out.atomic(tid).fetch_add(inner_acc + k);
+                            };
+                        }
+                    };
+                    s = base + 1u;
+                };
+            };
+            $suspend("same_name");
+            out.atomic(tid).fetch_add(s);
+        };
+        {
+            const auto &g = nested_coro.graph();
+            bool has_depth2 = false;
+            for (const auto &fd : g.frame_domains()) {
+                if (fd.depth == 2u) { has_depth2 = true; }
+            }
+            expect(has_depth2);
+            const auto *primary = g.node_by_name("same_name");
+            expect(primary != nullptr) << fatal;
+            expect(primary->domain_id == 0u);
+            auto all_same = g.nodes_by_name("same_name");
+            expect(all_same.size() == 2u);
+        }
+    };
+
+    "spawn_lcc_cold_and_warm_cache_roundtrip"_test = [&] {
+        ScopedTempDir dir{"spawn_cache"};
+        auto dir_str = dir.narrow();
+        ScopedEnvVar cache_enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache_dir{"LUISA_CORO_COMPILE_CACHE_DIR", dir_str.c_str()};
+
+        auto make_cached_coro = []() {
+            return Coroutine<void(Buffer<uint>, uint)>{[](BufferUInt out, UInt n) {
+                UInt tid = dispatch_id().x;
+                UInt s1 = 0u;
+                $spawn {
+                    $job {
+                        $suspend("child_step");
+                        s1 = tid + 10u;
+                    };
+                    $job {
+                        $for (k, 0u, n) {
+                            out.atomic(tid).fetch_add(k + 1u);
+                        };
+                    };
+                };
+                out.atomic(tid).fetch_add(s1);
+            }};
+        };
+
+        constexpr uint N = 64u;
+        auto out_buf = device.create_buffer<uint>(N);
+        auto cold = make_cached_coro();
+        size_t lcc_count = 0u;
+        for (auto &entry : luisa::filesystem::directory_iterator(dir.path())) {
+            if (entry.path().extension() == ".lcc") { ++lcc_count; }
+        }
+        expect(lcc_count >= 1u);
+
+        auto warm = make_cached_coro();
+        expect(warm.graph().node_count() == cold.graph().node_count());
+        expect(warm.graph().frame_domain_count() == cold.graph().frame_domain_count());
+        expect(warm.graph().spawn_edge_count() == cold.graph().spawn_edge_count());
+        expect(warm.graph().join_edge_count() == cold.graph().join_edge_count());
+        for (size_t di = 0u; di < cold.graph().frame_domain_count(); ++di) {
+            expect(warm.graph().frame_domain(di).name == cold.graph().frame_domain(di).name);
+        }
+        expect(warm.subroutine_count() == cold.subroutine_count());
+
+        auto run_once = [&](const auto &coro, uint dynamic_n) {
+            std::array<uint, N> host{};
+            stream << out_buf.copy_from(host.data()) << synchronize();
+            StateMachineCoroScheduler sm{device, coro};
+            PersistentThreadsCoroScheduler pt{
+                device, coro,
+                PersistentThreadsCoroSchedulerConfig{.thread_count = N, .block_size = 64u}};
+            stream << sm(out_buf, dynamic_n).dispatch(N)
+                   << out_buf.copy_to(host.data()) << synchronize();
+            for (uint t = 0u; t < N; ++t) {
+                uint expected = (t + 10u) + (dynamic_n * (dynamic_n + 1u)) / 2u;
+                expect(host[t] == expected);
+            }
+            host.fill(0u);
+            stream << out_buf.copy_from(host.data()) << synchronize();
+            stream << pt(out_buf, dynamic_n).dispatch(N)
+                   << out_buf.copy_to(host.data()) << synchronize();
+            for (uint t = 0u; t < N; ++t) {
+                uint expected = (t + 10u) + (dynamic_n * (dynamic_n + 1u)) / 2u;
+                expect(host[t] == expected);
+            }
+        };
+        run_once(cold, 4u);
+        run_once(warm, 4u);
+    };
+
+    "spawn_state_machine_and_persistent_threads_execution_parity"_test = [&] {
+        constexpr uint N = 128u;
+        auto buf_u = device.create_buffer<uint>(N);
+        auto buf_f = device.create_buffer<float>(N);
+        auto buf_aux = device.create_buffer<uint>(N * 4u);
+
+        // Shared Callable chain with Var<uint>& (UInt&) and BufferVar
+        Callable leaf_spawn = [](UInt &io_val, BufferUInt aux, UInt tid, UInt extra) {
+            UInt local_k = io_val + extra;
+            UInt wb = io_val;
+            $spawn {
+                $job {
+                    $suspend("callable_job0");
+                    wb = local_k * 3u + 1u;
+                };
+                $job {
+                    $for (i, 0u, tid & 3u) {
+                        aux.atomic(tid).fetch_add(i + local_k);
+                    };
+                };
+            };
+            io_val = wb;
+        };
+        Callable mid_call = [&](UInt &v, BufferUInt aux, UInt tid) {
+            leaf_spawn(v, aux, tid, 5u);
+        };
+
+        Coroutine<void(Buffer<uint>, Buffer<float>, Buffer<uint>)> main_coro =
+            [&](BufferUInt out_u, BufferFloat out_f, BufferUInt aux) {
+                UInt tid = dispatch_id().x;
+                // Loop re-entry + conditional write preserving pre-spawn value + bool/struct split + break
+                UInt acc = 10u;
+                Bool3 b3 = make_bool3(false, false, false);
+                Var<SpawnPair> pair;
+                pair.a = 1.5f;
+                pair.b = 20u;
+                UInt stolen_out = 0u;
+                $for (step, 0u, 2u) {
+                    UInt base = acc + step * 3u;
+                    Int signed_cnt = cast<int>(tid % 5u) - 2;// -2, -1, 0, 1, 2 (tests negative clamp & count==0)
+                    $spawn {
+                        $job {
+                            $if (tid == 999999u) { $break; };
+                            $suspend("stolen_inner");
+                            stolen_out = base + 7u;
+                        };
+                        $job {
+                            $suspend("sib_inner");
+                            $if ((tid & 1u) == 0u) {
+                                b3.x = true;
+                                pair.a = pair.a + 2.0f;
+                            };
+                            // Early top-level break test inside static job
+                            $if (tid == 0u) { $break; };
+                            b3.z = true;
+                        };
+                        $job {
+                            pair.b = pair.b + base;
+                            // Nested $spawn inside $job with C++ recording-time unrolling
+                            $spawn {
+                                for (uint k = 0u; k < 2u; ++k) {
+                                    $job {
+                                        aux.atomic(N + tid).fetch_add(k + 10u);
+                                    };
+                                }
+                            };
+                        };
+                        for (uint r = 0u; r < 2u; ++r) {
+                            $job {
+                                UInt cnt = ite(signed_cnt > 0, cast<uint>(signed_cnt), 0u);
+                                $if (cnt == 0u) { $break; };
+                                $for (j, 0u, cnt) {
+                                    $if (j == 1u) { $break; };
+                                    aux.atomic(2u * N + tid).fetch_add(j + 100u + r);
+                                };
+                            };
+                        }
+                    };
+                    acc = stolen_out + (pair.b & 0xffu);
+                };
+                UInt callable_io = tid;
+                mid_call(callable_io, aux, tid);
+
+                // Verify dispatch_id inside detached job
+                UInt captured_tid = tid;
+                $spawn {
+                    $job {
+                        aux.write(3u * N + dispatch_id().x, captured_tid + 1u);
+                    };
+                };
+
+                out_u.write(tid, acc + callable_io +
+                                     ite(b3.x, 1u, 0u) + ite(b3.z, 2u, 0u));
+                out_f.write(tid, pair.a);
+            };
+
+        auto reference = [&](uint tid) {
+            uint acc = 10u;
+            bool b3x = false;
+            bool b3z = false;
+            float pa = 1.5f;
+            uint pb = 20u;
+            uint stolen_out = 0u;
+            uint aux1 = 0u, aux2 = 0u;
+            for (uint step = 0u; step < 2u; ++step) {
+                uint base = acc + step * 3u;
+                int signed_cnt = static_cast<int>(tid % 5u) - 2;
+                stolen_out = base + 7u;
+                if ((tid & 1u) == 0u) {
+                    b3x = true;
+                    pa += 2.0f;
+                }
+                if (tid != 0u) {
+                    b3z = true;
+                }
+                pb += base;
+                aux1 += 21u;
+                if (signed_cnt > 0) {
+                    uint cnt = static_cast<uint>(signed_cnt);
+                    for (uint r = 0u; r < 2u; ++r) {
+                        for (uint j = 0u; j < cnt; ++j) {
+                            if (j == 1u) { break; }
+                            aux2 += j + 100u + r;
+                        }
+                    }
+                }
+                acc = stolen_out + (pb & 0xffu);
+            }
+            uint cio = tid;
+            uint local_k = cio + 5u;
+            uint aux0 = 0u;
+            for (uint i = 0u; i < (tid & 3u); ++i) {
+                aux0 += i + local_k;
+            }
+            cio = local_k * 3u + 1u;
+            uint aux3 = tid + 1u;
+            uint exp_u = acc + cio + (b3x ? 1u : 0u) + (b3z ? 2u : 0u);
+            return std::tuple{exp_u, pa, aux0, aux1, aux2, aux3};
+        };
+
+        auto clear_buffers = [&] {
+            std::vector<uint> zero_u(N, 0u);
+            std::vector<float> zero_f(N, 0.0f);
+            std::vector<uint> zero_aux(4u * N, 0u);
+            stream << buf_u.copy_from(zero_u.data())
+                   << buf_f.copy_from(zero_f.data())
+                   << buf_aux.copy_from(zero_aux.data())
+                   << synchronize();
+        };
+
+        auto check_results = [&] {
+            std::vector<uint> got_u(N, 0u);
+            std::vector<float> got_f(N, 0.0f);
+            std::vector<uint> got_aux(4u * N, 0u);
+            stream << buf_u.copy_to(got_u.data())
+                   << buf_f.copy_to(got_f.data())
+                   << buf_aux.copy_to(got_aux.data())
+                   << synchronize();
+            for (uint t = 0u; t < N; ++t) {
+                auto [eu, ef, e0, e1, e2, e3] = reference(t);
+                expect(got_u[t] == eu);
+                expect(std::fabs(got_f[t] - ef) < 1e-5f);
+                expect(got_aux[t] == e0);
+                expect(got_aux[N + t] == e1);
+                expect(got_aux[2u * N + t] == e2);
+                expect(got_aux[3u * N + t] == e3);
+            }
+        };
+
+        StateMachineCoroScheduler sm{device, main_coro};
+        PersistentThreadsCoroScheduler pt{
+            device, main_coro,
+            PersistentThreadsCoroSchedulerConfig{.thread_count = N, .block_size = 64u}};
+
+        clear_buffers();
+        stream << sm(buf_u, buf_f, buf_aux).dispatch(N) << synchronize();
+        check_results();
+
+        clear_buffers();
+        stream << pt(buf_u, buf_f, buf_aux).dispatch(N) << synchronize();
+        check_results();
+    };
+
+    "spawn_desugared_chained_builder_and_names"_test = [&] {
+        extern Coroutine<void(Buffer<uint>)> make_desugared_spawn_coro();
+        auto desugared = make_desugared_spawn_coro();
+        const auto &g = desugared.graph();
+        expect(g.domain_by_name("desugar_chain.sib") != nullptr);
+        expect(g.domain_by_name("desugar_scope.detached_j") != nullptr);
+        expect(g.node_by_name("desugar_chain.stolen") != nullptr);
+        expect(g.spawn_edge_count() == 3u);
+
+        constexpr uint N = 64u;
+        auto out_buf = device.create_buffer<uint>(N);
+        std::array<uint, N> host{};
+
+        StateMachineCoroScheduler sm{device, desugared};
+        PersistentThreadsCoroScheduler pt{
+            device, desugared,
+            PersistentThreadsCoroSchedulerConfig{.thread_count = N, .block_size = 64u}};
+
+        host.fill(0u);
+        stream << out_buf.copy_from(host.data()) << synchronize();
+        stream << sm(out_buf).dispatch(N)
+               << out_buf.copy_to(host.data())
+               << synchronize();
+        for (uint t = 0u; t < N; ++t) {
+            expect(host[t] == t + 16u);
+        }
+
+        host.fill(0u);
+        stream << out_buf.copy_from(host.data()) << synchronize();
+        stream << pt(out_buf).dispatch(N)
+               << out_buf.copy_to(host.data())
+               << synchronize();
+        for (uint t = 0u; t < N; ++t) {
+            expect(host[t] == t + 16u);
+        }
+    };
+
+    return luisa::test::coro_test::run_tests(argc, argv);
+}

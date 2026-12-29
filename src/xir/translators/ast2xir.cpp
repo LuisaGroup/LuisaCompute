@@ -10,6 +10,7 @@
 #include <luisa/xir/metadata/comment.h>
 #include <luisa/xir/metadata/curve_basis.h>
 #include <luisa/xir/metadata/no_inline.h>
+#include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/translators/ast2xir.h>
 
 #include <luisa/ast/function_builder.h>
@@ -154,6 +155,7 @@ private:
     luisa::unordered_map<const Type *, Constant *> _generated_zero_constants;
     luisa::unordered_map<const Type *, Constant *> _generated_one_constants;
     Current _current;
+    uint32_t _spawn_counter{0u};
 
 private:
     void _prepare_inline_ray_query_loops() noexcept {
@@ -1925,6 +1927,435 @@ private:
         _translate_statements(b, cdr);
     }
 
+    [[nodiscard]] static bool _scope_has_top_level_break(const ScopeStmt *scope) noexcept {
+        if (scope == nullptr) { return false; }
+        for (const Statement *stmt : scope->statements()) {
+            if (stmt == nullptr) { continue; }
+            switch (stmt->tag()) {
+                case Statement::Tag::BREAK: return true;
+                case Statement::Tag::SCOPE:
+                    if (_scope_has_top_level_break(static_cast<const ScopeStmt *>(stmt))) {
+                        return true;
+                    }
+                    break;
+                case Statement::Tag::IF: {
+                    auto *ifs = static_cast<const IfStmt *>(stmt);
+                    if (_scope_has_top_level_break(ifs->true_branch()) ||
+                        _scope_has_top_level_break(ifs->false_branch())) {
+                        return true;
+                    }
+                    break;
+                }
+                case Statement::Tag::AUTO_DIFF:
+                    if (_scope_has_top_level_break(static_cast<const AutoDiffStmt *>(stmt)->body())) {
+                        return true;
+                    }
+                    break;
+                default:
+                    // Inner loops, switches, ray queries, and nested spawns trap their own breaks.
+                    break;
+            }
+        }
+        return false;
+    }
+
+    void _translate_job_body_block(XIRBuilder &b, const ScopeStmt *scope) noexcept {
+        auto old_bc = std::exchange(_current.break_continue_target, {});
+        if (_scope_has_top_level_break(scope)) {
+            auto *loop_inst = b.simple_loop();
+            auto *body_block = loop_inst->create_body_block();
+            auto *merge_block = loop_inst->create_merge_block();
+            _current.break_continue_target = {
+                .break_target = merge_block,
+                .continue_target = nullptr};
+            b.set_insertion_point(body_block);
+            _translate_statements(b, scope->statements());
+            if (!b.is_insertion_point_terminator()) {
+                b.break_(merge_block);
+            }
+            bool reaches_merge = false;
+            for (auto &&use : merge_block->use_list()) {
+                if (use->user() != loop_inst) {
+                    reaches_merge = true;
+                    break;
+                }
+            }
+            b.set_insertion_point(merge_block);
+            if (!reaches_merge) {
+                b.unreachable_();
+            }
+        } else {
+            _current.break_continue_target = {};
+            _translate_statements(b, scope->statements());
+        }
+        _current.break_continue_target = old_bc;
+    }
+
+    static void _collect_vars_in_scope(
+        const ScopeStmt *scope,
+        luisa::unordered_map<uint32_t, Variable> &var_by_uid,
+        luisa::vector<uint32_t> &order) noexcept {
+        if (scope == nullptr) { return; }
+        traverse_expressions<true>(
+            scope,
+            [&](const Expression *expr) noexcept {
+                if (expr != nullptr && expr->tag() == Expression::Tag::REF) {
+                    auto v = static_cast<const RefExpr *>(expr)->variable();
+                    if (var_by_uid.try_emplace(v.uid(), v).second) {
+                        order.emplace_back(v.uid());
+                    }
+                }
+            },
+            [](const Statement *) noexcept {},
+            [](const Statement *) noexcept {});
+    }
+
+    static void _collect_vars_in_expr(
+        const Expression *expr,
+        luisa::unordered_set<uint32_t> &out) noexcept {
+        if (expr == nullptr) { return; }
+        traverse_subexpressions(
+            expr,
+            [&](const Expression *sub) noexcept {
+                if (sub != nullptr && sub->tag() == Expression::Tag::REF) {
+                    out.emplace(static_cast<const RefExpr *>(sub)->variable().uid());
+                }
+            },
+            [](const Expression *) noexcept {});
+    }
+
+    static void _collect_vars_outside_stmt(
+        const Statement *stmt, const Statement *skip,
+        luisa::unordered_set<uint32_t> &out) noexcept {
+        if (stmt == nullptr || stmt == skip) { return; }
+        switch (stmt->tag()) {
+            case Statement::Tag::BREAK:
+            case Statement::Tag::CONTINUE:
+            case Statement::Tag::COMMENT: break;
+            case Statement::Tag::RETURN: {
+                _collect_vars_in_expr(static_cast<const ReturnStmt *>(stmt)->expression(), out);
+                break;
+            }
+            case Statement::Tag::SCOPE: {
+                for (auto *s : static_cast<const ScopeStmt *>(stmt)->statements()) {
+                    _collect_vars_outside_stmt(s, skip, out);
+                }
+                break;
+            }
+            case Statement::Tag::IF: {
+                auto *ifs = static_cast<const IfStmt *>(stmt);
+                _collect_vars_in_expr(ifs->condition(), out);
+                _collect_vars_outside_stmt(ifs->true_branch(), skip, out);
+                _collect_vars_outside_stmt(ifs->false_branch(), skip, out);
+                break;
+            }
+            case Statement::Tag::LOOP: {
+                auto *ls = static_cast<const LoopStmt *>(stmt);
+                _collect_vars_outside_stmt(ls->body(), skip, out);
+                break;
+            }
+            case Statement::Tag::EXPR: {
+                _collect_vars_in_expr(static_cast<const ExprStmt *>(stmt)->expression(), out);
+                break;
+            }
+            case Statement::Tag::SWITCH: {
+                auto *sw = static_cast<const SwitchStmt *>(stmt);
+                _collect_vars_in_expr(sw->expression(), out);
+                _collect_vars_outside_stmt(sw->body(), skip, out);
+                break;
+            }
+            case Statement::Tag::SWITCH_CASE:
+            case Statement::Tag::SWITCH_CASE_GROUP: {
+                auto *sc = static_cast<const SwitchCaseStmt *>(stmt);
+                for (auto *e : sc->expressions()) { _collect_vars_in_expr(e, out); }
+                _collect_vars_outside_stmt(sc->body(), skip, out);
+                break;
+            }
+            case Statement::Tag::SWITCH_DEFAULT: {
+                _collect_vars_outside_stmt(static_cast<const SwitchDefaultStmt *>(stmt)->body(), skip, out);
+                break;
+            }
+            case Statement::Tag::ASSIGN: {
+                auto *as = static_cast<const AssignStmt *>(stmt);
+                _collect_vars_in_expr(as->lhs(), out);
+                _collect_vars_in_expr(as->rhs(), out);
+                break;
+            }
+            case Statement::Tag::FOR: {
+                auto *fs = static_cast<const ForStmt *>(stmt);
+                _collect_vars_in_expr(fs->variable(), out);
+                _collect_vars_in_expr(fs->condition(), out);
+                _collect_vars_in_expr(fs->step(), out);
+                _collect_vars_outside_stmt(fs->body(), skip, out);
+                break;
+            }
+            case Statement::Tag::RAY_QUERY: {
+                auto *rq = static_cast<const RayQueryStmt *>(stmt);
+                _collect_vars_in_expr(rq->query(), out);
+                _collect_vars_outside_stmt(rq->on_triangle_candidate(), skip, out);
+                _collect_vars_outside_stmt(rq->on_procedural_candidate(), skip, out);
+                break;
+            }
+            case Statement::Tag::SUSPEND: {
+                auto *su = static_cast<const SuspendStmt *>(stmt);
+                for (auto &&fe : su->frame_exports()) { _collect_vars_in_expr(fe.value, out); }
+                for (auto *bv : su->extension_binding_values()) { _collect_vars_in_expr(bv, out); }
+                break;
+            }
+            case Statement::Tag::AUTO_DIFF: {
+                _collect_vars_outside_stmt(static_cast<const AutoDiffStmt *>(stmt)->body(), skip, out);
+                break;
+            }
+            case Statement::Tag::SPAWN: {
+                auto *sp = static_cast<const SpawnStmt *>(stmt);
+                for (auto &&job : sp->jobs()) {
+                    _collect_vars_outside_stmt(&job->body, skip, out);
+                }
+                break;
+            }
+            case Statement::Tag::PRINT: {
+                for (auto *a : static_cast<const PrintStmt *>(stmt)->arguments()) {
+                    _collect_vars_in_expr(a, out);
+                }
+                break;
+            }
+            case Statement::Tag::DEBUG_BREAK: {
+                for (auto *w : static_cast<const DebugBreakStmt *>(stmt)->watches()) {
+                    _collect_vars_in_expr(w, out);
+                }
+                break;
+            }
+        }
+    }
+
+    void _translate_spawn_stmt(
+        XIRBuilder &b, const SpawnStmt *ast_spawn,
+        luisa::span<const Statement *const> cdr) noexcept {
+        if (ast_spawn->job_count() == 0u) {
+            _current.comments.clear();
+            return _translate_statements(b, cdr);
+        }
+        LUISA_ASSERT(_config.spawn_table != nullptr,
+                     "Coroutine $spawn outlining requires AST2XIRConfig::spawn_table.");
+
+        const uint32_t site_id = _spawn_counter++;
+        auto *parent_def = _current.f;
+        auto *parent_ast = _current.ast;
+        auto saved_inline_rq = _current.inline_ray_query_loops;
+
+        // Gather all variables outside ast_spawn and in each job body.
+        luisa::unordered_set<uint32_t> outside_uids;
+        _collect_vars_outside_stmt(parent_ast->body(), ast_spawn, outside_uids);
+        luisa::unordered_set<uint32_t> arg_uids;
+        for (auto ast_arg : parent_ast->arguments()) {
+            arg_uids.emplace(ast_arg.uid());
+        }
+
+        const size_t num_jobs = ast_spawn->job_count();
+        luisa::vector<luisa::unordered_map<uint32_t, Variable>> job_vars(num_jobs);
+        luisa::vector<luisa::vector<uint32_t>> job_var_order(num_jobs);
+        luisa::unordered_map<uint32_t, uint32_t> var_job_ref_count;
+        luisa::unordered_map<uint32_t, Variable> all_var_by_uid;
+        luisa::vector<uint32_t> all_var_order;
+
+        for (size_t m = 0u; m < num_jobs; ++m) {
+            _collect_vars_in_scope(&ast_spawn->job(m).body, job_vars[m], job_var_order[m]);
+            for (uint32_t uid : job_var_order[m]) {
+                var_job_ref_count[uid] += 1u;
+                if (all_var_by_uid.try_emplace(uid, job_vars[m].at(uid)).second) {
+                    all_var_order.emplace_back(uid);
+                }
+            }
+        }
+
+        struct CapturedVarPlan {
+            Variable var;
+            const Type *type{nullptr};
+            bool is_lvalue{false};
+            bool is_reference_arg{false};
+            bool is_resource{false};
+            bool is_builtin{false};
+            Value *parent_operand{nullptr};
+            Value *parent_ref_arg{nullptr};
+        };
+        luisa::vector<CapturedVarPlan> captures;
+        luisa::unordered_map<uint32_t, uint32_t> uid_to_capture_idx;
+
+        for (uint32_t uid : all_var_order) {
+            auto v = all_var_by_uid.at(uid);
+            bool captured = !v.is_local() ||
+                            arg_uids.contains(uid) ||
+                            outside_uids.contains(uid) ||
+                            var_job_ref_count[uid] > 1u;
+            if (!captured) { continue; }
+
+            CapturedVarPlan plan{};
+            plan.var = v;
+            plan.type = (v.type()->is_cooperative_vector_ref() ||
+                         v.type()->is_cooperative_matrix_ref()) ?
+                            Type::of<uint32_t>() :
+                            v.type();
+            if (auto *bound = _current.variables.lookup(v)) {
+                if (bound->type()->is_resource() || v.is_resource() || v.type()->is_custom()) {
+                    plan.is_resource = true;
+                    plan.is_lvalue = false;
+                    plan.parent_operand = bound;
+                } else if (bound->is_lvalue()) {
+                    plan.is_lvalue = true;
+                    if (bound->isa<Argument>() && static_cast<Argument *>(bound)->is_reference()) {
+                        plan.is_reference_arg = true;
+                        plan.parent_ref_arg = bound;
+                        auto *staged = b.alloca_local(plan.type);
+                        staged->set_name(luisa::format("__spawn_stage_{}_{}", site_id, uid));
+                        b.store(staged, b.load(plan.type, bound));
+                        plan.parent_operand = staged;
+                    } else {
+                        plan.parent_operand = bound;
+                    }
+                } else {
+                    plan.is_lvalue = false;
+                    plan.parent_operand = bound;
+                }
+            } else if (v.is_builtin()) {
+                plan.is_builtin = true;
+                plan.is_lvalue = false;
+                plan.parent_operand = _translate_builtin_variable(v);
+            } else {
+                LUISA_ERROR_WITH_LOCATION("Unresolved captured variable UID {} inside $spawn.", uid);
+            }
+            uid_to_capture_idx.emplace(uid, static_cast<uint32_t>(captures.size()));
+            captures.emplace_back(plan);
+        }
+
+        luisa::vector<Value *> parent_call_args;
+        parent_call_args.reserve(captures.size());
+        for (auto &cap : captures) {
+            parent_call_args.emplace_back(cap.parent_operand);
+        }
+
+        auto *site_fn = _module->create_callable(nullptr);
+        site_fn->set_name(luisa::format("__luisa_coro_spawn_site_{}", site_id));
+        static_cast<void>(site_fn->create_metadata<SignatureConstraintMD>());
+        static_cast<void>(site_fn->create_metadata<NoInlineMD>());
+
+        luisa::vector<Argument *> site_capture_args;
+        site_capture_args.reserve(captures.size());
+        for (size_t c = 0u; c < captures.size(); ++c) {
+            auto &cap = captures[c];
+            auto *a = site_fn->create_argument(cap.type, cap.is_lvalue);
+            auto vname = parent_ast->get_variable_name(cap.var.uid());
+            a->set_name(vname.empty() ? luisa::format("__spawn_cap_{}", cap.var.uid()) : luisa::string{vname});
+            site_capture_args.emplace_back(a);
+        }
+
+        AST2XIRSpawnSiteRecord site_record{};
+        site_record.name = luisa::string{ast_spawn->name()};
+        site_record.parent_function = parent_def;
+        site_record.site_callable = site_fn;
+        site_record.captures.reserve(captures.size());
+        for (size_t c = 0u; c < captures.size(); ++c) {
+            auto vname = parent_ast->get_variable_name(captures[c].var.uid());
+            site_record.captures.emplace_back(AST2XIRSpawnCapture{
+                .name = vname.empty() ? luisa::format("__spawn_var_{}", captures[c].var.uid()) : luisa::string{vname},
+                .type = captures[c].type,
+                .is_lvalue = captures[c].is_lvalue,
+                .is_reference_arg = captures[c].is_reference_arg,
+                .is_resource = captures[c].is_resource,
+                .is_builtin = captures[c].is_builtin});
+        }
+
+        XIRBuilder sb;
+        sb.set_insertion_point(site_fn->create_body_block());
+
+        for (size_t m = 0u; m < num_jobs; ++m) {
+            auto &&job = ast_spawn->job(m);
+            auto *job_fn = _module->create_callable(nullptr);
+            job_fn->set_name(luisa::format("__luisa_coro_spawn_job_{}_{}", site_id, m));
+            static_cast<void>(job_fn->create_metadata<SignatureConstraintMD>());
+            static_cast<void>(job_fn->create_metadata<NoInlineMD>());
+
+            AST2XIRSpawnJobRecord job_record{};
+            job_record.name = job.name;
+            job_record.job_callable = job_fn;
+            job_record.job_index = static_cast<uint32_t>(m);
+
+            // Collect per-job captured indices (preserving deterministic order).
+            luisa::vector<uint32_t> job_capture_indices;
+            for (uint32_t uid : job_var_order[m]) {
+                if (auto it = uid_to_capture_idx.find(uid); it != uid_to_capture_idx.end()) {
+                    job_capture_indices.emplace_back(it->second);
+                }
+            }
+            job_record.capture_indices = job_capture_indices;
+
+            luisa::vector<Value *> site_to_job_args;
+            luisa::vector<Argument *> job_cap_args;
+            job_cap_args.reserve(job_capture_indices.size());
+            for (uint32_t cap_idx : job_capture_indices) {
+                auto &cap = captures[cap_idx];
+                auto *ja = job_fn->create_argument(cap.type, cap.is_lvalue);
+                ja->set_name(site_record.captures[cap_idx].name);
+                job_cap_args.emplace_back(ja);
+                site_to_job_args.emplace_back(site_capture_args[cap_idx]);
+            }
+
+            // Translate job_fn body in an isolated Current context.
+            {
+                Current saved_current = std::exchange(
+                    _current,
+                    Current{.f = job_fn,
+                            .ast = parent_ast,
+                            .inline_ray_query_loops = saved_inline_rq});
+                XIRBuilder jb;
+                jb.set_insertion_point(job_fn->create_body_block());
+                for (size_t ci = 0u; ci < job_capture_indices.size(); ++ci) {
+                    auto &cap = captures[job_capture_indices[ci]];
+                    auto *ja = job_cap_args[ci];
+                    if (cap.is_builtin) {
+                        auto *local = jb.alloca_local(cap.type);
+                        local->set_name(site_record.captures[job_capture_indices[ci]].name);
+                        jb.store(local, ja);
+                        static_cast<void>(_current.variables.bind(cap.var, local));
+                    } else {
+                        static_cast<void>(_current.variables.bind(cap.var, ja));
+                    }
+                }
+                for (uint32_t uid : job_var_order[m]) {
+                    if (_current.variables.contains(job_vars[m].at(uid))) { continue; }
+                    auto v = job_vars[m].at(uid);
+                    auto *ltype = (v.type()->is_cooperative_vector_ref() ||
+                                   v.type()->is_cooperative_matrix_ref()) ?
+                                      Type::of<uint32_t>() :
+                                      v.type();
+                    auto *priv = jb.alloca_local(ltype);
+                    auto vname = parent_ast->get_variable_name(uid);
+                    priv->set_name(vname.empty() ? luisa::format("_reg_{}", uid) : vname);
+                    static_cast<void>(_current.variables.bind(v, priv));
+                }
+                _translate_job_body_block(jb, &job.body);
+                if (!jb.is_insertion_point_terminator()) {
+                    jb.return_void();
+                }
+                _current = std::move(saved_current);
+            }
+
+            sb.call(nullptr, job_fn, site_to_job_args);
+            site_record.jobs.emplace_back(std::move(job_record));
+        }
+        sb.return_void();
+
+        // Restore parent insertion context and call site_fn + stage writebacks.
+        auto *site_call = _commented(b.call(nullptr, site_fn, parent_call_args));
+        site_record.site_call = site_call;
+        for (auto &cap : captures) {
+            if (cap.is_reference_arg) {
+                b.store(cap.parent_ref_arg, b.load(cap.type, cap.parent_operand));
+            }
+        }
+        _config.spawn_table->sites.emplace_back(std::move(site_record));
+        _translate_statements(b, cdr);
+    }
+
     void _translate_for_stmt(XIRBuilder &b, const ForStmt *ast_for, luisa::span<const Statement *const> cdr) noexcept {
         auto var = _translate_expression(b, ast_for->variable(), false);
         auto inst = _commented(b.loop());
@@ -2047,6 +2478,10 @@ private:
                 case Statement::Tag::AUTO_DIFF: {
                     auto ast_auto_diff = static_cast<const AutoDiffStmt *>(car);
                     return _translate_autodiff_stmt(b, ast_auto_diff, cdr);
+                }
+                case Statement::Tag::SPAWN: {
+                    auto ast_spawn = static_cast<const SpawnStmt *>(car);
+                    return _translate_spawn_stmt(b, ast_spawn, cdr);
                 }
                 case Statement::Tag::PRINT: {
                     auto ast_print = static_cast<const PrintStmt *>(car);
@@ -2228,7 +2663,8 @@ public:
         // Only the canonical translator policy is compatible with preserved
         // XIR. Diagnostic legacy ray-query and raster paths keep AST lowering.
         if (_config.use_transformed_function_cache &&
-            _config.preserve_inline_ray_query_loops && !_config.raster_stage.has_value()) {
+            _config.preserve_inline_ray_query_loops && !_config.raster_stage.has_value() &&
+            !f.may_spawn()) {
             if (auto cache = f.builder()->resolve_xir_cache()) {
                 if (!_cache_importer) { _cache_importer = luisa::make_unique<AstXirCacheCloner>(*_module); }
                 auto *imported = _cache_importer->import(cache.get());

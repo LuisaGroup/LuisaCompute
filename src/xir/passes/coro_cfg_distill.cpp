@@ -23,6 +23,7 @@
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/store.h>
+#include <luisa/xir/metadata/comment.h>
 #include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/coro_cfg_distill.h>
@@ -247,9 +248,14 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
                     h.add_pointer(operand->value());
                 }
                 switch (instruction->derived_instruction_tag()) {
-                    case DerivedInstructionTag::ALLOCA:
-                        h.add(static_cast<const AllocaInst *>(instruction)->coro_return_selector());
+                    case DerivedInstructionTag::ALLOCA: {
+                        auto *alloca = static_cast<const AllocaInst *>(instruction);
+                        h.add(alloca->coro_return_selector());
+                        auto *comment_md = alloca->find_metadata<CommentMD>();
+                        h.add(comment_md != nullptr &&
+                              comment_md->comment().starts_with("luisa.coro.dedicated_slot"));
                         break;
+                    }
                     case DerivedInstructionTag::CORO_SUSPEND: {
                         auto *suspend =
                             static_cast<const CoroSuspendInst *>(instruction);
@@ -732,14 +738,29 @@ static void color_frame_slots(CoroCfgDistillResult &result) noexcept {
         degrees[i] = interference[i].count_size();
     }
 
+    auto is_dedicated_slot_value = [&](size_t value_index) noexcept -> bool {
+        auto *val = result.frame_values[value_index].value;
+        if (auto *alloca = detail::trace_local_alloca(val)) {
+            if (auto *md = alloca->find_metadata<CommentMD>()) {
+                return md->comment().starts_with("luisa.coro.dedicated_slot");
+            }
+        }
+        return false;
+    };
+
     luisa::vector<const Type *> type_order;
     luisa::unordered_map<const Type *, luisa::vector<size_t>> values_by_type;
     luisa::vector<size_t> bool_values;
+    luisa::vector<size_t> dedicated_bool_values;
     for (size_t i = 0u; i < value_count; ++i) {
         auto *type = result.frame_values[i].type;
         result.frame_values[i].bit_offset.reset();
         if (type == Type::of<bool>()) {
-            bool_values.emplace_back(i);
+            if (is_dedicated_slot_value(i)) {
+                dedicated_bool_values.emplace_back(i);
+            } else {
+                bool_values.emplace_back(i);
+            }
             continue;
         }
         auto [iter, inserted] = values_by_type.try_emplace(type);
@@ -766,18 +787,21 @@ static void color_frame_slots(CoroCfgDistillResult &result) noexcept {
             });
         for (auto value_index : values) {
             auto &value = result.frame_values[value_index];
+            const bool dedicated = is_dedicated_slot_value(value_index);
             auto slot_index = static_cast<size_t>(-1);
-            for (auto candidate : slots_by_type[type]) {
-                auto conflict = false;
-                for (auto occupant : slot_occupants[candidate]) {
-                    if (interference[value_index].test(occupant)) {
-                        conflict = true;
+            if (!dedicated) {
+                for (auto candidate : slots_by_type[type]) {
+                    auto conflict = false;
+                    for (auto occupant : slot_occupants[candidate]) {
+                        if (interference[value_index].test(occupant)) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if (!conflict) {
+                        slot_index = candidate;
                         break;
                     }
-                }
-                if (!conflict) {
-                    slot_index = candidate;
-                    break;
                 }
             }
             if (slot_index == static_cast<size_t>(-1)) {
@@ -787,7 +811,9 @@ static void color_frame_slots(CoroCfgDistillResult &result) noexcept {
                         .name = value.name,
                         .type = value.type});
                 slot_occupants.emplace_back();
-                slots_by_type[type].emplace_back(slot_index);
+                if (!dedicated) {
+                    slots_by_type[type].emplace_back(slot_index);
+                }
             }
             value.slot = slot_index;
             slot_occupants[slot_index].emplace_back(value_index);
@@ -837,6 +863,15 @@ static void color_frame_slots(CoroCfgDistillResult &result) noexcept {
         value.slot = bool_lane_slots[lane_index];
         value.bit_offset = static_cast<uint32_t>(lane_index % 32u);
         bool_lane_occupants[lane_index].emplace_back(value_index);
+    }
+    for (auto value_index : dedicated_bool_values) {
+        auto &value = result.frame_values[value_index];
+        value.slot = result.frame_slots.size();
+        value.bit_offset = 0u;
+        result.frame_slots.emplace_back(
+            CoroCfgDistillResult::FrameSlot{
+                .name = value.name,
+                .type = Type::of<uint>()});
     }
     optimize_frame_slot_abi_order(result);
 }

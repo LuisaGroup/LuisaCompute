@@ -658,6 +658,25 @@ inline void suspend_impl(uint32_t token, const char *name,
 
 #define $suspend(...) ::luisa::compute::dsl::suspend_impl(__VA_ARGS__)
 
+#define $spawn                                                                    \
+    ::luisa::compute::detail::SpawnStmtBuilder::create_with_comment(              \
+        ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
+        [&]() noexcept -> void
+#define $spawn_with_name(spawn_name)                                              \
+    ::luisa::compute::detail::SpawnStmtBuilder::create_with_comment(              \
+        spawn_name,                                                               \
+        ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
+        [&]() noexcept -> void
+#define $job                                                                      \
+    ::luisa::compute::detail::SpawnJobStmtBuilder::create_with_comment(           \
+        ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
+        [&]() noexcept -> void
+#define $job_with_name(job_name)                                                  \
+    ::luisa::compute::detail::SpawnJobStmtBuilder::create_with_comment(           \
+        job_name,                                                                 \
+        ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
+        [&]() noexcept -> void
+
 #define $clc_work_stealing_1d(body) \
     ::luisa::compute::cluster_launch_control_work_stealing_1d([&](auto bx) noexcept -> void body)
 

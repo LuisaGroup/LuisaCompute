@@ -2,6 +2,7 @@
 
 #include <utility>
 
+#include <luisa/coro/coro_frame_storage.h>
 #include <luisa/coro/coro_scheduler.h>
 #include <luisa/dsl/coro_frame.h>
 #include <luisa/dsl/coro_func.h>
@@ -35,23 +36,57 @@ private:
             auto frame = coroutine.instantiate(dispatch_id());
             frame.target_token = 0u;
             coroutine[0u](frame, args...);
-            $while (!frame.is_terminated()) {
-                // A token identifies exactly one continuation. Preserve that
-                // exclusivity in the shader CFG instead of encoding it as a
-                // sequence of correlated independent `if`s. Besides avoiding
-                // O(N) predicate evaluation, the switch keeps continuation-
-                // local opaque objects (notably Vulkan ray queries) inside a
-                // region where their initialization structurally dominates
-                // every use.
-                auto dispatch = switch_(frame.target_token);
-                for (size_t i = 1u; i < coroutine.subroutine_count(); ++i) {
-                    dispatch = std::move(dispatch).case_(
-                        coroutine.trigger_token(i), [&, i] {
-                        coroutine[i](frame, args...);
-                    });
-                }
-                std::move(dispatch).default_([] {});
-            };
+            const auto &graph = coroutine.graph();
+            if (graph.spawn_edge_count() == 0u) {
+                $while (!frame.is_terminated()) {
+                    // A token identifies exactly one continuation. Preserve that
+                    // exclusivity in the shader CFG instead of encoding it as a
+                    // sequence of correlated independent `if`s. Besides avoiding
+                    // O(N) predicate evaluation, the switch keeps continuation-
+                    // local opaque objects (notably Vulkan ray queries) inside a
+                    // region where their initialization structurally dominates
+                    // every use.
+                    auto dispatch = switch_(frame.target_token);
+                    for (size_t i = 1u; i < coroutine.subroutine_count(); ++i) {
+                        dispatch = std::move(dispatch).case_(
+                            coroutine.trigger_token(i), [&, i] {
+                            coroutine[i](frame, args...);
+                        });
+                    }
+                    std::move(dispatch).default_([] {});
+                };
+            } else {
+                $while (!frame.is_terminated()) {
+                    auto dispatch = switch_(frame.target_token);
+                    for (size_t i = 1u; i < coroutine.subroutine_count(); ++i) {
+                        const auto &n = graph.node(i);
+                        if (n.domain_id != 0u ||
+                            n.role != CoroGraph::Node::Role::continuation) {
+                            continue;
+                        }
+                        const CoroGraph::SpawnEdge *matched_se = nullptr;
+                        for (size_t se_i = 0u; se_i < graph.spawn_edge_count(); ++se_i) {
+                            const auto &se = graph.spawn_edge(se_i);
+                            if (se.parent_domain_id == 0u &&
+                                se.after_spawn_node_index == n.index) {
+                                matched_se = &se;
+                                break;
+                            }
+                        }
+                        dispatch = std::move(dispatch).case_(
+                            static_cast<uint>(n.token), [&, i, matched_se] {
+                                if (matched_se != nullptr) {
+                                    coro_frame_run_register_spawn_jobs<Coro, Args...>(
+                                        coroutine,
+                                        static_cast<size_t>(matched_se - graph.spawn_edges().data()),
+                                        frame, args...);
+                                }
+                                coroutine[i](frame, args...);
+                            });
+                    }
+                    std::move(dispatch).default_([] {});
+                };
+            }
         };
         if (kernel.function()->name().empty()) {
             kernel.function()->set_name("state_machine");

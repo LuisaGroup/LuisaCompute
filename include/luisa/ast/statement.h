@@ -42,6 +42,7 @@ public:
         // Appended to preserve the binary representation of existing tags.
         // Uses SwitchCaseStmt/StmtVisitor, with several labels and one body.
         SWITCH_CASE_GROUP,
+        SPAWN,
     };
 
 private:
@@ -80,6 +81,7 @@ class ForStmt;
 class CommentStmt;
 class RayQueryStmt;
 class SuspendStmt;
+class SpawnStmt;
 class AutoDiffStmt;
 
 class PrintStmt;
@@ -109,6 +111,7 @@ struct LUISA_AST_API StmtVisitor {
     virtual void visit(const CommentStmt *) = 0;
     virtual void visit(const RayQueryStmt *) = 0;
     virtual void visit(const SuspendStmt *) = 0;
+    virtual void visit(const SpawnStmt *stmt);
     virtual void visit(const AutoDiffStmt *stmt);
     virtual void visit(const PrintStmt *stmt);
     virtual void visit(const DebugBreakStmt *stmt);
@@ -611,6 +614,40 @@ public:
     LUISA_STATEMENT_COMMON()
 };
 
+/// Structured coroutine spawn statement:
+/// `$spawn { $job { ... }; ... }`
+class LUISA_AST_API SpawnStmt : public Statement {
+    friend class CallableLibrary;
+    friend class detail::FunctionBuilder;
+
+public:
+    struct Job : public concepts::Noncopyable {
+        luisa::string name;
+        ScopeStmt body;
+    };
+
+private:
+    luisa::string _name;
+    luisa::vector<luisa::unique_ptr<Job>> _jobs;
+    ScopeStmt _staging_scope;
+
+private:
+    [[nodiscard]] uint64_t _compute_hash() const noexcept override;
+
+public:
+    explicit SpawnStmt(luisa::string name = {}) noexcept
+        : Statement{Tag::SPAWN}, _name{std::move(name)} {}
+    [[nodiscard]] luisa::string_view name() const noexcept { return _name; }
+    void set_name(luisa::string name) noexcept { _name = std::move(name); }
+    [[nodiscard]] size_t job_count() const noexcept { return _jobs.size(); }
+    [[nodiscard]] const Job &job(size_t i) const noexcept { return *_jobs[i]; }
+    [[nodiscard]] Job &job(size_t i) noexcept { return *_jobs[i]; }
+    [[nodiscard]] luisa::string_view job_name(size_t i) const noexcept { return _jobs[i]->name; }
+    [[nodiscard]] auto jobs() const noexcept { return luisa::span<const luisa::unique_ptr<Job>>{_jobs}; }
+    ScopeStmt *append_job(luisa::string name = {}) noexcept;
+    LUISA_STATEMENT_COMMON()
+};
+
 class LUISA_AST_API PrintStmt : public Statement {
     friend class CallableLibrary;
 
@@ -766,6 +803,14 @@ void traverse_expressions(
             for (auto *binding :
                  suspend_stmt->extension_binding_values()) {
                 do_visit(binding);
+            }
+            break;
+        }
+        case Statement::Tag::SPAWN: {
+            auto spawn_stmt = static_cast<const SpawnStmt *>(stmt);
+            for (auto &&job : spawn_stmt->jobs()) {
+                traverse_expressions<recurse_subexpr>(
+                    &job->body, visit, enter_stmt, exit_stmt);
             }
             break;
         }

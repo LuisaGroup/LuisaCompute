@@ -44,13 +44,14 @@ namespace coro_compile_cache_detail {
 constexpr std::array<std::byte, 8u> kCacheMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'C'}, std::byte{'O'},
     std::byte{'R'}, std::byte{'O'}, std::byte{'C'}, std::byte{0u}};
-constexpr uint32_t kCacheFormatVersion = 1u;
+constexpr uint32_t kCacheFormatVersion = 2u;
 // Also key on lowering semantics. The file format did not change, but
 // cached subroutines from earlier lowering passes must not be reused after
 // semantic fixes (merge-phi normalization, loop-redefined SSA spilling,
 // default full-XIR retention, xir2ast structured exit lowering,
-// scope-local return-dispatch reachability pruning and AST coro-feature propagation).
-constexpr uint32_t kCoroLoweringRevision = 5u;
+// scope-local return-dispatch reachability pruning, AST coro-feature propagation,
+// and structured $spawn multi-domain CoroGraph).
+constexpr uint32_t kCoroLoweringRevision = 8u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
@@ -356,6 +357,13 @@ public:
             }
             case Statement::Tag::AUTO_DIFF:
                 return self(self, static_cast<const AutoDiffStmt *>(stmt)->body(), d + 1u);
+            case Statement::Tag::SPAWN: {
+                auto *sp = static_cast<const SpawnStmt *>(stmt);
+                for (auto const &job : sp->jobs()) {
+                    if (!self(self, &job->body, d + 1u)) { return false; }
+                }
+                return true;
+            }
             case Statement::Tag::SUSPEND: {
                 auto *su = static_cast<const SuspendStmt *>(stmt);
                 for (auto const &fe : su->frame_exports()) {
@@ -735,9 +743,37 @@ struct CoroCompileCacheCodec {
         luisa::vector<std::byte> &out_meta) noexcept {
         MetaWriter body;
 
-        // Intern all types used by frame_desc & boundary bindings
-        for (auto const &f : result.frame_desc._fields) {
-            if (f.type == nullptr || body.intern_type(f.type) == UINT32_MAX) { return false; }
+        // Intern all types used by frame_desc, domain frame_descs, spawn/join mappings & boundary bindings
+        auto intern_frame_desc_types = [&](const CoroFrameDesc &fd) noexcept {
+            for (auto const &f : fd._fields) {
+                if (f.type == nullptr || body.intern_type(f.type) == UINT32_MAX) { return false; }
+            }
+            return true;
+        };
+        auto intern_mapping_types = [&](luisa::span<const coro::CoroGraph::SpawnFieldMapping> maps) noexcept {
+            for (auto const &m : maps) {
+                if (m.type == nullptr || m.carrier_type == nullptr ||
+                    body.intern_type(m.type) == UINT32_MAX ||
+                    body.intern_type(m.carrier_type) == UINT32_MAX) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!intern_frame_desc_types(result.frame_desc)) { return false; }
+        for (auto const &dom : result.graph._frame_domains) {
+            if (!intern_frame_desc_types(dom.frame_desc)) { return false; }
+        }
+        for (auto const &se : result.graph._spawn_edges) {
+            for (auto const &j : se.jobs) {
+                if (!intern_mapping_types(j.shared_read_mappings) ||
+                    !intern_mapping_types(j.seed_mappings)) {
+                    return false;
+                }
+            }
+        }
+        for (auto const &je : result.graph._join_edges) {
+            if (!intern_mapping_types(je.writeback_mappings)) { return false; }
         }
         for (auto const &b : result.graph._boundaries) {
             for (auto const &acc : b.bindings) {
@@ -757,29 +793,33 @@ struct CoroCompileCacheCodec {
             body.write<uint64_t>(static_cast<uint64_t>(idx));
         }
 
-        // CoroFrameDesc
-        body.write<uint64_t>(static_cast<uint64_t>(result.frame_desc._total_size));
-        body.write<uint32_t>(static_cast<uint32_t>(result.frame_desc._fields.size()));
-        for (auto const &f : result.frame_desc._fields) {
-            body.write_string(f.name);
-            body.write<uint32_t>(body.intern_type(f.type));
-        }
-        luisa::vector<std::pair<luisa::string_view, size_t>> extra_aliases;
-        for (auto const &[name, idx] : result.frame_desc._field_indices) {
-            if (idx >= result.frame_desc._fields.size()) { return false; }
-            if (result.frame_desc._fields[idx].name != name) {
-                extra_aliases.emplace_back(luisa::string_view{name}, idx);
+        // CoroFrameDesc helpers
+        auto write_frame_desc = [&](const CoroFrameDesc &fd) noexcept -> bool {
+            body.write<uint64_t>(static_cast<uint64_t>(fd._total_size));
+            body.write<uint32_t>(static_cast<uint32_t>(fd._fields.size()));
+            for (auto const &f : fd._fields) {
+                body.write_string(f.name);
+                body.write<uint32_t>(body.intern_type(f.type));
             }
-        }
-        luisa::sort(extra_aliases.begin(), extra_aliases.end(), [](auto const &a, auto const &b) noexcept {
-            if (a.second != b.second) { return a.second < b.second; }
-            return a.first < b.first;
-        });
-        body.write<uint32_t>(static_cast<uint32_t>(extra_aliases.size()));
-        for (auto const &[name, idx] : extra_aliases) {
-            body.write_string(name);
-            body.write<uint64_t>(static_cast<uint64_t>(idx));
-        }
+            luisa::vector<std::pair<luisa::string_view, size_t>> extra_aliases;
+            for (auto const &[name, idx] : fd._field_indices) {
+                if (idx >= fd._fields.size()) { return false; }
+                if (fd._fields[idx].name != name) {
+                    extra_aliases.emplace_back(luisa::string_view{name}, idx);
+                }
+            }
+            luisa::sort(extra_aliases.begin(), extra_aliases.end(), [](auto const &a, auto const &b) noexcept {
+                if (a.second != b.second) { return a.second < b.second; }
+                return a.first < b.first;
+            });
+            body.write<uint32_t>(static_cast<uint32_t>(extra_aliases.size()));
+            for (auto const &[name, idx] : extra_aliases) {
+                body.write_string(name);
+                body.write<uint64_t>(static_cast<uint64_t>(idx));
+            }
+            return true;
+        };
+        if (!write_frame_desc(result.frame_desc)) { return false; }
 
         // CoroGraph._call_graph
         auto const &cg = result.graph._call_graph;
@@ -802,6 +842,9 @@ struct CoroCompileCacheCodec {
             body.write<uint64_t>(static_cast<uint64_t>(node.index));
             body.write_string(node.name);
             body.write<uint64_t>(static_cast<uint64_t>(node.token));
+            body.write<uint64_t>(static_cast<uint64_t>(node.domain_id));
+            body.write<uint64_t>(static_cast<uint64_t>(node.depth));
+            body.write(node.role);
             body.write<uint8_t>(node.is_terminal ? 1u : 0u);
             body.write_u64_vec(node.input_fields);
             body.write_u64_vec(node.output_fields);
@@ -879,6 +922,79 @@ struct CoroCompileCacheCodec {
             }
         }
 
+        // CoroGraph multi-domain tables (_frame_domains, _spawn_edges, _join_edges)
+        auto write_opt_u64 = [&](const luisa::optional<size_t> &opt) noexcept {
+            body.write<uint8_t>(opt.has_value() ? 1u : 0u);
+            if (opt) { body.write<uint64_t>(static_cast<uint64_t>(*opt)); }
+        };
+        auto write_mappings = [&](luisa::span<const coro::CoroGraph::SpawnFieldMapping> maps) noexcept {
+            body.write<uint32_t>(static_cast<uint32_t>(maps.size()));
+            for (auto const &m : maps) {
+                body.write<uint64_t>(static_cast<uint64_t>(m.parent_field_index));
+                body.write<uint64_t>(static_cast<uint64_t>(m.child_field_index));
+                body.write_string(m.name);
+                body.write<uint32_t>(body.intern_type(m.type));
+                body.write<uint32_t>(body.intern_type(m.carrier_type));
+                body.write<uint8_t>(m.widened_bool ? 1u : 0u);
+                body.write_u32_vec(m.access_chain);
+                body.write<uint8_t>(m.bit_offset.has_value() ? 1u : 0u);
+                if (m.bit_offset) { body.write(*m.bit_offset); }
+            }
+        };
+
+        body.write<uint32_t>(static_cast<uint32_t>(result.graph._frame_domains.size()));
+        for (auto const &dom : result.graph._frame_domains) {
+            body.write<uint64_t>(static_cast<uint64_t>(dom.domain_id));
+            body.write<uint64_t>(static_cast<uint64_t>(dom.depth));
+            body.write<uint64_t>(static_cast<uint64_t>(dom.entry_node_index));
+            body.write_string(dom.name);
+            if (!write_frame_desc(dom.frame_desc)) { return false; }
+            write_opt_u64(dom.parent_slot_field);
+        }
+
+        body.write<uint32_t>(static_cast<uint32_t>(result.graph._spawn_edges.size()));
+        for (auto const &se : result.graph._spawn_edges) {
+            body.write<uint64_t>(static_cast<uint64_t>(se.site_index));
+            body.write<uint64_t>(static_cast<uint64_t>(se.from_node_index));
+            body.write<uint64_t>(static_cast<uint64_t>(se.after_spawn_node_index));
+            write_opt_u64(se.stolen_entry_node_index);
+            write_opt_u64(se.join_wait_node_index);
+            body.write_string(se.name);
+            body.write<uint64_t>(static_cast<uint64_t>(se.parent_domain_id));
+            body.write<uint64_t>(static_cast<uint64_t>(se.depth));
+            body.write<uint64_t>(static_cast<uint64_t>(se.spawn_token));
+            body.write<uint64_t>(static_cast<uint64_t>(se.after_spawn_token));
+            write_opt_u64(se.stolen_entry_token);
+            write_opt_u64(se.join_token);
+            body.write<uint8_t>(se.is_joined ? 1u : 0u);
+            body.write<uint8_t>(se.has_stolen_job ? 1u : 0u);
+            write_opt_u64(se.join_counter_field);
+            body.write<uint32_t>(static_cast<uint32_t>(se.jobs.size()));
+            for (auto const &j : se.jobs) {
+                body.write<uint64_t>(static_cast<uint64_t>(j.job_index));
+                body.write<uint64_t>(static_cast<uint64_t>(j.child_domain_id));
+                body.write<uint64_t>(static_cast<uint64_t>(j.child_entry_node_index));
+                body.write<uint64_t>(static_cast<uint64_t>(j.child_entry_token));
+                body.write_string(j.name);
+                body.write<uint8_t>(j.is_joined ? 1u : 0u);
+                write_mappings(j.shared_read_mappings);
+                write_mappings(j.seed_mappings);
+            }
+        }
+
+        body.write<uint32_t>(static_cast<uint32_t>(result.graph._join_edges.size()));
+        for (auto const &je : result.graph._join_edges) {
+            body.write<uint64_t>(static_cast<uint64_t>(je.site_index));
+            body.write<uint64_t>(static_cast<uint64_t>(je.job_index));
+            body.write<uint64_t>(static_cast<uint64_t>(je.child_domain_id));
+            body.write<uint64_t>(static_cast<uint64_t>(je.child_exit_node_index));
+            body.write<uint64_t>(static_cast<uint64_t>(je.child_exit_token));
+            body.write<uint64_t>(static_cast<uint64_t>(je.parent_domain_id));
+            body.write<uint64_t>(static_cast<uint64_t>(je.after_spawn_node_index));
+            body.write<uint64_t>(static_cast<uint64_t>(je.after_spawn_token));
+            write_mappings(je.writeback_mappings);
+        }
+
         // Prepend Type Table before meta body
         MetaWriter full;
         full.write<uint32_t>(static_cast<uint32_t>(body.types.size()));
@@ -927,41 +1043,45 @@ struct CoroCompileCacheCodec {
         }
         if (!r.read_u64_vec(out_xir_func_indices)) { return false; }
 
-        // CoroFrameDesc
-        uint64_t expected_total_size = 0u;
-        uint32_t field_count = 0u;
-        if (!r.read(expected_total_size) || !r.read(field_count) ||
-            field_count > coro_compile_cache_detail::kMaxMetaCount) {
-            return false;
-        }
-        out_result.frame_desc._reset();
-        out_result.frame_desc._fields.reserve(field_count);
-        for (uint32_t i = 0u; i < field_count; ++i) {
-            luisa::string name;
-            uint32_t tid = 0u;
-            const Type *ft = nullptr;
-            if (!r.read_string(name) || name.empty() ||
-                !r.read(tid) || !r.resolve_nonnull_type(tid, ft) ||
-                out_result.frame_desc._field_indices.contains(name)) {
+        // CoroFrameDesc reader
+        auto read_frame_desc = [&](CoroFrameDesc &fd) noexcept -> bool {
+            uint64_t expected_total_size = 0u;
+            uint32_t field_count = 0u;
+            if (!r.read(expected_total_size) || !r.read(field_count) ||
+                field_count > coro_compile_cache_detail::kMaxMetaCount) {
                 return false;
             }
-            out_result.frame_desc.add_field(std::move(name), ft);
-        }
-        if (out_result.frame_desc._total_size != static_cast<size_t>(expected_total_size)) {
-            return false;
-        }
-        uint32_t alias_count = 0u;
-        if (!r.read(alias_count) || alias_count > coro_compile_cache_detail::kMaxMetaCount) {
-            return false;
-        }
-        for (uint32_t i = 0u; i < alias_count; ++i) {
-            luisa::string name;
-            uint64_t idx = 0u;
-            if (!r.read_string(name) || name.empty() || !r.read(idx) ||
-                !out_result.frame_desc._add_alias(name, static_cast<size_t>(idx))) {
+            fd._reset();
+            fd._fields.reserve(field_count);
+            for (uint32_t i = 0u; i < field_count; ++i) {
+                luisa::string name;
+                uint32_t tid = 0u;
+                const Type *ft = nullptr;
+                if (!r.read_string(name) || name.empty() ||
+                    !r.read(tid) || !r.resolve_nonnull_type(tid, ft) ||
+                    fd._field_indices.contains(name)) {
+                    return false;
+                }
+                fd.add_field(std::move(name), ft);
+            }
+            if (fd._total_size != static_cast<size_t>(expected_total_size)) {
                 return false;
             }
-        }
+            uint32_t alias_count = 0u;
+            if (!r.read(alias_count) || alias_count > coro_compile_cache_detail::kMaxMetaCount) {
+                return false;
+            }
+            for (uint32_t i = 0u; i < alias_count; ++i) {
+                luisa::string name;
+                uint64_t idx = 0u;
+                if (!r.read_string(name) || name.empty() || !r.read(idx) ||
+                    !fd._add_alias(name, static_cast<size_t>(idx))) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!read_frame_desc(out_result.frame_desc)) { return false; }
 
         // CoroGraph._call_graph
         auto &cg = out_result.graph._call_graph;
@@ -1000,10 +1120,12 @@ struct CoroCompileCacheCodec {
         out_result.graph._name_to_index.clear();
         for (uint32_t i = 0u; i < node_count; ++i) {
             coro::CoroGraph::Node node;
-            uint64_t idx = 0u, tok = 0u;
+            uint64_t idx = 0u, tok = 0u, dom_id = 0u, dep = 0u;
             uint8_t is_term = 0u;
             if (!r.read(idx) || static_cast<size_t>(idx) != i ||
-                !r.read_string(node.name) || !r.read(tok) || !r.read(is_term) ||
+                !r.read_string(node.name) || !r.read(tok) ||
+                !r.read(dom_id) || !r.read(dep) || !r.read(node.role) ||
+                !r.read(is_term) ||
                 !r.read_u64_vec(node.input_fields) ||
                 !r.read_u64_vec(node.output_fields) ||
                 !r.read_u64_vec(node.relocation_fields) ||
@@ -1012,6 +1134,8 @@ struct CoroCompileCacheCodec {
             }
             node.index = i;
             node.token = static_cast<size_t>(tok);
+            node.domain_id = static_cast<size_t>(dom_id);
+            node.depth = static_cast<size_t>(dep);
             node.is_terminal = is_term != 0u;
             node.callable = nullptr;
             out_result.graph._nodes.push_back(std::move(node));
@@ -1185,6 +1309,140 @@ struct CoroCompileCacheCodec {
                 }
                 st.extension_index = static_cast<size_t>(ext_idx);
             }
+        }
+
+        // CoroGraph multi-domain tables
+        auto read_opt_u64 = [&](luisa::optional<size_t> &opt) noexcept -> bool {
+            uint8_t present = 0u;
+            if (!r.read(present)) { return false; }
+            if (present == 0u) {
+                opt.reset();
+                return true;
+            }
+            uint64_t val = 0u;
+            if (!r.read(val)) { return false; }
+            opt = static_cast<size_t>(val);
+            return true;
+        };
+        auto read_mappings = [&](luisa::vector<coro::CoroGraph::SpawnFieldMapping> &maps) noexcept -> bool {
+            uint32_t cnt = 0u;
+            if (!r.read(cnt) || cnt > coro_compile_cache_detail::kMaxMetaCount) { return false; }
+            maps.resize(cnt);
+            for (uint32_t i = 0u; i < cnt; ++i) {
+                auto &m = maps[i];
+                uint64_t pfi = 0u, cfi = 0u;
+                uint32_t tid = 0u, ctid = 0u;
+                uint8_t wb = 0u, has_bit = 0u;
+                if (!r.read(pfi) || !r.read(cfi) || !r.read_string(m.name) ||
+                    !r.read(tid) || !r.resolve_nonnull_type(tid, m.type) ||
+                    !r.read(ctid) || !r.resolve_nonnull_type(ctid, m.carrier_type) ||
+                    !r.read(wb) || !r.read_u32_vec(m.access_chain) || !r.read(has_bit)) {
+                    return false;
+                }
+                m.parent_field_index = static_cast<size_t>(pfi);
+                m.child_field_index = static_cast<size_t>(cfi);
+                m.widened_bool = wb != 0u;
+                if (has_bit != 0u) {
+                    uint32_t bo = 0u;
+                    if (!r.read(bo)) { return false; }
+                    m.bit_offset = bo;
+                }
+            }
+            return true;
+        };
+
+        uint32_t domain_count = 0u;
+        if (!r.read(domain_count) || domain_count > coro_compile_cache_detail::kMaxMetaCount) {
+            return false;
+        }
+        out_result.graph._frame_domains.resize(domain_count);
+        for (uint32_t di = 0u; di < domain_count; ++di) {
+            auto &dom = out_result.graph._frame_domains[di];
+            uint64_t did = 0u, dep = 0u, eni = 0u;
+            if (!r.read(did) || !r.read(dep) || !r.read(eni) ||
+                !r.read_string(dom.name) ||
+                !read_frame_desc(dom.frame_desc) ||
+                !read_opt_u64(dom.parent_slot_field)) {
+                return false;
+            }
+            dom.domain_id = static_cast<size_t>(did);
+            dom.depth = static_cast<size_t>(dep);
+            dom.entry_node_index = static_cast<size_t>(eni);
+        }
+
+        uint32_t spawn_edge_count = 0u;
+        if (!r.read(spawn_edge_count) || spawn_edge_count > coro_compile_cache_detail::kMaxMetaCount) {
+            return false;
+        }
+        out_result.graph._spawn_edges.resize(spawn_edge_count);
+        for (uint32_t si = 0u; si < spawn_edge_count; ++si) {
+            auto &se = out_result.graph._spawn_edges[si];
+            uint64_t sidx = 0u, fni = 0u, asni = 0u, pdid = 0u, dep = 0u, stok = 0u, astok = 0u;
+            uint8_t is_j = 0u, has_st = 0u;
+            uint32_t job_count = 0u;
+            if (!r.read(sidx) || !r.read(fni) || !r.read(asni) ||
+                !read_opt_u64(se.stolen_entry_node_index) ||
+                !read_opt_u64(se.join_wait_node_index) ||
+                !r.read_string(se.name) ||
+                !r.read(pdid) || !r.read(dep) || !r.read(stok) || !r.read(astok) ||
+                !read_opt_u64(se.stolen_entry_token) ||
+                !read_opt_u64(se.join_token) ||
+                !r.read(is_j) || !r.read(has_st) ||
+                !read_opt_u64(se.join_counter_field) ||
+                !r.read(job_count) || job_count > coro_compile_cache_detail::kMaxMetaCount) {
+                return false;
+            }
+            se.site_index = static_cast<size_t>(sidx);
+            se.from_node_index = static_cast<size_t>(fni);
+            se.after_spawn_node_index = static_cast<size_t>(asni);
+            se.parent_domain_id = static_cast<size_t>(pdid);
+            se.depth = static_cast<size_t>(dep);
+            se.spawn_token = static_cast<size_t>(stok);
+            se.after_spawn_token = static_cast<size_t>(astok);
+            se.is_joined = is_j != 0u;
+            se.has_stolen_job = has_st != 0u;
+            se.jobs.resize(job_count);
+            for (uint32_t ji = 0u; ji < job_count; ++ji) {
+                auto &j = se.jobs[ji];
+                uint64_t jidx = 0u, cdid = 0u, ceni = 0u, cetok = 0u;
+                uint8_t jj = 0u;
+                if (!r.read(jidx) || !r.read(cdid) || !r.read(ceni) || !r.read(cetok) ||
+                    !r.read_string(j.name) ||
+                    !r.read(jj) ||
+                    !read_mappings(j.shared_read_mappings) ||
+                    !read_mappings(j.seed_mappings)) {
+                    return false;
+                }
+                j.job_index = static_cast<size_t>(jidx);
+                j.child_domain_id = static_cast<size_t>(cdid);
+                j.child_entry_node_index = static_cast<size_t>(ceni);
+                j.child_entry_token = static_cast<size_t>(cetok);
+                j.is_joined = jj != 0u;
+            }
+        }
+
+        uint32_t join_edge_count = 0u;
+        if (!r.read(join_edge_count) || join_edge_count > coro_compile_cache_detail::kMaxMetaCount) {
+            return false;
+        }
+        out_result.graph._join_edges.resize(join_edge_count);
+        for (uint32_t jei = 0u; jei < join_edge_count; ++jei) {
+            auto &je = out_result.graph._join_edges[jei];
+            uint64_t sidx = 0u, jidx = 0u, cdid = 0u, ceni = 0u, cetok = 0u, pdid = 0u, asni = 0u, astok = 0u;
+            if (!r.read(sidx) || !r.read(jidx) || !r.read(cdid) ||
+                !r.read(ceni) || !r.read(cetok) || !r.read(pdid) ||
+                !r.read(asni) || !r.read(astok) ||
+                !read_mappings(je.writeback_mappings)) {
+                return false;
+            }
+            je.site_index = static_cast<size_t>(sidx);
+            je.job_index = static_cast<size_t>(jidx);
+            je.child_domain_id = static_cast<size_t>(cdid);
+            je.child_exit_node_index = static_cast<size_t>(ceni);
+            je.child_exit_token = static_cast<size_t>(cetok);
+            je.parent_domain_id = static_cast<size_t>(pdid);
+            je.after_spawn_node_index = static_cast<size_t>(asni);
+            je.after_spawn_token = static_cast<size_t>(astok);
         }
         return r.remaining() == 0u;
     }

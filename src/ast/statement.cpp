@@ -245,6 +245,24 @@ uint64_t AutoDiffStmt::_compute_hash() const noexcept {
     return _body.hash();
 }
 
+ScopeStmt *SpawnStmt::append_job(luisa::string name) noexcept {
+    auto job = luisa::make_unique<Job>();
+    job->name = std::move(name);
+    auto *ptr = &job->body;
+    _jobs.emplace_back(std::move(job));
+    return ptr;
+}
+
+uint64_t SpawnStmt::_compute_hash() const noexcept {
+    auto h = luisa::hash_value(_name);
+    h = luisa::hash_value(static_cast<uint64_t>(_jobs.size()), h);
+    for (auto &&job : _jobs) {
+        h = luisa::hash_value(job->name, h);
+        h = hash_value(job->body.hash(), h);
+    }
+    return h;
+}
+
 uint64_t PrintStmt::_compute_hash() const noexcept {
     auto h = luisa::hash_value(_format);
     for (auto &&e : _args) {
@@ -268,6 +286,10 @@ uint64_t DebugBreakStmt::_compute_hash() const noexcept {
 
 DebugBreakStmt::DebugBreakStmt(Wrapper *wrapper, luisa::vector<const Expression *> watches) noexcept
     : Statement{Tag::DEBUG_BREAK}, _wrapper{wrapper}, _watches{std::move(watches)} {}
+
+void StmtVisitor::visit(const SpawnStmt *stmt) {
+    LUISA_ERROR_WITH_LOCATION("SpawnStmt is not supported outside coroutine lowering.");
+}
 
 void StmtVisitor::visit(const AutoDiffStmt *stmt) {
     // reports error by default since it should be

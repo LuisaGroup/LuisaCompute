@@ -556,6 +556,16 @@ private:
                 _dup_scope(s->body(), ad->body());
                 break;
             }
+            case Statement::Tag::SPAWN: {
+                auto s = static_cast<const SpawnStmt *>(stmt);
+                auto sp = fb->spawn_(luisa::string{s->name()});
+                fb->push_spawn_scope(sp);
+                for (auto &&job : s->jobs()) {
+                    _dup_scope(&job->body, fb->spawn_job_(luisa::string{job->name}));
+                }
+                fb->pop_spawn_scope(sp);
+                break;
+            }
             case Statement::Tag::PRINT: {
                 auto s = static_cast<const PrintStmt *>(stmt);
                 luisa::vector<const Expression *> args;

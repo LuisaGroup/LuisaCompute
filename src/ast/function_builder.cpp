@@ -78,14 +78,20 @@ void FunctionBuilder::_append(const Statement *statement) noexcept {
 }
 
 void FunctionBuilder::break_() noexcept {
+    // At depth 0 inside a $job body, $break exits that job cleanly
+    // (lowered via a single-iteration wrapper loop in AST-to-XIR translation).
     _create_and_append_statement<BreakStmt>();
 }
 
 void FunctionBuilder::continue_() noexcept {
+    LUISA_ASSERT(_job_continue_depth_stack.empty() || _job_continue_depth_stack.back() > 0u,
+                 "$continue cannot escape a $job body into an enclosing loop.");
     _create_and_append_statement<ContinueStmt>();
 }
 
 void FunctionBuilder::return_(const Expression *expr) noexcept {
+    LUISA_ASSERT(_job_break_depth_stack.empty(),
+                 "$return is not supported inside $job.");
     expr = _internalize(expr);
     if (_inline_outline_region_depth > 0u) {
         if (expr != nullptr) [[unlikely]] {
@@ -278,13 +284,49 @@ AutoDiffStmt *FunctionBuilder::autodiff_() noexcept {
     return _create_and_append_statement<AutoDiffStmt>();
 }
 
+SpawnStmt *FunctionBuilder::spawn_(luisa::string name) noexcept {
+    _mark_direct_coro_feature(CoroFeature::SPAWN);
+    return _create_and_append_statement<SpawnStmt>(std::move(name));
+}
+
+void FunctionBuilder::push_spawn_scope(SpawnStmt *stmt) noexcept {
+    LUISA_ASSERT(stmt != nullptr, "SpawnStmt cannot be null.");
+    _active_spawn_stack.emplace_back(stmt);
+    push_scope(&stmt->_staging_scope);
+}
+
+void FunctionBuilder::pop_spawn_scope(SpawnStmt *stmt) noexcept {
+    LUISA_ASSERT(!_active_spawn_stack.empty() && _active_spawn_stack.back() == stmt,
+                 "Invalid $spawn scope pop.");
+    pop_scope(&stmt->_staging_scope);
+    _active_spawn_stack.pop_back();
+    for (auto *s : stmt->_staging_scope.statements()) {
+        LUISA_ASSERT(s != nullptr && s->tag() == Statement::Tag::COMMENT,
+                     "Only $job blocks are permitted directly inside $spawn.");
+    }
+    while (!stmt->_staging_scope.statements().empty()) {
+        (void)stmt->_staging_scope.pop();
+    }
+}
+
+ScopeStmt *FunctionBuilder::spawn_job_(luisa::string name) noexcept {
+    LUISA_ASSERT(!_active_spawn_stack.empty() && !_scope_stack.empty() &&
+                     _scope_stack.back() == &_active_spawn_stack.back()->_staging_scope,
+                 "$job must appear directly inside a $spawn block.");
+    auto *body = _active_spawn_stack.back()->append_job(std::move(name));
+    _spawn_job_scopes.emplace_back(body);
+    return body;
+}
+
 IfStmt *FunctionBuilder::if_(const Expression *cond) noexcept {
     cond = _internalize(cond);
     return _create_and_append_statement<IfStmt>(cond);
 }
 
 LoopStmt *FunctionBuilder::loop_() noexcept {
-    return _create_and_append_statement<LoopStmt>();
+    auto *s = _create_and_append_statement<LoopStmt>();
+    _loop_body_scopes.emplace_back(s->body());
+    return s;
 }
 
 void FunctionBuilder::mark_loop_as_while(
@@ -314,7 +356,9 @@ void FunctionBuilder::expression_statement(const Expression *expr) noexcept {
 
 SwitchStmt *FunctionBuilder::switch_(const Expression *expr) noexcept {
     expr = _internalize(expr);
-    return _create_and_append_statement<SwitchStmt>(expr);
+    auto *s = _create_and_append_statement<SwitchStmt>(expr);
+    _switch_body_scopes.emplace_back(s->body());
+    return s;
 }
 
 SwitchCaseStmt *FunctionBuilder::case_(const Expression *expr) noexcept {
@@ -681,6 +725,20 @@ void FunctionBuilder::push_scope(ScopeStmt *s) noexcept {
     if (_is_ray_query_callback_scope(s)) {
         ++_ray_query_callback_depth;
     }
+    auto in_vec = [](const luisa::vector<const ScopeStmt *> &v, const ScopeStmt *target) noexcept {
+        return std::find(v.cbegin(), v.cend(), target) != v.cend();
+    };
+    if (in_vec(_spawn_job_scopes, s)) {
+        _job_break_depth_stack.emplace_back(0u);
+        _job_continue_depth_stack.emplace_back(0u);
+    } else if (!_job_break_depth_stack.empty()) {
+        if (in_vec(_loop_body_scopes, s)) {
+            ++_job_break_depth_stack.back();
+            ++_job_continue_depth_stack.back();
+        } else if (in_vec(_switch_body_scopes, s)) {
+            ++_job_break_depth_stack.back();
+        }
+    }
     _scope_stack.emplace_back(s);
 }
 
@@ -696,6 +754,26 @@ void FunctionBuilder::pop_scope(const ScopeStmt *s) noexcept {
                      "Unbalanced RayQuery candidate scope depth.");
         --_ray_query_callback_depth;
     }
+    auto in_vec = [](const luisa::vector<const ScopeStmt *> &v, const ScopeStmt *target) noexcept {
+        return std::find(v.cbegin(), v.cend(), target) != v.cend();
+    };
+    if (in_vec(_spawn_job_scopes, popped)) {
+        LUISA_ASSERT(!_job_break_depth_stack.empty() && !_job_continue_depth_stack.empty(),
+                     "Unbalanced $job scope depth.");
+        _job_break_depth_stack.pop_back();
+        _job_continue_depth_stack.pop_back();
+    } else if (!_job_break_depth_stack.empty()) {
+        if (in_vec(_loop_body_scopes, popped)) {
+            LUISA_ASSERT(_job_break_depth_stack.back() > 0u && _job_continue_depth_stack.back() > 0u,
+                         "Unbalanced loop depth inside $job.");
+            --_job_break_depth_stack.back();
+            --_job_continue_depth_stack.back();
+        } else if (in_vec(_switch_body_scopes, popped)) {
+            LUISA_ASSERT(_job_break_depth_stack.back() > 0u,
+                         "Unbalanced switch depth inside $job.");
+            --_job_break_depth_stack.back();
+        }
+    }
 }
 
 bool FunctionBuilder::inside_function_scope() const noexcept {
@@ -706,7 +784,9 @@ ForStmt *FunctionBuilder::for_(const Expression *var, const Expression *conditio
     var = _internalize(var);
     condition = _internalize(condition);
     update = _internalize(update);
-    return _create_and_append_statement<ForStmt>(var, condition, update);
+    auto *s = _create_and_append_statement<ForStmt>(var, condition, update);
+    _loop_body_scopes.emplace_back(s->body());
+    return s;
 }
 
 void FunctionBuilder::mark_variable_usage(uint32_t uid, Usage usage) noexcept {
@@ -1312,6 +1392,13 @@ void analyze_outlined_scope_control_flow(
                 analyze_outlined_scope_control_flow(s->body(), loop_depth, switch_depth, info);
                 break;
             }
+            case Statement::Tag::SPAWN: {
+                auto *s = static_cast<const SpawnStmt *>(stmt);
+                for (auto &&job : s->jobs()) {
+                    analyze_outlined_scope_control_flow(&job->body, 0u, 0u, info);
+                }
+                break;
+            }
             default: break;
         }
     }
@@ -1348,6 +1435,13 @@ void analyze_outlined_scope_control_flow(
             case Statement::Tag::AUTO_DIFF:
                 if (scope_contains_void_return(static_cast<const AutoDiffStmt *>(stmt)->body())) { return true; }
                 break;
+            case Statement::Tag::SPAWN: {
+                auto *s = static_cast<const SpawnStmt *>(stmt);
+                for (auto &&job : s->jobs()) {
+                    if (scope_contains_void_return(&job->body)) { return true; }
+                }
+                break;
+            }
             default: break;
         }
     }

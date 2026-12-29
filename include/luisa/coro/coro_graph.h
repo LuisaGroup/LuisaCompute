@@ -8,6 +8,7 @@
 #include <luisa/ast/coro_suspend.h>
 #include <luisa/ast/coro_call.h>
 #include <luisa/coro/coro_slot_access.h>
+#include <luisa/dsl/coro_frame.h>
 
 namespace luisa::compute::xir {
 class Module;
@@ -19,6 +20,7 @@ class CallableFunction;
 
 namespace luisa::compute::detail {
 struct CoroCompileCacheCodec;
+struct CoroGraphSpawnAccessor;
 }// namespace luisa::compute::detail
 
 namespace luisa::compute::coro {
@@ -37,13 +39,23 @@ inline constexpr luisa::string_view kCoroScheduleAsyncDomainAttr =
 /// Built from coro CFG analysis, split feedback, and materialization feedback.
 class LUISA_CORO_API CoroGraph {
     friend struct luisa::compute::detail::CoroCompileCacheCodec;
+    friend struct luisa::compute::detail::CoroGraphSpawnAccessor;
 
 public:
     /// A node in the coroutine graph — one per continuation scope.
     struct Node {
+        enum class Role : uint8_t {
+            continuation = 0u,
+            child_prologue = 1u,
+            child_join_exit = 2u,
+        };
+
         size_t index{0u};                              // scope index (0 = entry)
         luisa::string name;                            // suspend name (empty for entry)
         size_t token{0u};                              // suspend token value (0 for entry)
+        size_t domain_id{0u};                          // owning FrameDomain index (0 = root)
+        size_t depth{0u};                              // static $spawn nesting depth (0 = root)
+        Role role{Role::continuation};                 // execution role in multi-domain scheduler
         bool is_terminal{false};                       // terminal scope (no outgoing transitions)
         const xir::CallableFunction *callable{nullptr};// pointer to the continuation callable
         luisa::vector<size_t> input_fields;
@@ -60,6 +72,77 @@ public:
         [[nodiscard]] auto output_field_span() const noexcept { return luisa::span{output_fields}; }
         [[nodiscard]] auto relocation_field_span() const noexcept { return luisa::span{relocation_fields}; }
         [[nodiscard]] auto target_span() const noexcept { return luisa::span{targets}; }
+    };
+
+    /// One frame storage domain (0 = root coroutine, 1..G = child $job).
+    struct FrameDomain {
+        size_t domain_id{0u};
+        size_t depth{0u};
+        size_t entry_node_index{0u};
+        luisa::string name;
+        CoroFrameDesc frame_desc;
+        // For child domains when needed by shared_read or join tracking.
+        luisa::optional<size_t> parent_slot_field;
+    };
+
+    /// Mapping between a parent FrameDomain field and a child FrameDomain field.
+    struct SpawnFieldMapping {
+        size_t parent_field_index{0u};
+        size_t child_field_index{0u};
+        luisa::string name;
+        const Type *type{nullptr};
+        const Type *carrier_type{nullptr};
+        bool widened_bool{false};
+        // Optional relative projection within parent/child aggregate when partitioned.
+        luisa::vector<uint32_t> access_chain;
+        luisa::optional<uint32_t> bit_offset;
+    };
+
+    /// One static child job group launched by a $spawn statement.
+    struct SpawnJobGroup {
+        size_t job_index{0u};
+        size_t child_domain_id{0u};
+        size_t child_entry_node_index{0u};
+        size_t child_entry_token{0u};
+        luisa::string name;
+        bool is_joined{true};
+        // Joined read-only inputs (wavefront omits from child SOA and reads parent via parent_slot).
+        luisa::vector<SpawnFieldMapping> shared_read_mappings;
+        // Seed inputs copied into child frame at spawn admit (used for detached jobs or RMW inputs).
+        luisa::vector<SpawnFieldMapping> seed_mappings;
+    };
+
+    /// Cross-domain 1-to-many fork edge produced by lowering a $spawn statement.
+    struct SpawnEdge {
+        size_t site_index{0u};
+        size_t from_node_index{0u};
+        size_t after_spawn_node_index{0u};
+        luisa::optional<size_t> stolen_entry_node_index;
+        luisa::optional<size_t> join_wait_node_index;
+        luisa::string name;
+        size_t parent_domain_id{0u};
+        size_t depth{0u};
+        size_t spawn_token{0u};
+        size_t after_spawn_token{0u};
+        luisa::optional<size_t> stolen_entry_token;
+        luisa::optional<size_t> join_token;
+        bool is_joined{true};
+        bool has_stolen_job{false};
+        luisa::optional<size_t> join_counter_field;
+        luisa::vector<SpawnJobGroup> jobs;
+    };
+
+    /// Cross-domain many-to-1 join edge carrying disjoint writebacks back to parent.
+    struct JoinEdge {
+        size_t site_index{0u};
+        size_t job_index{0u};
+        size_t child_domain_id{0u};
+        size_t child_exit_node_index{0u};
+        size_t child_exit_token{0u};
+        size_t parent_domain_id{0u};
+        size_t after_spawn_node_index{0u};
+        size_t after_spawn_token{0u};
+        luisa::vector<SpawnFieldMapping> writeback_mappings;
     };
 
     /// A directed edge between two continuation scopes.
@@ -149,9 +232,12 @@ public:
 
 private:
     CoroCallGraph _call_graph;
+    luisa::vector<FrameDomain> _frame_domains;
     luisa::vector<Node> _nodes;
     luisa::vector<Edge> _edges;
     luisa::vector<Boundary> _boundaries;
+    luisa::vector<SpawnEdge> _spawn_edges;
+    luisa::vector<JoinEdge> _join_edges;
     luisa::unordered_map<size_t, size_t> _token_to_index;
     luisa::unordered_map<luisa::string, size_t> _name_to_index;
 
@@ -180,8 +266,14 @@ public:
     /// Lookup by suspend token. Returns nullptr if not found.
     [[nodiscard]] const Node *node_by_token(size_t token) const noexcept;
 
-    /// Lookup by suspend name. Returns nullptr if not found.
+    /// Lookup by suspend name. Returns primary domain (lowest domain_id) match or nullptr.
     [[nodiscard]] const Node *node_by_name(luisa::string_view name) const noexcept;
+
+    /// Lookup by suspend name within a specific FrameDomain. Returns nullptr if not found.
+    [[nodiscard]] const Node *node_by_name(luisa::string_view name, size_t domain_id) const noexcept;
+
+    /// Return all nodes matching a suspend name across all FrameDomains.
+    [[nodiscard]] luisa::vector<const Node *> nodes_by_name(luisa::string_view name) const noexcept;
 
     [[nodiscard]] size_t edge_count() const noexcept;
     [[nodiscard]] const Edge *edge(size_t from, size_t to) const noexcept;
@@ -190,6 +282,36 @@ public:
     }
     [[nodiscard]] const Boundary &boundary(size_t index) const noexcept {
         return _boundaries[index];
+    }
+    [[nodiscard]] size_t frame_domain_count() const noexcept {
+        return _frame_domains.size();
+    }
+    [[nodiscard]] const FrameDomain &frame_domain(size_t index) const noexcept {
+        return _frame_domains[index];
+    }
+    [[nodiscard]] auto frame_domains() const noexcept {
+        return luisa::span{_frame_domains};
+    }
+    /// Lookup a FrameDomain by its domain name (or unique SpawnJobGroup name).
+    /// Returns nullptr if empty or not found.
+    [[nodiscard]] const FrameDomain *domain_by_name(luisa::string_view name) const noexcept;
+    [[nodiscard]] size_t spawn_edge_count() const noexcept {
+        return _spawn_edges.size();
+    }
+    [[nodiscard]] const SpawnEdge &spawn_edge(size_t index) const noexcept {
+        return _spawn_edges[index];
+    }
+    [[nodiscard]] auto spawn_edges() const noexcept {
+        return luisa::span{_spawn_edges};
+    }
+    [[nodiscard]] size_t join_edge_count() const noexcept {
+        return _join_edges.size();
+    }
+    [[nodiscard]] const JoinEdge &join_edge(size_t index) const noexcept {
+        return _join_edges[index];
+    }
+    [[nodiscard]] auto join_edges() const noexcept {
+        return luisa::span{_join_edges};
     }
     [[nodiscard]] luisa::string dump() const noexcept;
 

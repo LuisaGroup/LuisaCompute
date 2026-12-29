@@ -82,6 +82,11 @@ struct AstNodeTypeDecl<AutoDiffStmt> {
 };
 
 template<>
+struct AstNodeTypeDecl<SpawnStmt> {
+    static constexpr auto value = Statement::Tag::SPAWN;
+};
+
+template<>
 struct AstNodeTypeDecl<PrintStmt> {
     static constexpr auto value = Statement::Tag::PRINT;
 };

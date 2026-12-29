@@ -164,6 +164,90 @@ public:
     }
 };
 
+/// Build structured coroutine spawn statement ($spawn / dsl::spawn_)
+class SpawnStmtBuilder {
+
+private:
+    SpawnStmt *_stmt;
+
+public:
+    explicit SpawnStmtBuilder(luisa::string_view name = {}) noexcept
+        : _stmt{FunctionBuilder::current()->spawn_(luisa::string{name})} {}
+
+    template<typename S>
+    [[nodiscard]] static auto create_with_comment(S &&s) noexcept {
+        luisa::compute::detail::comment(std::forward<S>(s));
+        return SpawnStmtBuilder{};
+    }
+
+    template<typename S>
+    [[nodiscard]] static auto create_with_comment(
+        luisa::string_view name, S &&s) noexcept {
+        luisa::compute::detail::comment(std::forward<S>(s));
+        return SpawnStmtBuilder{name};
+    }
+
+    template<typename Body>
+    auto job(luisa::string_view name, Body &&job_body) && noexcept {
+        auto *f = FunctionBuilder::current();
+        f->push_spawn_scope(_stmt);
+        struct PopGuard {
+            FunctionBuilder *fb;
+            SpawnStmt *stmt;
+            ~PopGuard() noexcept { fb->pop_spawn_scope(stmt); }
+        } guard{f, _stmt};
+        auto *body_scope = f->spawn_job_(luisa::string{name});
+        f->with(body_scope, std::forward<Body>(job_body));
+        return *this;
+    }
+
+    template<typename Body>
+    auto job(Body &&job_body) && noexcept {
+        return std::move(*this).job(luisa::string_view{}, std::forward<Body>(job_body));
+    }
+
+    template<typename Body>
+    void operator%(Body &&body) && noexcept {
+        auto *f = FunctionBuilder::current();
+        f->push_spawn_scope(_stmt);
+        struct PopGuard {
+            FunctionBuilder *fb;
+            SpawnStmt *stmt;
+            ~PopGuard() noexcept { fb->pop_spawn_scope(stmt); }
+        } guard{f, _stmt};
+        body();
+    }
+};
+
+/// Build single child coroutine job inside $spawn ($job / dsl::job_)
+class SpawnJobStmtBuilder {
+
+private:
+    ScopeStmt *_body;
+
+public:
+    explicit SpawnJobStmtBuilder(luisa::string_view name = {}) noexcept
+        : _body{FunctionBuilder::current()->spawn_job_(luisa::string{name})} {}
+
+    template<typename S>
+    [[nodiscard]] static auto create_with_comment(S &&s) noexcept {
+        luisa::compute::detail::comment(std::forward<S>(s));
+        return SpawnJobStmtBuilder{};
+    }
+
+    template<typename S>
+    [[nodiscard]] static auto create_with_comment(
+        luisa::string_view name, S &&s) noexcept {
+        luisa::compute::detail::comment(std::forward<S>(s));
+        return SpawnJobStmtBuilder{name};
+    }
+
+    template<typename Body>
+    void operator%(Body &&body) && noexcept {
+        FunctionBuilder::current()->with(_body, std::forward<Body>(body));
+    }
+};
+
 /// Build case statement of switch
 class SwitchCaseStmtBuilder {
 
@@ -534,6 +618,20 @@ inline void device_log(FMT &&fmt, Args &&...args) noexcept {
         luisa::string{std::forward<FMT>(fmt)},
         std::array<const Expression *, sizeof...(args)>{
             detail::extract_expression(std::forward<Args>(args))...});
+}
+
+[[nodiscard]] inline auto spawn_(luisa::string_view name = {}) noexcept {
+    return detail::SpawnStmtBuilder{name};
+}
+
+template<typename Body>
+inline void job_(luisa::string_view name, Body &&body) noexcept {
+    detail::SpawnJobStmtBuilder{name} % std::forward<Body>(body);
+}
+
+template<typename Body>
+inline void job_(Body &&body) noexcept {
+    detail::SpawnJobStmtBuilder{} % std::forward<Body>(body);
 }
 
 }// namespace dsl

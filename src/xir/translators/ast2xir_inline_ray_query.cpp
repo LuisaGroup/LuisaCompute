@@ -230,6 +230,7 @@ private:
                 case Statement::Tag::SUSPEND:
                 case Statement::Tag::PRINT:
                 case Statement::Tag::DEBUG_BREAK: break;
+                case Statement::Tag::SPAWN: return false;
             }
         }
         return true;
@@ -483,6 +484,16 @@ private:
                 case Statement::Tag::SUSPEND:
                 case Statement::Tag::PRINT:
                 case Statement::Tag::DEBUG_BREAK: break;
+                case Statement::Tag::SPAWN: {
+                    auto ast_spawn = static_cast<const SpawnStmt *>(statement);
+                    for (auto &&job : ast_spawn->jobs()) {
+                        if (!_collect_inline_ray_query_loops(
+                                &job->body, inside_ray_query)) {
+                            return false;
+                        }
+                    }
+                    break;
+                }
             }
         }
         return true;

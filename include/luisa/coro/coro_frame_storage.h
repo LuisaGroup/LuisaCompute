@@ -36,8 +36,14 @@ struct CoroFrameStorageLayout {
     // its cache identity) independent of the allocation size.
     luisa::vector<size_t> field_capacity_strides;
     luisa::vector<PackedChunk> packed_chunks;
+    luisa::vector<uint8_t> omitted_fields;
     size_t frame_stride{0u};
     size_t size_bytes{0u};
+
+    [[nodiscard]] auto is_field_omitted(size_t field_index) const noexcept {
+        return field_index < omitted_fields.size() &&
+               omitted_fields[field_index] != 0u;
+    }
 
     [[nodiscard]] auto has_compact_token_byte() const noexcept {
         return field_strides.size() > 6u && field_strides[6u] == 1u;
@@ -55,36 +61,69 @@ struct CoroFrameStorageLayout {
                !type->is_bool_or_bool_vector();
     }
 
-    [[nodiscard]] static auto make_aos(const CoroFrameDesc &desc, size_t capacity) noexcept {
+    [[nodiscard]] static auto make_aos(
+        const CoroFrameDesc &desc, size_t capacity,
+        luisa::span<const size_t> omitted_fields = {}) noexcept {
         CoroFrameStorageLayout layout;
+        auto field_count = desc.frame_field_count();
+        layout.omitted_fields.assign(field_count, 0u);
+        for (auto f : omitted_fields) {
+            if (f < field_count) { layout.omitted_fields[f] = 1u; }
+        }
         auto *frame_type = desc.frame_type();
-        layout.frame_stride = frame_type->size();
-        layout.size_bytes = layout.frame_stride * capacity;
-        layout.field_offsets.reserve(desc.frame_field_count());
-        size_t offset = 0u;
-        for (auto i = 0u; i < desc.frame_field_count(); i++) {
-            auto *type = desc.frame_field_type(i);
-            auto alignment = type->alignment();
-            offset = (offset + alignment - 1u) / alignment * alignment;
-            layout.field_offsets.emplace_back(offset);
-            layout.field_strides.emplace_back(0u);
-            offset += type->size();
+        if (omitted_fields.empty()) {
+            layout.frame_stride = frame_type->size();
+            layout.size_bytes = layout.frame_stride * capacity;
+            layout.field_offsets.reserve(field_count);
+            size_t offset = 0u;
+            for (auto i = 0u; i < field_count; i++) {
+                auto *type = desc.frame_field_type(i);
+                auto alignment = type->alignment();
+                offset = (offset + alignment - 1u) / alignment * alignment;
+                layout.field_offsets.emplace_back(offset);
+                layout.field_strides.emplace_back(0u);
+                offset += type->size();
+            }
+        } else {
+            layout.field_offsets.resize(field_count, 0u);
+            layout.field_strides.resize(field_count, 0u);
+            size_t offset = 0u;
+            size_t max_align = 4u;
+            for (auto i = 0u; i < field_count; i++) {
+                if (layout.omitted_fields[i] != 0u) { continue; }
+                auto *type = desc.frame_field_type(i);
+                auto alignment = type->alignment();
+                max_align = std::max(max_align, alignment);
+                offset = (offset + alignment - 1u) / alignment * alignment;
+                layout.field_offsets[i] = offset;
+                offset += type->size();
+            }
+            layout.frame_stride = (offset + max_align - 1u) / max_align * max_align;
+            layout.size_bytes = (layout.frame_stride * capacity + 3u) / 4u * 4u;
         }
         return layout;
     }
 
-    [[nodiscard]] static auto make_soa(const CoroFrameDesc &desc, size_t capacity) noexcept {
+    [[nodiscard]] static auto make_soa(
+        const CoroFrameDesc &desc, size_t capacity,
+        luisa::span<const size_t> omitted_fields = {}) noexcept {
         CoroFrameStorageLayout layout;
-        layout.field_offsets.reserve(desc.frame_field_count());
-        layout.field_strides.reserve(desc.frame_field_count());
+        auto field_count = desc.frame_field_count();
+        layout.omitted_fields.assign(field_count, 0u);
+        for (auto f : omitted_fields) {
+            if (f < field_count) { layout.omitted_fields[f] = 1u; }
+        }
+        layout.field_offsets.resize(field_count, 0u);
+        layout.field_strides.resize(field_count, 0u);
         size_t size_bytes = 0u;
-        for (auto i = 0u; i < desc.frame_field_count(); i++) {
+        for (auto i = 0u; i < field_count; i++) {
+            if (layout.omitted_fields[i] != 0u) { continue; }
             auto *type = desc.frame_field_type(i);
             auto alignment = std::max<size_t>(type->alignment(), 4u);
             auto stride = (type->size() + alignment - 1u) / alignment * alignment;
             size_bytes = (size_bytes + alignment - 1u) / alignment * alignment;
-            layout.field_offsets.emplace_back(size_bytes);
-            layout.field_strides.emplace_back(stride);
+            layout.field_offsets[i] = size_bytes;
+            layout.field_strides[i] = stride;
             size_bytes += stride * capacity;
         }
         layout.size_bytes = (size_bytes + 3u) / 4u * 4u;
@@ -99,17 +138,27 @@ struct CoroFrameStorageLayout {
     /// for every positive capacity; no capacity-dependent padding constant is
     /// required.
     [[nodiscard]] static auto make_runtime_soa(
-        const CoroFrameDesc &desc, size_t capacity) noexcept {
+        const CoroFrameDesc &desc, size_t capacity,
+        luisa::span<const size_t> omitted_fields = {}) noexcept {
         LUISA_ASSERT(capacity != 0u,
                      "A runtime-capacity coroutine SoA must contain at least one frame.");
         CoroFrameStorageLayout layout;
         auto field_count = desc.frame_field_count();
+        layout.omitted_fields.assign(field_count, 0u);
+        for (auto f : omitted_fields) {
+            if (f < field_count) { layout.omitted_fields[f] = 1u; }
+        }
         layout.field_offsets.resize(field_count, 0u);
         layout.field_strides.resize(field_count, 0u);
         layout.field_capacity_strides.resize(field_count, 0u);
 
-        luisa::vector<size_t> storage_order(field_count);
-        for (auto i = 0u; i < field_count; i++) { storage_order[i] = i; }
+        luisa::vector<size_t> storage_order;
+        storage_order.reserve(field_count);
+        for (auto i = 0u; i < field_count; i++) {
+            if (layout.omitted_fields[i] == 0u) {
+                storage_order.emplace_back(i);
+            }
+        }
         luisa::sort(
             storage_order.begin(), storage_order.end(),
             [&desc](auto lhs, auto rhs) noexcept {
@@ -146,7 +195,7 @@ struct CoroFrameStorageLayout {
             "Coroutine SoA allocation size overflows size_t (capacity={}, stride={}).",
             capacity, prefix_stride);
         layout.frame_stride = prefix_stride;
-        layout.size_bytes = prefix_stride * capacity;
+        layout.size_bytes = (prefix_stride * capacity + 3u) / 4u * 4u;
         LUISA_ASSERT(
             layout.size_bytes <= std::numeric_limits<uint>::max(),
             "Coroutine SoA byte offsets exceed the current 32-bit byte-buffer ABI "
@@ -165,13 +214,18 @@ struct CoroFrameStorageLayout {
         luisa::span<const luisa::vector<size_t>> active_field_sets,
         luisa::span<const size_t> standalone_fields = {},
         bool compact_token_byte = false,
-        uint32_t min_jaccard_pct = 100u) noexcept {
+        uint32_t min_jaccard_pct = 100u,
+        luisa::span<const size_t> omitted_fields = {}) noexcept {
         LUISA_ASSERT(capacity != 0u,
                      "A runtime-capacity coroutine SoA must contain at least one frame.");
         if (active_field_sets.empty()) {
-            return make_runtime_soa(desc, capacity);
+            return make_runtime_soa(desc, capacity, omitted_fields);
         }
         auto field_count = desc.frame_field_count();
+        luisa::vector<uint8_t> omitted(field_count, 0u);
+        for (auto f : omitted_fields) {
+            if (f < field_count) { omitted[f] = 1u; }
+        }
         luisa::vector<uint8_t> referenced(field_count, 0u);
         luisa::vector<uint8_t> standalone(field_count, 0u);
         for (size_t f = 0u;
@@ -180,17 +234,18 @@ struct CoroFrameStorageLayout {
             standalone[f] = 1u;
         }
         for (auto f : standalone_fields) {
-            if (f < field_count) {
+            if (f < field_count && omitted[f] == 0u) {
                 standalone[f] = 1u;
                 referenced[f] = 1u;
             }
         }
         for (const auto &set : active_field_sets) {
             for (auto f : set) {
-                if (f < field_count) { referenced[f] = 1u; }
+                if (f < field_count && omitted[f] == 0u) { referenced[f] = 1u; }
             }
         }
         for (size_t f = 0u; f < field_count; ++f) {
+            if (omitted[f] != 0u) { referenced[f] = 0u; }
             if (!is_packable_dword_field_type(desc.frame_field_type(f))) {
                 standalone[f] = 1u;
             }
@@ -493,6 +548,7 @@ struct CoroFrameStorageLayout {
                     });
 
         CoroFrameStorageLayout layout;
+        layout.omitted_fields = std::move(omitted);
         layout.field_offsets.resize(field_count, 0u);
         layout.field_strides.resize(field_count, 0u);
         layout.field_capacity_strides.resize(field_count, 0u);
@@ -587,10 +643,15 @@ inline void coro_frame_append_unique(luisa::vector<size_t> &fields, size_t field
 /// immediate callable inputs or materialized stores, because both omit
 /// dormant pass-through values by design.
 [[nodiscard]] inline auto coro_frame_collect_relocation_fields(
-    const CoroGraph &graph, size_t frame_field_count) noexcept {
+    const CoroGraph &graph, size_t frame_field_count,
+    size_t domain_id = 0u) noexcept {
     luisa::vector<luisa::vector<size_t>> relocation_fields;
     relocation_fields.reserve(graph.node_count());
     for (auto &&node : graph.nodes()) {
+        if (node.domain_id != domain_id) {
+            relocation_fields.emplace_back();
+            continue;
+        }
         auto fields = luisa::vector<size_t>{node.relocation_fields};
         for (auto field : fields) {
             LUISA_ASSERT(
@@ -643,17 +704,19 @@ struct CoroFrameIOPlan {
 
 [[nodiscard]] inline auto coro_frame_make_io_plan(
     const CoroGraph &graph, size_t frame_field_count,
-    CoroFrameIOPlanConfig config = {}) noexcept {
+    CoroFrameIOPlanConfig config = {},
+    size_t domain_id = 0u) noexcept {
     CoroFrameIOPlan plan;
     auto node_count = graph.node_count();
     plan.input_fields.resize(node_count);
     plan.transition_output_fields.resize(node_count);
     plan.relocation_fields = coro_frame_collect_relocation_fields(
-        graph, frame_field_count);
+        graph, frame_field_count, domain_id);
     for (auto node = 0u; node < node_count; ++node) {
+        plan.transition_output_fields[node].resize(node_count);
+        if (graph.node(node).domain_id != domain_id) { continue; }
         plan.input_fields[node] = coro_frame_collect_input_fields(
             graph, node);
-        plan.transition_output_fields[node].resize(node_count);
         for (auto field : plan.input_fields[node]) {
             LUISA_ASSERT(field < frame_field_count,
                          "Coroutine input field {} is outside frame field "
@@ -666,6 +729,10 @@ struct CoroFrameIOPlan {
                          edge.to_index < node_count,
                      "Coroutine edge {} -> {} is outside node count {}.",
                      edge.from_index, edge.to_index, node_count);
+        if (graph.node(edge.from_index).domain_id != domain_id ||
+            graph.node(edge.to_index).domain_id != domain_id) {
+            continue;
+        }
         auto &fields =
             plan.transition_output_fields[edge.from_index][edge.to_index];
         fields = edge.store_fields;
@@ -682,7 +749,12 @@ struct CoroFrameIOPlan {
         fields.erase(std::unique(fields.begin(), fields.end()), fields.end());
     }
     if (config.externalize_target_token) {
+        const size_t domain_entry =
+            domain_id < graph.frame_domain_count() ?
+                graph.frame_domain(domain_id).entry_node_index :
+                graph.entry_index();
         for (auto &&node : graph.nodes()) {
+            if (node.domain_id != domain_id) { continue; }
             // Graph edges model suspend-to-resume transitions. Normal return
             // is the scheduler's implicit outcome zero and is therefore not a
             // CoroGraph edge (nor equivalent to Scope::is_terminal, which
@@ -691,7 +763,7 @@ struct CoroFrameIOPlan {
             // ensures the token write executes only on that outcome.
             coro_frame_append_unique(
                 plan.transition_output_fields[node.index][0u], 6u);
-            if (node.index != graph.entry_index()) {
+            if (node.index != domain_entry) {
                 coro_frame_append_unique(
                     plan.relocation_fields[node.index], 6u);
                 luisa::sort(
@@ -720,12 +792,35 @@ struct CoroFrameRelocationFieldPartition {
 
 [[nodiscard]] inline auto coro_frame_partition_relocation_fields(
     luisa::vector<luisa::vector<size_t>> exact_fields,
-    const CoroFrameStorageLayout *layout = nullptr) noexcept {
+    const CoroFrameStorageLayout *layout = nullptr,
+    const CoroGraph *graph = nullptr,
+    size_t domain_id = 0u) noexcept {
     CoroFrameRelocationFieldPartition partition;
     partition.residual_fields = exact_fields;
-    if (exact_fields.size() > 1u) {
-        partition.common_fields = exact_fields[1u];
-        for (auto token = 2u; token < exact_fields.size(); ++token) {
+    auto is_domain_reloc_node = [&](size_t idx) noexcept {
+        if (graph == nullptr || idx >= graph->node_count()) {
+            return idx > 0u;
+        }
+        const auto &node = graph->node(idx);
+        if (node.domain_id != domain_id) { return false; }
+        const size_t entry_idx =
+            domain_id < graph->frame_domain_count() ?
+                graph->frame_domain(domain_id).entry_node_index :
+                graph->entry_index();
+        return idx != entry_idx &&
+               node.role == CoroGraph::Node::Role::continuation;
+    };
+    size_t first_node = exact_fields.size();
+    for (size_t i = 0u; i < exact_fields.size(); ++i) {
+        if (is_domain_reloc_node(i)) {
+            first_node = i;
+            break;
+        }
+    }
+    if (first_node < exact_fields.size()) {
+        partition.common_fields = exact_fields[first_node];
+        for (size_t token = first_node + 1u; token < exact_fields.size(); ++token) {
+            if (!is_domain_reloc_node(token)) { continue; }
             auto &fields = exact_fields[token];
             partition.common_fields.erase(
                 std::remove_if(
@@ -753,7 +848,8 @@ struct CoroFrameRelocationFieldPartition {
                 }
                 if (any_in_common && !all_in_common) {
                     bool full_in_some_token = false;
-                    for (auto token = 1u; token < exact_fields.size(); ++token) {
+                    for (size_t token = first_node; token < exact_fields.size(); ++token) {
+                        if (!is_domain_reloc_node(token)) { continue; }
                         bool full = true;
                         for (uint8_t lane = 0u; lane < chunk.width; ++lane) {
                             if (!contains_field(exact_fields[token],
@@ -780,9 +876,13 @@ struct CoroFrameRelocationFieldPartition {
             }
         }
     }
-    for (auto token = 1u;
+    for (size_t token = 0u;
          token < partition.residual_fields.size(); ++token) {
         auto &fields = partition.residual_fields[token];
+        if (!is_domain_reloc_node(token)) {
+            fields.clear();
+            continue;
+        }
         fields.erase(
             std::remove_if(
                 fields.begin(), fields.end(),
@@ -794,22 +894,24 @@ struct CoroFrameRelocationFieldPartition {
                 }),
             fields.end());
     }
-    if (!partition.residual_fields.empty()) {
-        partition.residual_fields.front().clear();
-    }
     return partition;
 }
 
 [[nodiscard]] inline auto coro_frame_partition_relocation_fields(
-    const CoroGraph &graph, size_t frame_field_count) noexcept {
+    const CoroGraph &graph, size_t frame_field_count,
+    size_t domain_id = 0u) noexcept {
     return coro_frame_partition_relocation_fields(
-        coro_frame_collect_relocation_fields(graph, frame_field_count));
+        coro_frame_collect_relocation_fields(graph, frame_field_count, domain_id),
+        nullptr, &graph, domain_id);
 }
 
 [[nodiscard]] inline auto coro_frame_partition_relocation_fields(
-    const CoroFrameIOPlan &plan) noexcept {
+    const CoroFrameIOPlan &plan,
+    const CoroFrameStorageLayout *layout = nullptr,
+    const CoroGraph *graph = nullptr,
+    size_t domain_id = 0u) noexcept {
     return coro_frame_partition_relocation_fields(
-        plan.relocation_fields);
+        plan.relocation_fields, layout, graph, domain_id);
 }
 
 struct CoroFrameRelocationTablePlan {
@@ -1136,7 +1238,8 @@ inline void coro_frame_store_aos(
     auto base = frame_index * static_cast<uint>(layout.frame_stride);
     auto *fb = luisa::compute::detail::FunctionBuilder::current();
     for (auto field_index = 0u; field_index < frame.desc()->frame_field_count(); field_index++) {
-        if (!coro_frame_is_active_field(
+        if (layout.is_field_omitted(field_index) ||
+            !coro_frame_is_active_field(
                 field_index, active_fields,
                 include_reserved_fields)) { continue; }
         auto *type = frame.desc()->frame_field_type(field_index);
@@ -1160,7 +1263,8 @@ inline void coro_frame_load_aos_into(
     auto *fb = luisa::compute::detail::FunctionBuilder::current();
     for (auto field_index = 0u;
          field_index < frame.desc()->frame_field_count(); field_index++) {
-        if (!coro_frame_is_active_field(
+        if (layout.is_field_omitted(field_index) ||
+            !coro_frame_is_active_field(
                 field_index, active_fields,
                 include_reserved_fields)) { continue; }
         auto *type = frame.desc()->frame_field_type(field_index);
@@ -1195,7 +1299,8 @@ inline void coro_frame_store_soa(
     bool include_reserved_fields = true) noexcept {
     auto *fb = luisa::compute::detail::FunctionBuilder::current();
     for (auto field_index = 0u; field_index < frame.desc()->frame_field_count(); field_index++) {
-        if (!coro_frame_is_active_field(
+        if (layout.is_field_omitted(field_index) ||
+            !coro_frame_is_active_field(
                 field_index, active_fields,
                 include_reserved_fields)) { continue; }
         auto offset = def(static_cast<uint>(layout.field_offsets[field_index]) +
@@ -1217,7 +1322,8 @@ inline void coro_frame_load_soa_into(
     auto *fb = luisa::compute::detail::FunctionBuilder::current();
     for (auto field_index = 0u;
          field_index < frame.desc()->frame_field_count(); field_index++) {
-        if (!coro_frame_is_active_field(
+        if (layout.is_field_omitted(field_index) ||
+            !coro_frame_is_active_field(
                 field_index, active_fields,
                 include_reserved_fields)) { continue; }
         auto offset = def(static_cast<uint>(layout.field_offsets[field_index]) +
@@ -1392,7 +1498,8 @@ inline void coro_frame_copy_fields(
             field_index < desc->frame_field_count(),
             "Coroutine relocation field {} is outside frame field count {}.",
             field_index, desc->frame_field_count());
-        if (soa && layout.field_strides[field_index] == 0u) {
+        if (layout.is_field_omitted(field_index) ||
+            (soa && layout.field_strides[field_index] == 0u)) {
             continue;
         }
         if (!field_remaining.empty() && field_remaining[field_index] == 0u) {
@@ -1809,6 +1916,125 @@ inline void coro_frame_write_field(
         coro_frame_write_field(
             buffer, frame_index, layout, false,
             field_index, std::forward<V>(value));
+    }
+}
+
+/// Copy a single physical frame field from `src` to `dst` in registers (any identical type).
+inline void coro_frame_copy_member(
+    CoroFrame &dst, size_t dst_physical_field,
+    const CoroFrame &src, size_t src_physical_field) noexcept {
+    auto *fb = luisa::compute::detail::FunctionBuilder::current();
+    auto *dst_type = dst.desc()->frame_field_type(dst_physical_field);
+    auto *src_type = src.desc()->frame_field_type(src_physical_field);
+    LUISA_ASSERT(dst_type == src_type,
+                 "CoroFrame copy field type mismatch: '{}' vs '{}'.",
+                 dst_type->description(), src_type->description());
+    auto *lhs = fb->member(dst_type, dst.expression(), dst_physical_field);
+    auto *rhs = fb->member(src_type, src.expression(), src_physical_field);
+    fb->assign(lhs, rhs);
+}
+
+/// Execute all child domains of one SpawnEdge synchronously in registers for
+/// StateMachineCoroScheduler and PersistentThreadsCoroScheduler, supporting
+/// nested $spawn inside child jobs and writing disjoint JoinEdge writebacks
+/// directly back into `parent_frame`.
+template<typename CoroT, typename... Args>
+inline void coro_frame_run_register_spawn_jobs(
+    const CoroT &coro,
+    size_t spawn_edge_index,
+    CoroFrame &parent_frame,
+    const Var<std::remove_cvref_t<Args>> &...args) noexcept {
+    const auto &graph = coro.graph();
+    auto run_domain = [&](auto &self, size_t dom_id, CoroFrame &frame,
+                          uint32_t stop_token) noexcept -> void {
+        loop([&] {
+            auto has_active_token =
+                stop_token == 0u ?
+                    !frame.is_terminated() :
+                    (!frame.is_terminated() & (frame.target_token != stop_token));
+            if_(!has_active_token, [&] { break_(); });
+            auto dispatch = switch_(frame.target_token);
+            const size_t entry_idx = graph.frame_domain(dom_id).entry_node_index;
+            for (size_t ni = 0u; ni < graph.node_count(); ++ni) {
+                const auto &n = graph.node(ni);
+                if (n.domain_id != dom_id ||
+                    n.role != CoroGraph::Node::Role::continuation ||
+                    n.index == entry_idx) {
+                    continue;
+                }
+                const CoroGraph::SpawnEdge *matched_se = nullptr;
+                for (size_t se_i = 0u; se_i < graph.spawn_edge_count(); ++se_i) {
+                    const auto &se = graph.spawn_edge(se_i);
+                    if (se.parent_domain_id == dom_id &&
+                        se.after_spawn_node_index == n.index) {
+                        matched_se = &se;
+                        break;
+                    }
+                }
+                dispatch = std::move(dispatch).case_(
+                    static_cast<uint>(n.token), [&, ni, matched_se] {
+                        if (matched_se != nullptr) {
+                            coro_frame_run_register_spawn_jobs<CoroT, Args...>(
+                                coro,
+                                static_cast<size_t>(matched_se - graph.spawn_edges().data()),
+                                frame, args...);
+                        }
+                        coro[ni](frame, args...);
+                    });
+            }
+            std::move(dispatch).default_([] {});
+        });
+    };
+
+    const auto &se = graph.spawn_edge(spawn_edge_index);
+    const auto &parent_dom = graph.frame_domain(se.parent_domain_id);
+    static_cast<void>(parent_dom);
+
+    for (size_t ji = 0u; ji < se.jobs.size(); ++ji) {
+        const auto &jg = se.jobs[ji];
+        const auto &cdom = graph.frame_domain(jg.child_domain_id);
+
+        // Locate JoinEdge for this child job if joined.
+        const CoroGraph::JoinEdge *matched_je = nullptr;
+        if (jg.is_joined) {
+            for (const auto &je : graph.join_edges()) {
+                if (je.child_domain_id == jg.child_domain_id) {
+                    matched_je = &je;
+                    break;
+                }
+            }
+            LUISA_ASSERT(matched_je != nullptr,
+                         "Joined SpawnJobGroup is missing its JoinEdge (domain {}).",
+                         jg.child_domain_id);
+        }
+
+        auto c_frame = CoroFrame::create(&cdom.frame_desc);
+        c_frame.coro_id = parent_frame.coro_id;
+        c_frame.dispatch_size_x = parent_frame.dispatch_size_x;
+        c_frame.dispatch_size_y = parent_frame.dispatch_size_y;
+        c_frame.dispatch_size_z = parent_frame.dispatch_size_z;
+        c_frame.target_token = static_cast<uint>(jg.child_entry_token);
+
+        for (const auto &m : jg.shared_read_mappings) {
+            coro_frame_copy_member(c_frame, m.child_field_index,
+                                   parent_frame, m.parent_field_index);
+        }
+        for (const auto &m : jg.seed_mappings) {
+            coro_frame_copy_member(c_frame, m.child_field_index,
+                                   parent_frame, m.parent_field_index);
+        }
+
+        coro[jg.child_entry_node_index](c_frame, args...);
+        const uint32_t stop_tok = jg.is_joined ?
+                                      static_cast<uint32_t>(matched_je->child_exit_token) :
+                                      0u;
+        run_domain(run_domain, jg.child_domain_id, c_frame, stop_tok);
+        if (jg.is_joined) {
+            for (const auto &wb : matched_je->writeback_mappings) {
+                coro_frame_copy_member(parent_frame, wb.parent_field_index,
+                                       c_frame, wb.child_field_index);
+            }
+        }
     }
 }
 

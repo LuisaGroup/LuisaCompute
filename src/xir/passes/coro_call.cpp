@@ -81,7 +81,15 @@ class Lowering {
         return token;
     }
 
+    static bool _is_spawn_helper(const Function *f) noexcept {
+        if (f == nullptr) { return false; }
+        auto name = f->name().value_or("");
+        return name.starts_with("__luisa_coro_spawn_site_") ||
+               name.starts_with("__luisa_coro_spawn_job_");
+    }
+
     bool _visit(Function *f) {
+        if (_is_spawn_helper(f)) { return true; }
         auto &state = _state[f];
         LUISA_ASSERT(state != 1u, "Recursive coroutine calls are unsupported.");
         if (state == 2u) { return _suspending.at(f); }
@@ -346,13 +354,51 @@ public:
         }
         aliases.lower_uses(prologue);
         // The original definitions are private to this compilation module;
-        // erase only after every shared region and call operand was resolved.
+        // erase only after every shared region and call operand was resolved,
+        // keeping any definition still reachable from surviving spawn helpers
+        // or other non-root module functions alive for later child extraction.
+        luisa::unordered_set<Function *> order_set;
+        order_set.reserve(_order.size());
+        for (auto *f : _order) { order_set.emplace(f); }
+        luisa::unordered_set<Function *> keep_alive;
+        if (auto *module = _root->parent_module()) {
+            luisa::vector<Function *> worklist;
+            for (auto *fn : module->function_list()) {
+                if (fn != _root && !order_set.contains(fn)) {
+                    worklist.emplace_back(fn);
+                }
+            }
+            luisa::unordered_set<Function *> visited;
+            while (!worklist.empty()) {
+                auto *fn = worklist.back();
+                worklist.pop_back();
+                if (!visited.emplace(fn).second) { continue; }
+                auto *def = fn->definition();
+                if (def == nullptr) { continue; }
+                for (auto *bb : def->basic_blocks()) {
+                    for (auto *inst : bb->instructions()) {
+                        if (inst->isa<CallInst>()) {
+                            auto *callee = static_cast<CallInst *>(inst)->callee();
+                            if (callee != nullptr) {
+                                if (order_set.contains(callee)) {
+                                    keep_alive.emplace(callee);
+                                }
+                                worklist.emplace_back(callee);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for (auto *f : _order) {
+            if (keep_alive.contains(f)) { continue; }
             for (auto *bb : f->definition()->basic_blocks()) {
                 for (auto *inst : bb->instructions()) { inst->set_operands({}); }
             }
         }
-        for (auto *f : _order) { f->remove_self(); }
+        for (auto *f : _order) {
+            if (!keep_alive.contains(f)) { f->remove_self(); }
+        }
         return _info;
     }
 };

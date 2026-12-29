@@ -320,6 +320,42 @@ void CoroSlotAccess::_write(
     return &_nodes[it->second];
 }
 
+[[nodiscard]] const CoroGraph::Node *CoroGraph::node_by_name(luisa::string_view name, size_t domain_id) const noexcept {
+    for (auto &n : _nodes) {
+        if (n.domain_id == domain_id && n.name == name) {
+            return &n;
+        }
+    }
+    return nullptr;
+}
+
+[[nodiscard]] luisa::vector<const CoroGraph::Node *> CoroGraph::nodes_by_name(luisa::string_view name) const noexcept {
+    luisa::vector<const CoroGraph::Node *> matches;
+    for (auto &n : _nodes) {
+        if (n.name == name) {
+            matches.emplace_back(&n);
+        }
+    }
+    return matches;
+}
+
+[[nodiscard]] const CoroGraph::FrameDomain *CoroGraph::domain_by_name(luisa::string_view name) const noexcept {
+    if (name.empty()) { return nullptr; }
+    for (auto &fd : _frame_domains) {
+        if (fd.name == name) { return &fd; }
+    }
+    const FrameDomain *matched = nullptr;
+    for (auto &se : _spawn_edges) {
+        for (auto &jg : se.jobs) {
+            if (jg.name == name && jg.child_domain_id < _frame_domains.size()) {
+                if (matched != nullptr) { return nullptr; }
+                matched = &_frame_domains[jg.child_domain_id];
+            }
+        }
+    }
+    return matched;
+}
+
 [[nodiscard]] size_t CoroGraph::edge_count() const noexcept {
     return _edges.size();
 }
@@ -337,14 +373,43 @@ void CoroSlotAccess::_write(
         s.append(luisa::format("Call function {} -> {} return_site={}\n",
                                edge.caller, edge.callee, edge.return_site));
     }
+    for (auto &fd : _frame_domains) {
+        s.append(luisa::format(
+            "FrameDomain {} '{}': depth={} entry_node={} fields={} bytes={}\n",
+            fd.domain_id, fd.name, fd.depth, fd.entry_node_index,
+            fd.frame_desc.frame_field_count(),
+            fd.frame_desc.frame_type()->size()));
+    }
     for (auto &node : _nodes) {
         auto name = node.name.empty() ? luisa::string{"<entry>"} : node.name;
-        s.append(luisa::format("Node {} '{}' token={} terminal={}\n",
-                               node.index, name, node.token, node.is_terminal));
+        s.append(luisa::format(
+            "Node {} '{}' token={} domain={} depth={} role={} terminal={}\n",
+            node.index, name, node.token, node.domain_id, node.depth,
+            static_cast<uint32_t>(node.role), node.is_terminal));
         s.append(luisa::format("  Input Fields: {}\n", node.input_fields));
         s.append(luisa::format("  Output Fields: {}\n", node.output_fields));
         s.append(luisa::format("  Relocation Fields: {}\n", node.relocation_fields));
         s.append(luisa::format("  Transition Targets: {}\n", node.targets));
+    }
+    for (auto &se : _spawn_edges) {
+        s.append(luisa::format(
+            "SpawnEdge site={} '{}' from={} after={} domain={} depth={} token={} joined={} stolen={} jobs={}\n",
+            se.site_index, se.name, se.from_node_index, se.after_spawn_node_index,
+            se.parent_domain_id, se.depth, se.spawn_token,
+            se.is_joined, se.has_stolen_job, se.jobs.size()));
+        for (auto &jg : se.jobs) {
+            s.append(luisa::format(
+                "  SpawnJob job={} '{}' domain={} entry_node={} joined={}\n",
+                jg.job_index, jg.name, jg.child_domain_id,
+                jg.child_entry_node_index, jg.is_joined));
+        }
+    }
+    for (auto &je : _join_edges) {
+        s.append(luisa::format(
+            "JoinEdge site={} job={} child_domain={} child_exit={} -> parent_domain={} after={} writebacks={}\n",
+            je.site_index, je.job_index, je.child_domain_id,
+            je.child_exit_node_index, je.parent_domain_id,
+            je.after_spawn_node_index, je.writeback_mappings.size()));
     }
     for (auto &edge : _edges) {
         s.append(luisa::format("Edge {} -> {} load={} store={}\n",

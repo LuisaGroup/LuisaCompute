@@ -990,6 +990,7 @@ private:
             case Statement::Tag::AUTO_DIFF: _convert_autodiff_stmt(j, static_cast<const AutoDiffStmt *>(stmt)); break;
             case Statement::Tag::PRINT: _convert_print_stmt(j, static_cast<const PrintStmt *>(stmt)); break;
             case Statement::Tag::SUSPEND: _convert_suspend_stmt(j, static_cast<const SuspendStmt *>(stmt)); break;
+            case Statement::Tag::SPAWN: _convert_spawn_stmt(j, static_cast<const SpawnStmt *>(stmt)); break;
             case Statement::Tag::DEBUG_BREAK: LUISA_NOT_IMPLEMENTED("Debug break statement is not supported.");
         }
         return j;
@@ -1143,6 +1144,24 @@ private:
     }
     void _convert_autodiff_stmt(JSON &j, const AutoDiffStmt *stmt) noexcept {
         j["body"] = _convert_stmt(stmt->body());
+    }
+    void _convert_spawn_stmt(JSON &j, const SpawnStmt *stmt) noexcept {
+        if (!stmt->name().empty()) {
+            j["name"] = stmt->name();
+        }
+        j["jobs"] = [&] {
+            JSON::Array a;
+            a.reserve(stmt->job_count());
+            for (auto &&job : stmt->jobs()) {
+                JSON entry;
+                if (!job->name.empty()) {
+                    entry["name"] = job->name;
+                }
+                entry["body"] = _convert_stmt(&job->body);
+                a.emplace_back(std::move(entry));
+            }
+            return a;
+        }();
     }
     void _convert_print_stmt(JSON &j, const PrintStmt *stmt) noexcept {
         j["format"] = stmt->format();

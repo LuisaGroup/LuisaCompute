@@ -1,6 +1,7 @@
 #include <algorithm>
 
 #include "coro_compile_cache.h"
+#include "coro_spawn_lower.h"
 
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
@@ -672,122 +673,86 @@ void verify_coro_xir_or_error(
     return p;
 }
 
-}// namespace
+[[nodiscard]] CompiledCoroDomainData compile_single_domain_coro_xir(
+    size_t domain_id,
+    size_t depth,
+    size_t parent_domain_id,
+    luisa::unique_ptr<xir::Module> module,
+    xir::Function *coro_func,
+    luisa::span<const TopRootArgumentSpec> top_root_arguments,
+    const xir::AST2XIRSpawnTable &spawn_table,
+    SpawnTokenAllocator &token_allocator,
+    luisa::unordered_set<uint32_t> &reserved_elsewhere,
+    const xir::XIRPassVerificationTransaction *nested_pass_verification_transaction,
+    bool verify_intermediate_xir,
+    size_t &next_site_global_id,
+    size_t &nested_pass_boundary_verifier_count,
+    CoroutineCompilePhaseProfiler &profiler) {
 
-CoroutineCompileResult compile_coroutine_pipeline(
-    const luisa::shared_ptr<const FunctionBuilder> &builder) {
+    CompiledCoroDomainData domain{};
+    domain.domain_id = domain_id;
+    domain.depth = depth;
+    domain.parent_domain_id = parent_domain_id;
+    domain.root_function = coro_func;
 
-    CoroutineCompileResult result{};
-    CoroutineCompilePhaseProfiler profiler;
-
-    auto cache_lookup = coro_compile_cache_try_load(*builder, result);
-    if (cache_lookup.hit) {
-        profiler.checkpoint("disk cache load");
-        profiler.finish();
-        return result;
+    if (domain_id == 0u) {
+        auto inline_ray_query_info =
+            xir::reconstruct_ray_query_loop_pass_run_on_module(
+                module.get());
+        if (!inline_ray_query_info.succeeded()) {
+            LUISA_ERROR_WITH_LOCATION(
+                "Coroutine ray-query normalization rejected {} malformed "
+                "explicit ray-query loop(s).",
+                inline_ray_query_info.error_count);
+        }
+        xir::PassReport ray_query_report;
+        xir::LowerRayQueryToPipelineOptions ray_query_options;
+        ray_query_options.verify_handler_scratch_graph =
+            environment_flag_enabled(
+                "LUISA_CORO_VERIFY_HANDLER_SCRATCH_GRAPH");
+        auto ray_query_info =
+            xir::lower_ray_query_to_pipeline_pass_run_on_module(
+                module.get(), &ray_query_report, ray_query_options);
+        if (!ray_query_info.succeeded()) {
+            LUISA_ERROR_WITH_LOCATION(
+                "Coroutine ray-query normalization rejected {} unsupported "
+                "ray-query loop(s).",
+                ray_query_info.error_count);
+        }
+        if (environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
+            auto report_value = [&](luisa::string_view key) noexcept {
+                for (auto &&entry : ray_query_report.entries()) {
+                    if (entry.key == key) { return entry.value; }
+                }
+                return uint64_t{0u};
+            };
+            LUISA_INFO(
+                "Coroutine ray-query handler scratch: analyses={} "
+                "indexed_instructions={} relevant_instructions={} "
+                "avoided_linear_scans={} block_evaluations={}.",
+                report_value("handler_localization_analysis"),
+                report_value("handler_localization_indexed_instruction"),
+                report_value("handler_localization_relevant_instruction"),
+                report_value("handler_localization_avoided_instruction_scan"),
+                report_value("handler_localization_block_evaluation"));
+        }
+        profiler.checkpoint("ray-query normalization");
     }
 
-    auto ast_func = Function{builder.get()};
-    xir::AST2XIRConfig config{};
-    auto *translation = xir::ast_to_xir_translate_begin(config);
-    auto *coro_func = xir::ast_to_xir_translate_add_function(
-        translation, ast_func);
-    auto module = xir::ast_to_xir_translate_finalize(translation);
-    LUISA_ASSERT(module != nullptr,
-                 "Coroutine compilation failed: AST->XIR translation returned null module");
-    LUISA_ASSERT(
-        coro_func != nullptr && coro_func->definition() != nullptr &&
-            coro_func->parent_module() == module.get(),
-        "Coroutine compilation failed: AST->XIR translation lost root-function provenance.");
-    profiler.checkpoint("AST-to-XIR translation");
-    auto verification_transaction =
-        xir::begin_xir_pass_verification_transaction(
-            module.get());
-    ++result.boundary_verifier_count;
-    profiler.checkpoint("input verification");
-    profiler.checkpoint("coroutine root provenance");
-    const auto verify_intermediate_xir =
-        verify_intermediate_xir_enabled();
-    auto *nested_pass_verification_transaction =
-        verify_intermediate_xir ? nullptr :
-                                  &verification_transaction;
-    size_t nested_pass_boundary_verifier_count = 0u;
-
-    // Coro cfg distill/split/materialize intentionally accept only raw CFG.
-    // A ray-query candidate loop is not coroutine scheduling control flow: no
-    // suspension is permitted inside its synchronous candidate callbacks.
-    // Outline those callbacks and replace the loop by one atomic pipeline
-    // instruction before destructuring the surrounding CFG:
-    //
-    //   RayQueryLoopInst -> RayQueryPipelineInst -> raw coroutine CFG.
-    //
-    // Keeping this boundary high-level is backend-neutral. After coroutine
-    // materialization, XIR-to-AST reconstructs RayQueryStmt and each backend
-    // remains free to choose callback pipelines (HIP/fallback) or an inline
-    // query loop (native SPIR-V). The transform is module-transactional, so a
-    // rejected handler shape cannot leave a partially outlined module.
-    auto inline_ray_query_info =
-        xir::reconstruct_ray_query_loop_pass_run_on_module(
-            module.get());
-    if (!inline_ray_query_info.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Coroutine ray-query normalization rejected {} malformed "
-            "explicit ray-query loop(s).",
-            inline_ray_query_info.error_count);
-    }
-    xir::PassReport ray_query_report;
-    xir::LowerRayQueryToPipelineOptions ray_query_options;
-    ray_query_options.verify_handler_scratch_graph =
-        environment_flag_enabled(
-            "LUISA_CORO_VERIFY_HANDLER_SCRATCH_GRAPH");
-    auto ray_query_info =
-        xir::lower_ray_query_to_pipeline_pass_run_on_module(
-            module.get(), &ray_query_report, ray_query_options);
-    if (!ray_query_info.succeeded()) {
-        LUISA_ERROR_WITH_LOCATION(
-            "Coroutine ray-query normalization rejected {} unsupported "
-            "ray-query loop(s).",
-            ray_query_info.error_count);
-    }
-    if (environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
-        auto report_value = [&](luisa::string_view key) noexcept {
-            for (auto &&entry : ray_query_report.entries()) {
-                if (entry.key == key) { return entry.value; }
-            }
-            return uint64_t{0u};
-        };
-        LUISA_INFO(
-            "Coroutine ray-query handler scratch: analyses={} "
-            "indexed_instructions={} relevant_instructions={} "
-            "avoided_linear_scans={} block_evaluations={}.",
-            report_value("handler_localization_analysis"),
-            report_value("handler_localization_indexed_instruction"),
-            report_value("handler_localization_relevant_instruction"),
-            report_value("handler_localization_avoided_instruction_scan"),
-            report_value("handler_localization_block_evaluation"));
-    }
-    profiler.checkpoint("ray-query normalization");
-    // Ordinary outlined callables may capture both read-only and writable
-    // coroutine locals. Snapshot alias-safe read-only captures before the
-    // pass-domain boundary so they remain SSA values instead of address-
-    // escaping locals that coroutine rematerialization must spill.
     auto promoted_ref_args =
         xir::promote_ref_arg_pass_run_on_module(module.get());
-    if (environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
+    if (domain_id == 0u && environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
         LUISA_INFO("Coroutine ordinary callable reference promotion: "
                    "promoted_ref_args={}.",
                    promoted_ref_args.promoted_ref_arg_count);
     }
-    profiler.checkpoint("ordinary callable reference promotion");
+    if (domain_id == 0u) {
+        profiler.checkpoint("ordinary callable reference promotion");
+    }
     auto call_info = xir::coro_call_pass_run_on_function(coro_func);
-    profiler.checkpoint("shared callable lowering");
-    auto ordinary_callable_snapshots =
-        verify_coro_pass_domain_enabled() ?
-            snapshot_ordinary_callables(module.get(), coro_func) :
-            luisa::vector<OrdinaryCallableSnapshot>{};
-    profiler.checkpoint("pass-domain snapshot");
-    // Destructure then converts the remaining structured constructs to the raw
-    // CFG expected by coroutine distillation.
+    if (domain_id == 0u) {
+        profiler.checkpoint("shared callable lowering");
+    }
     auto destructure_info =
         xir::destructure_cfg_pass_run_on_function(
             coro_func,
@@ -800,11 +765,25 @@ CoroutineCompileResult compile_coroutine_pipeline(
             "Coroutine destructuring failed (errors={}, leaked_blocks={}).",
             destructure_info.error_count, destructure_info.leaked_block_count);
     }
-    if (!ordinary_callable_snapshots.empty()) {
-        verify_ordinary_callables_unchanged(
-            ordinary_callable_snapshots, "source destructuring");
+
+    auto spawn_lowering = coro_spawn_lower_domain_sites(
+        module.get(), coro_func, top_root_arguments, spawn_table,
+        token_allocator, nested_pass_verification_transaction,
+        verify_intermediate_xir, next_site_global_id);
+    nested_pass_boundary_verifier_count +=
+        spawn_lowering.nested_pass_boundary_verifier_count;
+    call_info.callable_count += spawn_lowering.extra_coro_call_count;
+    coro_spawn_ensure_unique_domain_tokens(
+        coro_func, token_allocator, reserved_elsewhere);
+
+    auto ordinary_callable_snapshots =
+        verify_coro_pass_domain_enabled() ?
+            snapshot_ordinary_callables(module.get(), coro_func) :
+            luisa::vector<OrdinaryCallableSnapshot>{};
+    if (domain_id == 0u) {
+        profiler.checkpoint("pass-domain snapshot");
+        profiler.checkpoint("source destructuring");
     }
-    profiler.checkpoint("source destructuring");
     auto pre_distill_pipeline =
         create_coro_pre_distill_pipeline(coro_func);
     auto pre_distill_stats = pre_distill_pipeline.run(module.get());
@@ -813,22 +792,20 @@ CoroutineCompileResult compile_coroutine_pipeline(
             ordinary_callable_snapshots, "pre-distill optimization");
     }
     if (call_info.callable_count != 0u) {
-        // A shared callee can be re-entered after a resume in the same scope.
-        // Give cross-block values explicit storage so a live-in reload does
-        // not replace the next invocation's recomputation of that definition.
         xir::coro_call_demote_cross_block_values(coro_func);
     }
-    pre_distill_stats.log("Coroutine pre-distill optimization");
-    profiler.checkpoint("pre-distill optimization");
+    coro_spawn_rematerialize_cross_block_shared_reads(coro_func);
+    if (domain_id == 0u) {
+        pre_distill_stats.log("Coroutine pre-distill optimization");
+        profiler.checkpoint("pre-distill optimization");
+    }
     if (verify_intermediate_xir) {
         verify_coro_xir_or_error(module.get(), "pre-distill optimization");
-        profiler.checkpoint("intermediate verification");
+        if (domain_id == 0u) {
+            profiler.checkpoint("intermediate verification");
+        }
     }
 
-    // Keep the coroutine owner's identity across optimization. Its surviving
-    // token set is allowed to be a strict subset of the front-end token set,
-    // including the empty set. Re-discovering the owner by searching for a
-    // remaining CoroSuspendInst would reject that valid degenerate case.
     LUISA_ASSERT(
         coro_func->definition() != nullptr &&
             coro_func->parent_module() == module.get(),
@@ -853,7 +830,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
         cfg.structured_cfg_error_count, cfg.invalid_input_error_count,
         cfg.invalid_cfg_error_count);
     LUISA_ASSERT(!cfg.scopes.empty(), "coro-cfg-distill found no scopes");
-    profiler.checkpoint("CFG distillation");
+    if (domain_id == 0u) { profiler.checkpoint("CFG distillation"); }
     luisa::vector<const Type *> frame_fields;
     auto frame_alignment = Type::of<uint>()->alignment();
     for (auto i = 0u; i < CoroFrameDesc::reserved_field_count; i++) {
@@ -864,7 +841,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
         frame_alignment = std::max(frame_alignment, slot.type->alignment());
     }
     auto *frame_type = Type::structure(frame_alignment, frame_fields);
-    profiler.checkpoint("frame layout");
+    if (domain_id == 0u) { profiler.checkpoint("frame layout"); }
 
     auto split_info = xir::coro_split_pass_run_on_module_with_cfg_and_frame_info(module.get(), cfg, frame_type);
     if (!ordinary_callable_snapshots.empty()) {
@@ -877,7 +854,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
             split_info.structured_cfg_error_count, split_info.invalid_cfg_error_count);
     }
     LUISA_ASSERT(!split_info.subroutines.empty(), "coro-split produced no callables");
-    profiler.checkpoint("coroutine splitting");
+    if (domain_id == 0u) { profiler.checkpoint("coroutine splitting"); }
 
     auto materialize_info = xir::coro_materialize_pass_run_on_module_with_cfg(module.get(), cfg, split_info);
     if (!ordinary_callable_snapshots.empty()) {
@@ -891,23 +868,11 @@ CoroutineCompileResult compile_coroutine_pipeline(
             materialize_info.invalid_input_error_count);
     }
     LUISA_ASSERT(materialize_info.callable_count != 0u, "coro-materialize found no callables");
-    profiler.checkpoint("continuation materialization");
+    if (domain_id == 0u) { profiler.checkpoint("continuation materialization"); }
 
-    result.frame_desc.from_materialize_info(materialize_info);
-    profiler.checkpoint("frame metadata");
+    domain.frame_desc.from_materialize_info(materialize_info);
+    if (domain_id == 0u) { profiler.checkpoint("frame metadata"); }
 
-    // Split callables are now the complete code-generation domain. The source
-    // coroutine is an analysis artifact whose ordinary CFG ends at each
-    // CoroSuspendInst; blocks owned beyond those semantic edges are therefore
-    // deliberately disconnected in the ordinary CFG. Passing that source
-    // definition to whole-module simplify/restructure would ask non-coroutine
-    // passes to normalize blocks outside their executable domain.
-    //
-    // Detach it from the module transaction, but retain ownership until every
-    // cfg/split metadata consumer below has finished. This also realizes the
-    // ownership contract documented by generic XIR-to-AST normalization: that
-    // generic path preserves source coroutines, whereas this compile path
-    // replaces one source coroutine by its generated callables.
     LUISA_ASSERT(
         coro_func->use_list().empty(),
         "Coroutine source function still has {} IR user(s) after materialization.",
@@ -916,20 +881,15 @@ CoroutineCompileResult compile_coroutine_pipeline(
     LUISA_ASSERT(
         source_coroutine_owner != nullptr,
         "Coroutine source function was not linked in its module.");
-    profiler.checkpoint("source detachment");
+    if (domain_id == 0u) { profiler.checkpoint("source detachment"); }
 
     (void)xir::coro_reg2mem_pass_run_on_split(split_info);
     if (!ordinary_callable_snapshots.empty()) {
         verify_ordinary_callables_unchanged(
             ordinary_callable_snapshots, "coroutine reg2mem");
     }
-    profiler.checkpoint("coroutine frame spilling");
-    // Ordinary callable dependencies are not part of the coroutine state
-    // machine. Keep their original structured AST-to-XIR form intact and
-    // normalize only the generated continuations. Besides avoiding a
-    // destructive CFG round trip, this preserves one canonical helper body
-    // for XIR-to-AST instead of repeatedly normalizing shader-graph code that
-    // is independent of coroutine scheduling.
+    if (domain_id == 0u) { profiler.checkpoint("coroutine frame spilling"); }
+
     for (auto &subroutine : split_info.subroutines) {
         destructure_info = xir::destructure_cfg_pass_run_on_function(
             subroutine.callable,
@@ -950,7 +910,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
         (void)xir::reg2mem_pass_run_on_function(
             subroutine.callable);
     }
-    profiler.checkpoint("continuation destructuring");
+    if (domain_id == 0u) { profiler.checkpoint("continuation destructuring"); }
     if (call_info.callable_count != 0u) {
         for (auto &subroutine : split_info.subroutines) {
             xir::coro_call_structure_continuation(subroutine.callable);
@@ -959,13 +919,6 @@ CoroutineCompileResult compile_coroutine_pipeline(
         verify_coro_xir_or_error(module.get(), "shared continuation dispatch");
     }
 
-    // Splitting at a suspend boundary can cut paths inside an otherwise
-    // reducible source loop. A continuation scope may consequently contain a
-    // residual cyclic SCC with several entry nodes even though the original
-    // structured coroutine was reducible. Normalize exactly the generated
-    // continuations before generic restructuring. The lowering routes every
-    // entry edge through a selector and one dispatcher; it never clones the
-    // shader body and therefore has linear CFG/code-size cost.
     for (auto &subroutine : split_info.subroutines) {
         if (call_info.callable_count != 0u) { continue; }
         auto irreducible_info =
@@ -983,7 +936,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
                 irreducible_info.error_count);
         }
     }
-    profiler.checkpoint("irreducible-CFG lowering");
+    if (domain_id == 0u) { profiler.checkpoint("irreducible-CFG lowering"); }
     xir::RestructureCFGInfo continuation_restructure_work;
     const auto verify_remaining_divergent_index =
         environment_flag_enabled(
@@ -1084,93 +1037,88 @@ CoroutineCompileResult compile_coroutine_pipeline(
         (void)xir::reg2mem_pass_run_on_function(
             subroutine.callable);
     }
-    if (environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
-        LUISA_INFO(
-            "Coroutine continuation restructuring work: "
-            "continuations={} postdom_analyses={} common_ancestor_queries={} "
-            "common_ancestor_steps={} remaining_analyses={} indexed_blocks={} "
-            "candidates={} candidate_queries={} region_blocks={} "
-            "region_edges={} rewrites={} dominance_rebuilds={} "
-            "postdom_updates={} update_candidates={} update_evaluations={} "
-            "update_edges={} update_covered={} update_reparented_roots={} "
-            "postdom_rebuilds={}.",
-            split_info.subroutines.size(),
-            continuation_restructure_work.postdom_analysis_count,
-            continuation_restructure_work.postdom_common_ancestor_query_count,
-            continuation_restructure_work.postdom_common_ancestor_step_count,
-            continuation_restructure_work.remaining_divergent_analysis_count,
-            continuation_restructure_work.remaining_divergent_indexed_block_count,
-            continuation_restructure_work.remaining_divergent_candidate_count,
-            continuation_restructure_work.remaining_divergent_candidate_query_count,
-            continuation_restructure_work.remaining_divergent_region_block_visit_count,
-            continuation_restructure_work.remaining_divergent_region_edge_visit_count,
-            continuation_restructure_work.remaining_divergent_rewrite_count,
-            continuation_restructure_work.remaining_divergent_dominance_rebuild_count,
-            continuation_restructure_work.remaining_divergent_postdom_incremental_update_count,
-            continuation_restructure_work.remaining_divergent_postdom_update_candidate_block_count,
-            continuation_restructure_work.remaining_divergent_postdom_update_block_evaluation_count,
-            continuation_restructure_work.remaining_divergent_postdom_update_edge_visit_count,
-            continuation_restructure_work.remaining_divergent_postdom_update_covered_block_count,
-            continuation_restructure_work.remaining_divergent_postdom_update_reparented_root_count,
-            continuation_restructure_work.remaining_divergent_postdom_rebuild_count);
-        LUISA_INFO(
-            "Coroutine selection-exit restructuring work: "
-            "relation_builds={} loop_dataflows={} boundary_blocks={} "
-            "boundary_edges={} classifications={} site_queries={} "
-            "region_blocks={} region_edges={} merge_only={} "
-            "cfg_invalidations={} local_invalidations={} "
-            "global_invalidations={} relation_updates={} dependency_requeries={} "
-            "postdom_refreshes={}.",
-            continuation_restructure_work.selection_exit_boundary_analysis_count,
-            continuation_restructure_work.selection_exit_boundary_dataflow_count,
-            continuation_restructure_work.selection_exit_boundary_block_visit_count,
-            continuation_restructure_work.selection_exit_boundary_edge_visit_count,
-            continuation_restructure_work.selection_exit_boundary_classification_count,
-            continuation_restructure_work.selection_exit_site_query_count,
-            continuation_restructure_work.selection_exit_region_block_visit_count,
-            continuation_restructure_work.selection_exit_region_edge_visit_count,
-            continuation_restructure_work.selection_exit_merge_canonicalization_count,
-            continuation_restructure_work.selection_exit_cfg_invalidation_count,
-            continuation_restructure_work.selection_exit_local_invalidation_count,
-            continuation_restructure_work.selection_exit_global_invalidation_count,
-            continuation_restructure_work.selection_exit_relation_incremental_update_count,
-            continuation_restructure_work.selection_exit_dependency_requery_count,
-            continuation_restructure_work.selection_exit_postdom_refresh_count);
+    if (domain_id == 0u) {
+        if (environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
+            LUISA_INFO(
+                "Coroutine continuation restructuring work: "
+                "continuations={} postdom_analyses={} common_ancestor_queries={} "
+                "common_ancestor_steps={} remaining_analyses={} indexed_blocks={} "
+                "candidates={} candidate_queries={} region_blocks={} "
+                "region_edges={} rewrites={} dominance_rebuilds={} "
+                "postdom_updates={} update_candidates={} update_evaluations={} "
+                "update_edges={} update_covered={} update_reparented_roots={} "
+                "postdom_rebuilds={}.",
+                split_info.subroutines.size(),
+                continuation_restructure_work.postdom_analysis_count,
+                continuation_restructure_work.postdom_common_ancestor_query_count,
+                continuation_restructure_work.postdom_common_ancestor_step_count,
+                continuation_restructure_work.remaining_divergent_analysis_count,
+                continuation_restructure_work.remaining_divergent_indexed_block_count,
+                continuation_restructure_work.remaining_divergent_candidate_count,
+                continuation_restructure_work.remaining_divergent_candidate_query_count,
+                continuation_restructure_work.remaining_divergent_region_block_visit_count,
+                continuation_restructure_work.remaining_divergent_region_edge_visit_count,
+                continuation_restructure_work.remaining_divergent_rewrite_count,
+                continuation_restructure_work.remaining_divergent_dominance_rebuild_count,
+                continuation_restructure_work.remaining_divergent_postdom_incremental_update_count,
+                continuation_restructure_work.remaining_divergent_postdom_update_candidate_block_count,
+                continuation_restructure_work.remaining_divergent_postdom_update_block_evaluation_count,
+                continuation_restructure_work.remaining_divergent_postdom_update_edge_visit_count,
+                continuation_restructure_work.remaining_divergent_postdom_update_covered_block_count,
+                continuation_restructure_work.remaining_divergent_postdom_update_reparented_root_count,
+                continuation_restructure_work.remaining_divergent_postdom_rebuild_count);
+            LUISA_INFO(
+                "Coroutine selection-exit restructuring work: "
+                "relation_builds={} loop_dataflows={} boundary_blocks={} "
+                "boundary_edges={} classifications={} site_queries={} "
+                "region_blocks={} region_edges={} merge_only={} "
+                "cfg_invalidations={} local_invalidations={} "
+                "global_invalidations={} relation_updates={} dependency_requeries={} "
+                "postdom_refreshes={}.",
+                continuation_restructure_work.selection_exit_boundary_analysis_count,
+                continuation_restructure_work.selection_exit_boundary_dataflow_count,
+                continuation_restructure_work.selection_exit_boundary_block_visit_count,
+                continuation_restructure_work.selection_exit_boundary_edge_visit_count,
+                continuation_restructure_work.selection_exit_boundary_classification_count,
+                continuation_restructure_work.selection_exit_site_query_count,
+                continuation_restructure_work.selection_exit_region_block_visit_count,
+                continuation_restructure_work.selection_exit_region_edge_visit_count,
+                continuation_restructure_work.selection_exit_merge_canonicalization_count,
+                continuation_restructure_work.selection_exit_cfg_invalidation_count,
+                continuation_restructure_work.selection_exit_local_invalidation_count,
+                continuation_restructure_work.selection_exit_global_invalidation_count,
+                continuation_restructure_work.selection_exit_relation_incremental_update_count,
+                continuation_restructure_work.selection_exit_dependency_requery_count,
+                continuation_restructure_work.selection_exit_postdom_refresh_count);
+        }
+        profiler.checkpoint("continuation restructuring");
     }
-    profiler.checkpoint("continuation restructuring");
     auto argument_projection_info =
         project_coroutine_continuation_arguments(
-            split_info, ast_func.arguments().size());
-    if (environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
-        LUISA_INFO(
-            "Coroutine continuation argument projection: "
-            "continuations={} source_arguments={} retained={} removed={}.",
-            argument_projection_info.continuation_count,
-            argument_projection_info.source_argument_count,
-            argument_projection_info.retained_argument_count,
-            argument_projection_info.removed_argument_count);
+            split_info, top_root_arguments.size());
+    if (domain_id == 0u) {
+        if (environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
+            LUISA_INFO(
+                "Coroutine continuation argument projection: "
+                "continuations={} source_arguments={} retained={} removed={}.",
+                argument_projection_info.continuation_count,
+                argument_projection_info.source_argument_count,
+                argument_projection_info.retained_argument_count,
+                argument_projection_info.removed_argument_count);
+        }
+        profiler.checkpoint("continuation argument projection");
     }
-    profiler.checkpoint("continuation argument projection");
     if (!ordinary_callable_snapshots.empty()) {
         verify_ordinary_callables_unchanged(
             ordinary_callable_snapshots, "continuation normalization");
-        profiler.checkpoint("pass-domain verification");
+        if (domain_id == 0u) { profiler.checkpoint("pass-domain verification"); }
     }
-    // Construct scheduler transport metadata only after continuation
-    // normalization. CoroGraph's field-sensitive frame-reference analysis then
-    // observes the code that is actually translated, so dead builtin uses do
-    // not become permanent frame traffic merely because they existed before
-    // DCE/SROA/restructuring.
-    result.graph = coro::CoroGraph::from_module(
+
+    domain.graph = coro::CoroGraph::from_module(
         *module, materialize_info, cfg, split_info);
-    result.graph.set_call_graph(std::move(call_info.graph));
-    profiler.checkpoint("graph transport metadata");
-    // Keep continuation code and its routing token as one atomic relation.
-    // Silently skipping a failed XIR->AST translation and then independently
-    // rebuilding tokens from cfg.scopes would shift every later token onto the
-    // wrong callable. Materialization guarantees exactly one split callable per
-    // distilled scope; enforce that contract and project both vectors together
-    // in scope order.
+    domain.graph.set_call_graph(std::move(call_info.graph));
+    if (domain_id == 0u) { profiler.checkpoint("graph transport metadata"); }
+
     LUISA_ASSERT(
         split_info.subroutines.size() == cfg.scopes.size(),
         "Coroutine lowering produced {} split callable(s) for {} distilled scope(s).",
@@ -1196,12 +1144,9 @@ CoroutineCompileResult compile_coroutine_pipeline(
         subroutines_by_scope[subroutine.scope_index] = &subroutine;
     }
 
-    result.subroutines.reserve(subroutines_by_scope.size());
-    result.trigger_tokens.reserve(subroutines_by_scope.size());
-    result.subroutine_source_argument_indices.reserve(
-        subroutines_by_scope.size());
-    luisa::vector<const xir::FunctionDefinition *> continuation_definitions;
-    continuation_definitions.reserve(subroutines_by_scope.size());
+    domain.continuation_definitions.reserve(subroutines_by_scope.size());
+    domain.trigger_tokens.reserve(subroutines_by_scope.size());
+    domain.subroutine_source_argument_indices.reserve(subroutines_by_scope.size());
     for (size_t scope_index = 0u;
          scope_index < subroutines_by_scope.size(); ++scope_index) {
         auto *subroutine = subroutines_by_scope[scope_index];
@@ -1210,15 +1155,162 @@ CoroutineCompileResult compile_coroutine_pipeline(
             "Coroutine lowering did not materialize distilled scope {}.",
             scope_index);
         LUISA_ASSERT(
-            result.graph.node(scope_index).token ==
+            domain.graph.node(scope_index).token ==
                 subroutine->trigger_token,
             "Coroutine graph/callable token mismatch at scope {}.",
             scope_index);
-        continuation_definitions.emplace_back(subroutine->callable);
-        result.trigger_tokens.emplace_back(subroutine->trigger_token);
-        result.subroutine_source_argument_indices.emplace_back(
+        domain.continuation_definitions.emplace_back(subroutine->callable);
+        domain.trigger_tokens.emplace_back(subroutine->trigger_token);
+        domain.subroutine_source_argument_indices.emplace_back(
             subroutine->source_argument_indices);
     }
+    domain.call_info = std::move(call_info);
+    domain.split_info = std::move(split_info);
+    domain.spawn_lowering = std::move(spawn_lowering);
+    domain.module = std::move(module);
+    return domain;
+}
+
+}// namespace
+
+CoroutineCompileResult compile_coroutine_pipeline(
+    const luisa::shared_ptr<const FunctionBuilder> &builder) {
+
+    CoroutineCompileResult result{};
+    CoroutineCompilePhaseProfiler profiler;
+
+    auto cache_lookup = coro_compile_cache_try_load(*builder, result);
+    if (cache_lookup.hit) {
+        profiler.checkpoint("disk cache load");
+        profiler.finish();
+        return result;
+    }
+
+    auto ast_func = Function{builder.get()};
+    xir::AST2XIRSpawnTable root_spawn_table;
+    xir::AST2XIRConfig config{};
+    config.spawn_table = &root_spawn_table;
+    auto *translation = xir::ast_to_xir_translate_begin(config);
+    auto *coro_func = xir::ast_to_xir_translate_add_function(
+        translation, ast_func);
+    auto root_module = xir::ast_to_xir_translate_finalize(translation);
+    LUISA_ASSERT(root_module != nullptr,
+                 "Coroutine compilation failed: AST->XIR translation returned null module");
+    LUISA_ASSERT(
+        coro_func != nullptr && coro_func->definition() != nullptr &&
+            coro_func->parent_module() == root_module.get(),
+        "Coroutine compilation failed: AST->XIR translation lost root-function provenance.");
+    profiler.checkpoint("AST-to-XIR translation");
+    auto verification_transaction =
+        xir::begin_xir_pass_verification_transaction(
+            root_module.get());
+    ++result.boundary_verifier_count;
+    profiler.checkpoint("input verification");
+    profiler.checkpoint("coroutine root provenance");
+    const auto verify_intermediate_xir =
+        verify_intermediate_xir_enabled();
+    auto *nested_pass_verification_transaction =
+        verify_intermediate_xir ? nullptr :
+                                  &verification_transaction;
+    size_t nested_pass_boundary_verifier_count = 0u;
+
+    luisa::vector<TopRootArgumentSpec> top_root_arguments;
+    top_root_arguments.reserve(coro_func->arguments().count_size());
+    for (auto *arg : coro_func->arguments()) {
+        top_root_arguments.emplace_back(TopRootArgumentSpec{
+            .type = arg->type(),
+            .is_reference = arg->is_reference(),
+            .name = arg->name().has_value() ? luisa::string{*arg->name()} : luisa::string{}});
+    }
+
+    SpawnTokenAllocator token_allocator;
+    token_allocator.reserve_existing_tokens(root_module.get());
+    luisa::unordered_set<uint32_t> reserved_elsewhere;
+    size_t next_site_global_id = 0u;
+
+    luisa::vector<CompiledCoroDomainData> domains;
+    domains.emplace_back(compile_single_domain_coro_xir(
+        0u, 0u, 0u,
+        std::move(root_module), coro_func,
+        top_root_arguments, root_spawn_table,
+        token_allocator, reserved_elsewhere,
+        nested_pass_verification_transaction,
+        verify_intermediate_xir,
+        next_site_global_id,
+        nested_pass_boundary_verifier_count,
+        profiler));
+
+    // Recursively compile child $job/$jobs domains in BFS order.
+    for (size_t di = 0u; di < domains.size(); ++di) {
+        const size_t parent_depth = domains[di].depth;
+        const size_t num_sites = domains[di].spawn_lowering.sites.size();
+        for (size_t si = 0u; si < num_sites; ++si) {
+            const size_t num_jobs = domains[di].spawn_lowering.sites[si].jobs.size();
+            for (size_t ji = 0u; ji < num_jobs; ++ji) {
+                const size_t child_domain_id = domains.size();
+                auto &jp = domains[di].spawn_lowering.sites[si].jobs[ji];
+                jp.child_domain_id = child_domain_id;
+                auto child_mod = std::move(jp.child_module);
+                auto *child_root = jp.child_root;
+                auto child_spawn_table = std::move(jp.child_spawn_table);
+                auto child_tx = xir::begin_xir_pass_verification_transaction(child_mod.get());
+                size_t child_nested_verifiers = 0u;
+                auto child_domain = compile_single_domain_coro_xir(
+                    child_domain_id, parent_depth + 1u, di,
+                    std::move(child_mod), child_root,
+                    top_root_arguments, child_spawn_table,
+                    token_allocator, reserved_elsewhere,
+                    verify_intermediate_xir ? nullptr : &child_tx,
+                    verify_intermediate_xir,
+                    next_site_global_id,
+                    child_nested_verifiers,
+                    profiler);
+                auto child_v = child_tx.verify_output({
+                    .require_no_phi = true,
+                    .require_canonical_break_continue_targets = true});
+                LUISA_ASSERT(
+                    child_v.errors.empty(),
+                    "Child domain {} XIR verification failed ({} errors): {}",
+                    child_domain_id, child_v.errors.size(),
+                    child_v.errors.front().message);
+                nested_pass_boundary_verifier_count += child_nested_verifiers;
+                domains.emplace_back(std::move(child_domain));
+            }
+        }
+    }
+
+    luisa::unique_ptr<xir::Module> module;
+    luisa::vector<const xir::FunctionDefinition *> continuation_definitions;
+    if (domains.size() == 1u) {
+        module = std::move(domains[0].module);
+        result.graph = std::move(domains[0].graph);
+        result.frame_desc = std::move(domains[0].frame_desc);
+        continuation_definitions = std::move(domains[0].continuation_definitions);
+        result.trigger_tokens = std::move(domains[0].trigger_tokens);
+        result.subroutine_source_argument_indices =
+            std::move(domains[0].subroutine_source_argument_indices);
+    } else {
+        auto merged = coro_spawn_finalize_and_merge(domains, token_allocator);
+        module = std::move(domains[0].module);
+        result.graph = std::move(merged.graph);
+        result.frame_desc = std::move(domains[0].frame_desc);
+        result.trigger_tokens = std::move(merged.trigger_tokens);
+        result.subroutine_source_argument_indices =
+            std::move(merged.subroutine_source_argument_indices);
+        continuation_definitions = std::move(domains[0].continuation_definitions);
+        for (size_t d = 1u; d < domains.size(); ++d) {
+            coro_spawn_clone_domain_continuations_into_root_module(
+                module.get(), domains[d], continuation_definitions);
+        }
+        LUISA_ASSERT(
+            continuation_definitions.size() == result.graph.node_count() &&
+                result.trigger_tokens.size() == result.graph.node_count() &&
+                result.subroutine_source_argument_indices.size() == result.graph.node_count(),
+            "Merged multi-domain CoroGraph node count mismatch ({} defs vs {} nodes).",
+            continuation_definitions.size(), result.graph.node_count());
+    }
+
+    result.subroutines.reserve(result.graph.node_count());
     const bool retain_xir = coro_compile_cache_should_retain_xir(
         cache_lookup.store_allowed, module.get());
     xir::XIR2ASTTranslationStatistics xir_to_ast_statistics;
@@ -1258,9 +1350,9 @@ CoroutineCompileResult compile_coroutine_pipeline(
         "complete output verifier boundary (observed {}).",
         result.boundary_verifier_count);
     LUISA_ASSERT(
-        continuation_asts.size() == subroutines_by_scope.size(),
+        continuation_asts.size() == result.graph.node_count(),
         "Coroutine XIR->AST batch translation returned {} AST(s) for {} scope(s).",
-        continuation_asts.size(), subroutines_by_scope.size());
+        continuation_asts.size(), result.graph.node_count());
     for (size_t scope_index = 0u;
          scope_index < continuation_asts.size(); ++scope_index) {
         LUISA_ASSERT(

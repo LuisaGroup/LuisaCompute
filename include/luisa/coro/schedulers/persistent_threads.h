@@ -60,6 +60,22 @@ private:
     uint64_t _main_shader_structure_hash{};
 
 private:
+    [[nodiscard]] static size_t _domain0_subroutine_count(const Coro &coro) noexcept {
+        if (coro.graph().spawn_edge_count() == 0u) {
+            return coro.subroutine_count();
+        }
+        size_t count = 0u;
+        for (size_t i = 0u; i < coro.graph().node_count(); ++i) {
+            if (coro.graph().node(i).domain_id == 0u) {
+                LUISA_ASSERT(count == i,
+                             "Persistent coroutine root domain 0 nodes must form a contiguous prefix.");
+                ++count;
+            }
+        }
+        LUISA_ASSERT(count != 0u, "Persistent coroutine root domain 0 has no nodes.");
+        return count;
+    }
+
     [[nodiscard]] static Config _normalize_config(
         Config config, size_t subroutine_count) noexcept {
         constexpr auto uint_max = std::numeric_limits<uint>::max();
@@ -146,11 +162,12 @@ private:
 private:
     void _prepare(Device &device, const Coro &coro) noexcept {
         _global = device.create_buffer<uint>(1u);
+        const auto domain0_subroutine_count = _domain0_subroutine_count(coro);
         auto update_global_frame_layout = [&]() noexcept {
             auto shared_queue_factor =
                 _config.global_memory_frames ? 0u : 1u;
             auto global_queue_factor = _config.global_memory_ext ?
-                                           static_cast<uint>(coro.subroutine_count()) - shared_queue_factor :
+                                           static_cast<uint>(domain0_subroutine_count) - shared_queue_factor :
                                            0u;
             auto global_frame_capacity_u64 = _config.global_memory_ext ?
                                                  static_cast<uint64_t>(_config.thread_count) * global_queue_factor :
@@ -180,16 +197,17 @@ private:
         // tokens must not be redundantly externalized in frame storage.
         _frame_io_plan = coro_frame_make_io_plan(
             coro.graph(), coro.frame().frame_field_count(),
-            {.externalize_target_token = false});
+            {.externalize_target_token = false}, 0u);
         auto relocation_partition =
-            coro_frame_partition_relocation_fields(_frame_io_plan);
+            coro_frame_partition_relocation_fields(
+                _frame_io_plan, nullptr, &coro.graph(), 0u);
         auto token_to_index = detail::make_coro_token_index_callable(coro);
 
         auto make_main_kernel = [&]() noexcept {
             auto shared_queue_factor =
                 _config.global_memory_frames ? 0u : 1u;
             auto global_queue_factor = _config.global_memory_ext ?
-                                           static_cast<uint>(coro.subroutine_count()) - shared_queue_factor :
+                                           static_cast<uint>(domain0_subroutine_count) - shared_queue_factor :
                                            0u;
             auto global_memory_frames =
                 _config.global_memory_frames;
@@ -198,6 +216,7 @@ private:
             auto residual_relocation_fields =
                 relocation_partition.residual_fields;
             return Kernel1D{[this, &coro, &token_to_index,
+                             domain0_subroutine_count,
                              shared_queue_factor, global_queue_factor,
                              global_memory_frames,
                              common_relocation_fields,
@@ -210,7 +229,7 @@ private:
                                 UInt3 dispatch_size_prefix_product,
                                 UInt fetch_size, Var<Args>... args) noexcept {
                 set_block_size(_config.block_size, 1u, 1u);
-                auto subroutine_count = static_cast<uint>(coro.subroutine_count());
+                auto subroutine_count = static_cast<uint>(domain0_subroutine_count);
                 auto shared_queue_size =
                     _config.block_size * shared_queue_factor;
                 auto global_queue_size =
@@ -252,7 +271,7 @@ private:
                 auto load_global_frame = [&](UInt token,
                                              UInt global_id) noexcept {
                     auto result = CoroFrame::create(&coro.frame());
-                    if (coro.subroutine_count() <= 1u) {
+                    if (domain0_subroutine_count <= 1u) {
                         return result;
                     }
                     if (!common_relocation_fields.empty()) {
@@ -264,7 +283,7 @@ private:
                     }
                     auto load = switch_(token);
                     for (size_t i = 1u;
-                         i < coro.subroutine_count(); ++i) {
+                         i < domain0_subroutine_count; ++i) {
                         load = std::move(load).case_(
                             static_cast<uint>(i), [&, i] {
                                 if (!residual_relocation_fields[i].empty()) {
@@ -282,7 +301,7 @@ private:
                 };
                 auto store_shared_frame = [&](UInt token, UInt shared_id,
                                               const CoroFrame &frame) noexcept {
-                    if (coro.subroutine_count() <= 1u) { return; }
+                    if (domain0_subroutine_count <= 1u) { return; }
                     if (!common_relocation_fields.empty()) {
                         shared_frames->write(
                             shared_id, frame,
@@ -291,7 +310,7 @@ private:
                     }
                     auto store = switch_(token);
                     for (size_t i = 1u;
-                         i < coro.subroutine_count(); ++i) {
+                         i < domain0_subroutine_count; ++i) {
                         store = std::move(store).case_(
                             static_cast<uint>(i), [&, i] {
                                 if (!residual_relocation_fields[i].empty()) {
@@ -307,7 +326,7 @@ private:
                 };
                 auto spill_shared_frame = [&](UInt token, UInt shared_id,
                                               UInt global_id) noexcept {
-                    if (coro.subroutine_count() <= 1u) { return; }
+                    if (domain0_subroutine_count <= 1u) { return; }
                     auto frame = CoroFrame::create(&coro.frame());
                     if (!common_relocation_fields.empty()) {
                         shared_frames->read_into(
@@ -322,7 +341,7 @@ private:
                     }
                     auto spill = switch_(token);
                     for (size_t i = 1u;
-                         i < coro.subroutine_count(); ++i) {
+                         i < domain0_subroutine_count; ++i) {
                         spill = std::move(spill).case_(
                             static_cast<uint>(i), [&, i] {
                                 if (!residual_relocation_fields[i].empty()) {
@@ -553,7 +572,7 @@ private:
                                     frame.target_token = 0u;
                                 };
                                 for (size_t target = 1u;
-                                     target < output_fields[0u].size();
+                                     target < domain0_subroutine_count;
                                      ++target) {
                                     if (output_fields[0u][target].empty()) {
                                         continue;
@@ -584,9 +603,20 @@ private:
                                 }
                             };
                         });
-                        for (size_t i = 1u; i < coro.subroutine_count(); ++i) {
+                        for (size_t i = 1u; i < domain0_subroutine_count; ++i) {
+                            const CoroGraph::SpawnEdge *matched_se = nullptr;
+                            for (size_t se_i = 0u;
+                                 se_i < coro.graph().spawn_edge_count();
+                                 ++se_i) {
+                                const auto &se = coro.graph().spawn_edge(se_i);
+                                if (se.parent_domain_id == 0u &&
+                                    se.after_spawn_node_index == i) {
+                                    matched_se = &se;
+                                    break;
+                                }
+                            }
                             dispatch = std::move(dispatch).case_(
-                                static_cast<uint>(i), [&, i] {
+                                static_cast<uint>(i), [&, i, matched_se] {
                                     work_counter.atomic(static_cast<uint>(i)).fetch_sub(1u);
                                     auto frame = [&]() noexcept {
                                         if (global_memory_frames) {
@@ -604,6 +634,13 @@ private:
                                             luisa::span{input_fields[i]},
                                             false);
                                     }();
+                                    if (matched_se != nullptr) {
+                                        coro_frame_run_register_spawn_jobs<Coro, Args...>(
+                                            coro,
+                                            static_cast<size_t>(
+                                                matched_se - coro.graph().spawn_edges().data()),
+                                            frame, args...);
+                                    }
                                     frame.target_token =
                                         CoroFrame::TERMINAL_TOKEN;
                                     coro[i](frame, args...);
@@ -612,7 +649,7 @@ private:
                                         frame.target_token = 0u;
                                     };
                                     for (size_t target = 1u;
-                                         target < output_fields[i].size();
+                                         target < domain0_subroutine_count;
                                          ++target) {
                                         if (output_fields[i][target].empty()) {
                                             continue;
@@ -807,7 +844,7 @@ public:
     }
 
     PersistentThreadsCoroScheduler(Device &device, const Coro &coro, const Config &config) noexcept
-        : _config{_normalize_config(config, coro.subroutine_count())} {
+        : _config{_normalize_config(config, _domain0_subroutine_count(coro))} {
         _prepare(device, coro);
     }
     PersistentThreadsCoroScheduler(Device &device, const Coro &coro) noexcept

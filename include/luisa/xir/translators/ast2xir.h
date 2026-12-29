@@ -1,6 +1,8 @@
 #pragma once
 
 #include <luisa/core/stl/optional.h>
+#include <luisa/core/stl/string.h>
+#include <luisa/core/stl/vector.h>
 #include <luisa/xir/module.h>
 
 namespace luisa::compute {
@@ -11,6 +13,38 @@ class ExternalFunction;
 namespace luisa::compute::xir {
 
 class AST2XIRContext;
+class CallInst;
+
+struct AST2XIRSpawnCapture {
+    luisa::string name;
+    const Type *type{nullptr};
+    bool is_lvalue{false};
+    bool is_reference_arg{false};
+    bool is_resource{false};
+    bool is_builtin{false};
+};
+
+struct AST2XIRSpawnJobRecord {
+    luisa::string name;
+    Function *job_callable{nullptr};
+    uint32_t job_index{0u};
+    // Maps each parameter of job_callable into site_callable's
+    // capture list (AST2XIRSpawnSiteRecord::captures).
+    luisa::vector<uint32_t> capture_indices;
+};
+
+struct AST2XIRSpawnSiteRecord {
+    luisa::string name;
+    Function *parent_function{nullptr};
+    Function *site_callable{nullptr};
+    CallInst *site_call{nullptr};
+    luisa::vector<AST2XIRSpawnCapture> captures;
+    luisa::vector<AST2XIRSpawnJobRecord> jobs;
+};
+
+struct AST2XIRSpawnTable {
+    luisa::vector<AST2XIRSpawnSiteRecord> sites;
+};
 
 struct AST2XIRTranslationStatistics {
     size_t ast_function_translations{0u};
@@ -29,6 +63,8 @@ struct AST2XIRConfig {
     // CpuCallable is meaningful only for a host-JIT backend. GPU consumers keep
     // the default fail-closed lowering instead of receiving opaque host calls.
     bool lower_cpu_custom_ops{false};
+    // Outline $spawn sites for unified multi-domain CoroGraph lowering.
+    AST2XIRSpawnTable *spawn_table{nullptr};
     AST2XIRTranslationStatistics *statistics{nullptr};
 };
 

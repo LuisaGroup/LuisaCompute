@@ -709,6 +709,27 @@ void CallableLibrary::deser_ptr(AutoDiffStmt *obj, std::byte const *&ptr, DeserP
     deser_ptr<Statement *>(&obj->_body, ptr, pack);
 }
 template<>
+void CallableLibrary::ser_value(SpawnStmt const &t, luisa::vector<std::byte> &vec) noexcept {
+    ser_value(t._name, vec);
+    ser_value(t._jobs.size(), vec);
+    for (auto const &job : t._jobs) {
+        ser_value(job->name, vec);
+        ser_value<Statement>(job->body, vec);
+    }
+}
+template<>
+void CallableLibrary::deser_ptr(SpawnStmt *obj, std::byte const *&ptr, DeserPackage &pack) noexcept {
+    obj->_name = deser_value<luisa::string>(ptr, pack);
+    auto n = deser_value<size_t>(ptr, pack);
+    obj->_jobs.reserve(n);
+    for (size_t i = 0u; i < n; ++i) {
+        auto job = luisa::make_unique<SpawnStmt::Job>();
+        job->name = deser_value<luisa::string>(ptr, pack);
+        deser_ptr<Statement *>(&job->body, ptr, pack);
+        obj->_jobs.emplace_back(std::move(job));
+    }
+}
+template<>
 void CallableLibrary::ser_value(RayQueryStmt const &t, luisa::vector<std::byte> &vec) noexcept {
     ser_value(*static_cast<Expression const *>(t._query), vec);
     ser_value<Statement>(t._on_triangle_candidate, vec);
@@ -799,6 +820,9 @@ void CallableLibrary::ser_value(Statement const &t, luisa::vector<std::byte> &ve
         case Statement::Tag::AUTO_DIFF:
             ser_value(*static_cast<AutoDiffStmt const *>(&t), vec);
             break;
+        case Statement::Tag::SPAWN:
+            ser_value(*static_cast<SpawnStmt const *>(&t), vec);
+            break;
         case Statement::Tag::SUSPEND:
             ser_value(*static_cast<SuspendStmt const *>(&t), vec);
             break;
@@ -865,6 +889,8 @@ Statement *CallableLibrary::deser_value(std::byte const *&ptr, DeserPackage &pac
             return create_stmt.template operator()<RayQueryStmt>();
         case Statement::Tag::AUTO_DIFF:
             return create_stmt.template operator()<AutoDiffStmt>();
+        case Statement::Tag::SPAWN:
+            return create_stmt.template operator()<SpawnStmt>();
         case Statement::Tag::SUSPEND:
             return create_stmt.template operator()<SuspendStmt>();
         case Statement::Tag::PRINT:
@@ -932,6 +958,9 @@ void CallableLibrary::deser_ptr(Statement *obj, std::byte const *&ptr, DeserPack
             break;
         case Statement::Tag::AUTO_DIFF:
             create_stmt.template operator()<AutoDiffStmt>();
+            break;
+        case Statement::Tag::SPAWN:
+            create_stmt.template operator()<SpawnStmt>();
             break;
         case Statement::Tag::SUSPEND:
             create_stmt.template operator()<SuspendStmt>();
@@ -1168,7 +1197,7 @@ namespace callable_graph_codec_detail {
 constexpr std::array<std::byte, 8u> kGraphMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'A'}, std::byte{'S'},
     std::byte{'T'}, std::byte{'G'}, std::byte{0u}, std::byte{1u}};
-constexpr uint32_t kGraphVersion = 2u;
+constexpr uint32_t kGraphVersion = 3u;
 constexpr uint32_t kMaxTableCount = 1u << 24u;
 constexpr size_t kMaxAstDepth = 4096u;
 
@@ -1599,6 +1628,13 @@ bool CallableLibrary::_fg_collect(detail::FunctionBuilder const *fb, GraphWriteC
             }
             case Statement::Tag::AUTO_DIFF:
                 return self(self, &static_cast<AutoDiffStmt const *>(s)->_body, d + 1u);
+            case Statement::Tag::SPAWN: {
+                auto *sp = static_cast<SpawnStmt const *>(s);
+                for (auto const &job : sp->_jobs) {
+                    if (job == nullptr || !self(self, &job->body, d + 1u)) { return false; }
+                }
+                return true;
+            }
             case Statement::Tag::SUSPEND: {
                 auto *su = static_cast<SuspendStmt const *>(s);
                 for (auto const &fe : su->_frame_exports) {
@@ -1932,6 +1968,23 @@ bool CallableLibrary::_fg_write_stmt(Statement const &stmt, detail::FunctionBuil
         case Statement::Tag::AUTO_DIFF:
             ok = _fg_write_stmt(static_cast<AutoDiffStmt const &>(stmt)._body, owner, ctx);
             break;
+        case Statement::Tag::SPAWN: {
+            auto const &sp = static_cast<SpawnStmt const &>(stmt);
+            w.write_string(sp._name);
+            w.write<uint32_t>(static_cast<uint32_t>(sp._jobs.size()));
+            for (auto const &job : sp._jobs) {
+                if (job == nullptr) {
+                    ok = false;
+                    break;
+                }
+                w.write_string(job->name);
+                if (!_fg_write_stmt(job->body, owner, ctx)) {
+                    ok = false;
+                    break;
+                }
+            }
+            break;
+        }
         case Statement::Tag::SUSPEND: {
             auto const &su = static_cast<SuspendStmt const &>(stmt);
             w.write(su._token);
@@ -2349,6 +2402,27 @@ bool CallableLibrary::_fg_read_stmt_payload(Statement &stmt, Statement::Tag tag,
                  ad._body._tag == Statement::Tag::SCOPE;
             break;
         }
+        case Statement::Tag::SPAWN: {
+            auto &sp = static_cast<SpawnStmt &>(stmt);
+            uint32_t job_count = 0u;
+            if (!r.read_string(sp._name) ||
+                !r.read(job_count) || job_count > callable_graph_codec_detail::kMaxTableCount) {
+                ok = false;
+                break;
+            }
+            sp._jobs.reserve(job_count);
+            for (uint32_t i = 0u; i < job_count; ++i) {
+                auto job = luisa::make_unique<SpawnStmt::Job>();
+                if (!r.read_string(job->name) ||
+                    !_fg_read_stmt_into(job->body, fb, ctx) ||
+                    job->body._tag != Statement::Tag::SCOPE) {
+                    ok = false;
+                    break;
+                }
+                sp._jobs.emplace_back(std::move(job));
+            }
+            break;
+        }
         case Statement::Tag::SUSPEND: {
             auto &su = static_cast<SuspendStmt &>(stmt);
             uint32_t fe_count = 0u, ext_count = 0u, bv_count = 0u;
@@ -2596,6 +2670,7 @@ Statement *CallableLibrary::_fg_read_stmt_ptr(detail::FunctionBuilder &fb, Graph
         case Statement::Tag::COMMENT: init_node.template operator()<CommentStmt>(); break;
         case Statement::Tag::RAY_QUERY: init_node.template operator()<RayQueryStmt>(); break;
         case Statement::Tag::AUTO_DIFF: init_node.template operator()<AutoDiffStmt>(); break;
+        case Statement::Tag::SPAWN: init_node.template operator()<SpawnStmt>(); break;
         case Statement::Tag::SUSPEND: init_node.template operator()<SuspendStmt>(); break;
         case Statement::Tag::PRINT: init_node.template operator()<PrintStmt>(); break;
         default: return nullptr;
@@ -3006,7 +3081,8 @@ bool CallableLibrary::deserialize_function_graph(
     uint32_t sizeof_size_t = 0u;
     if (!r.read_bytes(magic.data(), magic.size()) ||
         magic != callable_graph_codec_detail::kGraphMagic ||
-        !r.read(version) || version != callable_graph_codec_detail::kGraphVersion ||
+        !r.read(version) ||
+        (version != 2u && version != callable_graph_codec_detail::kGraphVersion) ||
         !r.read(sizeof_size_t) || sizeof_size_t != sizeof(size_t)) {
         return false;
     }
@@ -3118,6 +3194,11 @@ bool CallableLibrary::deserialize_function_graph(
             }
             case Statement::Tag::AUTO_DIFF:
                 self(self, static_cast<const AutoDiffStmt &>(stmt)._body);
+                break;
+            case Statement::Tag::SPAWN:
+                for (auto const &job : static_cast<const SpawnStmt &>(stmt)._jobs) {
+                    if (job != nullptr) { self(self, job->body); }
+                }
                 break;
             default:
                 break;

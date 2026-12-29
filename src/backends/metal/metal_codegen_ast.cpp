@@ -2554,6 +2554,7 @@ void MetalCodegenAST::_analyze_ray_queries(
                         case Statement::Tag::PRINT:
                         case Statement::Tag::RAY_QUERY:
                         case Statement::Tag::SUSPEND:
+                        case Statement::Tag::SPAWN:
                             ok = false;
                             nested_rq_depth++;
                             break;

@@ -382,6 +382,9 @@ private:
             case Statement::Tag::SUSPEND:
                 _fail("Coroutine suspend statements are not supported by remote-safe AST JSON.");
                 return false;
+            case Statement::Tag::SPAWN:
+                _fail("Coroutine spawn statements are not supported by remote-safe AST JSON.");
+                return false;
             case Statement::Tag::DEBUG_BREAK:
                 _fail("Debug-break callbacks cannot cross a process boundary.");
                 return false;
@@ -1855,6 +1858,9 @@ private:
             }
             case Statement::Tag::SUSPEND:
                 _fail(path, "coroutine suspend is not supported by schema v1.");
+                return false;
+            case Statement::Tag::SPAWN:
+                _fail(path, "coroutine spawn is not supported by schema v1.");
                 return false;
             case Statement::Tag::DEBUG_BREAK:
                 _fail(path, "debug-break callbacks are not portable.");

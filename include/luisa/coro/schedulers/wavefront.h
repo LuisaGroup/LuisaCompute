@@ -618,6 +618,8 @@ private:
                 return _scope_may_return(static_cast<const SwitchDefaultStmt *>(stmt)->body());
             case Statement::Tag::AUTO_DIFF:
                 return _scope_may_return(static_cast<const AutoDiffStmt *>(stmt)->body());
+            case Statement::Tag::SPAWN:
+                return false;
             case Statement::Tag::RAY_QUERY: {
                 auto *rq = static_cast<const RayQueryStmt *>(stmt);
                 return _scope_may_return(rq->on_triangle_candidate()) ||

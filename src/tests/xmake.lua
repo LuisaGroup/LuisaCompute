@@ -1195,6 +1195,12 @@ end)
     coro_xir_test_proj("test_coro_compile_trigger", "unit/dsl/test_coro_compile_trigger.cpp")
     coro_xir_test_proj("test_coro_func", "unit/dsl/test_coro_func.cpp")
     coro_xir_test_proj("test_coro_suspend", "unit/dsl/test_coro_suspend.cpp")
+    test_proj("test_coro_spawn_lowering", "unit/coro/test_coro_spawn_lowering.cpp", false, function()
+        add_defines("LUISA_ENABLE_XIR")
+        add_deps("lc-coro")
+        add_files("unit/coro/test_coro_spawn_desugar.cpp")
+        add_cxxflags("/bigobj", {tools = "cl"})
+    end)
 end
 
 -- integration/runtime

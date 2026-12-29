@@ -166,6 +166,12 @@ private:
     uint32_t _ray_query_callback_depth{0u};
     uint32_t _next_coro_suspend_token{1u};
     luisa::vector<const ScopeStmt *> _ray_query_callback_scopes;
+    luisa::vector<SpawnStmt *> _active_spawn_stack;
+    luisa::vector<const ScopeStmt *> _spawn_job_scopes;
+    luisa::vector<const ScopeStmt *> _loop_body_scopes;
+    luisa::vector<const ScopeStmt *> _switch_body_scopes;
+    luisa::vector<uint32_t> _job_break_depth_stack;
+    luisa::vector<uint32_t> _job_continue_depth_stack;
     // Codegen Comment
     mutable luisa::string _name;
     mutable luisa::vector<luisa::string> _variables_names;
@@ -588,6 +594,11 @@ public:
     [[nodiscard]] RayQueryStmt *ray_query_(const RefExpr *query) noexcept;
     /// Add auto diff statement
     [[nodiscard]] AutoDiffStmt *autodiff_() noexcept;
+    /// Add structured spawn statement ($spawn)
+    [[nodiscard]] SpawnStmt *spawn_(luisa::string name = {}) noexcept;
+    void push_spawn_scope(SpawnStmt *stmt) noexcept;
+    void pop_spawn_scope(SpawnStmt *stmt) noexcept;
+    [[nodiscard]] ScopeStmt *spawn_job_(luisa::string name = {}) noexcept;
     /// Add print statement
     void print_(luisa::string format, luisa::span<const Expression *const> args) noexcept;
     /// Add debug break statement
