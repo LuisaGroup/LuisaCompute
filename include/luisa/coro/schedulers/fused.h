@@ -1771,7 +1771,10 @@ public:
 
     template<typename Prepare>
     void register_extension_handler(Stream &stream, Prepare &&prepare) noexcept {
-        LUISA_ASSERT(!_has_dispatched && !_finalized,
+        LUISA_ASSERT(!_has_dispatched,
+                     "FusedCoroScheduler extension handlers must be registered before dispatch.");
+        if (!_plan.has_extensions) { return; }
+        LUISA_ASSERT(!_finalized,
                      "FusedCoroScheduler extension handlers must be registered before finalize/dispatch.");
         auto &&prepare_facade = prepare;
         for (auto &reg : _ext_stages) {

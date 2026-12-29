@@ -877,5 +877,40 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "fused_zero_extension_register_handler_is_noop"_test = [&] {
+        auto &device = dc.device;
+        Coroutine<void(Buffer<uint>)> simple = [](BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            out.write(tid, tid * 7u + 1u);
+        };
+        auto stream = device.create_stream();
+        FusedCoroSchedulerConfig cfg;
+        cfg.thread_count = 32u;
+        cfg.execution_block_size = 32u;
+        FusedCoroScheduler fused{device, simple, cfg};
+        uint prepare_calls = 0u;
+        fused.register_extension_handler(
+            stream,
+            [&](WavefrontCoroExtensionPrepareContext &,
+                const WavefrontCoroExtensionStage &)
+                -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                ++prepare_calls;
+                return nullptr;
+            });
+        fused.finalize();
+        expect(prepare_calls == 0u);
+        expect(!fused.uses_cut_runtime());
+        expect(fused.compiled_shader_count() == 1u);
+
+        constexpr uint N = 64u;
+        auto out_buf = device.create_buffer<uint>(N);
+        std::vector<uint> got(N, 0u);
+        stream << out_buf.copy_from(got.data()) << synchronize();
+        stream << fused(out_buf).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
+        for (uint t = 0u; t < N; ++t) {
+            expect(got[t] == t * 7u + 1u);
+        }
+    };
+
     return luisa::test::coro_test::run_tests(argc, argv);
 }
