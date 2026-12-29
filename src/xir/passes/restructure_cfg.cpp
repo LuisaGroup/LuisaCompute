@@ -10919,15 +10919,30 @@ restructure_cfg_on_definition_in_place(
                     continue;
                 }
             }
+            // Splitting a shared SimpleLoop continue block into per-predecessor
+            // Continue proxies can replace a parent construct's merge target on
+            // a raw ConditionalBranchInst with a non-boundary proxy. Run this
+            // inside the post fixed point so any exposed raw conditional and
+            // construct exits are closed before the final audit.
+            if (!local && split_shared_simple_loop_continues(def)) {
+                ++info.canonicalized_cfg_count;
+                local = true;
+                construct_exits_dirty = true;
+                dom_dirty = true;
+                pdom_dirty = true;
+                if (restructure_trace_enabled()) {
+                    LUISA_VERBOSE_WITH_LOCATION(
+                        "[restructure_cfg] post iteration {}: "
+                        "split_shared_simple_loop_continues=true.",
+                        iteration);
+                }
+            }
             post_last_modified = local;
             if (!local) { break; }
             ++iteration;
         }
     }
     if (post_last_modified) { ++info.iteration_limit_count; }
-    if (split_shared_simple_loop_continues(def)) {
-        ++info.canonicalized_cfg_count;
-    }
     // The quotient analysis above deliberately does not mutate forwarding
     // blocks while construct ownership is still changing. Once the fixed point
     // is closed, make every accepted parent-boundary conditional physically

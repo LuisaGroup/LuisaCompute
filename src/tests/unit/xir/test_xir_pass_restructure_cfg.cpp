@@ -6409,6 +6409,78 @@ void reg_restructure_cfg() {
         expect(!rerun.changed());
         expect(rerun.post_restructure_dispatch_clear_round_count == 0u);
     };
+
+    "restructure_split_shared_simple_loop_continue_closes_exposed_raw_branch"_test = [] {
+        // When a shared SimpleLoop continue block is also an enclosing
+        // selection's merge block, a raw ConditionalBranch inside that
+        // selection may rely on that merge block as its enclosing boundary.
+        // Splitting the shared continue into per-predecessor Continue proxies
+        // removes the boundary role from that arm, so splitting must occur
+        // inside the post fixed point to recover a structured IfInst.
+        Module module;
+        BasicBlock *entry;
+        auto *kernel = make_kernel_with_body(module, entry);
+        auto *outer_cond = kernel->create_value_argument(Type::of<bool>());
+        auto *inner_cond = kernel->create_value_argument(Type::of<bool>());
+        auto *exit_cond = kernel->create_value_argument(Type::of<bool>());
+        auto *flag_val = kernel->create_value_argument(Type::of<int>());
+
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        auto *scratch = builder.alloca_local(Type::of<int>());
+        auto *loop = builder.simple_loop();
+        auto *loop_body = loop->create_body_block();
+        auto *loop_merge = loop->create_merge_block();
+
+        builder.set_insertion_point(loop_body);
+        auto *outer = builder.if_(outer_cond);
+        auto *outer_true = outer->create_true_block();
+        auto *outer_false = outer->create_false_block();
+        auto *outer_merge = outer->create_merge_block();
+
+        auto *inner_work = kernel->definition()->create_basic_block();
+        auto *loop_exit_arm = kernel->definition()->create_basic_block();
+
+        builder.set_insertion_point(outer_true);
+        builder.cond_br(inner_cond, inner_work, outer_merge);
+
+        builder.set_insertion_point(inner_work);
+        builder.store(scratch, flag_val);
+        builder.cond_br(exit_cond, loop_exit_arm, outer_merge);
+
+        builder.set_insertion_point(loop_exit_arm);
+        builder.break_(loop_merge);
+
+        builder.set_insertion_point(outer_false);
+        builder.br(outer_merge);
+
+        builder.set_insertion_point(outer_merge);
+        builder.continue_(loop_body);
+
+        builder.set_insertion_point(loop_merge);
+        builder.return_void();
+
+        expect(xir_verify_module(&module).succeeded());
+        auto info = restructure_cfg_pass_run_on_function(kernel);
+        expect(info.succeeded())
+            << "unstructured=" << info.unstructured_branch_count
+            << ", invalid=" << info.invalid_construct_count
+            << ", limit=" << info.iteration_limit_count;
+        expect(info.unstructured_branch_count == 0u);
+        expect(info.invalid_construct_count == 0u);
+        expect(info.iteration_limit_count == 0u);
+        expect(
+            xir_verify_module(
+                &module,
+                {.require_unique_merge_blocks = true,
+                 .require_canonical_break_continue_targets = true})
+                .succeeded());
+        auto rerun = restructure_cfg_pass_run_on_function(kernel);
+        expect(rerun.succeeded());
+        expect(!rerun.changed());
+        expect(rerun.unstructured_branch_count == 0u);
+        expect(rerun.invalid_construct_count == 0u);
+    };
 }
 
 int main(int argc, char *argv[]) {
