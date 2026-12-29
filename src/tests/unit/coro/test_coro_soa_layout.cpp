@@ -838,6 +838,111 @@ void reg_coro_soa_layout(luisa::test::coro_test::Options options) {
         expect(scheduler.config().global_memory_soa == true);
         expect(scheduler.config().thread_count >= N);
     };
+
+    "relocation_table_plan_copies_residual_heterogeneous_fields_and_compacts"_test = [options] {
+        CoroFrameDesc desc;
+        desc.add_field("f_u32", Type::of<uint>());
+        desc.add_field("f_vec3", Type::of<float3>());
+        desc.add_field("f_uvec4", Type::of<uint4>());
+        desc.add_field("f_inactive", Type::of<uint>());
+        constexpr auto base = CoroFrameDesc::reserved_field_count;
+        luisa::vector<luisa::vector<size_t>> reloc(4u);
+        // token 1: u32 + vec3 (inactive untouched)
+        reloc[1] = {base + 0u, base + 1u, 6u};
+        // token 2: uvec4 only
+        reloc[2] = {base + 2u, 6u};
+        // token 3: vec3 + uvec4
+        reloc[3] = {base + 1u, base + 2u, 6u};
+        auto partition = coro_frame_partition_relocation_fields(reloc);
+        expect(partition.common_fields == luisa::vector<size_t>{6u});
+
+        for (bool soa : {false, true}) {
+            auto layout = soa ?
+                              CoroFrameStorageLayout::make_runtime_soa(desc, 17u) :
+                              CoroFrameStorageLayout::make_aos(desc, 17u);
+            auto plan = coro_frame_make_relocation_table_plan(
+                &desc, layout, soa, partition.residual_fields);
+            expect(plan.has_ops());
+            expect(plan.token_count == 4u);
+            expect((plan.width_mask & (1u << 2u)) != 0u); // 4B chunk for u32 / vec3 tail
+            expect((plan.width_mask & (1u << 3u)) != 0u); // 8B chunk for vec3 head
+            expect((plan.width_mask & (1u << 4u)) != 0u); // 16B chunk for uvec4
+            expect(plan.table[1].y > 0u);
+            expect(plan.table[2].y > 0u);
+            expect(plan.table[3].y > 0u);
+        }
+
+        auto dc = luisa::test::coro_test::create_device(options);
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        auto coro = Coroutine<void(Buffer<uint4>, Buffer<float4>)>(
+            [](BufferUInt4 out_u, BufferFloat4 out_f) {
+                auto i = dispatch_x();
+                auto u = def(i * 17u + 3u);
+                auto v = make_float3(cast<float>(i) + 0.25f, cast<float>(i) * 2.0f, 9.5f);
+                auto q = make_uint4(i, i + 1u, i + 2u, i + 3u);
+                $if ((i % 3u) == 0u) {
+                    $suspend("s1");
+                    out_u.write(i, make_uint4(u, 0u, 0u, 1u));
+                    out_f.write(i, make_float4(v, 1.0f));
+                } $elif ((i % 3u) == 1u) {
+                    $suspend("s2");
+                    out_u.write(i, q);
+                    out_f.write(i, make_float4(0.0f));
+                } $else {
+                    $suspend("s3");
+                    out_u.write(i, make_uint4(u + q.x, q.y, q.z, q.w));
+                    out_f.write(i, make_float4(v, 2.0f));
+                };
+                $suspend("s4");
+                out_u.write(i, out_u.read(i) + make_uint4(1u));
+            });
+
+        constexpr uint N = 257u;
+        auto out_u = device.create_buffer<uint4>(N);
+        auto out_f = device.create_buffer<float4>(N);
+        for (bool soa : {false, true}) {
+            WavefrontCoroSchedulerConfig small_cfg{
+                .thread_count = 17u,
+                .global_memory_soa = soa,
+                .gather_by_sorting = false,
+                .frame_buffer_compaction = true};
+            WavefrontCoroSchedulerConfig large_cfg = small_cfg;
+            large_cfg.thread_count = 257u;
+            WavefrontCoroScheduler<Buffer<uint4>, Buffer<float4>> small_sched{
+                device, coro, small_cfg};
+            WavefrontCoroScheduler<Buffer<uint4>, Buffer<float4>> large_sched{
+                device, coro, large_cfg};
+            auto small_hashes = small_sched.shader_structure_hashes();
+            auto large_hashes = large_sched.shader_structure_hashes();
+            expect(small_hashes.size() == large_hashes.size());
+            expect(std::equal(small_hashes.begin(), small_hashes.end(),
+                              large_hashes.begin(), large_hashes.end()))
+                << "relocation table compaction must stay capacity-invariant";
+
+            stream << small_sched(out_u, out_f).dispatch(N);
+            luisa::vector<uint4> hu(N);
+            luisa::vector<float4> hf(N);
+            stream << out_u.copy_to(luisa::span{hu})
+                   << out_f.copy_to(luisa::span{hf})
+                   << synchronize();
+            for (uint i = 0u; i < N; ++i) {
+                const uint u = i * 17u + 3u;
+                const float3 v = make_float3(static_cast<float>(i) + 0.25f, static_cast<float>(i) * 2.0f, 9.5f);
+                const uint4 q = make_uint4(i, i + 1u, i + 2u, i + 3u);
+                if (i % 3u == 0u) {
+                    expect(all(hu[i] == make_uint4(u + 1u, 1u, 1u, 2u)));
+                    expect(hf[i].x == v.x && hf[i].y == v.y && hf[i].z == v.z && hf[i].w == 1.0f);
+                } else if (i % 3u == 1u) {
+                    expect(all(hu[i] == q + make_uint4(1u)));
+                    expect(hf[i].x == 0.0f && hf[i].y == 0.0f && hf[i].z == 0.0f && hf[i].w == 0.0f);
+                } else {
+                    expect(all(hu[i] == make_uint4(u + q.x + 1u, q.y + 1u, q.z + 1u, q.w + 1u)));
+                    expect(hf[i].x == v.x && hf[i].y == v.y && hf[i].z == v.z && hf[i].w == 2.0f);
+                }
+            }
+        }
+    };
 }
 
 int main(int argc, char *argv[]) {

@@ -215,7 +215,7 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
     DistillCertificateHasher h;
     // Version the schema so adding a semantic field cannot silently retain a
     // certificate computed by an older layout.
-    h.add(uint64_t{9u});
+    h.add(uint64_t{10u});
     h.add_pointer(definition);
     if (definition != nullptr) {
         h.add_pointer(definition->body_block());
@@ -284,6 +284,15 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
         for (auto selected : scope.selected_successors) {
             h.add_pointer(selected.block);
             h.add_pointer(selected.successor);
+        }
+        h.add(scope.allowed_indexed_branches.size());
+        for (const auto &allowed : scope.allowed_indexed_branches) {
+            h.add_pointer(allowed.block);
+            h.add(allowed.case_values.size());
+            for (auto cv : allowed.case_values) { h.add(cv); }
+            h.add(allowed.successors.size());
+            for (auto *succ : allowed.successors) { h.add_pointer(succ); }
+            h.add(allowed.allow_default);
         }
         h.add(scope.suspend_points.size());
         for (auto &point : scope.suspend_points) {
@@ -2048,6 +2057,14 @@ static void analyze_live_variables(
                     selected != feasible_scope->selected_successors.end()) {
                     scope.selected_successors.push_back({bb, selected->second});
                 }
+                if (auto allowed = feasible_scope->allowed_indexed_branches.find(bb);
+                    allowed != feasible_scope->allowed_indexed_branches.end()) {
+                    scope.allowed_indexed_branches.push_back({
+                        bb,
+                        allowed->second.case_values,
+                        allowed->second.successors,
+                        allowed->second.allow_default});
+                }
             }
             if (!bb->is_terminated()) { continue; }
             auto *term = bb->terminator();
@@ -2119,7 +2136,10 @@ static void analyze_live_variables(
     }
 
     auto selected_count = size_t{0u};
-    for (const auto &scope : result.scopes) { selected_count += scope.selected_successors.size(); }
+    for (const auto &scope : result.scopes) {
+        selected_count += scope.selected_successors.size() +
+                          scope.allowed_indexed_branches.size();
+    }
     if (stats != nullptr) { stats->selected_successor_count = selected_count; }
     if (auto *flag = std::getenv("LUISA_CORO_DUMP_FRAME_LAYOUT");
         flag != nullptr && luisa::string_view{flag} == "1") {

@@ -393,6 +393,9 @@ private:
     Buffer<uint> _global_buffer;
     Buffer<uint> _extension_route_buffer;
     Buffer<uint> _async_slot_source_queue;
+    Buffer<uint4> _compact_reloc_buffer;
+    luisa::vector<uint4> _compact_reloc_table;
+    bool _compact_reloc_uploaded{false};
     Buffer<uint> _advance_ready_flags;
     Buffer<uint> _sort_key[2];
     Buffer<uint> _sort_index;
@@ -2279,20 +2282,33 @@ private:
             coro_frame_partition_relocation_fields(
                 std::move(queue_relocation_fields),
                 _config.global_memory_soa ? &_frame_layout : nullptr);
+        auto reloc_table_plan = coro_frame_make_relocation_table_plan(
+            &coro.frame(), _frame_layout, _config.global_memory_soa,
+            relocation_partition.residual_fields);
+        _compact_reloc_uploaded = false;
+        if (reloc_table_plan.has_ops()) {
+            _compact_reloc_table = std::move(reloc_table_plan.table);
+            _compact_reloc_buffer = device.create_buffer<uint4>(
+                _compact_reloc_table.size());
+        } else {
+            _compact_reloc_table.clear();
+        }
+        auto *compact_reloc_buffer = &_compact_reloc_buffer;
         auto *async_slot_source_queue_buffer = &_async_slot_source_queue;
         Kernel1D compact_kernel =
             [frame_buffer, layout = _frame_layout, soa = _config.global_memory_soa,
              read_scheduler_token, desc = &coro.frame(),
              async_slot_source_queue_buffer,
+             compact_reloc_buffer,
+             reloc_token_count = reloc_table_plan.token_count,
+             reloc_width_mask = reloc_table_plan.width_mask,
              queue_count = _queue_count,
              total_token_count = _total_token_count,
              async_slot_count = _async_slot_count,
              incremental = _config.incremental_continuation_counts,
              warp_aggregate_counts,
              common_relocation_fields =
-                 std::move(relocation_partition.common_fields),
-             residual_relocation_fields =
-                 std::move(relocation_partition.residual_fields)](
+                 std::move(relocation_partition.common_fields)](
                 UInt frame_capacity,
                 BufferUInt index, BufferUInt global, UInt count_slot,
                 UInt active_count, UInt empty_count, UInt scan_count) noexcept {
@@ -2321,33 +2337,64 @@ private:
                             luisa::span<const size_t>{
                                 common_relocation_fields});
                     }
-                    auto reloc_tok = def(tok);
-                    if (async_slot_count != 0u) {
-                        auto slot_sources =
-                            Expr<Buffer<uint>>{*async_slot_source_queue_buffer};
-                        $if (tok >= queue_count) {
-                            reloc_tok = slot_sources.read(tok - queue_count);
+                    if (reloc_width_mask != 0u) {
+                        auto reloc_tok = def(tok);
+                        if (async_slot_count != 0u) {
+                            auto slot_sources =
+                                Expr<Buffer<uint>>{*async_slot_source_queue_buffer};
+                            $if (tok >= queue_count) {
+                                reloc_tok = slot_sources.read(tok - queue_count);
+                            };
+                        }
+                        auto reloc_table = Expr<Buffer<uint4>>{*compact_reloc_buffer};
+                        $if (reloc_tok < reloc_token_count) {
+                            auto range = reloc_table.read(reloc_tok);
+                            auto op_begin = range.x;
+                            auto op_count = range.y;
+                            $for (op_i, op_count) {
+                                auto op = reloc_table.read(op_begin + op_i);
+                                auto base = frame_capacity * op.x + op.z;
+                                auto src_off = base + src * op.y;
+                                auto dst_off = base + dst * op.y;
+                                auto copy_width = [&](uint8_t width_code) noexcept {
+                                    auto copy_typed = [&]<typename T>(uint shift) noexcept {
+                                        coro_frame_mark_raw_access(layout);
+                                        auto val = frame_buf.read<T>(src_off << shift);
+                                        coro_frame_mark_raw_access(layout);
+                                        frame_buf.write(dst_off << shift, val);
+                                    };
+                                    switch (width_code) {
+                                        case 4u: copy_typed.template operator()<uint4>(4u); break;
+                                        case 3u: copy_typed.template operator()<uint2>(3u); break;
+                                        case 2u: copy_typed.template operator()<uint>(2u); break;
+                                        case 1u: copy_typed.template operator()<ushort>(1u); break;
+                                        case 0u: copy_typed.template operator()<ubyte>(0u); break;
+                                        default: break;
+                                    }
+                                };
+                                luisa::vector<uint8_t> active_codes;
+                                for (int code = 4; code >= 0; --code) {
+                                    if ((reloc_width_mask & (1u << code)) != 0u) {
+                                        active_codes.emplace_back(static_cast<uint8_t>(code));
+                                    }
+                                }
+                                if (active_codes.size() == 1u) {
+                                    copy_width(active_codes.front());
+                                } else {
+                                    auto sw = switch_(op.w);
+                                    for (size_t k = 0u; k + 1u < active_codes.size(); ++k) {
+                                        const auto code = active_codes[k];
+                                        sw = std::move(sw).case_(static_cast<uint>(code), [&, code] {
+                                            copy_width(code);
+                                        });
+                                    }
+                                    std::move(sw).default_([&, last_code = active_codes.back()] {
+                                        copy_width(last_code);
+                                    });
+                                }
+                            };
                         };
                     }
-                    auto copy_residual = switch_(reloc_tok);
-                    for (size_t token = 1u;
-                         token < residual_relocation_fields.size();
-                         ++token) {
-                        copy_residual = std::move(copy_residual).case_(
-                            static_cast<uint>(token), [&, token] {
-                                auto &fields =
-                                    residual_relocation_fields[token];
-                                if (!fields.empty()) {
-                                    coro_frame_copy_fields(
-                                        frame_buf, src, dst,
-                                        frame_capacity, desc, layout,
-                                        soa,
-                                        luisa::span<const size_t>{
-                                            fields});
-                                }
-                            });
-                    }
-                    std::move(copy_residual).default_([] {});
                     coro_frame_write_field(
                         frame_buf, src, frame_capacity,
                         layout, soa, 6u, 0u);
@@ -3113,6 +3160,11 @@ private:
         if (!_extension_route_table.empty()) {
             pending_commands << _extension_route_buffer.copy_from(
                 luisa::span{_extension_route_table});
+        }
+        if (!_compact_reloc_uploaded && !_compact_reloc_table.empty()) {
+            pending_commands << _compact_reloc_buffer.copy_from(
+                luisa::span{_compact_reloc_table});
+            _compact_reloc_uploaded = true;
         }
         uint N = dispatch_size.x * dispatch_size.y * dispatch_size.z;
         auto report_stats = _config.report_stats ||

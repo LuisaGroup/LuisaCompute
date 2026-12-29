@@ -564,6 +564,7 @@ public:
         auto &rhs = canonical.scopes[i];
         if (lhs.blocks != rhs.blocks ||
             lhs.selected_successors != rhs.selected_successors ||
+            lhs.allowed_indexed_branches != rhs.allowed_indexed_branches ||
             lhs.suspend_points.size() != rhs.suspend_points.size() ||
             lhs.scope_id != rhs.scope_id ||
             lhs.suspend_token != rhs.suspend_token ||
@@ -775,6 +776,49 @@ public:
             if (selected.successor == nullptr ||
                 (selected.successor != branch->true_block() &&
                  selected.successor != branch->false_block())) { return false; }
+        }
+        luisa::unordered_set<BasicBlock *> allowed_indexed_blocks;
+        for (const auto &allowed : scope.allowed_indexed_branches) {
+            if (!scope_blocks.contains(allowed.block) ||
+                selected_blocks.contains(allowed.block) ||
+                !allowed_indexed_blocks.emplace(allowed.block).second ||
+                !allowed.block->is_terminated() ||
+                !allowed.block->terminator()->isa<IndexedBranchInst>()) { return false; }
+            if (!std::is_sorted(allowed.case_values.begin(), allowed.case_values.end()) ||
+                std::adjacent_find(allowed.case_values.begin(), allowed.case_values.end()) !=
+                    allowed.case_values.end()) { return false; }
+            auto *ib = static_cast<IndexedBranchInst *>(allowed.block->terminator());
+            for (auto cv : allowed.case_values) {
+                auto found_case = false;
+                for (size_t ci = 0u; ci < ib->case_count(); ++ci) {
+                    if (ib->case_value(ci) == cv) {
+                        found_case = true;
+                        break;
+                    }
+                }
+                if (!found_case) { return false; }
+            }
+            luisa::vector<BasicBlock *> expected_successors;
+            auto append_expected = [&](BasicBlock *s) noexcept {
+                if (s != nullptr &&
+                    std::find(expected_successors.begin(), expected_successors.end(), s) ==
+                        expected_successors.end()) {
+                    expected_successors.emplace_back(s);
+                }
+            };
+            for (size_t ci = 0u; ci < ib->case_count(); ++ci) {
+                if (std::binary_search(allowed.case_values.begin(),
+                                       allowed.case_values.end(),
+                                       ib->case_value(ci))) {
+                    append_expected(ib->case_block(ci));
+                }
+            }
+            if (allowed.allow_default) {
+                append_expected(ib->default_block());
+            }
+            if (expected_successors.empty() || allowed.successors != expected_successors) {
+                return false;
+            }
         }
         for (auto &point : scope.suspend_points) {
             if (point.block == nullptr || point.token == 0u || point.token == TERMINAL_TOKEN) {
@@ -1560,6 +1604,69 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
                 case DerivedInstructionTag::INDEXED_BRANCH: {
                     auto *indexed_branch =
                         static_cast<IndexedBranchInst *>(inst);
+                    if (const auto *allowed = scope.allowed_indexed_branch(orig_bb)) {
+                        struct SurvivingCase {
+                            uint64_t value;
+                            BasicBlock *target;
+                        };
+                        luisa::vector<SurvivingCase> surviving_cases;
+                        surviving_cases.reserve(indexed_branch->case_count());
+                        luisa::vector<BasicBlock *> unique_targets;
+                        auto record_unique_target = [&](BasicBlock *t) noexcept {
+                            if (t != nullptr &&
+                                std::find(unique_targets.begin(), unique_targets.end(), t) ==
+                                    unique_targets.end()) {
+                                unique_targets.emplace_back(t);
+                            }
+                        };
+                        for (size_t i = 0u; i < indexed_branch->case_count(); ++i) {
+                            const auto cv = indexed_branch->case_value(i);
+                            if (!std::binary_search(allowed->case_values.begin(),
+                                                    allowed->case_values.end(), cv)) {
+                                continue;
+                            }
+                            auto *target = resolve_branch_target(
+                                orig_bb, indexed_branch->case_block(i));
+                            surviving_cases.emplace_back(SurvivingCase{cv, target});
+                            record_unique_target(target);
+                        }
+                        BasicBlock *default_target = nullptr;
+                        if (allowed->allow_default &&
+                            indexed_branch->default_block() != nullptr) {
+                            default_target = resolve_branch_target(
+                                orig_bb, indexed_branch->default_block());
+                            record_unique_target(default_target);
+                        }
+                        if (unique_targets.size() == 1u) {
+                            b.set_insertion_point(cloned_bb);
+                            auto *cloned = b.br(unique_targets.front());
+                            coro_split_clone_instruction_metadata(inst, cloned);
+                            resolver.map_value(inst, cloned);
+                            break;
+                        }
+                        if (default_target == nullptr) {
+                            LUISA_DEBUG_ASSERT(
+                                !surviving_cases.empty(),
+                                "Pruned indexed branch has no surviving targets.");
+                            default_target = surviving_cases.back().target;
+                            surviving_cases.pop_back();
+                        }
+                        b.set_insertion_point(cloned_bb);
+                        resolver.set_active_builder(&b, orig_bb);
+                        auto *value =
+                            resolver.resolve(indexed_branch->value());
+                        b.set_insertion_point(cloned_bb);
+                        auto *cloned = b.indexed_branch(value);
+                        cloned->set_default_block(default_target);
+                        for (const auto &sc : surviving_cases) {
+                            if (sc.target != default_target) {
+                                cloned->add_case(sc.value, sc.target);
+                            }
+                        }
+                        coro_split_clone_instruction_metadata(inst, cloned);
+                        resolver.map_value(inst, cloned);
+                        break;
+                    }
                     b.set_insertion_point(cloned_bb);
                     resolver.set_active_builder(&b, orig_bb);
                     auto *value =

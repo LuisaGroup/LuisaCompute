@@ -105,6 +105,13 @@ struct CoroCfgDistillResult {
             BasicBlock *successor{nullptr};
             [[nodiscard]] bool operator==(const SelectedSuccessor &) const noexcept = default;
         };
+        struct AllowedIndexedBranch {
+            BasicBlock *block{nullptr};
+            luisa::vector<uint64_t> case_values;
+            luisa::vector<BasicBlock *> successors;
+            bool allow_default{false};
+            [[nodiscard]] bool operator==(const AllowedIndexedBranch &) const noexcept = default;
+        };
         struct SuspendPoint {
             BasicBlock *block{nullptr};
             uint32_t token{0u};
@@ -117,16 +124,32 @@ struct CoroCfgDistillResult {
         // relation; pruning graph metadata alone would leave false token
         // stores in the cloned continuation.
         luisa::vector<SelectedSuccessor> selected_successors;
+        luisa::vector<AllowedIndexedBranch> allowed_indexed_branches;
         [[nodiscard]] BasicBlock *selected_successor(const BasicBlock *block) const noexcept {
             for (auto selected : selected_successors) {
                 if (selected.block == block) { return selected.successor; }
             }
             return nullptr;
         }
+        [[nodiscard]] const AllowedIndexedBranch *allowed_indexed_branch(
+            const BasicBlock *block) const noexcept {
+            for (const auto &allowed : allowed_indexed_branches) {
+                if (allowed.block == block) { return &allowed; }
+            }
+            return nullptr;
+        }
         [[nodiscard]] bool allows_successor(const BasicBlock *block,
                                             const BasicBlock *successor) const noexcept {
-            auto *selected = selected_successor(block);
-            return selected == nullptr || selected == successor;
+            if (auto *selected = selected_successor(block)) {
+                return selected == successor;
+            }
+            if (const auto *allowed = allowed_indexed_branch(block)) {
+                for (const auto *candidate : allowed->successors) {
+                    if (candidate == successor) { return true; }
+                }
+                return false;
+            }
+            return true;
         }
         luisa::vector<SuspendPoint> suspend_points;
         int scope_id{0};

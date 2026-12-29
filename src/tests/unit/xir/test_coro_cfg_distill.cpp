@@ -17,6 +17,7 @@
 #include <luisa/xir/passes/coro_cfg_distill.h>
 #include <luisa/xir/passes/coro_call.h>
 #include <luisa/xir/passes/coro_reg2mem.h>
+#include <luisa/xir/passes/coro_split.h>
 #include <luisa/xir/passes/destructure_cfg.h>
 #include <luisa/xir/passes/mem2reg.h>
 #include <luisa/xir/translators/xir2ast.h>
@@ -3449,6 +3450,170 @@ void reg_coro_cfg_distill() {
                    .succeeded());
         expect(f->body_block() != old_entry);
         expect(xir_to_ast_translate(*f->definition(), {.strict = true}) != nullptr);
+    };
+
+    "shared_callable_return_dispatch_prunes_unreachable_call_sites_per_scope"_test = [] {
+        Module m;
+        XIRBuilder b;
+        auto *always_true = m.create_constant_one(Type::of<bool>());
+        auto *leaf = m.create_callable(Type::of<uint32_t>());
+        auto *leaf_x = leaf->create_value_argument(Type::of<uint32_t>());
+        auto *leaf_entry = leaf->create_body_block();
+        auto *leaf_susp_gate = leaf->create_basic_block();
+        auto *leaf_susp = leaf->create_basic_block();
+        auto *leaf_res = leaf->create_basic_block();
+        auto *leaf_fast = leaf->create_basic_block();
+        auto *leaf_cond_zero = m.create_constant_zero(Type::of<uint32_t>());
+        auto *leaf_one = m.create_constant_one(Type::of<uint32_t>());
+        b.set_insertion_point(leaf_entry);
+        auto *is_odd = b.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL,
+            {b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_BIT_AND, {leaf_x, leaf_one}),
+             leaf_cond_zero});
+        b.cond_br(is_odd, leaf_susp_gate, leaf_fast);
+        b.set_insertion_point(leaf_susp_gate);
+        b.cond_br(always_true, leaf_susp, leaf_res);
+        b.set_insertion_point(leaf_susp);
+        b.coro_suspend(1u, "leaf", nullptr);
+        b.set_insertion_point(leaf_res);
+        b.coro_resume(1u, nullptr);
+        b.return_(b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD, {leaf_x, leaf_one}));
+        b.set_insertion_point(leaf_fast);
+        b.return_(leaf_x);
+
+        BasicBlock *entry;
+        auto *kernel = make_kernel_with_body(m, entry);
+        auto *arg = kernel->create_value_argument(Type::of<uint32_t>());
+        auto *take_a = kernel->create_value_argument(Type::of<bool>());
+        auto *out = kernel->create_reference_argument(Type::of<uint32_t>());
+        auto *gate_a = kernel->create_basic_block();
+        auto *branch_a = kernel->create_basic_block();
+        auto *res_a = kernel->create_basic_block();
+        auto *gate_mid = kernel->create_basic_block();
+        auto *root_susp = kernel->create_basic_block();
+        auto *root_res = kernel->create_basic_block();
+        auto *gate_b = kernel->create_basic_block();
+        auto *susp_b = kernel->create_basic_block();
+        auto *res_b = kernel->create_basic_block();
+        b.set_insertion_point(entry);
+        auto *a = b.call(Type::of<uint32_t>(), leaf, {arg});
+        b.cond_br(take_a, gate_a, gate_mid);
+
+        b.set_insertion_point(gate_a);
+        b.cond_br(always_true, branch_a, res_a);
+        b.set_insertion_point(branch_a);
+        b.coro_suspend(2u, "a_only", nullptr);
+        b.set_insertion_point(res_a);
+        b.coro_resume(2u, nullptr);
+        b.store(out, a);
+        b.return_void();
+
+        b.set_insertion_point(gate_mid);
+        b.cond_br(always_true, root_susp, root_res);
+        b.set_insertion_point(root_susp);
+        b.coro_suspend(1u, "mid", nullptr);
+        b.set_insertion_point(root_res);
+        b.coro_resume(1u, nullptr);
+        auto *c = b.call(
+            Type::of<uint32_t>(), leaf,
+            {b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD, {arg, leaf_one})});
+        b.br(gate_b);
+
+        b.set_insertion_point(gate_b);
+        b.cond_br(always_true, susp_b, res_b);
+        b.set_insertion_point(susp_b);
+        b.coro_suspend(3u, "b_only", nullptr);
+        b.set_insertion_point(res_b);
+        b.coro_resume(3u, nullptr);
+        b.store(out, b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_ADD, {a, c}));
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto call_info = coro_call_pass_run_on_function(kernel);
+        expect(call_info.callable_count == 1u);
+        expect(call_info.call_site_count == 2u);
+        coro_call_demote_cross_block_values(kernel);
+        auto post_call_verify = xir_verify_module(&m);
+        expect(post_call_verify.succeeded())
+            << (post_call_verify.errors.empty() ? "" : post_call_verify.errors.front().message);
+        auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+        expect(cfg.succeeded())
+            << "distill failed: structured=" << cfg.structured_cfg_error_count
+            << " invalid_input=" << cfg.invalid_input_error_count
+            << " invalid_cfg=" << cfg.invalid_cfg_error_count;
+
+        auto find_scope_by_name = [&](luisa::string_view name) -> const CoroCfgDistillResult::Scope * {
+            for (const auto &s : cfg.scopes) {
+                if (s.trigger_name && *s.trigger_name == name) { return &s; }
+            }
+            return nullptr;
+        };
+        const auto *entry_scope = cfg.scopes.empty() ? nullptr : &cfg.scopes.front();
+        const auto *mid_scope = find_scope_by_name("mid");
+        const auto *leaf_scope = find_scope_by_name("leaf");
+        expect(entry_scope != nullptr && mid_scope != nullptr && leaf_scope != nullptr);
+        if (entry_scope != nullptr && mid_scope != nullptr && leaf_scope != nullptr) {
+            expect(!entry_scope->allowed_indexed_branches.empty());
+            if (!entry_scope->allowed_indexed_branches.empty()) {
+                expect(entry_scope->allowed_indexed_branches.front().case_values ==
+                       luisa::vector<uint64_t>{1u});
+                expect(!entry_scope->allowed_indexed_branches.front().allow_default);
+            }
+            expect(std::find(entry_scope->blocks.begin(), entry_scope->blocks.end(), susp_b) ==
+                   entry_scope->blocks.end());
+
+            expect(!mid_scope->allowed_indexed_branches.empty());
+            if (!mid_scope->allowed_indexed_branches.empty()) {
+                expect(mid_scope->allowed_indexed_branches.front().case_values ==
+                       luisa::vector<uint64_t>{2u});
+                expect(!mid_scope->allowed_indexed_branches.front().allow_default);
+            }
+            expect(std::find(mid_scope->blocks.begin(), mid_scope->blocks.end(), branch_a) ==
+                   mid_scope->blocks.end());
+            expect(std::find(mid_scope->blocks.begin(), mid_scope->blocks.end(), root_susp) ==
+                   mid_scope->blocks.end());
+
+            expect(!leaf_scope->allowed_indexed_branches.empty());
+            if (!leaf_scope->allowed_indexed_branches.empty()) {
+                expect(leaf_scope->allowed_indexed_branches.front().case_values ==
+                       luisa::vector<uint64_t>{1u, 2u});
+                expect(!leaf_scope->allowed_indexed_branches.front().allow_default);
+            }
+        }
+
+        if (entry_scope != nullptr && !entry_scope->allowed_indexed_branches.empty()) {
+            auto tampered = cfg;
+            tampered.scopes.front().allowed_indexed_branches.front().allow_default = true;
+            auto rejected = coro_split_pass_run_on_module_with_cfg_and_frame_info(
+                &m, tampered, nullptr);
+            expect(!rejected.succeeded());
+        }
+
+        if (cfg.succeeded()) {
+            auto split = coro_split_pass_run_on_module_with_cfg_and_frame_info(&m, cfg, nullptr);
+            expect(split.succeeded());
+            for (const auto &sub : split.subroutines) {
+                IndexedBranchInst *found_ib = nullptr;
+                size_t ib_count = 0u;
+                for (auto *bb : sub.callable->definition()->basic_blocks()) {
+                    if (bb->is_terminated() && bb->terminator()->isa<IndexedBranchInst>()) {
+                        ++ib_count;
+                        found_ib = static_cast<IndexedBranchInst *>(bb->terminator());
+                    }
+                }
+                if (sub.trigger_token == 0u || (sub.trigger_name && *sub.trigger_name == "mid")) {
+                    expect(ib_count == 0u)
+                        << "single-site return_dispatch must fold directly to BranchInst";
+                } else if (sub.trigger_name && *sub.trigger_name == "leaf") {
+                    expect(ib_count == 1u);
+                    if (found_ib != nullptr) {
+                        expect(found_ib->case_count() == 1u)
+                            << "two feasible return arms with pruned default must promote one arm to default";
+                    }
+                }
+            }
+        }
+        expect(xir_verify_module(&m).succeeded());
     };
 }
 

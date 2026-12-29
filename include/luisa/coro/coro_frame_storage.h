@@ -812,6 +812,196 @@ struct CoroFrameRelocationFieldPartition {
         plan.relocation_fields);
 }
 
+struct CoroFrameRelocationTablePlan {
+    // [0 .. token_count - 1]: uint4(op_begin, op_count, 0u, 0u)
+    // [token_count .. ]:      uint4(cap_stride >> shift, elem_stride >> shift, byte_offset >> shift, width_code)
+    // width_code: 0=1B(ubyte), 1=2B(ushort), 2=4B(uint), 3=8B(uint2), 4=16B(uint4)
+    luisa::vector<uint4> table;
+    uint32_t token_count{0u};
+    uint8_t width_mask{0u};
+    [[nodiscard]] bool has_ops() const noexcept { return width_mask != 0u; }
+};
+
+namespace detail {
+
+struct CoroFrameRelocByteRange {
+    size_t cap_stride{0u};
+    size_t elem_stride{0u};
+    size_t begin{0u};
+    size_t end{0u};
+};
+
+inline void coro_frame_append_type_reloc_ranges(
+    const Type *type, size_t offset, size_t cap_stride, size_t elem_stride,
+    luisa::vector<CoroFrameRelocByteRange> &ranges) noexcept {
+    LUISA_ASSERT(type != nullptr && !type->is_resource() && !type->is_custom(),
+                 "Unsupported coroutine frame field type '{}' in relocation plan.",
+                 type == nullptr ? luisa::string_view{"null"} : type->description());
+    switch (type->tag()) {
+        case Type::Tag::VECTOR: {
+            auto *elem = type->element();
+            auto active_bytes = elem->size() * static_cast<size_t>(type->dimension());
+            if (active_bytes != 0u) {
+                ranges.emplace_back(CoroFrameRelocByteRange{
+                    cap_stride, elem_stride, offset, offset + active_bytes});
+            }
+            break;
+        }
+        case Type::Tag::COOPERATIVE_VECTOR: {
+            auto *elem = type->element();
+            auto active_bytes = elem->size() * static_cast<size_t>(type->dimension());
+            if (active_bytes != 0u) {
+                ranges.emplace_back(CoroFrameRelocByteRange{
+                    cap_stride, elem_stride, offset, offset + active_bytes});
+            }
+            break;
+        }
+        case Type::Tag::MATRIX: {
+            auto dim = static_cast<size_t>(type->dimension());
+            auto *col_type = Type::vector(type->element(), dim);
+            auto col_stride = col_type->size();
+            for (size_t col = 0u; col < dim; ++col) {
+                coro_frame_append_type_reloc_ranges(
+                    col_type, offset + col * col_stride, cap_stride, elem_stride, ranges);
+            }
+            break;
+        }
+        case Type::Tag::ARRAY: {
+            auto *elem = type->element();
+            auto dim = static_cast<size_t>(type->dimension());
+            auto elem_size = elem->size();
+            for (size_t i = 0u; i < dim; ++i) {
+                coro_frame_append_type_reloc_ranges(
+                    elem, offset + i * elem_size, cap_stride, elem_stride, ranges);
+            }
+            break;
+        }
+        case Type::Tag::STRUCTURE: {
+            size_t member_offset = 0u;
+            for (auto *member : type->members()) {
+                auto align = member->alignment();
+                member_offset = (member_offset + align - 1u) / align * align;
+                coro_frame_append_type_reloc_ranges(
+                    member, offset + member_offset, cap_stride, elem_stride, ranges);
+                member_offset += member->size();
+            }
+            break;
+        }
+        default: {
+            auto sz = type->size();
+            if (sz != 0u) {
+                ranges.emplace_back(CoroFrameRelocByteRange{
+                    cap_stride, elem_stride, offset, offset + sz});
+            }
+            break;
+        }
+    }
+}
+
+}// namespace detail
+
+[[nodiscard]] inline CoroFrameRelocationTablePlan coro_frame_make_relocation_table_plan(
+    const CoroFrameDesc *desc,
+    const CoroFrameStorageLayout &layout,
+    bool soa,
+    luisa::span<const luisa::vector<size_t>> residual_fields) noexcept {
+    LUISA_ASSERT(desc != nullptr, "Coroutine frame descriptor is null.");
+    CoroFrameRelocationTablePlan plan;
+    plan.token_count = static_cast<uint32_t>(residual_fields.size());
+    plan.table.assign(residual_fields.size(), make_uint4(0u));
+    if (residual_fields.size() <= 1u) { return plan; }
+
+    static constexpr std::array<std::pair<size_t, uint32_t>, 5u> kChunkWidths{
+        std::pair{size_t{16u}, uint32_t{4u}},
+        std::pair{size_t{8u}, uint32_t{3u}},
+        std::pair{size_t{4u}, uint32_t{2u}},
+        std::pair{size_t{2u}, uint32_t{1u}},
+        std::pair{size_t{1u}, uint32_t{0u}},
+    };
+
+    luisa::vector<detail::CoroFrameRelocByteRange> ranges;
+    for (size_t token = 1u; token < residual_fields.size(); ++token) {
+        ranges.clear();
+        for (auto field_index : residual_fields[token]) {
+            LUISA_ASSERT(
+                field_index < desc->frame_field_count(),
+                "Coroutine relocation field {} is outside frame field count {}.",
+                field_index, desc->frame_field_count());
+            if (soa && layout.field_strides[field_index] == 0u) {
+                continue;
+            }
+            const size_t cap_stride =
+                (soa && layout.has_runtime_capacity()) ?
+                    layout.field_capacity_strides[field_index] :
+                    size_t{0u};
+            const size_t elem_stride =
+                soa ? layout.field_strides[field_index] : layout.frame_stride;
+            const size_t field_off = layout.field_offsets[field_index];
+            if (soa && field_index == 6u && layout.has_compact_token_byte()) {
+                ranges.emplace_back(detail::CoroFrameRelocByteRange{
+                    cap_stride, elem_stride, field_off, field_off + 1u});
+            } else {
+                detail::coro_frame_append_type_reloc_ranges(
+                    desc->frame_field_type(field_index),
+                    field_off, cap_stride, elem_stride, ranges);
+            }
+        }
+        if (ranges.empty()) { continue; }
+        luisa::sort(ranges.begin(), ranges.end(),
+                    [](const auto &lhs, const auto &rhs) noexcept {
+                        if (lhs.cap_stride != rhs.cap_stride) {
+                            return lhs.cap_stride < rhs.cap_stride;
+                        }
+                        if (lhs.elem_stride != rhs.elem_stride) {
+                            return lhs.elem_stride < rhs.elem_stride;
+                        }
+                        return lhs.begin < rhs.begin;
+                    });
+        size_t merged_count = 0u;
+        for (size_t i = 0u; i < ranges.size(); ++i) {
+            if (merged_count != 0u &&
+                ranges[merged_count - 1u].cap_stride == ranges[i].cap_stride &&
+                ranges[merged_count - 1u].elem_stride == ranges[i].elem_stride &&
+                ranges[merged_count - 1u].end == ranges[i].begin) {
+                ranges[merged_count - 1u].end = ranges[i].end;
+            } else {
+                ranges[merged_count++] = ranges[i];
+            }
+        }
+        ranges.resize(merged_count);
+
+        const auto op_begin = static_cast<uint32_t>(plan.table.size());
+        for (const auto &r : ranges) {
+            size_t cur = r.begin;
+            while (cur < r.end) {
+                const size_t rem = r.end - cur;
+                size_t chosen_w = 1u;
+                uint32_t chosen_shift = 0u;
+                for (auto [w, shift] : kChunkWidths) {
+                    if (w <= rem &&
+                        (r.cap_stride % w) == 0u &&
+                        (r.elem_stride % w) == 0u &&
+                        (cur % w) == 0u) {
+                        chosen_w = w;
+                        chosen_shift = shift;
+                        break;
+                    }
+                }
+                plan.width_mask |= static_cast<uint8_t>(1u << chosen_shift);
+                plan.table.emplace_back(make_uint4(
+                    static_cast<uint32_t>(r.cap_stride >> chosen_shift),
+                    static_cast<uint32_t>(r.elem_stride >> chosen_shift),
+                    static_cast<uint32_t>(cur >> chosen_shift),
+                    chosen_shift));
+                cur += chosen_w;
+            }
+        }
+        const auto op_count = static_cast<uint32_t>(plan.table.size()) - op_begin;
+        plan.table[token] = make_uint4(op_begin, op_count, 0u, 0u);
+    }
+    return plan;
+}
+
 class CoroFrameSharedStorage {
 
 private:

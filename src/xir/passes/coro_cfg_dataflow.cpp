@@ -1604,6 +1604,16 @@ CoroCallContextDataflow analyze_coro_call_contexts(
         return live;
     };
     auto live = solve(luisa::vector<uint8_t>(states.size(), 1u), false);
+    luisa::vector<size_t> canonical_block_scope(
+        graph.block_count(), cfg.scopes.size());
+    for (size_t scope_id = 0; scope_id < cfg.scopes.size(); ++scope_id) {
+        for (auto *block : cfg.scopes[scope_id].blocks) {
+            auto bid = graph.block_id(block);
+            if (canonical_block_scope[bid] == cfg.scopes.size()) {
+                canonical_block_scope[bid] = scope_id;
+            }
+        }
+    }
     result.scope_live.assign(cfg.scopes.size(), DenseValueSet{count});
     result.scope_external.assign(cfg.scopes.size(), DenseValueSet{count});
     result.edge_target_live.assign(cfg.transition_edges.size(), DenseValueSet{count});
@@ -1627,7 +1637,11 @@ CoroCallContextDataflow analyze_coro_call_contexts(
             auto *block = graph.block(states[id].block);
             if (block->terminator()->isa<CoroSuspendInst>()) { continue; }
             for (auto next : states[id].successors) {
-                if (member[states[next].block] && !active[next]) {
+                auto next_block_id = states[next].block;
+                auto *next_block = graph.block(next_block_id);
+                if (member[next_block_id] &&
+                    scope.allows_successor(block, next_block) &&
+                    !active[next]) {
                     active[next] = 1u;
                     reachable.emplace_back(next);
                 }
@@ -1644,7 +1658,13 @@ CoroCallContextDataflow analyze_coro_call_contexts(
             for (auto id : reachable) {
                 if (states[id].block != exit) { continue; }
                 for (auto next : states[id].successors) {
-                    if (edge.is_suspend || !member[states[next].block]) {
+                    auto next_block_id = states[next].block;
+                    auto *next_block = graph.block(next_block_id);
+                    if (edge.is_suspend) {
+                        result.edge_target_live[edge_id].union_with(live[next]);
+                    } else if (scope.allows_successor(edge.exit_block, next_block) &&
+                               !member[next_block_id] &&
+                               canonical_block_scope[next_block_id] == edge.to_scope) {
                         result.edge_target_live[edge_id].union_with(live[next]);
                     }
                 }

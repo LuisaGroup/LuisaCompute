@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <luisa/core/stl/unordered_map.h>
+#include <luisa/core/stl/vector.h>
 
 namespace luisa::compute::xir {
 class BasicBlock;
@@ -13,9 +14,15 @@ namespace detail {
 // proves infeasibility only when valid is true. A chosen successor is a raw
 // conditional branch arm proven unique for every arrival in this scope.
 struct CoroScopeReachability {
+    struct AllowedIndexedBranch {
+        luisa::vector<uint64_t> case_values;
+        luisa::vector<BasicBlock *> successors;
+        bool allow_default{false};
+    };
     struct Scope {
         luisa::unordered_set<BasicBlock *> blocks;
         luisa::unordered_map<BasicBlock *, BasicBlock *> selected_successors;
+        luisa::unordered_map<BasicBlock *, AllowedIndexedBranch> allowed_indexed_branches;
     };
     bool valid{false};
     bool widened{false};
