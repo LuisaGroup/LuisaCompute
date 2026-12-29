@@ -393,15 +393,15 @@ void CoroSlotAccess::_write(
     }
     for (auto &se : _spawn_edges) {
         s.append(luisa::format(
-            "SpawnEdge site={} from={} after={} domain={} depth={} token={} joined={} stolen={} jobs={}\n",
+            "SpawnEdge site={} from={} after={} domain={} depth={} token={} stolen={} jobs={}\n",
             se.site_index, se.from_node_index, se.after_spawn_node_index,
             se.parent_domain_id, se.depth, se.spawn_token,
-            se.is_joined, se.has_stolen_job, se.jobs.size()));
+            se.has_stolen_job, se.jobs.size()));
         for (auto &jg : se.jobs) {
             s.append(luisa::format(
-                "  SpawnJob job={} '{}' domain={} entry_node={} joined={}\n",
+                "  SpawnJob job={} '{}' domain={} entry_node={}\n",
                 jg.job_index, jg.name, jg.child_domain_id,
-                jg.child_entry_node_index, jg.is_joined));
+                jg.child_entry_node_index));
         }
     }
     for (auto &je : _join_edges) {

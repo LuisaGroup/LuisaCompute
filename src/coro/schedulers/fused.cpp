@@ -217,7 +217,7 @@ FusedCoroPlan build_fused_coro_plan(
                 &graph.join_edge(dom.owner_join_edge_idx) :
                 nullptr;
 
-        if (owner_jg != nullptr && owner_jg->is_joined) {
+        if (owner_jg != nullptr) {
             for (const auto &m : owner_jg->shared_read_mappings) {
                 if (m.child_field_index < CoroFrameDesc::reserved_field_count) { continue; }
                 if (dom.parent_slot_field && m.child_field_index == *dom.parent_slot_field) {
@@ -339,22 +339,17 @@ FusedCoroPlan build_fused_coro_plan(
         site.stolen_entry_node_index = se.stolen_entry_node_index;
         site.spawn_token = static_cast<uint32_t>(se.spawn_token);
         site.join_token = se.join_token ? static_cast<uint32_t>(*se.join_token) : 0u;
-        site.is_joined = se.is_joined;
         site.has_stolen_job = se.has_stolen_job;
-        site.needs_join_counter = se.is_joined || se.has_stolen_job;
-        if (site.needs_join_counter) {
-            site.join_counter_offset = jc_offset;
-            jc_offset += plan.domains[site.parent_domain_id].capacity;
-        }
+        site.join_counter_offset = jc_offset;
+        jc_offset += plan.domains[site.parent_domain_id].capacity;
         site.child_heads_offset = ch_offset;
         ch_offset += static_cast<uint32_t>(se.jobs.size());
-        uint32_t joined_children = 0u;
         site.child_domains.reserve(se.jobs.size());
         for (const auto &jg : se.jobs) {
             site.child_domains.emplace_back(static_cast<uint32_t>(jg.child_domain_id));
-            if (jg.is_joined) { ++joined_children; }
         }
-        site.initial_join_count = joined_children + (site.has_stolen_job ? 1u : 0u);
+        site.initial_join_count = static_cast<uint32_t>(se.jobs.size()) +
+                                  static_cast<uint32_t>(site.has_stolen_job);
         for (size_t je_i = 0u; je_i < graph.join_edge_count(); ++je_i) {
             const auto &je = graph.join_edge(je_i);
             if (je.parent_domain_id != se.parent_domain_id ||

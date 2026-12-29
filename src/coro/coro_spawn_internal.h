@@ -94,8 +94,6 @@ struct ResolvedLvalueTarget {
 struct CaptureLeafAccess {
     luisa::vector<uint8_t> read_leaves;
     luisa::vector<uint8_t> write_leaves;
-    bool read_resource{false};
-    bool write_resource{false};
 };
 
 void analyze_job_capture_accesses(
@@ -107,8 +105,6 @@ void analyze_job_capture_accesses(
 
 struct PostSpawnUsage {
     luisa::unordered_map<const xir::AllocaInst *, luisa::vector<uint8_t>> leaf_used_after;
-    luisa::unordered_set<const xir::Value *> used_resources;
-    luisa::unordered_set<const xir::Value *> written_resources;
 };
 
 [[nodiscard]] PostSpawnUsage analyze_post_spawn_usage(

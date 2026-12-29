@@ -424,6 +424,52 @@ auto some_shader = device.compile(some_kernel);
 
 Most backends support caching the compiled shaders to accelerate future compilations of the same shader. The cache files are at `<build-folder>/bin/.cache`.
 
+### Coroutine task groups
+
+Use `$await` to delimit a group of independent tasks. Give each `$async`
+task a nonempty name at recording time. The example below computes two
+values from a common input. Both tasks can suspend inside an ordinary
+`Callable`.
+
+```cpp
+using namespace luisa::compute;
+Callable<luisa::uint(luisa::uint)> work = [](UInt x) {
+    $suspend("step");
+    return x + 1u;
+};
+Coroutine<void(Buffer<luisa::uint>)> kernel = [&](BufferUInt out) {
+    UInt i = dispatch_id().x;
+    UInt a = 0u;
+    UInt b = 0u;
+    $await {
+        $async("left")  { a = work(i); };
+        $async("right") { b = work(2u * i); };
+    };
+    out.write(i, a + b);
+};
+```
+
+Finish preparing shared inputs before entering the group. Each task should own
+its outputs. At the end of the group the parent lane waits for every task it
+started, including nested work and tasks that only write buffers. When the
+parent resumes, all writebacks are visible. Other parent lanes can continue
+independently. The compiler can execute the first task in the parent when
+safe. A group can be nested inside a task. A
+recording-time loop can generate names with `luisa::format("shift_{}", i)`.
+
+With `LUISA_COMPUTE_DESUGAR`, the same group has two equivalent spellings.
+
+```cpp
+dsl::await_()
+    .async("left",  [&] { a = work(i); })
+    .async("right", [&] { b = work(2u * i); });
+
+dsl::await_() % [&] {
+    dsl::async_("left",  [&] { a = work(i); });
+    dsl::async_("right", [&] { b = work(2u * i); });
+};
+```
+
 ### Backends, Context, Devices and Resources<a name="devices-and-resources"/>
 
 LuisaCompute currently supports these backends:

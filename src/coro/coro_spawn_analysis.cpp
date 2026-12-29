@@ -29,7 +29,7 @@ void collect_scalar_leaves_impl(
     const Type *type,
     luisa::vector<uint32_t> &path,
     luisa::vector<ScalarLeafDesc> &out) noexcept {
-    LUISA_ASSERT(type != nullptr, "Null type inside $spawn capture flattening.");
+    LUISA_ASSERT(type != nullptr, "Null type inside $await capture flattening.");
     if (type->is_bool()) {
         out.emplace_back(ScalarLeafDesc{
             .access_chain = path,
@@ -76,7 +76,7 @@ void collect_scalar_leaves_impl(
         }
         default:
             LUISA_ERROR_WITH_LOCATION(
-                "Unsupported capture type '{}' inside $spawn.",
+                "Unsupported capture type '{}' inside $await.",
                 type->description());
     }
 }
@@ -102,60 +102,6 @@ void mark_matching_leaves(
     }
 }
 
-void record_callee_resource_usage(
-    xir::Function *callee,
-    size_t formal_idx,
-    luisa::unordered_set<const xir::Value *> &visited,
-    bool &out_read,
-    bool &out_write) noexcept {
-    if (callee == nullptr || callee->definition() == nullptr) {
-        out_read = true;
-        out_write = true;
-        return;
-    }
-    auto ait = callee->arguments().begin();
-    for (size_t k = 0u; k < formal_idx && ait != callee->arguments().end(); ++k, ++ait) {}
-    if (ait == callee->arguments().end()) { return; }
-    auto *formal = *ait;
-    if (!visited.emplace(formal).second) { return; }
-    for (auto *use : formal->use_list()) {
-        auto *user = use == nullptr ? nullptr : use->user();
-        if (user == nullptr || !user->isa<xir::Instruction>()) { continue; }
-        auto *inst = static_cast<xir::Instruction *>(user);
-        switch (inst->derived_instruction_tag()) {
-            case xir::DerivedInstructionTag::RESOURCE_READ:
-            case xir::DerivedInstructionTag::RESOURCE_QUERY:
-            case xir::DerivedInstructionTag::RAY_QUERY_LOOP:
-            case xir::DerivedInstructionTag::RAY_QUERY_DISPATCH:
-            case xir::DerivedInstructionTag::RAY_QUERY_PIPELINE:
-            case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_READ:
-                out_read = true;
-                break;
-            case xir::DerivedInstructionTag::RESOURCE_WRITE:
-                out_write = true;
-                break;
-            case xir::DerivedInstructionTag::ATOMIC:
-            case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE:
-                out_read = true;
-                out_write = true;
-                break;
-            case xir::DerivedInstructionTag::CALL: {
-                auto *c = static_cast<xir::CallInst *>(inst);
-                for (size_t ai = 0u; ai < c->argument_count(); ++ai) {
-                    if (c->argument(ai) == formal) {
-                        record_callee_resource_usage(c->callee(), ai, visited, out_read, out_write);
-                    }
-                }
-                break;
-            }
-            default:
-                out_read = true;
-                out_write = true;
-                break;
-        }
-    }
-}
-
 }// namespace
 
 bool is_spawn_helper_function(const xir::Function *f) noexcept {
@@ -164,7 +110,7 @@ bool is_spawn_helper_function(const xir::Function *f) noexcept {
 
 SpawnSiteDesc inspect_spawn_site_callable(xir::Function *site_fn) noexcept {
     LUISA_ASSERT(site_fn != nullptr && site_fn->definition() != nullptr,
-                 "Invalid coroutine $spawn site callable.");
+                 "Invalid coroutine $await site callable.");
     auto *site_md = site_fn->find_metadata<xir::CoroSpawnMD>();
     LUISA_ASSERT(site_md != nullptr && site_md->descriptor.role == xir::CoroSpawnRole::SITE,
                  "Expected callable with CoroSpawnRole::SITE metadata.");
@@ -434,7 +380,10 @@ void analyze_job_capture_accesses(
         const size_t cap_idx = job_capture_indices[j];
         auto *arg = args[j];
         const auto &cap = site_captures[cap_idx];
-        if (!cap.is_lvalue && !cap.is_resource) {
+        // Resources are bound by the kernel. The task group always joins, so
+        // scalar liveness is the only access information needed here.
+        if (cap.is_resource) { continue; }
+        if (!cap.is_lvalue) {
             if (!arg->use_list().empty()) {
                 std::fill(out_access_by_capture[cap_idx].read_leaves.begin(),
                           out_access_by_capture[cap_idx].read_leaves.end(), uint8_t{1u});
@@ -447,7 +396,6 @@ void analyze_job_capture_accesses(
     while (!worklist.empty()) {
         auto item = std::move(worklist.back());
         worklist.pop_back();
-        const auto &cap = site_captures[item.cap_idx];
         auto &acc = out_access_by_capture[item.cap_idx];
         const auto &leaves = capture_leaves[item.cap_idx];
 
@@ -455,55 +403,6 @@ void analyze_job_capture_accesses(
             auto *user = use == nullptr ? nullptr : use->user();
             if (user == nullptr || !user->isa<xir::Instruction>()) { continue; }
             auto *inst = static_cast<xir::Instruction *>(user);
-            if (cap.is_resource) {
-                switch (inst->derived_instruction_tag()) {
-                    case xir::DerivedInstructionTag::RESOURCE_READ:
-                    case xir::DerivedInstructionTag::RESOURCE_QUERY:
-                        acc.read_resource = true;
-                        break;
-                    case xir::DerivedInstructionTag::RESOURCE_WRITE:
-                        acc.write_resource = true;
-                        break;
-                    case xir::DerivedInstructionTag::ATOMIC:
-                        acc.read_resource = true;
-                        acc.write_resource = true;
-                        break;
-                    case xir::DerivedInstructionTag::RAY_QUERY_LOOP:
-                    case xir::DerivedInstructionTag::RAY_QUERY_DISPATCH:
-                    case xir::DerivedInstructionTag::RAY_QUERY_PIPELINE:
-                    case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_READ:
-                        acc.read_resource = true;
-                        break;
-                    case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE:
-                        acc.read_resource = true;
-                        acc.write_resource = true;
-                        break;
-                    case xir::DerivedInstructionTag::CALL: {
-                        auto *call = static_cast<xir::CallInst *>(inst);
-                        auto *callee = call->callee();
-                        auto *callee_def = callee ? callee->definition() : nullptr;
-                        if (callee_def == nullptr) {
-                            acc.read_resource = true;
-                            acc.write_resource = true;
-                            break;
-                        }
-                        auto ait = callee->arguments().begin();
-                        for (size_t ai = 0u; ai < call->argument_count(); ++ai, ++ait) {
-                            if (call->argument(ai) == item.val && ait != callee->arguments().end()) {
-                                auto *formal = *ait;
-                                enqueue_track(callee, formal, item.cap_idx, {}, true);
-                            }
-                        }
-                        break;
-                    }
-                    default:
-                        acc.read_resource = true;
-                        acc.write_resource = true;
-                        break;
-                }
-                continue;
-            }
-
             if (inst->isa<xir::GEPInst>() &&
                 static_cast<xir::GEPInst *>(inst)->base() == item.val) {
                 auto *gep = static_cast<xir::GEPInst *>(inst);
@@ -633,46 +532,12 @@ PostSpawnUsage analyze_post_spawn_usage(
             case xir::DerivedInstructionTag::ATOMIC: {
                 auto *at = static_cast<xir::AtomicInst *>(inst);
                 mark_alloca_read(at->base());
-                if (at->base() != nullptr && at->base()->type() != nullptr && at->base()->type()->is_resource()) {
-                    usage.used_resources.emplace(at->base());
-                    usage.written_resources.emplace(at->base());
-                }
                 break;
             }
-            case xir::DerivedInstructionTag::RESOURCE_READ:
-            case xir::DerivedInstructionTag::RESOURCE_QUERY:
-            case xir::DerivedInstructionTag::RAY_QUERY_LOOP:
-            case xir::DerivedInstructionTag::RAY_QUERY_DISPATCH:
-            case xir::DerivedInstructionTag::RAY_QUERY_PIPELINE:
-            case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_READ:
-                for (auto *u : inst->operand_uses()) {
-                    if (auto *v = u->value(); v != nullptr && v->type() != nullptr && v->type()->is_resource()) {
-                        usage.used_resources.emplace(v);
-                    }
-                }
-                break;
-            case xir::DerivedInstructionTag::RESOURCE_WRITE:
-            case xir::DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE:
-                for (auto *u : inst->operand_uses()) {
-                    if (auto *v = u->value(); v != nullptr && v->type() != nullptr && v->type()->is_resource()) {
-                        usage.used_resources.emplace(v);
-                        usage.written_resources.emplace(v);
-                    }
-                }
-                break;
             case xir::DerivedInstructionTag::CALL: {
-                auto *c = static_cast<xir::CallInst *>(inst);
-                auto *callee = c->callee();
-                for (size_t ai = 0u; ai < c->argument_count(); ++ai) {
-                    auto *arg = c->argument(ai);
-                    if (arg == nullptr) { continue; }
-                    if (arg->type() != nullptr && arg->type()->is_resource()) {
-                        luisa::unordered_set<const xir::Value *> visited;
-                        bool r = false, w = false;
-                        record_callee_resource_usage(callee, ai, visited, r, w);
-                        if (r || w) { usage.used_resources.emplace(arg); }
-                        if (w) { usage.written_resources.emplace(arg); }
-                    } else if (arg->is_lvalue()) {
+                auto *call = static_cast<xir::CallInst *>(inst);
+                for (size_t ai = 0u; ai < call->argument_count(); ++ai) {
+                    if (auto *arg = call->argument(ai); arg && arg->is_lvalue()) {
                         mark_alloca_read(arg);
                     }
                 }

@@ -172,7 +172,7 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
             cdom.parent_domain_id = se.parent_domain_id;
             cdom.owner_spawn_edge_idx = se_i;
             cdom.owner_job_idx = ji;
-            if (se.parent_domain_id == 0u && jg.is_joined && cdom.parent_slot_field.has_value()) {
+            if (se.parent_domain_id == 0u && cdom.parent_slot_field.has_value()) {
                 plan.d0_direct_joined_children.emplace_back(static_cast<uint32_t>(jg.child_domain_id));
             }
         }
@@ -314,7 +314,7 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
                 &graph.join_edge(dom.owner_join_edge_idx) :
                 nullptr;
 
-        if (owner_jg != nullptr && owner_jg->is_joined) {
+        if (owner_jg != nullptr) {
             for (const auto &m : owner_jg->shared_read_mappings) {
                 if (m.child_field_index < CoroFrameDesc::reserved_field_count) { continue; }
                 if (dom.parent_slot_field && m.child_field_index == *dom.parent_slot_field) {
@@ -503,23 +503,18 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
         site.join_wait_node_index = se.join_wait_node_index;
         site.spawn_token = static_cast<uint32_t>(se.spawn_token);
         site.join_token = se.join_token ? static_cast<uint32_t>(*se.join_token) : 0u;
-        site.is_joined = se.is_joined;
         site.has_stolen_job = se.has_stolen_job;
-        site.needs_join_counter = se.is_joined || se.has_stolen_job;
 
-        if (site.needs_join_counter) {
-            site.join_counter_offset = jc_offset;
-            jc_offset += plan.domains[site.parent_domain_id].capacity;
-        }
-        uint32_t joined_children = 0u;
+        site.join_counter_offset = jc_offset;
+        jc_offset += plan.domains[site.parent_domain_id].capacity;
         site.child_heads_offset = ch_offset;
         ch_offset += static_cast<uint32_t>(se.jobs.size());
         site.child_domains.reserve(se.jobs.size());
         for (const auto &jg : se.jobs) {
             site.child_domains.emplace_back(static_cast<uint32_t>(jg.child_domain_id));
-            if (jg.is_joined) { ++joined_children; }
         }
-        site.initial_join_count = joined_children + (site.has_stolen_job ? 1u : 0u);
+        site.initial_join_count = static_cast<uint32_t>(se.jobs.size()) +
+                                  static_cast<uint32_t>(site.has_stolen_job);
         for (size_t je_i = 0u; je_i < graph.join_edge_count(); ++je_i) {
             const auto &je = graph.join_edge(je_i);
             if (je.parent_domain_id != se.parent_domain_id ||
@@ -551,24 +546,22 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
             site.d0_admit_token = alloc_d0_spawn_q(
                 false, static_cast<uint32_t>(se_i), kWavefrontInvalidQueue, std::move(admit_reloc));
 
-            if (site.is_joined) {
-                luisa::vector<size_t> join_reloc =
-                    plan.domains[0].io_plan.relocation_fields[site.after_spawn_node_index];
-                for (const auto &jg : se.jobs) {
-                    for (const auto &m : jg.shared_read_mappings) {
-                        md_append_unique(join_reloc, m.parent_field_index);
-                    }
+            luisa::vector<size_t> join_reloc =
+                plan.domains[0].io_plan.relocation_fields[site.after_spawn_node_index];
+            for (const auto &jg : se.jobs) {
+                for (const auto &m : jg.shared_read_mappings) {
+                    md_append_unique(join_reloc, m.parent_field_index);
                 }
-                for (size_t f : site.sibling_wb_parent_fields) {
-                    md_append_unique(join_reloc, f);
-                }
-                if (site.has_stolen_job) {
-                    site.d0_join_arrive_token = alloc_d0_spawn_q(
-                        false, kWavefrontInvalidQueue, static_cast<uint32_t>(se_i), join_reloc);
-                }
-                site.d0_join_wait_token = alloc_d0_spawn_q(
-                    true, kWavefrontInvalidQueue, kWavefrontInvalidQueue, std::move(join_reloc));
             }
+            for (size_t f : site.sibling_wb_parent_fields) {
+                md_append_unique(join_reloc, f);
+            }
+            if (site.has_stolen_job) {
+                site.d0_join_arrive_token = alloc_d0_spawn_q(
+                    false, kWavefrontInvalidQueue, static_cast<uint32_t>(se_i), join_reloc);
+            }
+            site.d0_join_wait_token = alloc_d0_spawn_q(
+                true, kWavefrontInvalidQueue, kWavefrontInvalidQueue, std::move(join_reloc));
         } else {
             const auto &sq = md_add_side_queue(
                 plan, WavefrontSideQueueInfo::Kind::spawner,

@@ -378,14 +378,12 @@ void coro_spawn_resolve_domain_slots(
             cfg, jp.child_entry_token, jp.child_entry_suspend_name);
         static_cast<void>(ce_from);
         jp.child_entry_to_node_index = ce_to;
-        if (jp.is_joined) {
-            jp.parent_slot_field = resolve_dedicated_alloca_field(
-                cfg, jp.parent_slot_alloca, "parent_slot");
-            auto [cj_from, cj_to] = resolve_suspend_edge_scopes(
-                cfg, jp.child_exit_token, jp.child_join_suspend_name);
-            static_cast<void>(cj_from);
-            jp.child_exit_to_node_index = cj_to;
-        }
+        jp.parent_slot_field = resolve_dedicated_alloca_field(
+            cfg, jp.parent_slot_alloca, "parent_slot");
+        auto [cj_from, cj_to] = resolve_suspend_edge_scopes(
+            cfg, jp.child_exit_token, jp.child_join_suspend_name);
+        static_cast<void>(cj_from);
+        jp.child_exit_to_node_index = cj_to;
         for (auto &fb : jp.shared_read_bindings) {
             fb.child_field_index = resolve_dedicated_alloca_field(
                 cfg, fb.child_alloca, fb.logical_name);
@@ -472,9 +470,7 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
             for (auto &lj : ls.jobs) {
                 if (lj.child_domain_id < num_domains) {
                     domain_names[lj.child_domain_id] = lj.domain_name;
-                    if (lj.is_joined) {
-                        domain_child_exit_token[lj.child_domain_id] = lj.child_exit_token;
-                    }
+                    domain_child_exit_token[lj.child_domain_id] = lj.child_exit_token;
                 }
             }
         }
@@ -551,7 +547,6 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
             se.parent_domain_id = d;
             se.depth = dom.depth;
             se.spawn_token = ls.spawn_token;
-            se.is_joined = ls.is_joined;
             se.has_stolen_job = ls.has_stolen_job;
             se.from_node_index = p_offset + ls.admit_from_node_index;
 
@@ -579,11 +574,8 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
                 jg.child_entry_token = lj.child_entry_token;
                 jg.child_entry_node_index = c_offset + lj.child_entry_to_node_index;
                 jg.name = lj.job_name;
-                jg.is_joined = lj.is_joined;
 
-                if (lj.is_joined) {
-                    dst_domains[cd].parent_slot_field = lj.parent_slot_field;
-                }
+                dst_domains[cd].parent_slot_field = lj.parent_slot_field;
 
                 auto map_fields = [](luisa::span<const LoweredFieldBinding> src,
                                      luisa::vector<coro::CoroGraph::SpawnFieldMapping> &dst) {
@@ -607,18 +599,16 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
                 map_fields(lj.shared_read_bindings, jg.shared_read_mappings);
                 map_fields(lj.seed_bindings, jg.seed_mappings);
 
-                if (lj.is_joined) {
-                    auto &je = dst_join_edges.emplace_back();
-                    je.site_index = ls.site_index;
-                    je.job_index = lj.job_index;
-                    je.child_domain_id = cd;
-                    je.child_exit_token = lj.child_exit_token;
-                    je.child_exit_node_index = c_offset + lj.child_exit_to_node_index;
-                    je.parent_domain_id = d;
-                    je.after_spawn_node_index = se.after_spawn_node_index;
-                    je.after_spawn_token = se.after_spawn_token;
-                    map_fields(lj.writeback_bindings, je.writeback_mappings);
-                }
+                auto &je = dst_join_edges.emplace_back();
+                je.site_index = ls.site_index;
+                je.job_index = lj.job_index;
+                je.child_domain_id = cd;
+                je.child_exit_token = lj.child_exit_token;
+                je.child_exit_node_index = c_offset + lj.child_exit_to_node_index;
+                je.parent_domain_id = d;
+                je.after_spawn_node_index = se.after_spawn_node_index;
+                je.after_spawn_token = se.after_spawn_token;
+                map_fields(lj.writeback_bindings, je.writeback_mappings);
             }
 
             auto append_uniq = [](luisa::vector<size_t> &vec, size_t v) noexcept {

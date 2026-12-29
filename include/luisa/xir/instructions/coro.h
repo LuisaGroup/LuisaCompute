@@ -29,7 +29,7 @@ private:
     // bindings are only one part of each extension's schema.
     luisa::vector<CoroSuspendExtensionPtr> _extensions;
     size_t _extension_binding_value_count{0u};
-    // Strongly-typed cross-domain scheduler bridge slots (e.g. $spawn/$job
+    // Strongly-typed cross-domain scheduler bridge slots (e.g. $await/$async
     // join counter, parent_slot, shared_read/seed/writeback dedicated allocas).
     // Trailing operands after extension bindings; never fabricated as user
     // CoroSuspendExtension objects.

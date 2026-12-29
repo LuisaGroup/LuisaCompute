@@ -1,5 +1,5 @@
 //
-// Synchronous in-register $spawn / $job execution helper for register-resident
+// Synchronous in-register $await / $async execution helper for register-resident
 // coroutine schedulers (StateMachine, PersistentThreads, Fused).
 //
 
@@ -16,7 +16,7 @@
 namespace luisa::compute::coro::detail {
 
 /// Execute all child domains of one SpawnEdge synchronously in registers,
-/// supporting nested $spawn inside child jobs and writing disjoint JoinEdge
+/// supporting nested $await inside child jobs and writing disjoint JoinEdge
 /// writebacks directly back into `parent_frame`.
 template<typename CoroT, typename... Args>
 inline void run_register_spawn_jobs(
@@ -72,17 +72,15 @@ inline void run_register_spawn_jobs(
         const auto &cdom = graph.frame_domain(jg.child_domain_id);
 
         const CoroGraph::JoinEdge *matched_je = nullptr;
-        if (jg.is_joined) {
-            for (const auto &je : graph.join_edges()) {
-                if (je.child_domain_id == jg.child_domain_id) {
-                    matched_je = &je;
-                    break;
-                }
+        for (const auto &je : graph.join_edges()) {
+            if (je.child_domain_id == jg.child_domain_id) {
+                matched_je = &je;
+                break;
             }
-            LUISA_ASSERT(matched_je != nullptr,
-                         "Joined SpawnJobGroup is missing its JoinEdge (domain {}).",
-                         jg.child_domain_id);
         }
+        LUISA_ASSERT(matched_je != nullptr,
+                     "Joined SpawnJobGroup is missing its JoinEdge (domain {}).",
+                     jg.child_domain_id);
 
         auto c_frame = CoroFrame::create(&cdom.frame_desc);
         c_frame.coro_id = parent_frame.coro_id;
@@ -101,15 +99,11 @@ inline void run_register_spawn_jobs(
         }
 
         coro[jg.child_entry_node_index](c_frame, args...);
-        const uint32_t stop_tok = jg.is_joined ?
-                                      static_cast<uint32_t>(matched_je->child_exit_token) :
-                                      0u;
+        const auto stop_tok = static_cast<uint32_t>(matched_je->child_exit_token);
         run_domain(run_domain, jg.child_domain_id, c_frame, stop_tok);
-        if (jg.is_joined) {
-            for (const auto &wb : matched_je->writeback_mappings) {
-                coro_frame_copy_member(parent_frame, wb.parent_field_index,
-                                       c_frame, wb.child_field_index);
-            }
+        for (const auto &wb : matched_je->writeback_mappings) {
+            coro_frame_copy_member(parent_frame, wb.parent_field_index,
+                                   c_frame, wb.child_field_index);
         }
     }
 }

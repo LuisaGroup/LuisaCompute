@@ -2,12 +2,12 @@
 // Single-responsibility FusedCoroScheduler:
 //   - Zero active external extension handlers: compiles a single 3D
 //     register-resident shader (reusing detail::run_register_spawn_jobs for
-//     $spawn/$job) with zero global frame buffers and zero ring queues.
+//     $await/$async) with zero global frame buffers and zero ring queues.
 //   - One or more active external extension handlers: executes non-cut
-//     continuations (and cut-free $spawn subtrees) inline in registers inside
+//     continuations (and cut-free $await subtrees) inline in registers inside
 //     a fused per-domain loop, spilling to packed SOA global storage and
 //     ring queues ONLY when a lane hits an active external extension boundary
-//     or a cut-bearing $spawn site.
+//     or a cut-bearing $await site.
 //
 
 #pragma once
@@ -583,7 +583,7 @@ private:
                 const auto &site = _plan.spawn_sites[se_i];
                 if (site.parent_domain_id == d) {
                     control_blocked.emplace(site.spawn_token);
-                    if (site.has_stolen_job && site.is_joined) {
+                    if (site.has_stolen_job) {
                         control_blocked.emplace(site.join_token);
                     }
                 }
@@ -754,10 +754,8 @@ private:
                         buf_exprs.emplace(di, Expr<ByteBuffer>{*bptr});
                     }
                     auto parent_slot = rings.read(sp_q.ring_base + ((spawner_head + x) % sp_q.ring_cap));
-                    if (site_ref.needs_join_counter) {
-                        join_counters.write(site_ref.join_counter_offset + parent_slot,
-                                            site_ref.initial_join_count);
-                    }
+                    join_counters.write(site_ref.join_counter_offset + parent_slot,
+                                        site_ref.initial_join_count);
                     const auto &pbuf = buf_exprs.at(pd);
                     luisa::unordered_map<size_t, UInt> cached_anc;
                     auto copy_resolved = [&](size_t target_cd, const UInt &child_slot,
@@ -795,12 +793,10 @@ private:
                                     cbuf, child_slot, cdom.capacity, cdom.layout, soa, r, rval);
                             }
                         }
-                        if (jg.is_joined) {
-                            _write_physical_field_expr(
-                                cbuf, child_slot, cdom.capacity, cdom.layout,
-                                soa, *cdom.parent_slot_field,
-                                luisa::compute::detail::extract_expression(parent_slot));
-                        }
+                        _write_physical_field_expr(
+                            cbuf, child_slot, cdom.capacity, cdom.layout,
+                            soa, *cdom.parent_slot_field,
+                            luisa::compute::detail::extract_expression(parent_slot));
                         for (size_t mi = 0u; mi < jg.seed_mappings.size(); ++mi) {
                             copy_resolved(cd, child_slot, jg.seed_mappings[mi].child_field_index,
                                           r_seeds[j][mi]);
@@ -813,7 +809,7 @@ private:
                             _trigger_tokens[jg.child_entry_node_index]);
                         _emit_enqueue(rings, tails, _plan.queues[cdom.resume_queue_id], child_slot);
                     }
-                    if (site_ref.has_stolen_job || !site_ref.is_joined) {
+                    if (site_ref.has_stolen_job) {
                         _emit_enqueue(rings, tails, _plan.queues[pdom.resume_queue_id], parent_slot);
                     }
                 };
@@ -903,7 +899,7 @@ private:
                             }
                         };
                     }
-                    // 2. Cut-bearing $spawn admit / stolen-job join in domain `d`.
+                    // 2. Cut-bearing $await admit / stolen-job join in domain `d`.
                     const auto &gn = _plan.nodes[from_ni];
                     for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
                         if (!_site_needs_cut[se_i]) { continue; }
@@ -929,7 +925,7 @@ private:
                                 spilled = true;
                             };
                         }
-                        if (site.has_stolen_job && site.is_joined &&
+                        if (site.has_stolen_job &&
                             std::find(gn.targets.begin(), gn.targets.end(),
                                       site.after_spawn_node_index) != gn.targets.end()) {
                             luisa::vector<size_t> extra{6u};
@@ -1419,7 +1415,7 @@ private:
             return;
         }
 
-        // Propagate cut-bearing domains bottom-up; mark cut-bearing $spawn sites.
+        // Propagate cut-bearing domains bottom-up; mark cut-bearing $await sites.
         auto active_info = detail::fused_plan_active_domains(_plan, domain_has_cut);
         _domain_active = std::move(active_info.domain_active);
         _site_needs_cut = std::move(active_info.site_needs_cut);

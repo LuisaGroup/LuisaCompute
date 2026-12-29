@@ -1,6 +1,6 @@
 //
 // Non-template multi-domain planning and queue layout helpers for
-// WavefrontCoroScheduler's native $spawn / $job integration.
+// WavefrontCoroScheduler's native $await / $async integration.
 //
 
 #pragma once
@@ -87,9 +87,7 @@ struct WavefrontSpawnSitePlan {
     luisa::optional<size_t> join_wait_node_index;
     uint32_t spawn_token{0u};
     uint32_t join_token{0u};
-    bool is_joined{true};
     bool has_stolen_job{false};
-    bool needs_join_counter{false};
     // For parent_domain_id == 0: token IDs inside domain 0's queue table.
     uint32_t d0_admit_token{kWavefrontInvalidQueue};
     uint32_t d0_join_arrive_token{kWavefrontInvalidQueue};

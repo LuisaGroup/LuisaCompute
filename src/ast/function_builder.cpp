@@ -78,20 +78,20 @@ void FunctionBuilder::_append(const Statement *statement) noexcept {
 }
 
 void FunctionBuilder::break_() noexcept {
-    // At depth 0 inside a $job body, $break exits that job cleanly
+    // At depth 0 inside a $async body, $break exits that job cleanly
     // (lowered via a single-iteration wrapper loop in AST-to-XIR translation).
     _create_and_append_statement<BreakStmt>();
 }
 
 void FunctionBuilder::continue_() noexcept {
     LUISA_ASSERT(_job_continue_depth_stack.empty() || _job_continue_depth_stack.back() > 0u,
-                 "$continue cannot escape a $job body into an enclosing loop.");
+                 "$continue cannot escape a $async body into an enclosing loop.");
     _create_and_append_statement<ContinueStmt>();
 }
 
 void FunctionBuilder::return_(const Expression *expr) noexcept {
     LUISA_ASSERT(_job_break_depth_stack.empty(),
-                 "$return is not supported inside $job.");
+                 "$return is not supported inside $async.");
     expr = _internalize(expr);
     if (_inline_outline_region_depth > 0u) {
         if (expr != nullptr) [[unlikely]] {
@@ -297,12 +297,12 @@ void FunctionBuilder::push_spawn_scope(SpawnStmt *stmt) noexcept {
 
 void FunctionBuilder::pop_spawn_scope(SpawnStmt *stmt) noexcept {
     LUISA_ASSERT(!_active_spawn_stack.empty() && _active_spawn_stack.back() == stmt,
-                 "Invalid $spawn scope pop.");
+                 "Invalid $await scope pop.");
     pop_scope(&stmt->_staging_scope);
     _active_spawn_stack.pop_back();
     for (auto *s : stmt->_staging_scope.statements()) {
         LUISA_ASSERT(s != nullptr && s->tag() == Statement::Tag::COMMENT,
-                     "Only $job blocks are permitted directly inside $spawn.");
+                     "Only $async blocks are permitted directly inside $await.");
     }
     while (!stmt->_staging_scope.statements().empty()) {
         (void)stmt->_staging_scope.pop();
@@ -310,10 +310,10 @@ void FunctionBuilder::pop_spawn_scope(SpawnStmt *stmt) noexcept {
 }
 
 ScopeStmt *FunctionBuilder::spawn_job_(luisa::string name) noexcept {
-    LUISA_ASSERT(!name.empty(), "$job name must be non-empty.");
+    LUISA_ASSERT(!name.empty(), "$async name must be non-empty.");
     LUISA_ASSERT(!_active_spawn_stack.empty() && !_scope_stack.empty() &&
                      _scope_stack.back() == &_active_spawn_stack.back()->_staging_scope,
-                 "$job must appear directly inside a $spawn block.");
+                 "$async must appear directly inside a $await block.");
     auto *body = _active_spawn_stack.back()->append_job(std::move(name));
     _spawn_job_scopes.emplace_back(body);
     return body;
@@ -760,18 +760,18 @@ void FunctionBuilder::pop_scope(const ScopeStmt *s) noexcept {
     };
     if (in_vec(_spawn_job_scopes, popped)) {
         LUISA_ASSERT(!_job_break_depth_stack.empty() && !_job_continue_depth_stack.empty(),
-                     "Unbalanced $job scope depth.");
+                     "Unbalanced $async scope depth.");
         _job_break_depth_stack.pop_back();
         _job_continue_depth_stack.pop_back();
     } else if (!_job_break_depth_stack.empty()) {
         if (in_vec(_loop_body_scopes, popped)) {
             LUISA_ASSERT(_job_break_depth_stack.back() > 0u && _job_continue_depth_stack.back() > 0u,
-                         "Unbalanced loop depth inside $job.");
+                         "Unbalanced loop depth inside $async.");
             --_job_break_depth_stack.back();
             --_job_continue_depth_stack.back();
         } else if (in_vec(_switch_body_scopes, popped)) {
             LUISA_ASSERT(_job_break_depth_stack.back() > 0u,
-                         "Unbalanced switch depth inside $job.");
+                         "Unbalanced switch depth inside $async.");
             --_job_break_depth_stack.back();
         }
     }

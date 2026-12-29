@@ -1240,7 +1240,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
         nested_pass_boundary_verifier_count,
         profiler));
 
-    // Recursively compile child $job/$jobs domains in BFS order.
+    // Recursively compile child $async domains in BFS order.
     for (size_t di = 0u; di < domains.size(); ++di) {
         const size_t parent_depth = domains[di].depth;
         const size_t num_sites = domains[di].spawn_lowering.sites.size();

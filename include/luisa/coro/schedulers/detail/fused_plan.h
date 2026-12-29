@@ -80,9 +80,7 @@ struct FusedSpawnSitePlan {
     luisa::optional<size_t> stolen_entry_node_index;
     uint32_t spawn_token{0u};
     uint32_t join_token{0u};
-    bool is_joined{true};
     bool has_stolen_job{false};
-    bool needs_join_counter{false};
     uint32_t spawner_queue_id{kFusedInvalidQueue};
     uint32_t join_counter_offset{0u};
     uint32_t initial_join_count{0u};

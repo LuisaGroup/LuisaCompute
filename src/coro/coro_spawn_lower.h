@@ -62,7 +62,6 @@ struct LoweredJobPlan {
     size_t child_domain_id{0u};
     luisa::string job_name;
     luisa::string domain_name;
-    bool is_joined{true};
     luisa::string child_entry_suspend_name;
     luisa::string child_join_suspend_name;
     uint32_t child_entry_token{0u};
@@ -84,7 +83,6 @@ struct LoweredSpawnSite {
     luisa::string join_suspend_name;
     uint32_t spawn_token{0u};
     uint32_t join_token{0u};
-    bool is_joined{true};
     bool has_stolen_job{false};
     xir::AllocaInst *join_counter_alloca{nullptr};
     luisa::optional<size_t> join_counter_field;
@@ -117,8 +115,8 @@ struct CompiledCoroDomainData {
     DomainSpawnLoweringResult spawn_lowering;
 };
 
-// Lower all live $spawn sites inside `coro_func` for one FrameDomain, carving out
-// each non-stolen $job/$jobs body into its own independent child `xir::Module`
+// Lower all live $await sites inside `coro_func` for one FrameDomain, carving out
+// each non-stolen $async body into its own independent child `xir::Module`
 // and replacing parent call sites with explicit `spawn.admit` / `spawn.join`
 // suspending boundaries.
 [[nodiscard]] DomainSpawnLoweringResult coro_spawn_lower_domain_sites(

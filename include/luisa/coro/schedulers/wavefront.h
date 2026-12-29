@@ -174,7 +174,7 @@ struct WavefrontCoroSchedulerConfig {
     uint successor_chain_steps = 0u;
     uint successor_chain_min_count = 1u;
     bool successor_chain_allow_split = false;
-    // Optional child-domain frame pool capacity for multi-domain $spawn coroutines.
+    // Optional child-domain frame pool capacity for multi-domain $await coroutines.
     // Zero defaults to `thread_count`.
     uint child_frame_capacity = 0u;
 };
@@ -1642,7 +1642,7 @@ private:
                             candidates.emplace_back(site.d0_admit_token);
                         }
                     }
-                    if (site.has_stolen_job && site.is_joined &&
+                    if (site.has_stolen_job &&
                         std::find(targets.begin(), targets.end(), site.after_spawn_node_index) != targets.end()) {
                         if (std::find(candidates.begin(), candidates.end(), site.d0_join_arrive_token) ==
                             candidates.end()) {
@@ -1683,7 +1683,7 @@ private:
                         .next_queue = site.d0_admit_token,
                         .store_fields = std::move(fields)});
                 }
-                if (site.has_stolen_job && site.is_joined &&
+                if (site.has_stolen_job &&
                     std::find(targets.begin(), targets.end(), site.after_spawn_node_index) != targets.end()) {
                     luisa::vector<size_t> fields;
                     for (size_t f : _frame_io_plan.transition_output_fields[node_index][site.after_spawn_node_index]) {
@@ -2652,7 +2652,7 @@ private:
         luisa::vector<uint32_t> d0_jc_offsets;
         if (has_spawn) {
             for (const auto &site : _md_plan.spawn_sites) {
-                if (site.parent_domain_id == 0u && site.needs_join_counter) {
+                if (site.parent_domain_id == 0u) {
                     d0_jc_offsets.emplace_back(site.join_counter_offset);
                 }
             }
@@ -7459,7 +7459,7 @@ public:
     void register_auxiliary_work(
         luisa::shared_ptr<AuxiliaryWork> work) noexcept {
         LUISA_ASSERT(!_md_plan.has_spawn,
-                     "Wavefront auxiliary work is not supported on multi-domain $spawn coroutines.");
+                     "Wavefront auxiliary work is not supported on multi-domain $await coroutines.");
         LUISA_ASSERT(work != nullptr,
                      "Cannot register null wavefront auxiliary work.");
         LUISA_ASSERT(!_has_dispatched,

@@ -2169,11 +2169,9 @@ private:
             Variable var;
             const Type *type{nullptr};
             bool is_lvalue{false};
-            bool is_reference_arg{false};
             bool is_resource{false};
             bool is_builtin{false};
             Value *parent_operand{nullptr};
-            Value *parent_ref_arg{nullptr};
         };
         luisa::vector<CapturedVarPlan> captures;
         luisa::unordered_map<uint32_t, uint32_t> uid_to_capture_idx;
@@ -2199,16 +2197,10 @@ private:
                     plan.parent_operand = bound;
                 } else if (bound->is_lvalue()) {
                     plan.is_lvalue = true;
-                    if (bound->isa<Argument>() && static_cast<Argument *>(bound)->is_reference()) {
-                        plan.is_reference_arg = true;
-                        plan.parent_ref_arg = bound;
-                        auto *staged = b.alloca_local(plan.type);
-                        staged->set_name(luisa::format("__spawn_stage_{}_{}", site_id, uid));
-                        b.store(staged, b.load(plan.type, bound));
-                        plan.parent_operand = staged;
-                    } else {
-                        plan.parent_operand = bound;
-                    }
+                    // Preserve the reference until extraction. Unconditionally staging
+                    // and storing the full capture makes every nested read look like
+                    // a write to all of its parent fields.
+                    plan.parent_operand = bound;
                 } else {
                     plan.is_lvalue = false;
                     plan.parent_operand = bound;
@@ -2218,7 +2210,7 @@ private:
                 plan.is_lvalue = false;
                 plan.parent_operand = _translate_builtin_variable(v);
             } else {
-                LUISA_ERROR_WITH_LOCATION("Unresolved captured variable UID {} inside $spawn.", uid);
+                LUISA_ERROR_WITH_LOCATION("Unresolved captured variable UID {} inside $await.", uid);
             }
             uid_to_capture_idx.emplace(uid, static_cast<uint32_t>(captures.size()));
             captures.emplace_back(plan);
@@ -2330,13 +2322,7 @@ private:
         }
         sb.return_void();
 
-        // Restore parent insertion context and call site_fn + stage writebacks.
         static_cast<void>(_commented(b.call(nullptr, site_fn, parent_call_args)));
-        for (auto &cap : captures) {
-            if (cap.is_reference_arg) {
-                b.store(cap.parent_ref_arg, b.load(cap.type, cap.parent_operand));
-            }
-        }
         _translate_statements(b, cdr);
     }
 

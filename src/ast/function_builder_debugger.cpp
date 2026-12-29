@@ -796,7 +796,7 @@ private:
             case Statement::Tag::SPAWN: {
                 LUISA_ERROR_WITH_LOCATION(
                     "The debug function generator does not support "
-                    "coroutine $spawn statements.");
+                    "coroutine $await statements.");
             }
             case Statement::Tag::RAY_QUERY: {
                 auto s = static_cast<const RayQueryStmt *>(stmt);

@@ -615,7 +615,7 @@ public:
 };
 
 /// Structured coroutine spawn statement:
-/// `$spawn { $job("name") { ... }; ... }`
+/// `$await { $async("name") { ... }; ... }`
 class LUISA_AST_API SpawnStmt : public Statement {
     friend class CallableLibrary;
     friend class detail::FunctionBuilder;

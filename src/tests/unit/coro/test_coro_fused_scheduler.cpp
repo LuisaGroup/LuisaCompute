@@ -1,7 +1,7 @@
 // FusedCoroScheduler unit tests:
 //   1. Zero-cut 1-shader invariant & 4-scheduler parity (StateMachine / PersistentThreads / Fused / Wavefront)
 //   2. Resident fast path (0 spills when 0 lanes miss) & selective blocking_async + deferred + filtered_advance cut
-//   3. Child-domain OOC cut with shared_read omission, small child pool recycling, and mixed cut/register $spawn
+//   3. Child-domain OOC cut with shared_read omission, small child pool recycling, and mixed cut/register $await
 //   4. before_resume handler & parallel shader compilation parity with WavefrontCoroScheduler
 #include "ut/ut.hpp"
 #include "coro_test_utils.h"
@@ -176,21 +176,21 @@ int main(int argc, char *argv[]) {
                     UInt base = acc + k * 7u;
                     UInt r0 = 0u;
                     UInt r1 = 0u;
-                    $spawn {
-                        $job("stolen") {
+                    $await {
+                        $async("stolen") {
                             $suspend("stolen_mid");
                             r0 = base + 11u;
                         };
-                        $job("sibling") {
+                        $async("sibling") {
                             $suspend("sib_mid");
                             r1 = base * 2u + 5u;
                         };
                     };
                     acc = r0 + r1;
                 };
-                $spawn {
-                    $job("detached_tail") {
-                        $suspend("det_mid");
+                $await {
+                    $async("buffer_tail") {
+                        $suspend("buffer_mid");
                         det.write(dispatch_id().x, acc + 42u);
                     };
                 };
@@ -373,15 +373,15 @@ int main(int argc, char *argv[]) {
                 Float4 v0 = v0_buf.read(tid);
                 UInt4 tags = tag_buf.read(tid);
 
-                // Site 1: cut-free $spawn (executes inline in registers!).
+                // Site 1: cut-free $await (executes inline in registers!).
                 UInt reg_a = 0u;
                 UInt reg_b = 0u;
-                $spawn {
-                    $job("reg_stolen") {
+                $await {
+                    $async("reg_stolen") {
                         $suspend("reg_s0");
                         reg_a = tid + 2u;
                     };
-                    $job("reg_child") {
+                    $async("reg_child") {
                         $suspend("reg_c0");
                         reg_b = tags.x + 3u;
                     };
@@ -390,12 +390,12 @@ int main(int argc, char *argv[]) {
                 // Site 2: child domain has blocking_async OOC cut + shared_read omission.
                 UInt cut_stolen = 0u;
                 UInt cut_worker = 0u;
-                $spawn {
-                    $job("cut_stolen_j") {
+                $await {
+                    $async("cut_stolen_j") {
                         $suspend("cut_s_mid");
                         cut_stolen = reg_a + reg_b + 7u;
                     };
-                    $job("cut_worker_j") {
+                    $async("cut_worker_j") {
                         UInt acc = tid * 3u + 1u;
                         $suspend("child_ooc_cut",
                                  coro_stage("luisa.test.fused.child_ooc")
@@ -642,8 +642,8 @@ int main(int argc, char *argv[]) {
                         value = payload + 3u;
                     };
                     if (use_spawn) {
-                        $spawn {
-                            $job("delayed") {
+                        $await {
+                            $async("delayed") {
                                 body();
                             };
                         };
@@ -759,7 +759,7 @@ int main(int argc, char *argv[]) {
         constexpr uint N = 73u;
         auto out_buf = device.create_buffer<uint>(N);
 
-        // (a) Same-domain dual-stage (domain 0 and $spawn child) sharing 1-slot async_domain.
+        // (a) Same-domain dual-stage (domain 0 and $await child) sharing 1-slot async_domain.
         for (bool use_spawn : {false, true}) {
             Coroutine<void(Buffer<uint>)> coro = [use_spawn](BufferUInt out) {
                 UInt tid = dispatch_id().x;
@@ -782,8 +782,8 @@ int main(int argc, char *argv[]) {
                     val = p + 3u;
                 };
                 if (use_spawn) {
-                    $spawn {
-                        $job("fused_shared_child") { body(); };
+                    $await {
+                        $async("fused_shared_child") { body(); };
                     };
                 } else {
                     body();
@@ -823,7 +823,7 @@ int main(int argc, char *argv[]) {
             for (uint t = 0u; t < N; ++t) { expect(got[t] == 2u * (t + 10u) + 3u); }
         }
 
-        // (b) Cross-frame-domain: Domain 0 stage + $spawn child-domain stage sharing 1-slot async_domain.
+        // (b) Cross-frame-domain: Domain 0 stage + $await child-domain stage sharing 1-slot async_domain.
         {
             Coroutine<void(Buffer<uint>)> cross_coro = [](BufferUInt out) {
                 UInt tid = dispatch_id().x;
@@ -834,8 +834,8 @@ int main(int argc, char *argv[]) {
                              .blocking_async()
                              .async_domain("luisa.test.fused.cross_vt"));
                 UInt c_res = 0u;
-                $spawn {
-                    $job("fused_cross_child") {
+                $await {
+                    $async("fused_cross_child") {
                         UInt cv = d0_v * 3u;
                         $suspend("child_shared",
                                  coro_stage("luisa.test.fused.cross.child")
@@ -1086,7 +1086,7 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        // 5. Multi-domain ($spawn) Wavefront & Fused: child frames + side resident + async transient peak.
+        // 5. Multi-domain ($await) Wavefront & Fused: child frames + side resident + async transient peak.
         {
             Coroutine<void(Buffer<uint>)> cross_coro = [](BufferUInt out) {
                 UInt tid = dispatch_id().x;
@@ -1097,8 +1097,8 @@ int main(int argc, char *argv[]) {
                              .blocking_async()
                              .async_domain("luisa.test.mem.dom_a"));
                 UInt c_res = 0u;
-                $spawn {
-                    $job("mem_child") {
+                $await {
+                    $async("mem_child") {
                         UInt cv = d0_v * 2u;
                         $suspend("child_async",
                                  coro_stage("luisa.test.mem.child")
@@ -1263,7 +1263,7 @@ int main(int argc, char *argv[]) {
                         val = p + 3u;
                     };
                     if (use_spawn) {
-                        $spawn { $job("cap_child") { body(); }; };
+                        $await { $async("cap_child") { body(); }; };
                     } else {
                         body();
                     }
@@ -2050,7 +2050,7 @@ int main(int argc, char *argv[]) {
             expect(wq.frame_bytes > 0ull && wq.other_resident_bytes > 0ull);
         }
 
-        // 2. Multi-domain $spawn + extension + filtered advance + blocking async:
+        // 2. Multi-domain $await + extension + filtered advance + blocking async:
         //    quote_device_memory == pre-finalize planned_device_memory_usage == post-finalize device_memory_usage.
         Coroutine<void(Buffer<uint>)> spawn_ext_coro = [](BufferUInt out) {
             UInt tid = dispatch_id().x;
@@ -2061,8 +2061,8 @@ int main(int argc, char *argv[]) {
                          .blocking_async()
                          .async_domain("luisa.test.quote.dom_a"));
             UInt c_res = 0u;
-            $spawn {
-                $job("quote_child") {
+            $await {
+                $async("quote_child") {
                     UInt cv = d0_v * 2u;
                     $suspend("child_ext",
                              coro_stage("luisa.test.quote.child")
@@ -2178,8 +2178,8 @@ int main(int argc, char *argv[]) {
                                  .blocking_async()
                                  .async_domain("test.quote.shared"));
             UInt a = 0u, b = 0u;
-            $spawn {
-                $job("first") {
+            $await {
+                $async("first") {
                     UInt u = v * 2u;
                     $suspend("read_a", coro_stage("test.quote.first")
                                            .read_write("val", u)
@@ -2188,8 +2188,8 @@ int main(int argc, char *argv[]) {
                     a = u + 1u;
                 };
             };
-            $spawn {
-                $job("second") {
+            $await {
+                $async("second") {
                     UInt u = v * 3u;
                     $suspend("read_b", coro_stage("test.quote.second")
                                            .read_write("val", u)

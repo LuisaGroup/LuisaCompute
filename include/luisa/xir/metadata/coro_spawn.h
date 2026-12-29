@@ -29,7 +29,7 @@ struct CoroSpawnDescriptor {
     return false;
 }
 
-// Marks coroutine $spawn outlining helper callables directly inside XIR so
+// Marks coroutine $await outlining helper callables directly inside XIR so
 // the module stays self-contained across verification, serialization, and
 // multi-domain coroutine lowering without symbol-name conventions or external
 // side tables.
