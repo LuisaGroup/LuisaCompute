@@ -1445,29 +1445,53 @@ private:
             }
         }
 
-        _frame_buffer = device.create_byte_buffer(_frame_layout.size_bytes);
+        auto relocation_partition =
+            coro_frame_partition_relocation_fields(
+                std::move(queue_relocation_fields),
+                _config.global_memory_soa ? &_frame_layout : nullptr);
+        auto reloc_table_plan = coro_frame_make_relocation_table_plan(
+            &coro.frame(), _frame_layout, _config.global_memory_soa,
+            relocation_partition.residual_fields);
+        const uint sort_max_digit = std::max<uint>(
+            _total_token_count,
+            std::min<uint>(_hint_key_range, radix_sort::hist_block_size));
+        const auto buf_spec = detail::build_wavefront_coro_buffer_spec(
+            detail::WavefrontCoroBufferSpecInput{
+                .md_plan = _md_plan,
+                .d0_frame_bytes = _frame_layout.size_bytes,
+                .thread_count = _config.thread_count,
+                .incremental_continuation_counts = _config.incremental_continuation_counts,
+                .total_token_count = _total_token_count,
+                .boundary_count = coro.graph().boundary_count(),
+                .has_d0_ext = !_extension_stages.empty(),
+                .has_side_ext = !_side_extension_stages.empty(),
+                .async_slot_count = _async_slot_count,
+                .use_sort = use_sort,
+                .sort_max_digit = sort_max_digit,
+                .compact_reloc_count =
+                    reloc_table_plan.has_ops() ? reloc_table_plan.table.size() : 0u,
+                .any_filtered_advance = false});
+
+        _frame_buffer = device.create_byte_buffer(buf_spec.frame_buffer_bytes);
         if (has_spawn) {
             _md_plan.domains[0].layout = _frame_layout;
             const size_t G = _md_plan.domains.size();
             _side_frame_buffers.resize(G);
             for (size_t d = 1u; d < G; ++d) {
-                _side_frame_buffers[d] = device.create_byte_buffer(
-                    std::max<size_t>(_md_plan.domains[d].layout.size_bytes, 16u));
+                _side_frame_buffers[d] =
+                    device.create_byte_buffer(buf_spec.side_frame_buffer_bytes[d]);
             }
-            _side_ring_slots = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.side_ring_size, 1u));
-            _side_tails = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.side_queues.size(), 1u));
-            _spawn_join_counters = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.total_join_counter_slots, 1u));
-            _d0_slot_reloc = device.create_buffer<uint>(_config.thread_count);
-            _side_ext_scratch_indices = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.max_side_capacity, 1u));
-            _side_admit_child_heads = device.create_buffer<uint>(
-                std::max<size_t>(_md_plan.total_spawn_jobs, 1u));
-            if (!_side_extension_stages.empty()) {
-                _side_ext_route_buffer = device.create_buffer<uint>(
-                    std::max<size_t>(coro.graph().boundary_count(), 1u));
+            _side_ring_slots = device.create_buffer<uint>(buf_spec.side_ring_slots_count);
+            _side_tails = device.create_buffer<uint>(buf_spec.side_tails_count);
+            _spawn_join_counters = device.create_buffer<uint>(buf_spec.spawn_join_counters_count);
+            _d0_slot_reloc = device.create_buffer<uint>(buf_spec.d0_slot_reloc_count);
+            _side_ext_scratch_indices =
+                device.create_buffer<uint>(buf_spec.side_ext_scratch_indices_count);
+            _side_admit_child_heads =
+                device.create_buffer<uint>(buf_spec.side_admit_child_heads_count);
+            if (buf_spec.side_ext_route_buffer_count != 0u) {
+                _side_ext_route_buffer =
+                    device.create_buffer<uint>(buf_spec.side_ext_route_buffer_count);
             }
         }
         // The scheduler owns this complete allocation for the lifetime of all
@@ -1476,11 +1500,11 @@ private:
         // to prove the frame base alignment without weakening arbitrary
         // ByteBufferView semantics for user arguments.
         auto *frame_buffer = &_frame_buffer;
-        _resume_index = device.create_buffer<uint>(_config.thread_count);
-        if (_config.incremental_continuation_counts) {
-            _identity_index = device.create_buffer<uint>(_config.thread_count);
+        _resume_index = device.create_buffer<uint>(buf_spec.resume_index_count);
+        if (buf_spec.identity_index_count != 0u) {
+            _identity_index = device.create_buffer<uint>(buf_spec.identity_index_count);
         }
-        _resume_count = device.create_buffer<uint>(_total_token_count);
+        _resume_count = device.create_buffer<uint>(buf_spec.resume_count_count);
         auto *resume_count_buffer = &_resume_count;
         auto fuse_continuation_counts =
             _config.incremental_continuation_counts &&
@@ -1498,26 +1522,24 @@ private:
         // The default policy binds this buffer only in scheduler-owned
         // publication kernels. The explicitly fused policy instead binds it
         // in producers so their transition atomics need no second pass.
-        _resume_offset = device.create_buffer<uint>(_total_token_count);
-        _global_buffer = device.create_buffer<uint>(2u);
+        _resume_offset = device.create_buffer<uint>(buf_spec.resume_offset_count);
+        _global_buffer = device.create_buffer<uint>(buf_spec.global_buffer_count);
         auto *global_buffer = &_global_buffer;
-        if (!_extension_stages.empty()) {
-            _extension_route_buffer = device.create_buffer<uint>(
-                coro.graph().boundary_count());
+        if (buf_spec.extension_route_buffer_count != 0u) {
+            _extension_route_buffer =
+                device.create_buffer<uint>(buf_spec.extension_route_buffer_count);
         }
-        if (_async_slot_count != 0u) {
-            _async_slot_source_queue = device.create_buffer<uint>(_async_slot_count);
+        if (buf_spec.async_slot_source_queue_count != 0u) {
+            _async_slot_source_queue =
+                device.create_buffer<uint>(buf_spec.async_slot_source_queue_count);
         }
         auto *extension_route_buffer = &_extension_route_buffer;
         if (use_sort) {
-            _sort_index = device.create_buffer<uint>(_config.thread_count);
-            _sort_key[0] = device.create_buffer<uint>(_config.thread_count);
-            _sort_key[1] = device.create_buffer<uint>(_config.thread_count);
-            auto max_digit = std::max<uint>(
-                _total_token_count,
-                std::min<uint>(_hint_key_range,
-                               radix_sort::hist_block_size));
-            _sort_temp_storage = radix_sort::temp_storage{device, _config.thread_count, max_digit};
+            _sort_index = device.create_buffer<uint>(buf_spec.sort_index_count);
+            _sort_key[0] = device.create_buffer<uint>(buf_spec.sort_key_count);
+            _sort_key[1] = device.create_buffer<uint>(buf_spec.sort_key_count);
+            _sort_temp_storage =
+                radix_sort::temp_storage{device, _config.thread_count, buf_spec.sort_temp_max_digit};
         }
 
         auto token_to_index = detail::make_coro_token_index_callable(coro, nc);
@@ -2616,18 +2638,10 @@ private:
             }
         }
 
-        auto relocation_partition =
-            coro_frame_partition_relocation_fields(
-                std::move(queue_relocation_fields),
-                _config.global_memory_soa ? &_frame_layout : nullptr);
-        auto reloc_table_plan = coro_frame_make_relocation_table_plan(
-            &coro.frame(), _frame_layout, _config.global_memory_soa,
-            relocation_partition.residual_fields);
         _compact_reloc_uploaded = false;
-        if (reloc_table_plan.has_ops()) {
+        if (buf_spec.compact_reloc_count != 0u) {
             _compact_reloc_table = std::move(reloc_table_plan.table);
-            _compact_reloc_buffer = device.create_buffer<uint4>(
-                _compact_reloc_table.size());
+            _compact_reloc_buffer = device.create_buffer<uint4>(buf_spec.compact_reloc_count);
         } else {
             _compact_reloc_table.clear();
         }
@@ -7603,6 +7617,50 @@ public:
                 mem.dispatch_transient_peak_bytes =
                     detail::coro_compute_async_transient_peak_bytes(
                         stages, adom_caps, _global_async_max_slots);
+            }
+        }
+        return mem;
+    }
+
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const Device &device,
+        const Coro &coro,
+        const Config &config = Config{},
+        bool assume_filtered_advance = false,
+        bool assume_side_blocking_async = false) noexcept {
+        return detail::quote_wavefront_coro_device_memory(
+            device.backend_name(), device.compute_warp_size(),
+            coro.graph(), coro.frame(), config,
+            assume_filtered_advance, assume_side_blocking_async);
+    }
+
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept override {
+        auto mem = device_memory_usage();
+        if (!_extension_handlers_finalized && !_advance_ready_flags) {
+            bool needs_ready_flags = false;
+            for (const auto &reg : _extension_stages) {
+                if (reg.handler != nullptr &&
+                    reg.handler->execution() != WavefrontCoroExtensionExecution::before_resume &&
+                    reg.handler->supports_filtered_advance()) {
+                    needs_ready_flags = true;
+                    break;
+                }
+            }
+            if (!needs_ready_flags) {
+                for (const auto &reg : _side_extension_stages) {
+                    if (reg.handler != nullptr &&
+                        reg.handler->execution() != WavefrontCoroExtensionExecution::before_resume &&
+                        reg.handler->supports_filtered_advance()) {
+                        needs_ready_flags = true;
+                        break;
+                    }
+                }
+            }
+            if (needs_ready_flags) {
+                mem.other_resident_bytes = detail::coro_saturating_add(
+                    mem.other_resident_bytes,
+                    static_cast<uint64_t>(_config.thread_count) * sizeof(uint));
             }
         }
         return mem;

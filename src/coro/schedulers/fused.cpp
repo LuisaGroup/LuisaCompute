@@ -453,6 +453,98 @@ luisa::vector<size_t> fused_plan_filter_store_fields(
     return out;
 }
 
+FusedActiveDomains fused_plan_active_domains(
+    const FusedCoroPlan &plan,
+    luisa::span<const uint8_t> domain_has_cut) noexcept {
+    const size_t G = plan.domains.size();
+    FusedActiveDomains out;
+    out.domain_active.assign(G, 0u);
+    out.site_needs_cut.assign(plan.spawn_sites.size(), 0u);
+    bool any_cut = false;
+    luisa::vector<uint8_t> subtree_has_cut(G, 0u);
+    for (size_t d = 0u; d < G && d < domain_has_cut.size(); ++d) {
+        if (domain_has_cut[d] != 0u) {
+            subtree_has_cut[d] = 1u;
+            any_cut = true;
+        }
+    }
+    if (!any_cut) { return out; }
+    for (size_t d = G; d-- > 1u;) {
+        if (subtree_has_cut[d] != 0u) {
+            subtree_has_cut[plan.domains[d].parent_domain_id] = 1u;
+        }
+    }
+    out.domain_active[0] = 1u;
+    for (size_t se_i = 0u; se_i < plan.spawn_sites.size(); ++se_i) {
+        bool any_child_cut = false;
+        for (uint32_t cd : plan.spawn_sites[se_i].child_domains) {
+            if (cd < G && subtree_has_cut[cd] != 0u) {
+                any_child_cut = true;
+                break;
+            }
+        }
+        if (any_child_cut) {
+            out.site_needs_cut[se_i] = 1u;
+            for (uint32_t cd : plan.spawn_sites[se_i].child_domains) {
+                if (cd < G) { out.domain_active[cd] = 1u; }
+            }
+        }
+    }
+    for (size_t d = 1u; d < G; ++d) {
+        if (subtree_has_cut[d] != 0u) { out.domain_active[d] = 1u; }
+    }
+    return out;
+}
+
+FusedCoroBufferSpec build_fused_coro_buffer_spec(
+    const FusedCoroPlan &plan,
+    luisa::span<const uint8_t> domain_active,
+    bool uses_cut_runtime,
+    bool any_filtered_advance,
+    luisa::span<const CoroAsyncTransientStageInfo> async_stages,
+    luisa::span<const uint> async_domain_caps,
+    uint global_async_max_slots) noexcept {
+    FusedCoroBufferSpec spec;
+    spec.uses_cut_runtime = uses_cut_runtime;
+    if (!uses_cut_runtime) { return spec; }
+    const size_t G = plan.domains.size();
+    spec.frame_buffer_bytes.assign(G, 0u);
+    for (size_t d = 0u; d < G; ++d) {
+        if (d < domain_active.size() && domain_active[d] != 0u) {
+            const size_t bytes = std::max<size_t>(plan.domains[d].layout.size_bytes, 16u);
+            spec.frame_buffer_bytes[d] = bytes;
+            spec.usage.frame_bytes = coro_saturating_add(
+                spec.usage.frame_bytes, static_cast<uint64_t>(bytes));
+        }
+    }
+    spec.ring_slots_count = std::max<size_t>(plan.ring_size, 1u);
+    spec.tails_count = std::max<size_t>(plan.total_tail_slots, 1u);
+    spec.join_counters_count = std::max<size_t>(plan.total_join_counter_slots, 1u);
+    spec.ext_scratch_indices_count = std::max<size_t>(plan.max_domain_capacity, 1u);
+    spec.admit_child_heads_count = std::max<size_t>(plan.total_spawn_jobs, 1u);
+    spec.advance_ready_flags_count =
+        any_filtered_advance ? std::max<size_t>(plan.max_domain_capacity, 1u) : 0u;
+
+    const auto add_u32 = [&](size_t count) noexcept {
+        spec.usage.other_resident_bytes = coro_saturating_add(
+            spec.usage.other_resident_bytes,
+            static_cast<uint64_t>(count) * sizeof(uint));
+    };
+    add_u32(spec.ring_slots_count);
+    add_u32(spec.tails_count);
+    add_u32(spec.join_counters_count);
+    add_u32(spec.ext_scratch_indices_count);
+    add_u32(spec.admit_child_heads_count);
+    add_u32(spec.advance_ready_flags_count);
+
+    if (global_async_max_slots > 0u && !async_stages.empty()) {
+        spec.usage.dispatch_transient_peak_bytes =
+            coro_compute_async_transient_peak_bytes(
+                async_stages, async_domain_caps, global_async_max_slots);
+    }
+    return spec;
+}
+
 luisa::vector<size_t> fused_plan_live_fields_for_node(
     const FusedCoroPlan &plan,
     size_t dom_id,

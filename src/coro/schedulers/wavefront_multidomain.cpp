@@ -2,6 +2,7 @@
 #include <luisa/coro/schedulers/wavefront.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/algorithm.h>
 
@@ -599,6 +600,376 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
     }
 
     return plan;
+}
+
+WavefrontCoroBufferSpec build_wavefront_coro_buffer_spec(
+    const WavefrontCoroBufferSpecInput &in) noexcept {
+    WavefrontCoroBufferSpec spec;
+    spec.frame_buffer_bytes = in.d0_frame_bytes;
+    spec.usage.frame_bytes = static_cast<uint64_t>(spec.frame_buffer_bytes);
+
+    if (in.md_plan.has_spawn) {
+        const size_t G = in.md_plan.domains.size();
+        spec.side_frame_buffer_bytes.assign(G, 0u);
+        for (size_t d = 1u; d < G; ++d) {
+            const size_t bytes = std::max<size_t>(in.md_plan.domains[d].layout.size_bytes, 16u);
+            spec.side_frame_buffer_bytes[d] = bytes;
+            spec.usage.frame_bytes = coro_saturating_add(
+                spec.usage.frame_bytes, static_cast<uint64_t>(bytes));
+        }
+        spec.side_ring_slots_count = std::max<size_t>(in.md_plan.side_ring_size, 1u);
+        spec.side_tails_count = std::max<size_t>(in.md_plan.side_queues.size(), 1u);
+        spec.spawn_join_counters_count =
+            std::max<size_t>(in.md_plan.total_join_counter_slots, 1u);
+        spec.d0_slot_reloc_count = in.thread_count;
+        spec.side_ext_scratch_indices_count =
+            std::max<size_t>(in.md_plan.max_side_capacity, 1u);
+        spec.side_admit_child_heads_count =
+            std::max<size_t>(in.md_plan.total_spawn_jobs, 1u);
+        if (in.has_side_ext) {
+            spec.side_ext_route_buffer_count = std::max<size_t>(in.boundary_count, 1u);
+        }
+    }
+
+    spec.resume_index_count = in.thread_count;
+    if (in.incremental_continuation_counts) {
+        spec.identity_index_count = in.thread_count;
+    }
+    spec.resume_count_count = in.total_token_count;
+    spec.resume_offset_count = in.total_token_count;
+    spec.global_buffer_count = 2u;
+    if (in.has_d0_ext) {
+        spec.extension_route_buffer_count = in.boundary_count;
+    }
+    spec.async_slot_source_queue_count = in.async_slot_count;
+    if (in.use_sort) {
+        spec.sort_index_count = in.thread_count;
+        spec.sort_key_count = in.thread_count;
+        spec.sort_temp_max_digit = in.sort_max_digit;
+    }
+    spec.compact_reloc_count = in.compact_reloc_count;
+    if (in.any_filtered_advance) {
+        spec.advance_ready_flags_count = in.thread_count;
+    }
+
+    const auto add_bytes = [&](uint64_t bytes) noexcept {
+        spec.usage.other_resident_bytes =
+            coro_saturating_add(spec.usage.other_resident_bytes, bytes);
+    };
+    const auto add_u32 = [&](size_t count) noexcept {
+        add_bytes(static_cast<uint64_t>(count) * sizeof(uint));
+    };
+    add_u32(spec.side_ring_slots_count);
+    add_u32(spec.side_tails_count);
+    add_u32(spec.spawn_join_counters_count);
+    add_u32(spec.d0_slot_reloc_count);
+    add_u32(spec.side_ext_scratch_indices_count);
+    add_u32(spec.side_admit_child_heads_count);
+    add_u32(spec.side_ext_route_buffer_count);
+    add_u32(spec.resume_index_count);
+    add_u32(spec.identity_index_count);
+    add_u32(spec.resume_count_count);
+    add_u32(spec.resume_offset_count);
+    add_u32(spec.global_buffer_count);
+    add_u32(spec.extension_route_buffer_count);
+    add_u32(spec.async_slot_source_queue_count);
+    add_u32(spec.sort_index_count);
+    add_u32(spec.sort_key_count);
+    add_u32(spec.sort_key_count);
+    if (in.use_sort) {
+        add_bytes(radix_sort::temp_storage::required_bytes(
+            in.thread_count, spec.sort_temp_max_digit));
+    }
+    add_bytes(static_cast<uint64_t>(spec.compact_reloc_count) * sizeof(uint4));
+    add_u32(spec.advance_ready_flags_count);
+
+    if (in.md_plan.has_spawn && in.has_side_ext && in.global_async_max_slots > 0u &&
+        !in.side_async_stages.empty()) {
+        spec.usage.dispatch_transient_peak_bytes =
+            coro_compute_async_transient_peak_bytes(
+                in.side_async_stages, in.side_async_domain_caps, in.global_async_max_slots);
+    }
+    return spec;
+}
+
+CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
+    luisa::string_view backend_name,
+    uint device_warp_size,
+    const CoroGraph &graph,
+    const CoroFrameDesc &root_frame,
+    const WavefrontCoroSchedulerConfig &config,
+    bool assume_filtered_advance,
+    bool assume_side_blocking_async) noexcept {
+    const auto *disable_packed_env = std::getenv("LUISA_CORO_DISABLE_PACKED_SOA");
+    const bool disable_packed =
+        disable_packed_env != nullptr &&
+        disable_packed_env[0] == '1' && disable_packed_env[1] == '\0';
+
+    size_t d0_ext_stage_count = 0u;
+    for (const auto &b : graph.boundaries()) {
+        if (graph.node(b.from_index).domain_id == 0u) {
+            d0_ext_stage_count += b.stages.size();
+        }
+    }
+    const auto md_plan = build_wavefront_multidomain_plan(
+        graph, root_frame, config, disable_packed, d0_ext_stage_count);
+    const bool has_spawn = md_plan.has_spawn;
+    const size_t nc = static_cast<size_t>(md_plan.domain0_node_count);
+
+    auto frame_io_plan = has_spawn ?
+                             md_plan.domains[0].io_plan :
+                             coro_frame_make_io_plan(
+                                 graph, root_frame.frame_field_count(),
+                                 {.externalize_target_token = true});
+    if (has_spawn) {
+        for (size_t r = 0u; r < CoroFrameDesc::reserved_field_count - 1u; ++r) {
+            if (!md_plan.d0_needed_reserved[r]) { continue; }
+            for (size_t t = 1u; t < nc; ++t) {
+                if (!frame_io_plan.transition_output_fields[0u][t].empty()) {
+                    coro_frame_append_unique(frame_io_plan.transition_output_fields[0u][t], r);
+                    luisa::sort(frame_io_plan.transition_output_fields[0u][t].begin(),
+                                frame_io_plan.transition_output_fields[0u][t].end());
+                }
+                coro_frame_append_unique(frame_io_plan.relocation_fields[t], r);
+            }
+        }
+        for (size_t f : md_plan.d0_stolen_preserve_fields) {
+            for (size_t t = 1u; t < nc; ++t) {
+                coro_frame_append_unique(frame_io_plan.relocation_fields[t], f);
+            }
+        }
+        for (size_t t = 1u; t < nc; ++t) {
+            luisa::sort(frame_io_plan.relocation_fields[t].begin(),
+                        frame_io_plan.relocation_fields[t].end());
+        }
+    }
+
+    luisa::vector<luisa::vector<luisa::vector<size_t>>> route_source_stores(nc);
+    luisa::vector<luisa::vector<size_t>> queue_relocation_fields = frame_io_plan.relocation_fields;
+    queue_relocation_fields.resize(nc);
+    const uint d0_ext_queue_end = static_cast<uint>(nc + d0_ext_stage_count);
+    const uint queue_count = d0_ext_queue_end + md_plan.domain0_spawn_queue_count;
+    queue_relocation_fields.reserve(queue_count);
+
+    for (const auto &boundary : graph.boundaries()) {
+        if (boundary.stages.empty()) { continue; }
+        const size_t b_dom = has_spawn ? md_plan.boundary_domains[boundary.index] : 0u;
+        if (b_dom != 0u) { continue; }
+        auto src_store = boundary.source_store.slots;
+        if (boundary.from_index == graph.entry_index()) {
+            for (auto f : frame_io_plan.relocation_fields[boundary.to_index]) {
+                if (f < CoroFrameDesc::reserved_field_count - 1u) {
+                    coro_frame_append_unique(src_store, f);
+                }
+            }
+        }
+        coro_frame_append_unique(src_store, 6u);
+        luisa::sort(src_store.begin(), src_store.end());
+        route_source_stores[boundary.from_index].emplace_back(std::move(src_store));
+        for (const auto &stage : boundary.stages) {
+            auto fields = stage.live_in.slots;
+            for (auto f : frame_io_plan.relocation_fields[boundary.to_index]) {
+                if (f < CoroFrameDesc::reserved_field_count - 1u) {
+                    coro_frame_append_unique(fields, f);
+                }
+            }
+            coro_frame_append_unique(fields, 6u);
+            luisa::sort(fields.begin(), fields.end());
+            queue_relocation_fields.emplace_back(std::move(fields));
+        }
+    }
+    if (has_spawn) {
+        for (const auto &reloc : md_plan.d0_spawn_queue_relocation_fields) {
+            queue_relocation_fields.emplace_back(reloc);
+        }
+    }
+
+    const bool has_d0_ext = d0_ext_stage_count != 0u;
+    const bool has_side_ext = has_spawn && !md_plan.side_ext_stages.empty();
+    uint effective_async_slots = config.max_async_in_flight_batches;
+    if (const auto *raw_slots = std::getenv("LUISA_CORO_ASYNC_MAX_SLOTS")) {
+        char *end = nullptr;
+        const auto parsed = std::strtoul(raw_slots, &end, 10);
+        if (end != raw_slots && *end == '\0' && parsed >= 1ul && parsed <= 8ul) {
+            effective_async_slots = static_cast<uint>(parsed);
+        }
+    }
+    const uint clamped_async_slots = std::clamp<uint>(effective_async_slots, 1u, 8u);
+    const uint global_async_max_slots =
+        (!has_d0_ext && !has_side_ext) ? 0u : clamped_async_slots;
+    const uint async_slot_count = has_d0_ext ? clamped_async_slots : 0u;
+    const uint total_token_count = queue_count + async_slot_count;
+
+    // Resolve hint sort availability identically to WavefrontCoroScheduler::_create_shader.
+    size_t valid_hints = 0u;
+    for (const auto &name : config.hint_fields) {
+        if (const auto *node = graph.node_by_name(name)) {
+            if (node->index != 0u && node->index < nc) { ++valid_hints; }
+        }
+    }
+    size_t hint_field_index = static_cast<size_t>(-1);
+    if (valid_hints != 0u) {
+        for (size_t i = 0u; i < root_frame.frame_field_count(); ++i) {
+            if (root_frame.frame_field_name(i) == "coro_hint") {
+                hint_field_index = i;
+                break;
+            }
+        }
+        if (hint_field_index == static_cast<size_t>(-1) ||
+            root_frame.frame_field_type(hint_field_index) != Type::of<uint>()) {
+            valid_hints = 0u;
+            hint_field_index = static_cast<size_t>(-1);
+        }
+    }
+    uint hint_key_range = 0u;
+    if (valid_hints != 0u) {
+        uint partition_count = 1u;
+        if (config.hint_partition_size != 0u) {
+            partition_count =
+                config.thread_count / config.hint_partition_size +
+                static_cast<uint>(config.thread_count % config.hint_partition_size != 0u);
+        }
+        hint_key_range = static_cast<uint>(
+            static_cast<uint64_t>(std::max(config.hint_range, 1u)) * partition_count);
+        if (hint_key_range > radix_sort::hist_block_size &&
+            device_warp_size != radix_sort::warp_size) {
+            valid_hints = 0u;
+        }
+    }
+    const bool has_hint_sort = valid_hints != 0u;
+    const bool use_token_sort =
+        config.gather_by_sorting && !config.incremental_continuation_counts;
+    const bool use_sort = use_token_sort || has_hint_sort;
+    const uint sort_max_digit = std::max<uint>(
+        total_token_count,
+        std::min<uint>(hint_key_range, radix_sort::hist_block_size));
+
+    CoroFrameStorageLayout frame_layout;
+    if (!config.global_memory_soa) {
+        frame_layout = CoroFrameStorageLayout::make_aos(root_frame, config.thread_count);
+    } else if (disable_packed) {
+        frame_layout = CoroFrameStorageLayout::make_runtime_soa(root_frame, config.thread_count);
+    } else {
+        luisa::vector<size_t> standalone_fields{6u};
+        if (has_hint_sort && hint_field_index != static_cast<size_t>(-1)) {
+            coro_frame_append_unique(standalone_fields, hint_field_index);
+        }
+        if (has_spawn) {
+            for (size_t f : md_plan.d0_extra_standalone_fields) {
+                coro_frame_append_unique(standalone_fields, f);
+            }
+        }
+        luisa::vector<luisa::vector<size_t>> active_field_sets;
+        for (size_t i = 1u; i < nc; ++i) {
+            if (!frame_io_plan.input_fields[i].empty()) {
+                active_field_sets.emplace_back(frame_io_plan.input_fields[i]);
+            }
+        }
+        for (size_t s = 0u; s < nc; ++s) {
+            for (size_t t = 0u; t < frame_io_plan.transition_output_fields[s].size(); ++t) {
+                const auto &out = frame_io_plan.transition_output_fields[s][t];
+                if (!out.empty()) { active_field_sets.emplace_back(out); }
+            }
+            for (const auto &ss : route_source_stores[s]) {
+                if (!ss.empty()) { active_field_sets.emplace_back(ss); }
+            }
+        }
+        for (size_t q = 1u; q < queue_relocation_fields.size(); ++q) {
+            if (!queue_relocation_fields[q].empty()) {
+                active_field_sets.emplace_back(queue_relocation_fields[q]);
+            }
+        }
+        for (const auto &boundary : graph.boundaries()) {
+            if (boundary.stages.empty()) { continue; }
+            if (has_spawn && md_plan.boundary_domains[boundary.index] != 0u) { continue; }
+            for (const auto &stage : boundary.stages) {
+                if (!stage.reconstruct_slots.empty()) {
+                    active_field_sets.emplace_back(stage.reconstruct_slots);
+                }
+                if (!stage.def.slots.empty()) {
+                    active_field_sets.emplace_back(stage.def.slots);
+                }
+                if (!stage.required_def.slots.empty()) {
+                    active_field_sets.emplace_back(stage.required_def.slots);
+                }
+            }
+            for (const auto &binding : boundary.bindings) {
+                auto slots = binding.reconstruct_slots();
+                if (slots.size() == 1u) {
+                    coro_frame_append_unique(standalone_fields, slots.front());
+                } else if (!slots.empty()) {
+                    active_field_sets.emplace_back(slots.begin(), slots.end());
+                }
+            }
+        }
+        if (has_spawn && !md_plan.d0_extra_standalone_fields.empty()) {
+            active_field_sets.emplace_back(md_plan.d0_extra_standalone_fields);
+        }
+        const bool compact_token_byte = config.compact_token &&
+            backend_name == "cuda" && total_token_count <= 255u;
+        frame_layout = CoroFrameStorageLayout::make_packed_runtime_soa(
+            root_frame, config.thread_count,
+            luisa::span<const luisa::vector<size_t>>{active_field_sets},
+            luisa::span<const size_t>{standalone_fields},
+            compact_token_byte, config.frame_pack_min_jaccard_pct);
+    }
+
+    auto relocation_partition = coro_frame_partition_relocation_fields(
+        std::move(queue_relocation_fields),
+        config.global_memory_soa ? &frame_layout : nullptr);
+    auto reloc_table_plan = coro_frame_make_relocation_table_plan(
+        &root_frame, frame_layout, config.global_memory_soa,
+        relocation_partition.residual_fields);
+    const size_t compact_reloc_count =
+        reloc_table_plan.has_ops() ? reloc_table_plan.table.size() : 0u;
+
+    luisa::vector<luisa::string> adom_names;
+    luisa::vector<uint> adom_caps;
+    luisa::vector<CoroAsyncTransientStageInfo> side_async_stages;
+    if (has_side_ext && global_async_max_slots > 0u) {
+        for (size_t si = 0u; si < md_plan.side_ext_stages.size(); ++si) {
+            const auto &sp = md_plan.side_ext_stages[si];
+            const auto &st = graph.boundary(sp.boundary_index).stages[sp.stage_index_in_boundary];
+            if (!assume_side_blocking_async && !st.is_blocking_async()) { continue; }
+            luisa::string name = !st.async_domain.empty() ?
+                                     st.async_domain :
+                                     luisa::format("__side_stage_{}", si);
+            auto it = std::find(adom_names.begin(), adom_names.end(), name);
+            size_t adom = 0u;
+            if (it == adom_names.end()) {
+                adom = adom_names.size();
+                adom_names.emplace_back(std::move(name));
+                adom_caps.emplace_back(std::max<uint>(1u, global_async_max_slots));
+            } else {
+                adom = static_cast<size_t>(it - adom_names.begin());
+            }
+            side_async_stages.push_back(CoroAsyncTransientStageInfo{
+                .frame_domain_id = sp.domain_id,
+                .domain_buffer_bytes =
+                    static_cast<uint64_t>(md_plan.domains[sp.domain_id].capacity) * sizeof(uint),
+                .async_domain_index = adom});
+        }
+    }
+
+    const bool any_filtered = assume_filtered_advance && (has_d0_ext || has_side_ext);
+    return build_wavefront_coro_buffer_spec(WavefrontCoroBufferSpecInput{
+               .md_plan = md_plan,
+               .d0_frame_bytes = frame_layout.size_bytes,
+               .thread_count = config.thread_count,
+               .incremental_continuation_counts = config.incremental_continuation_counts,
+               .total_token_count = total_token_count,
+               .boundary_count = graph.boundary_count(),
+               .has_d0_ext = has_d0_ext,
+               .has_side_ext = has_side_ext,
+               .async_slot_count = async_slot_count,
+               .use_sort = use_sort,
+               .sort_max_digit = sort_max_digit,
+               .compact_reloc_count = compact_reloc_count,
+               .any_filtered_advance = any_filtered,
+               .side_async_stages = side_async_stages,
+               .side_async_domain_caps = adom_caps,
+               .global_async_max_slots = global_async_max_slots})
+        .usage;
 }
 
 }// namespace luisa::compute::coro::detail

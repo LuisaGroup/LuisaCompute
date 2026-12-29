@@ -1321,6 +1321,15 @@ int main(int argc, char *argv[]) {
         expect(fused.uses_cut_runtime());
         // 3 utility (non-filtered) + 1 unified Domain-0 = 4.
         expect(fused.compiled_shader_count() == 4u);
+        // Both fan-in targets (fanin_a and fanin_b) have 3 incoming cut edges each
+        // (entry + two resume continuations) with distinct per-boundary queues;
+        // routed shared spill-tail writeback must merge both groups (6 edges -> 2 tails, 4 saved).
+        expect(fused.shared_spill_tail_group_count() == 2u)
+            << "groups=" << fused.shared_spill_tail_group_count();
+        expect(fused.shared_spill_tail_edge_count() == 6u)
+            << "edges=" << fused.shared_spill_tail_edge_count();
+        expect(fused.shared_spill_tail_saved_edges() == 4u)
+            << "saved=" << fused.shared_spill_tail_saved_edges();
 
         // Resident pass: 0 spills, 0 extensions.
         std::vector<uint> got(N, 0u);
@@ -1760,6 +1769,342 @@ int main(int argc, char *argv[]) {
                 expected += (tile + k * num_tiles) + 100u;
             }
             expect(got[t] == expected) << "t=" << t << " got=" << got[t] << " exp=" << expected;
+        }
+    };
+
+    "fused_shared_spill_tail_distinct_source_handlers"_test = [&] {
+        // Multi-source fan-in counterexample: multiple distinct predecessor
+        // continuations target the exact same suspension token and spill field
+        // set, yet each boundary binds a distinct handler with a distinct
+        // observable delta. Shared spill-tail hoisting MUST merge the frame-store
+        // body while routing each source to its own queue and handler.
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        constexpr uint N = 96u;
+        auto out_buf = device.create_buffer<uint>(N);
+
+        Coroutine<void(Buffer<uint>)> coro = [](BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            UInt acc = tid + 1u;
+            UInt step = 0u;
+            $while (step < 3u) {
+                // Step 0 hits shared_wait from entry (from_index == 0);
+                // Step 1/2 alternate through branch_a / branch_b before hitting
+                // shared_wait again, giving >= 3 distinct source boundaries into
+                // the same `shared_wait` continuation token.
+                $if (step == 1u) {
+                    $suspend("branch_a", coro_stage("luisa.test.route.branch_a")
+                                             .read_write("val", acc));
+                };
+                $if (step == 2u) {
+                    $suspend("branch_b", coro_stage("luisa.test.route.branch_b")
+                                             .read_write("val", acc));
+                };
+                $suspend("shared_wait", coro_stage("luisa.test.route.shared")
+                                            .read_write("val", acc));
+                step = step + 1u;
+            };
+            out.write(tid, acc);
+        };
+
+        // Single-source baseline check: confirm single-source cuts do NOT report
+        // multi-source sharing.
+        {
+            Coroutine<void(Buffer<uint>)> single_coro = [](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt v = tid + 1u;
+                $suspend("only_wait", coro_stage("luisa.test.route.single").read_write("val", v));
+                out.write(tid, v);
+            };
+            auto st = std::make_shared<AsyncOpStats>();
+            FusedCoroScheduler single_fused{
+                device, single_coro,
+                FusedCoroSchedulerConfig{.thread_count = 32u, .execution_block_size = 32u}};
+            single_fused.register_extension_handler(
+                stream,
+                [&](WavefrontCoroExtensionPrepareContext &ctx,
+                    const WavefrontCoroExtensionStage &stage)
+                    -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (stage.extension && stage.extension->schema() == "luisa.test.route.single") {
+                        return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                            "single", 5u, false, ctx, stage, st);
+                    }
+                    return nullptr;
+                });
+            single_fused.finalize();
+            expect(single_fused.shared_spill_tail_group_count() == 0u);
+            expect(single_fused.shared_spill_tail_edge_count() == 0u);
+            expect(single_fused.shared_spill_tail_saved_edges() == 0u);
+        }
+
+        // Distinct handlers per source continuation into `shared_wait`:
+        // from_index == 0 -> +10, from branch_a -> +200, from branch_b -> +3000,
+        // from shared_wait self-loop (if any) -> +40000.
+        const auto *node_a = coro.graph().node_by_name("branch_a");
+        const auto *node_b = coro.graph().node_by_name("branch_b");
+        expect(node_a != nullptr && node_b != nullptr);
+        const size_t idx_a = node_a->index;
+        const size_t idx_b = node_b->index;
+
+        auto st_branch_a = std::make_shared<AsyncOpStats>();
+        auto st_branch_b = std::make_shared<AsyncOpStats>();
+        auto st_shared_entry = std::make_shared<AsyncOpStats>();
+        auto st_shared_a = std::make_shared<AsyncOpStats>();
+        auto st_shared_b = std::make_shared<AsyncOpStats>();
+        auto st_shared_other = std::make_shared<AsyncOpStats>();
+
+        FusedCoroScheduler fused{
+            device, coro,
+            FusedCoroSchedulerConfig{.thread_count = 32u, .execution_block_size = 32u}};
+        fused.register_extension_handler(
+            stream,
+            [&](WavefrontCoroExtensionPrepareContext &ctx,
+                const WavefrontCoroExtensionStage &stage)
+                -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                if (!stage.extension) { return nullptr; }
+                const auto schema = stage.extension->schema();
+                if (schema == "luisa.test.route.branch_a") {
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        "br-a", 1u, false, ctx, stage, st_branch_a);
+                }
+                if (schema == "luisa.test.route.branch_b") {
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        "br-b", 2u, false, ctx, stage, st_branch_b);
+                }
+                if (schema == "luisa.test.route.shared") {
+                    const size_t from_i = stage.boundary->from_index;
+                    if (from_i == 0u) {
+                        return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                            "sh-entry", 10u, false, ctx, stage, st_shared_entry);
+                    }
+                    if (from_i == idx_a) {
+                        return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                            "sh-from-a", 200u, false, ctx, stage, st_shared_a);
+                    }
+                    if (from_i == idx_b) {
+                        return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                            "sh-from-b", 3000u, false, ctx, stage, st_shared_b);
+                    }
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        "sh-other", 40000u, false, ctx, stage, st_shared_other);
+                }
+                return nullptr;
+            });
+        fused.finalize();
+        expect(fused.uses_cut_runtime());
+        // `shared_wait` has >= 3 distinct incoming boundaries with identical spill fields
+        // and distinct per-boundary queues/handlers -> must share the spill-store tail.
+        expect(fused.shared_spill_tail_group_count() >= 1u)
+            << "groups=" << fused.shared_spill_tail_group_count();
+        expect(fused.shared_spill_tail_edge_count() >= 3u)
+            << "edges=" << fused.shared_spill_tail_edge_count();
+        expect(fused.shared_spill_tail_saved_edges() >= 2u)
+            << "saved=" << fused.shared_spill_tail_saved_edges();
+
+        std::vector<uint> got(N, 0u);
+        stream << out_buf.copy_from(got.data()) << synchronize();
+        stream << fused(out_buf).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
+
+        // Each lane traverses:
+        //   step 0: entry -> shared_wait (+10)
+        //   step 1: shared_wait -> branch_a (+1) -> shared_wait (+200)
+        //   step 2: shared_wait -> branch_b (+2) -> shared_wait (+3000)
+        // Total delta = 10 + 1 + 200 + 2 + 3000 = 3213.
+        expect(st_shared_entry->submit_visits == N);
+        expect(st_shared_a->submit_visits == N);
+        expect(st_shared_b->submit_visits == N);
+        expect(st_shared_other->submit_visits == 0u);
+        for (uint t = 0u; t < N; ++t) {
+            expect(got[t] == (t + 1u) + 3213u) << "t=" << t << " got=" << got[t];
+        }
+    };
+
+    "coro_async_transient_peak_transversal_matching"_test = [&] {
+        // Overlapping multi-domain async quotas:
+        // Frame pools: 0(256B -> {A,B}), 1(128B -> {A,B}), 2(64B -> {A,B}), 3(32B -> {C}).
+        // Async domain caps: {A:1, B:1, C:1}, global cap = 3.
+        // At most 2 of {0,1,2} can occupy {A,B}, leaving slot C for pool 3 -> 256+128+32 = 416
+        // (naive multi-domain bypass over-reports 256+128+64 = 448).
+        namespace cdetail = luisa::compute::coro::detail;
+        using cdetail::CoroAsyncTransientStageInfo;
+        const std::array<CoroAsyncTransientStageInfo, 7u> stages = {{
+            {.frame_domain_id = 0u, .domain_buffer_bytes = 256ull, .async_domain_index = 0u},
+            {.frame_domain_id = 0u, .domain_buffer_bytes = 256ull, .async_domain_index = 1u},
+            {.frame_domain_id = 1u, .domain_buffer_bytes = 128ull, .async_domain_index = 0u},
+            {.frame_domain_id = 1u, .domain_buffer_bytes = 128ull, .async_domain_index = 1u},
+            {.frame_domain_id = 2u, .domain_buffer_bytes = 64ull, .async_domain_index = 0u},
+            {.frame_domain_id = 2u, .domain_buffer_bytes = 64ull, .async_domain_index = 1u},
+            {.frame_domain_id = 3u, .domain_buffer_bytes = 32ull, .async_domain_index = 2u},
+        }};
+        const std::array<uint, 3u> caps = {1u, 1u, 1u};
+        expect(cdetail::coro_compute_async_transient_peak_bytes(stages, caps, 3u) == 416ull);
+        expect(cdetail::coro_compute_async_transient_peak_bytes(stages, caps, 2u) == 384ull);
+        expect(cdetail::coro_compute_async_transient_peak_bytes(stages, caps, 1u) == 256ull);
+        expect(cdetail::coro_compute_async_transient_peak_bytes(stages, caps, 0u) == 0ull);
+
+        // Augmenting-path reassignment test:
+        // Pool 0(500B -> {A,B}), Pool 1(400B -> {A}), Pool 2(300B -> {B}), caps={1,1}, global=2.
+        // Pool 0 takes A first; Pool 1 only allows A -> must augment Pool 0 -> B so {0,1} = 900.
+        const std::array<CoroAsyncTransientStageInfo, 4u> aug_stages = {{
+            {.frame_domain_id = 0u, .domain_buffer_bytes = 500ull, .async_domain_index = 0u},
+            {.frame_domain_id = 0u, .domain_buffer_bytes = 500ull, .async_domain_index = 1u},
+            {.frame_domain_id = 1u, .domain_buffer_bytes = 400ull, .async_domain_index = 0u},
+            {.frame_domain_id = 2u, .domain_buffer_bytes = 300ull, .async_domain_index = 1u},
+        }};
+        const std::array<uint, 2u> aug_caps = {1u, 1u};
+        expect(cdetail::coro_compute_async_transient_peak_bytes(aug_stages, aug_caps, 2u) == 900ull);
+    };
+
+    "coro_scheduler_pre_allocation_memory_quote_exact"_test = [&] {
+        // Verify that pre-allocation static quotes and pre-finalize
+        // `planned_device_memory_usage()` match post-finalize `device_memory_usage()`
+        // to the exact byte across Fused, Wavefront, PersistentThreads, and StateMachine.
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+
+        Coroutine<void(Buffer<uint>)> plain_coro = [](BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            UInt v = tid * 3u + 1u;
+            $suspend("s1");
+            out.write(tid, v + 7u);
+        };
+
+        // 1. StateMachine & PersistentThreads & 0-cut Fused & plain Wavefront.
+        {
+            const auto sm_quote =
+                StateMachineCoroScheduler<Buffer<uint>>::quote_device_memory(plain_coro);
+            StateMachineCoroScheduler sm{device, plain_coro};
+            expect(sm_quote == sm.planned_device_memory_usage());
+            expect(sm.planned_device_memory_usage() == sm.device_memory_usage());
+            expect(sm_quote == CoroSchedulerDeviceMemoryUsage{});
+
+            PersistentThreadsCoroSchedulerConfig pcfg;
+            pcfg.thread_count = 64u;
+            pcfg.block_size = 32u;
+            pcfg.global_memory_frames = true;
+            const auto pt_quote =
+                PersistentThreadsCoroScheduler<Buffer<uint>>::quote_device_memory(plain_coro, pcfg);
+            PersistentThreadsCoroScheduler pt{device, plain_coro, pcfg};
+            expect(pt_quote == pt.planned_device_memory_usage());
+            expect(pt.planned_device_memory_usage() == pt.device_memory_usage());
+
+            FusedCoroSchedulerConfig fcfg;
+            fcfg.thread_count = 64u;
+            fcfg.execution_block_size = 32u;
+            const auto fq0 =
+                FusedCoroScheduler<Buffer<uint>>::quote_device_memory(plain_coro, fcfg);
+            FusedCoroScheduler f0{device, plain_coro, fcfg};
+            expect(fq0 == f0.planned_device_memory_usage());
+            expect(f0.planned_device_memory_usage() == f0.device_memory_usage());
+            expect(fq0 == CoroSchedulerDeviceMemoryUsage{});
+
+            WavefrontCoroSchedulerConfig wcfg;
+            wcfg.thread_count = 64u;
+            wcfg.execution_block_size = 32u;
+            const auto wq =
+                WavefrontCoroScheduler<Buffer<uint>>::quote_device_memory(device, plain_coro, wcfg);
+            WavefrontCoroScheduler wf{device, plain_coro, wcfg};
+            expect(wq == wf.planned_device_memory_usage());
+            expect(wf.planned_device_memory_usage() == wf.device_memory_usage());
+            expect(wq.frame_bytes > 0ull && wq.other_resident_bytes > 0ull);
+        }
+
+        // 2. Multi-domain $spawn + extension + filtered advance + blocking async:
+        //    quote_device_memory == pre-finalize planned_device_memory_usage == post-finalize device_memory_usage.
+        Coroutine<void(Buffer<uint>)> spawn_ext_coro = [](BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            UInt d0_v = tid + 5u;
+            $suspend("d0_ext",
+                     coro_stage("luisa.test.quote.d0")
+                         .read_write("val", d0_v)
+                         .blocking_async()
+                         .async_domain("luisa.test.quote.dom_a"));
+            UInt c_res = 0u;
+            $spawn {
+                $job("quote_child") {
+                    UInt cv = d0_v * 2u;
+                    $suspend("child_ext",
+                             coro_stage("luisa.test.quote.child")
+                                 .read_write("val", cv)
+                                 .blocking_async()
+                                 .async_domain("luisa.test.quote.dom_b"));
+                    c_res = cv + 1u;
+                };
+            };
+            out.write(tid, d0_v + c_res);
+        };
+
+        // Fused: pre-finalize device_memory_usage() is 0, planned_device_memory_usage() and
+        // static quote_device_memory() both match post-finalize device_memory_usage() to the byte!
+        for (bool filtered : {false, true}) {
+            auto stats = std::make_shared<AsyncOpStats>();
+            FusedCoroSchedulerConfig fcfg;
+            fcfg.thread_count = 48u;
+            fcfg.child_frame_capacity = 16u;
+            fcfg.execution_block_size = 32u;
+            fcfg.max_async_in_flight_batches = 2u;
+            const auto static_q = FusedCoroScheduler<Buffer<uint>>::quote_device_memory(
+                spawn_ext_coro, fcfg, true, filtered, false);
+            FusedCoroScheduler fused{device, spawn_ext_coro, fcfg};
+            expect(fused.device_memory_usage() == CoroSchedulerDeviceMemoryUsage{});
+            expect(fused.planned_device_memory_usage() == CoroSchedulerDeviceMemoryUsage{});
+            fused.register_extension_handler(
+                stream,
+                [&](WavefrontCoroExtensionPrepareContext &ctx,
+                    const WavefrontCoroExtensionStage &stage)
+                    -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (stage.extension &&
+                        (stage.extension->schema() == "luisa.test.quote.d0" ||
+                         stage.extension->schema() == "luisa.test.quote.child")) {
+                        return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                            "q-fused", 1u, filtered, ctx, stage, stats);
+                    }
+                    return nullptr;
+                });
+            // Still zero real allocations before finalize(), exact planned quote!
+            expect(fused.device_memory_usage() == CoroSchedulerDeviceMemoryUsage{});
+            const auto pre_planned = fused.planned_device_memory_usage();
+            expect(pre_planned == static_q);
+            fused.finalize();
+            const auto live = fused.device_memory_usage();
+            expect(live == pre_planned);
+            expect(live == fused.planned_device_memory_usage());
+            expect(live.frame_bytes > 0ull && live.other_resident_bytes > 0ull);
+            expect(live.dispatch_transient_peak_bytes == (48ull + 16ull) * sizeof(uint));
+        }
+
+        // Wavefront: static quote_device_memory() and pre-finalize planned_device_memory_usage()
+        // match post-finalize device_memory_usage() to the exact byte (including _advance_ready_flags)!
+        for (bool filtered : {false, true}) {
+            auto stats = std::make_shared<AsyncOpStats>();
+            WavefrontCoroSchedulerConfig wcfg;
+            wcfg.thread_count = 48u;
+            wcfg.child_frame_capacity = 16u;
+            wcfg.execution_block_size = 32u;
+            wcfg.max_async_in_flight_batches = 2u;
+            const auto static_q = WavefrontCoroScheduler<Buffer<uint>>::quote_device_memory(
+                device, spawn_ext_coro, wcfg, filtered, false);
+            WavefrontCoroScheduler wf{device, spawn_ext_coro, wcfg};
+            wf.register_extension_handler(
+                stream,
+                [&](WavefrontCoroExtensionPrepareContext &ctx,
+                    const WavefrontCoroExtensionStage &stage)
+                    -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (stage.extension &&
+                        (stage.extension->schema() == "luisa.test.quote.d0" ||
+                         stage.extension->schema() == "luisa.test.quote.child")) {
+                        return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                            "q-wf", 1u, filtered, ctx, stage, stats);
+                    }
+                    return nullptr;
+                });
+            const auto pre_planned = wf.planned_device_memory_usage();
+            expect(pre_planned == static_q);
+            wf.finalize();
+            const auto live = wf.device_memory_usage();
+            expect(live == pre_planned);
+            expect(live == wf.planned_device_memory_usage());
+            expect(live.dispatch_transient_peak_bytes == 16ull * sizeof(uint));
         }
     };
 

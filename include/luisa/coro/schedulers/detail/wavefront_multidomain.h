@@ -17,6 +17,7 @@
 #include <luisa/core/stl/vector.h>
 #include <luisa/coro/coro_frame_storage.h>
 #include <luisa/coro/coro_graph.h>
+#include <luisa/coro/coro_scheduler.h>
 #include <luisa/dsl/coro_frame.h>
 
 namespace luisa::compute::coro {
@@ -169,6 +170,64 @@ wavefront_multidomain_resolve_field(
     size_t dom_id,
     size_t field_index,
     bool soa) noexcept;
+
+struct WavefrontCoroBufferSpec {
+    size_t frame_buffer_bytes{0u};
+    luisa::vector<size_t> side_frame_buffer_bytes;
+    size_t side_ring_slots_count{0u};
+    size_t side_tails_count{0u};
+    size_t spawn_join_counters_count{0u};
+    size_t d0_slot_reloc_count{0u};
+    size_t side_ext_scratch_indices_count{0u};
+    size_t side_admit_child_heads_count{0u};
+    size_t side_ext_route_buffer_count{0u};
+    size_t resume_index_count{0u};
+    size_t identity_index_count{0u};
+    size_t resume_count_count{0u};
+    size_t resume_offset_count{0u};
+    size_t global_buffer_count{0u};
+    size_t extension_route_buffer_count{0u};
+    size_t async_slot_source_queue_count{0u};
+    size_t sort_index_count{0u};
+    size_t sort_key_count{0u};
+    uint sort_temp_max_digit{0u};
+    size_t compact_reloc_count{0u};
+    size_t advance_ready_flags_count{0u};
+    CoroSchedulerDeviceMemoryUsage usage{};
+};
+
+struct WavefrontCoroBufferSpecInput {
+    const WavefrontMultiDomainPlan &md_plan;
+    size_t d0_frame_bytes{0u};
+    uint thread_count{0u};
+    bool incremental_continuation_counts{false};
+    uint total_token_count{0u};
+    size_t boundary_count{0u};
+    bool has_d0_ext{false};
+    bool has_side_ext{false};
+    uint async_slot_count{0u};
+    bool use_sort{false};
+    uint sort_max_digit{0u};
+    size_t compact_reloc_count{0u};
+    bool any_filtered_advance{false};
+    luisa::span<const CoroAsyncTransientStageInfo> side_async_stages{};
+    luisa::span<const uint> side_async_domain_caps{};
+    uint global_async_max_slots{0u};
+};
+
+[[nodiscard]] LUISA_CORO_API WavefrontCoroBufferSpec
+build_wavefront_coro_buffer_spec(
+    const WavefrontCoroBufferSpecInput &input) noexcept;
+
+[[nodiscard]] LUISA_CORO_API CoroSchedulerDeviceMemoryUsage
+quote_wavefront_coro_device_memory(
+    luisa::string_view backend_name,
+    uint device_warp_size,
+    const CoroGraph &graph,
+    const CoroFrameDesc &root_frame,
+    const WavefrontCoroSchedulerConfig &config,
+    bool assume_filtered_advance = false,
+    bool assume_side_blocking_async = false) noexcept;
 
 [[nodiscard]] LUISA_CORO_API luisa::vector<size_t>
 wavefront_multidomain_filter_store_fields(

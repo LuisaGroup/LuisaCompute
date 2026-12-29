@@ -830,12 +830,38 @@ private:
 
 public:
     [[nodiscard]] const Config &config() const noexcept { return _config; }
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage
+    quote_device_memory(const Coro &coro, const Config &raw_config = Config{}) noexcept {
+        const auto domain0_subroutine_count = _domain0_subroutine_count(coro);
+        const auto cfg = _normalize_config(raw_config, domain0_subroutine_count);
+        const auto shared_queue_factor = cfg.global_memory_frames ? 0u : 1u;
+        const auto global_queue_factor =
+            cfg.global_memory_ext ?
+                static_cast<uint>(domain0_subroutine_count) - shared_queue_factor :
+                0u;
+        const auto global_frame_capacity_u64 =
+            cfg.global_memory_ext ?
+                static_cast<uint64_t>(cfg.thread_count) * global_queue_factor :
+                1u;
+        const auto global_frame_capacity =
+            static_cast<size_t>(std::max<uint64_t>(global_frame_capacity_u64, 1u));
+        const auto layout =
+            CoroFrameStorageLayout::make_aos(coro.frame(), global_frame_capacity);
+        return CoroSchedulerDeviceMemoryUsage{
+            .frame_bytes = static_cast<uint64_t>(layout.size_bytes),
+            .other_resident_bytes = sizeof(uint),
+            .dispatch_transient_peak_bytes = 0ull};
+    }
     [[nodiscard]] CoroSchedulerDeviceMemoryUsage
     device_memory_usage() const noexcept override {
         return CoroSchedulerDeviceMemoryUsage{
             .frame_bytes = detail::coro_buffer_device_bytes(_global_frames),
             .other_resident_bytes = detail::coro_buffer_device_bytes(_global),
             .dispatch_transient_peak_bytes = 0ull};
+    }
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept override {
+        return device_memory_usage();
     }
     [[nodiscard]] size_t static_shared_memory_size_bytes() const noexcept {
         return _static_shared_memory_size_bytes;

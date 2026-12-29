@@ -1508,6 +1508,10 @@ public:
             .other_resident_bytes = other,
             .dispatch_transient_peak_bytes = 0ull};
     }
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept override {
+        return device_memory_usage();
+    }
     [[nodiscard]] uint node_count() const noexcept { return _node_count; }
     [[nodiscard]] uint active_frame_capacity() const noexcept {
         return _active_frame_capacity;

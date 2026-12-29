@@ -144,7 +144,25 @@ private:
     bool _has_dispatched{false};
     uint64_t _next_async_generation{0ull};
     luisa::vector<uint64_t> _shader_structure_hashes;
+    size_t _shared_spill_tail_group_count{0u};
+    size_t _shared_spill_tail_edge_count{0u};
+    size_t _shared_spill_tail_saved_edges{0u};
     FusedCoroDispatchStats _last_dispatch_stats;
+
+    [[nodiscard]] static uint _effective_async_max_slots(
+        const Config &cfg, bool has_extensions) noexcept {
+        if (!has_extensions) { return 0u; }
+        uint slots = std::clamp<uint>(
+            std::max<uint>(1u, cfg.max_async_in_flight_batches), 1u, 8u);
+        if (const auto *raw_slots = std::getenv("LUISA_CORO_ASYNC_MAX_SLOTS")) {
+            char *end = nullptr;
+            const auto parsed = std::strtoul(raw_slots, &end, 10);
+            if (end != raw_slots && *end == '\0' && parsed >= 1ul && parsed <= 8ul) {
+                slots = static_cast<uint>(parsed);
+            }
+        }
+        return slots;
+    }
 
     // Zero-cut single register-resident kernel (compiled only when 0 active cuts).
     Shader3D<Args...> _zero_cut_shader;
@@ -337,34 +355,42 @@ private:
         const bool soa = _config.global_memory_soa;
         RegisterSpawnGraphView view{&_plan, &_subroutines};
 
-        // 1. Allocate buffers only for active domains and shared ring/join state.
-        _frame_buffers.resize(G);
-        for (size_t d = 0u; d < G; ++d) {
-            if (!_domain_active[d]) { continue; }
-            _frame_buffers[d] = _device->create_byte_buffer(
-                std::max<size_t>(_plan.domains[d].layout.size_bytes, 16u));
-        }
-        _ring_slots = _device->create_buffer<uint>(std::max<size_t>(_plan.ring_size, 1u));
-        _tails = _device->create_buffer<uint>(std::max<size_t>(_plan.total_tail_slots, 1u));
-        _join_counters = _device->create_buffer<uint>(
-            std::max<size_t>(_plan.total_join_counter_slots, 1u));
-        _ext_scratch_indices = _device->create_buffer<uint>(
-            std::max<size_t>(_plan.max_domain_capacity, 1u));
-        _admit_child_heads = _device->create_buffer<uint>(
-            std::max<size_t>(_plan.total_spawn_jobs, 1u));
-
+        // 1. Allocate buffers directly from the shared buffer specification so
+        //    pre-allocation quotes and real device allocations cannot drift.
         bool any_filtered = false;
+        luisa::vector<detail::CoroAsyncTransientStageInfo> async_stages;
         for (const auto &reg : _ext_stages) {
             if (reg.handler != nullptr &&
                 reg.execution != WavefrontCoroExtensionExecution::before_resume &&
                 reg.handler->supports_filtered_advance()) {
                 any_filtered = true;
-                break;
+            }
+            if (reg.handler != nullptr && reg.is_blocking_async &&
+                reg.domain_id < _plan.domains.size()) {
+                async_stages.push_back(detail::CoroAsyncTransientStageInfo{
+                    .frame_domain_id = reg.domain_id,
+                    .domain_buffer_bytes =
+                        static_cast<uint64_t>(_plan.domains[reg.domain_id].capacity) *
+                        sizeof(uint),
+                    .async_domain_index = reg.async_domain_index});
             }
         }
-        if (any_filtered) {
-            _advance_ready_flags = _device->create_buffer<uint>(
-                std::max<size_t>(_plan.max_domain_capacity, 1u));
+        const auto buf_spec = detail::build_fused_coro_buffer_spec(
+            _plan, _domain_active, true, any_filtered,
+            async_stages, _domain_max_async_slots, _global_async_max_slots);
+        _frame_buffers.resize(G);
+        for (size_t d = 0u; d < G; ++d) {
+            if (buf_spec.frame_buffer_bytes[d] == 0u) { continue; }
+            _frame_buffers[d] = _device->create_byte_buffer(buf_spec.frame_buffer_bytes[d]);
+        }
+        _ring_slots = _device->create_buffer<uint>(buf_spec.ring_slots_count);
+        _tails = _device->create_buffer<uint>(buf_spec.tails_count);
+        _join_counters = _device->create_buffer<uint>(buf_spec.join_counters_count);
+        _ext_scratch_indices = _device->create_buffer<uint>(buf_spec.ext_scratch_indices_count);
+        _admit_child_heads = _device->create_buffer<uint>(buf_spec.admit_child_heads_count);
+        if (buf_spec.advance_ready_flags_count != 0u) {
+            _advance_ready_flags =
+                _device->create_buffer<uint>(buf_spec.advance_ready_flags_count);
         }
 
         luisa::vector<luisa::move_only_function<void()>> pending_compilations;
@@ -517,47 +543,79 @@ private:
 
         // Factor identical per-domain extension cut tails out of individual
         // continuation switch cases into one shared post-step switch per domain.
-        // A raw_token is hoisted only when EVERY outgoing transition in domain `d`
-        // that can produce `raw_token` is an active cut with the exact same
-        // (resume_token, queue_id, spill_fields) contract and does not collide with
-        // any non-cut boundary, plain continuation edge, spawn token, or child exit.
-        luisa::vector<luisa::vector<CutEdge>> shared_ext_cuts(G);
+        // All active cuts in domain `d` that target the same `raw_token` with the
+        // exact same `(resume_token, spill_fields)` share ONE post-step frame-store
+        // tail. When multiple sources use different extension queues (handlers),
+        // each source case writes only a compact `(ring_base, ring_cap, tail_index)`
+        // route register + `spill_route_valid` flag while the shared tail performs
+        // the single `coro_frame_store` and enqueues into that source's own queue.
+        struct SharedCutGroup {
+            uint32_t raw_token{0u};
+            uint32_t resume_token{0u};
+            uint32_t queue_id{detail::kFusedInvalidQueue};
+            bool uniform_queue{true};
+            size_t source_edge_count{0u};
+            luisa::vector<size_t> spill_fields;
+        };
+        struct RoutedCutEdge {
+            uint32_t raw_token{0u};
+            uint32_t queue_id{detail::kFusedInvalidQueue};
+        };
+        luisa::vector<luisa::vector<SharedCutGroup>> shared_ext_cuts(G);
+        luisa::vector<luisa::vector<RoutedCutEdge>> node_routed_cuts(total_nodes);
+        _shared_spill_tail_group_count = 0u;
+        _shared_spill_tail_edge_count = 0u;
+        _shared_spill_tail_saved_edges = 0u;
+
         for (size_t d = 0u; d < G; ++d) {
             if (!_domain_active[d]) { continue; }
-            luisa::unordered_set<uint32_t> blocked_tokens;
+            luisa::unordered_set<uint32_t> control_blocked;
+            luisa::unordered_set<uint32_t> noncut_blocked;
+            luisa::unordered_set<uint32_t> contract_blocked;
             for (size_t bi = 0u; bi < _boundaries.size(); ++bi) {
                 if (_plan.boundary_domains[bi] == d &&
                     _boundary_entry_queue[bi] == detail::kFusedInvalidQueue) {
-                    blocked_tokens.emplace(static_cast<uint32_t>(_boundaries[bi].token));
+                    noncut_blocked.emplace(static_cast<uint32_t>(_boundaries[bi].token));
                 }
             }
             for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
                 if (!_site_needs_cut[se_i]) { continue; }
                 const auto &site = _plan.spawn_sites[se_i];
                 if (site.parent_domain_id == d) {
-                    blocked_tokens.emplace(site.spawn_token);
+                    control_blocked.emplace(site.spawn_token);
                     if (site.has_stolen_job && site.is_joined) {
-                        blocked_tokens.emplace(site.join_token);
+                        control_blocked.emplace(site.join_token);
                     }
                 }
             }
             if (d > 0u && _plan.domains[d].owner_join_edge_idx < _plan.join_edges.size()) {
-                blocked_tokens.emplace(
-                    static_cast<uint32_t>(_plan.join_edges[_plan.domains[d].owner_join_edge_idx].child_exit_token));
+                control_blocked.emplace(
+                    static_cast<uint32_t>(
+                        _plan.join_edges[_plan.domains[d].owner_join_edge_idx].child_exit_token));
             }
             luisa::unordered_map<uint32_t, const CutEdge *> canonical;
             luisa::unordered_map<uint32_t, size_t> edge_counts;
+            luisa::unordered_map<uint32_t, bool> uniform_queue;
             luisa::vector<uint32_t> token_order;
             for (size_t ni = 0u; ni < total_nodes; ++ni) {
                 if (_plan.nodes[ni].domain_id != d) { continue; }
+                luisa::unordered_set<uint32_t> seen_in_node;
                 for (const auto &ce : node_ext_cuts[ni]) {
+                    if (!seen_in_node.emplace(ce.raw_token).second) {
+                        contract_blocked.emplace(ce.raw_token);
+                    }
                     auto [it, inserted] = canonical.emplace(ce.raw_token, &ce);
                     if (inserted) {
                         token_order.emplace_back(ce.raw_token);
-                    } else if (it->second->resume_token != ce.resume_token ||
-                               it->second->queue_id != ce.queue_id ||
-                               it->second->spill_fields != ce.spill_fields) {
-                        blocked_tokens.emplace(ce.raw_token);
+                        uniform_queue.emplace(ce.raw_token, true);
+                    } else {
+                        if (it->second->resume_token != ce.resume_token ||
+                            it->second->spill_fields != ce.spill_fields) {
+                            contract_blocked.emplace(ce.raw_token);
+                        }
+                        if (it->second->queue_id != ce.queue_id) {
+                            uniform_queue[ce.raw_token] = false;
+                        }
                     }
                     ++edge_counts[ce.raw_token];
                 }
@@ -570,24 +628,52 @@ private:
                     const bool has_cut = std::any_of(
                         node_ext_cuts[ni].begin(), node_ext_cuts[ni].end(),
                         [tok](const CutEdge &ce) noexcept { return ce.raw_token == tok; });
-                    if (!has_cut) { blocked_tokens.emplace(tok); }
+                    if (!has_cut) { noncut_blocked.emplace(tok); }
                 }
             }
-            luisa::unordered_set<uint32_t> hoisted;
+            luisa::unordered_set<uint32_t> hoisted_uniform;
+            luisa::unordered_set<uint32_t> hoisted_routed;
             for (uint32_t tok : token_order) {
-                if (!blocked_tokens.contains(tok) && edge_counts[tok] >= 1u) {
-                    shared_ext_cuts[d].emplace_back(*canonical[tok]);
-                    hoisted.emplace(tok);
+                if (control_blocked.contains(tok) || contract_blocked.contains(tok)) { continue; }
+                const size_t cnt = edge_counts[tok];
+                if (cnt == 0u) { continue; }
+                const bool is_uniform = uniform_queue[tok] && !noncut_blocked.contains(tok);
+                if (!is_uniform && cnt < 2u) { continue; }
+                const CutEdge *canon = canonical[tok];
+                shared_ext_cuts[d].emplace_back(SharedCutGroup{
+                    .raw_token = tok,
+                    .resume_token = canon->resume_token,
+                    .queue_id = is_uniform ? canon->queue_id : detail::kFusedInvalidQueue,
+                    .uniform_queue = is_uniform,
+                    .source_edge_count = cnt,
+                    .spill_fields = canon->spill_fields});
+                if (is_uniform) {
+                    hoisted_uniform.emplace(tok);
+                } else {
+                    hoisted_routed.emplace(tok);
+                }
+                if (cnt >= 2u) {
+                    ++_shared_spill_tail_group_count;
+                    _shared_spill_tail_edge_count += cnt;
+                    _shared_spill_tail_saved_edges += (cnt - 1u);
                 }
             }
-            if (!hoisted.empty()) {
+            if (!hoisted_uniform.empty() || !hoisted_routed.empty()) {
                 for (size_t ni = 0u; ni < total_nodes; ++ni) {
                     if (_plan.nodes[ni].domain_id != d || node_ext_cuts[ni].empty()) { continue; }
                     auto &cuts = node_ext_cuts[ni];
+                    for (const auto &ce : cuts) {
+                        if (hoisted_routed.contains(ce.raw_token)) {
+                            node_routed_cuts[ni].emplace_back(RoutedCutEdge{
+                                .raw_token = ce.raw_token,
+                                .queue_id = ce.queue_id});
+                        }
+                    }
                     cuts.erase(
                         std::remove_if(cuts.begin(), cuts.end(),
                                        [&](const CutEdge &ce) noexcept {
-                                           return hoisted.contains(ce.raw_token);
+                                           return hoisted_uniform.contains(ce.raw_token) ||
+                                                  hoisted_routed.contains(ce.raw_token);
                                        }),
                         cuts.end());
                 }
@@ -743,7 +829,7 @@ private:
         // on-demand slot alloc) and `_resume_shaders[d]` (child domains 1..G-1,
         // pre-owned slot).
         auto emit_domain_body =
-            [this, &node_ext_cuts, &shared_ext_cuts, view, soa](
+            [this, &node_ext_cuts, &node_routed_cuts, &shared_ext_cuts, view, soa](
                 size_t d,
                 CoroFrame &frame,
                 UInt &slot,
@@ -761,6 +847,11 @@ private:
                     (d > 0u && dom.owner_join_edge_idx < _plan.join_edges.size()) ?
                         &_plan.join_edges[dom.owner_join_edge_idx] :
                         nullptr;
+                const bool has_routed_cuts = std::any_of(
+                    shared_ext_cuts[d].begin(), shared_ext_cuts[d].end(),
+                    [](const SharedCutGroup &g) noexcept { return !g.uniform_queue; });
+                UInt3 spill_q_desc = def(make_uint3(0u, 1u, 0u));
+                Bool spill_route_valid = def(false);
 
                 auto ensure_slot = [&]() noexcept {
                     if (d == 0u) {
@@ -784,6 +875,32 @@ private:
                                 luisa::span{ce.spill_fields}, false, false);
                             _emit_enqueue(rings, tails, _plan.queues[ce.queue_id], slot);
                             spilled = true;
+                        };
+                    }
+                    // 1b. Routed multi-source shared extension cuts outgoing from `from_ni`:
+                    //     only record this source's destination queue descriptor; the single
+                    //     shared frame-store + enqueue runs in `emit_shared_after_step()`.
+                    if (!node_routed_cuts[from_ni].empty()) {
+                        $if (!spilled) {
+                            if (node_routed_cuts[from_ni].size() == 1u) {
+                                const auto &rc = node_routed_cuts[from_ni].front();
+                                const auto &rq = _plan.queues[rc.queue_id];
+                                $if (raw_next == rc.raw_token) {
+                                    spill_q_desc = make_uint3(rq.ring_base, rq.ring_cap, rq.tail_index);
+                                    spill_route_valid = true;
+                                };
+                            } else {
+                                auto sw = switch_(raw_next);
+                                for (const auto &rc : node_routed_cuts[from_ni]) {
+                                    const auto &rq = _plan.queues[rc.queue_id];
+                                    sw = std::move(sw).case_(rc.raw_token, [&, rq] {
+                                        spill_q_desc =
+                                            make_uint3(rq.ring_base, rq.ring_cap, rq.tail_index);
+                                        spill_route_valid = true;
+                                    });
+                                }
+                                std::move(sw).default_([] {});
+                            }
                         };
                     }
                     // 2. Cut-bearing $spawn admit / stolen-job join in domain `d`.
@@ -880,30 +997,41 @@ private:
 
                 auto emit_shared_after_step = [&]() noexcept {
                     if (shared_ext_cuts[d].empty()) { return; }
+                    auto emit_group = [&](const SharedCutGroup &ce) noexcept {
+                        auto do_spill = [&]() noexcept {
+                            ensure_slot();
+                            frame.target_token = ce.resume_token;
+                            coro_frame_store(
+                                dom_buf, slot, dom.capacity, frame, dom.layout, soa,
+                                luisa::span{ce.spill_fields}, false, false);
+                            if (ce.uniform_queue) {
+                                _emit_enqueue(rings, tails, _plan.queues[ce.queue_id], slot);
+                            } else {
+                                auto pos = tails.atomic(spill_q_desc.z).fetch_add(1u);
+                                rings.write(spill_q_desc.x + (pos % spill_q_desc.y), slot);
+                            }
+                            spilled = true;
+                        };
+                        if (ce.uniform_queue) {
+                            do_spill();
+                        } else {
+                            $if (spill_route_valid) {
+                                do_spill();
+                            };
+                        }
+                    };
                     $if ((!spilled) & (!frame.is_terminated())) {
                         auto raw_next = def(frame.target_token);
                         if (shared_ext_cuts[d].size() == 1u) {
                             const auto &ce = shared_ext_cuts[d].front();
                             $if (raw_next == ce.raw_token) {
-                                ensure_slot();
-                                frame.target_token = ce.resume_token;
-                                coro_frame_store(
-                                    dom_buf, slot, dom.capacity, frame, dom.layout, soa,
-                                    luisa::span{ce.spill_fields}, false, false);
-                                _emit_enqueue(rings, tails, _plan.queues[ce.queue_id], slot);
-                                spilled = true;
+                                emit_group(ce);
                             };
                         } else {
                             auto sw = switch_(raw_next);
                             for (const auto &ce : shared_ext_cuts[d]) {
                                 sw = std::move(sw).case_(ce.raw_token, [&] {
-                                    ensure_slot();
-                                    frame.target_token = ce.resume_token;
-                                    coro_frame_store(
-                                        dom_buf, slot, dom.capacity, frame, dom.layout, soa,
-                                        luisa::span{ce.spill_fields}, false, false);
-                                    _emit_enqueue(rings, tails, _plan.queues[ce.queue_id], slot);
-                                    spilled = true;
+                                    emit_group(ce);
                                 });
                             }
                             std::move(sw).default_([] {});
@@ -950,6 +1078,9 @@ private:
 
                 auto entered = def(d != 0u);
                 $while ((!spilled) & (!frame.is_terminated())) {
+                    if (has_routed_cuts) {
+                        spill_route_valid = false;
+                    }
                     if (d == 0u) {
                         $if ((!entered) & (!has_slot)) {
                             entered = true;
@@ -1181,16 +1312,7 @@ private:
         const size_t G = _plan.domains.size();
         _async_domain_names.clear();
         _domain_max_async_slots.clear();
-        uint effective_async_slots = std::clamp<uint>(
-            std::max<uint>(1u, _config.max_async_in_flight_batches), 1u, 8u);
-        if (const auto *raw_slots = std::getenv("LUISA_CORO_ASYNC_MAX_SLOTS")) {
-            char *end = nullptr;
-            const auto parsed = std::strtoul(raw_slots, &end, 10);
-            if (end != raw_slots && *end == '\0' && parsed >= 1ul && parsed <= 8ul) {
-                effective_async_slots = static_cast<uint>(parsed);
-            }
-        }
-        _global_async_max_slots = _plan.has_extensions ? effective_async_slots : 0u;
+        _global_async_max_slots = _effective_async_max_slots(_config, _plan.has_extensions);
         _boundary_entry_queue.assign(_boundaries.size(), detail::kFusedInvalidQueue);
         luisa::vector<uint8_t> domain_has_cut(G, 0u);
         bool any_active_handler = false;
@@ -1298,33 +1420,9 @@ private:
         }
 
         // Propagate cut-bearing domains bottom-up; mark cut-bearing $spawn sites.
-        luisa::vector<uint8_t> subtree_has_cut = domain_has_cut;
-        for (size_t d = G; d-- > 1u;) {
-            if (subtree_has_cut[d] != 0u) {
-                subtree_has_cut[_plan.domains[d].parent_domain_id] = 1u;
-            }
-        }
-        _site_needs_cut.assign(_plan.spawn_sites.size(), 0u);
-        _domain_active.assign(G, 0u);
-        _domain_active[0] = 1u;
-        for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
-            bool any_child_cut = false;
-            for (uint32_t cd : _plan.spawn_sites[se_i].child_domains) {
-                if (subtree_has_cut[cd] != 0u) {
-                    any_child_cut = true;
-                    break;
-                }
-            }
-            if (any_child_cut) {
-                _site_needs_cut[se_i] = 1u;
-                for (uint32_t cd : _plan.spawn_sites[se_i].child_domains) {
-                    _domain_active[cd] = 1u;
-                }
-            }
-        }
-        for (size_t d = 1u; d < G; ++d) {
-            if (subtree_has_cut[d] != 0u) { _domain_active[d] = 1u; }
-        }
+        auto active_info = detail::fused_plan_active_domains(_plan, domain_has_cut);
+        _domain_active = std::move(active_info.domain_active);
+        _site_needs_cut = std::move(active_info.site_needs_cut);
 
         _compile_cut_runtime();
     }
@@ -2230,8 +2328,145 @@ public:
     [[nodiscard]] luisa::span<const uint64_t> shader_structure_hashes() const noexcept {
         return _shader_structure_hashes;
     }
+    [[nodiscard]] size_t shared_spill_tail_group_count() const noexcept {
+        return _shared_spill_tail_group_count;
+    }
+    [[nodiscard]] size_t shared_spill_tail_edge_count() const noexcept {
+        return _shared_spill_tail_edge_count;
+    }
+    [[nodiscard]] size_t shared_spill_tail_saved_edges() const noexcept {
+        return _shared_spill_tail_saved_edges;
+    }
     [[nodiscard]] const FusedCoroDispatchStats &last_dispatch_stats() const noexcept {
         return _last_dispatch_stats;
+    }
+    /// Pre-allocation host quote from a recorded coroutine layout (zero GPU
+    /// allocations, zero shader compilations). Uses the exact same
+    /// `FusedCoroPlan` + `build_fused_coro_buffer_spec` as runtime allocation.
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const CoroGraph &graph,
+        const CoroFrameDesc &root_frame,
+        const Config &config = Config{},
+        bool assume_extensions_active = true,
+        bool assume_filtered_advance = true,
+        bool assume_blocking_async = false) noexcept {
+        const auto *disable_packed_env = std::getenv("LUISA_CORO_DISABLE_PACKED_SOA");
+        const bool disable_packed =
+            disable_packed_env != nullptr &&
+            disable_packed_env[0] == '1' && disable_packed_env[1] == '\0';
+        const auto plan = detail::build_fused_coro_plan(
+            graph, root_frame, config, disable_packed);
+        if (!plan.has_extensions || !assume_extensions_active) { return {}; }
+        const size_t G = plan.domains.size();
+        luisa::vector<uint8_t> domain_has_cut(G, 0u);
+        const uint global_async_slots = _effective_async_max_slots(config, true);
+        luisa::vector<luisa::string> adom_names;
+        luisa::vector<uint> adom_caps;
+        luisa::vector<detail::CoroAsyncTransientStageInfo> async_stages;
+        for (size_t si = 0u; si < plan.ext_stages.size(); ++si) {
+            const auto &sp = plan.ext_stages[si];
+            if (sp.domain_id < G) { domain_has_cut[sp.domain_id] = 1u; }
+            const auto &b = graph.boundary(sp.boundary_index);
+            const auto &st = b.stages[sp.stage_index_in_boundary];
+            const bool is_async = assume_blocking_async || st.is_blocking_async();
+            if (is_async && sp.domain_id < G) {
+                luisa::string name = !st.async_domain.empty() ?
+                                         st.async_domain :
+                                         luisa::format("__fused_stage_{}", si);
+                auto it = std::find(adom_names.begin(), adom_names.end(), name);
+                size_t adom = 0u;
+                if (it == adom_names.end()) {
+                    adom = adom_names.size();
+                    adom_names.emplace_back(std::move(name));
+                    adom_caps.emplace_back(std::max<uint>(1u, global_async_slots));
+                } else {
+                    adom = static_cast<size_t>(it - adom_names.begin());
+                }
+                async_stages.push_back(detail::CoroAsyncTransientStageInfo{
+                    .frame_domain_id = sp.domain_id,
+                    .domain_buffer_bytes =
+                        static_cast<uint64_t>(plan.domains[sp.domain_id].capacity) *
+                        sizeof(uint),
+                    .async_domain_index = adom});
+            }
+        }
+        const auto active_info = detail::fused_plan_active_domains(plan, domain_has_cut);
+        const bool has_cut = std::any_of(
+            active_info.domain_active.begin(), active_info.domain_active.end(),
+            [](uint8_t v) noexcept { return v != 0u; });
+        return detail::build_fused_coro_buffer_spec(
+                   plan, active_info.domain_active, has_cut, assume_filtered_advance,
+                   async_stages, adom_caps, global_async_slots)
+            .usage;
+    }
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const Coro &coro,
+        const Config &config = Config{},
+        bool assume_extensions_active = true,
+        bool assume_filtered_advance = true,
+        bool assume_blocking_async = false) noexcept {
+        return quote_device_memory(
+            coro.graph(), coro.frame(), config,
+            assume_extensions_active, assume_filtered_advance, assume_blocking_async);
+    }
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept override {
+        if (_finalized) { return device_memory_usage(); }
+        if (!_plan.has_extensions) { return {}; }
+        const size_t G = _plan.domains.size();
+        const uint global_async_slots = _effective_async_max_slots(_config, true);
+        luisa::vector<uint8_t> domain_has_cut(G, 0u);
+        bool any_active_handler = false;
+        bool any_filtered = false;
+        luisa::vector<luisa::string> adom_names;
+        luisa::vector<uint> adom_caps;
+        luisa::vector<detail::CoroAsyncTransientStageInfo> async_stages;
+        for (size_t si = 0u; si < _ext_stages.size(); ++si) {
+            const auto &reg = _ext_stages[si];
+            if (reg.handler == nullptr) { continue; }
+            any_active_handler = true;
+            if (reg.domain_id < G) { domain_has_cut[reg.domain_id] = 1u; }
+            const auto exec = reg.handler->execution();
+            if (exec != WavefrontCoroExtensionExecution::before_resume &&
+                reg.handler->supports_filtered_advance()) {
+                any_filtered = true;
+            }
+            if (exec == WavefrontCoroExtensionExecution::blocking_async &&
+                reg.domain_id < G) {
+                luisa::string domain_name;
+                if (!reg.handler->async_domain().empty()) {
+                    domain_name = luisa::string{reg.handler->async_domain()};
+                } else if (reg.stage.dataflow != nullptr &&
+                           !reg.stage.dataflow->async_domain.empty()) {
+                    domain_name = reg.stage.dataflow->async_domain;
+                } else {
+                    domain_name = luisa::format("__fused_stage_{}", si);
+                }
+                auto it = std::find(adom_names.begin(), adom_names.end(), domain_name);
+                size_t adom = 0u;
+                if (it == adom_names.end()) {
+                    adom = adom_names.size();
+                    adom_names.emplace_back(std::move(domain_name));
+                    adom_caps.emplace_back(std::max<uint>(1u, global_async_slots));
+                } else {
+                    adom = static_cast<size_t>(it - adom_names.begin());
+                }
+                const uint hmax = std::max<uint>(1u, reg.handler->max_async_in_flight_batches());
+                adom_caps[adom] = std::min(adom_caps[adom], hmax);
+                async_stages.push_back(detail::CoroAsyncTransientStageInfo{
+                    .frame_domain_id = reg.domain_id,
+                    .domain_buffer_bytes =
+                        static_cast<uint64_t>(_plan.domains[reg.domain_id].capacity) *
+                        sizeof(uint),
+                    .async_domain_index = adom});
+            }
+        }
+        if (!any_active_handler) { return {}; }
+        const auto active_info = detail::fused_plan_active_domains(_plan, domain_has_cut);
+        return detail::build_fused_coro_buffer_spec(
+                   _plan, active_info.domain_active, true, any_filtered,
+                   async_stages, adom_caps, global_async_slots)
+            .usage;
     }
     [[nodiscard]] CoroSchedulerDeviceMemoryUsage
     device_memory_usage() const noexcept override {
