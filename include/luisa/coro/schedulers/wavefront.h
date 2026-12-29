@@ -2950,11 +2950,13 @@ private:
         // enqueued during preparation can still reference its owned resources.
     }
 
-    [[nodiscard]] size_t _intern_async_domain(
+    [[nodiscard]] size_t _resolve_async_domain(
         const WavefrontCoroExtensionStage &stage,
         const ExtensionHandler *handler,
         luisa::string_view fallback_prefix,
-        size_t fallback_index) noexcept {
+        size_t fallback_index,
+        luisa::vector<luisa::string> &names,
+        luisa::vector<uint> &limits) const noexcept {
         luisa::string domain_name;
         if (handler != nullptr && !handler->async_domain().empty()) {
             domain_name = luisa::string{handler->async_domain()};
@@ -2963,23 +2965,32 @@ private:
         } else {
             domain_name = luisa::format("__{}_{}", fallback_prefix, fallback_index);
         }
-        auto it = std::find(_async_domain_names.begin(),
-                            _async_domain_names.end(), domain_name);
+        auto it = std::find(names.begin(),
+                            names.end(), domain_name);
         size_t dom_idx = 0u;
-        if (it == _async_domain_names.end()) {
-            dom_idx = _async_domain_names.size();
-            _async_domain_names.emplace_back(std::move(domain_name));
+        if (it == names.end()) {
+            dom_idx = names.size();
+            names.emplace_back(std::move(domain_name));
             const uint global_cap = std::max<uint>(1u, _global_async_max_slots);
-            _domain_max_async_slots.emplace_back(global_cap);
+            limits.emplace_back(global_cap);
         } else {
-            dom_idx = static_cast<size_t>(it - _async_domain_names.begin());
+            dom_idx = static_cast<size_t>(it - names.begin());
         }
         if (handler != nullptr) {
             const uint handler_max = std::max<uint>(1u, handler->max_async_in_flight_batches());
-            _domain_max_async_slots[dom_idx] =
-                std::min(_domain_max_async_slots[dom_idx], handler_max);
+            limits[dom_idx] =
+                std::min(limits[dom_idx], handler_max);
         }
         return dom_idx;
+    }
+
+    [[nodiscard]] size_t _intern_async_domain(
+        const WavefrontCoroExtensionStage &stage,
+        const ExtensionHandler *handler,
+        luisa::string_view fallback_prefix,
+        size_t fallback_index) noexcept {
+        return _resolve_async_domain(stage, handler, fallback_prefix, fallback_index,
+                                     _async_domain_names, _domain_max_async_slots);
     }
 
     [[nodiscard]] detail::WavefrontAdvanceFilters _advance_filters() const noexcept {
@@ -7588,33 +7599,26 @@ public:
                         reg.domain_id >= _md_plan.domains.size()) {
                         continue;
                     }
-                    luisa::string name;
-                    if (!reg.handler->async_domain().empty()) {
-                        name = luisa::string{reg.handler->async_domain()};
-                    } else if (reg.stage.dataflow != nullptr &&
-                               !reg.stage.dataflow->async_domain.empty()) {
-                        name = reg.stage.dataflow->async_domain;
-                    } else {
-                        name = luisa::format("__side_stage_{}", si);
-                    }
-                    auto it = std::find(adom_names.begin(), adom_names.end(), name);
-                    size_t adom = 0u;
-                    if (it == adom_names.end()) {
-                        adom = adom_names.size();
-                        adom_names.emplace_back(std::move(name));
-                        adom_caps.emplace_back(std::max<uint>(1u, _global_async_max_slots));
-                    } else {
-                        adom = static_cast<size_t>(it - adom_names.begin());
-                    }
-                    const uint hmax = std::max<uint>(
-                        1u, reg.handler->max_async_in_flight_batches());
-                    adom_caps[adom] = std::min(adom_caps[adom], hmax);
+                    const auto adom = _resolve_async_domain(
+                        reg.stage, reg.handler.get(), "side_stage", si, adom_names, adom_caps);
                     stages.push_back(detail::CoroAsyncTransientStageInfo{
                         .frame_domain_id = reg.domain_id,
                         .domain_buffer_bytes =
                             static_cast<uint64_t>(_md_plan.domains[reg.domain_id].capacity) *
                             sizeof(uint),
                         .async_domain_index = adom});
+                }
+                // Root stages own no transient side buffer, but can lower
+                // the quota of an async domain shared with a child.
+                for (size_t i = 0u; i < _extension_stages.size(); ++i) {
+                    const auto &reg = _extension_stages[i];
+                    if (reg.handler == nullptr ||
+                        reg.handler->execution() != WavefrontCoroExtensionExecution::blocking_async) {
+                        continue;
+                    }
+                    const auto adom = _resolve_async_domain(
+                        reg.stage, reg.handler.get(), "stage", i, adom_names, adom_caps);
+                    adom_caps[adom] = std::min(adom_caps[adom], std::max(_async_slot_count, 1u));
                 }
                 mem.dispatch_transient_peak_bytes =
                     detail::coro_compute_async_transient_peak_bytes(

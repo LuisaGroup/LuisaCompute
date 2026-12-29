@@ -39,6 +39,7 @@ class DeferredFilteredAsyncAddHandler final : public WavefrontCoroSchedulerExten
     luisa::string _name;
     uint _delta;
     bool _use_filter;
+    uint _max_batches;
     std::shared_ptr<AsyncOpStats> _stats;
     Shader1D<ByteBuffer, Buffer<uint>, uint, uint> _add_shader;
     Shader1D<Buffer<uint>, uint, uint> _filter_shader;
@@ -53,9 +54,9 @@ public:
     DeferredFilteredAsyncAddHandler(luisa::string name, uint delta, bool use_filter,
                                     WavefrontCoroExtensionPrepareContext &ctx,
                                     const WavefrontCoroExtensionStage &stage,
-                                    std::shared_ptr<AsyncOpStats> stats)
+                                    std::shared_ptr<AsyncOpStats> stats, uint max_batches = 2u)
         : _name{std::move(name)}, _delta{delta}, _use_filter{use_filter},
-          _stats{std::move(stats)} {
+          _max_batches{max_batches}, _stats{std::move(stats)} {
         auto *desc = &ctx.frame_desc;
         auto *val = &stage.binding("val");
         auto fields = stage.dataflow->reconstruct_slots;
@@ -94,7 +95,7 @@ public:
         return true;
     }
     [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
-    [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return 2u; }
+    [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return _max_batches; }
     [[nodiscard]] bool supports_filtered_advance() const noexcept override { return _use_filter; }
 
     [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
@@ -2123,6 +2124,65 @@ int main(int argc, char *argv[]) {
             expect(live == pre_planned);
             expect(live == wf.planned_device_memory_usage());
             expect(live.dispatch_transient_peak_bytes == static_cast<uint64_t>(capacity) * sizeof(uint));
+        }
+    };
+
+    "wavefront_preallocation_respects_root_limit_in_shared_domain"_test = [&] {
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        Coroutine<void(Buffer<uint>)> program = [](BufferUInt out) {
+            UInt x = dispatch_id().x;
+            UInt v = x + 5u;
+            $suspend("root", coro_stage("test.quote.root")
+                                 .read_write("val", v)
+                                 .blocking_async()
+                                 .async_domain("test.quote.shared"));
+            UInt a = 0u, b = 0u;
+            $spawn {
+                $job("first") {
+                    UInt u = v * 2u;
+                    $suspend("read_a", coro_stage("test.quote.first")
+                                           .read_write("val", u)
+                                           .blocking_async()
+                                           .async_domain("test.quote.shared"));
+                    a = u + 1u;
+                };
+            };
+            $spawn {
+                $job("second") {
+                    UInt u = v * 3u;
+                    $suspend("read_b", coro_stage("test.quote.second")
+                                           .read_write("val", u)
+                                           .blocking_async()
+                                           .async_domain("test.quote.shared"));
+                    b = u + 2u;
+                };
+            };
+            out.write(x, a + b);
+        };
+        for (uint root_limit : {1u, 2u}) {
+            auto stats = std::make_shared<AsyncOpStats>();
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 48u;
+            cfg.child_frame_capacity = 16u;
+            cfg.execution_block_size = 32u;
+            cfg.max_async_in_flight_batches = 2u;
+            WavefrontCoroScheduler wf{device, program, cfg};
+            wf.register_extension_handler(
+                stream, [&](WavefrontCoroExtensionPrepareContext &ctx,
+                            const WavefrontCoroExtensionStage &stage)
+                            -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (!stage.extension) { return nullptr; }
+                    const uint limit = stage.extension->schema() == "test.quote.root" ? root_limit : 2u;
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        "q-shared", 1u, false, ctx, stage, stats, limit);
+                });
+            const auto planned = wf.planned_device_memory_usage();
+            wf.finalize();
+            const auto live = wf.device_memory_usage();
+            expect(planned == live);
+            expect(live.dispatch_transient_peak_bytes ==
+                   static_cast<uint64_t>(root_limit) * cfg.child_frame_capacity * sizeof(uint));
         }
     };
 
