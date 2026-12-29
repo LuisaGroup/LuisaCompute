@@ -1213,10 +1213,36 @@ private:
         }
     }
 
-public:
-    GraphWavefrontCoroScheduler(
-        Device &device, const Coro &coro, const Config &config) noexcept
-        : _config{config} {
+private:
+    struct AllocationPlan {
+        uint queue_elements;
+        uint queues;
+        uint work_words;
+        uint snapshots;
+        uint tail_offsets;
+        uint sort_count;
+        uint max_digit;
+
+        [[nodiscard]] uint64_t other_resident_bytes() const noexcept {
+            // The dispatch state uses one uint. Sorting owns three arrays
+            // (indices and a pair of keys), plus the radix scratch buffers.
+            auto words = static_cast<uint64_t>(queue_elements) + queues +
+                         work_words + 1u + snapshots + tail_offsets +
+                         3ull * sort_count;
+            return words * sizeof(uint) +
+                   (sort_count ? radix_sort::temp_storage::required_bytes(
+                                     sort_count, max_digit) :
+                                 0ull);
+        }
+    };
+
+    explicit GraphWavefrontCoroScheduler(const Config &config) noexcept
+        : _config{config} {}
+
+    // Validate the graph, normalize optional hints, and compute the exact
+    // layout before creating any device resources or compiling shaders.
+    [[nodiscard]] AllocationPlan _prepare_layout(
+        const Device &device, const Coro &coro) noexcept {
         LUISA_ASSERT(_config.thread_count != 0u,
                      "Graph wavefront frame capacity must be positive.");
         LUISA_ASSERT(
@@ -1388,31 +1414,56 @@ public:
             _config.hint_fields.clear();
         }
         _has_hint_sort = _valid_hint_field_count() != 0u;
-        _snapshot_stride = _node_count + 1u;
         auto active_node_count = _node_count - 1u;
         auto queue_count = 2ull + 2ull * active_node_count;
-        auto queue_element_count =
-            queue_count * _config.thread_count;
+        constexpr auto max_count = std::numeric_limits<uint>::max();
         LUISA_ASSERT(
-            queue_element_count <= std::numeric_limits<uint>::max(),
-            "Graph wavefront indirect queue index domain (2 + 2 x {}) x {} "
-            "exceeds uint.",
+            queue_count <= max_count / _config.thread_count,
+            "Graph wavefront queue index domain (2 + 2 x {}) x {} exceeds uint.",
             active_node_count, _config.thread_count);
+        _snapshot_stride = _node_count + 1u;
+        auto snapshot_slots =
+            static_cast<uint64_t>(_config.counter_readback_batch_size) *
+            _config.counter_readback_pipeline_depth;
+        LUISA_ASSERT(snapshot_slots <= max_count / _snapshot_stride,
+                     "Graph wavefront counter snapshot ring is too large.");
         _frame_layout = _config.global_memory_soa ?
                             CoroFrameStorageLayout::make_runtime_soa(
                                 coro.frame(), _config.thread_count) :
                             CoroFrameStorageLayout::make_aos(
                                 coro.frame(), _config.thread_count);
+        return AllocationPlan{
+            .queue_elements = static_cast<uint>(queue_count * _config.thread_count),
+            .queues = static_cast<uint>(queue_count),
+            .work_words = _work_node_count_base + active_node_count,
+            .snapshots = static_cast<uint>(_snapshot_stride * snapshot_slots),
+            .tail_offsets = _config.tail_megakernel_threshold ? _node_count : 0u,
+            .sort_count = _has_hint_sort ? _config.thread_count : 0u,
+            .max_digit = std::max(1u, std::min(_hint_key_range, radix_sort::hist_block_size))};
+    }
+
+public:
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const Device &device, const Coro &coro, const Config &config = Config{}) noexcept {
+        GraphWavefrontCoroScheduler probe{config};
+        auto plan = probe._prepare_layout(device, coro);
+        return CoroSchedulerDeviceMemoryUsage{
+            .frame_bytes = probe._frame_layout.size_bytes,
+            .other_resident_bytes = plan.other_resident_bytes(),
+            .dispatch_transient_peak_bytes = 0ull};
+    }
+
+    GraphWavefrontCoroScheduler(
+        Device &device, const Coro &coro, const Config &config) noexcept
+        : GraphWavefrontCoroScheduler{config} {
+        auto plan = _prepare_layout(device, coro);
         _frame_buffer = device.create_byte_buffer(_frame_layout.size_bytes);
-        if (_has_hint_sort) {
-            _sort_index = device.create_buffer<uint>(_config.thread_count);
-            _sort_key[0] = device.create_buffer<uint>(_config.thread_count);
-            _sort_key[1] = device.create_buffer<uint>(_config.thread_count);
-            auto max_digit = std::max(
-                1u, std::min(_hint_key_range,
-                             radix_sort::hist_block_size));
+        if (plan.sort_count) {
+            _sort_index = device.create_buffer<uint>(plan.sort_count);
+            _sort_key[0] = device.create_buffer<uint>(plan.sort_count);
+            _sort_key[1] = device.create_buffer<uint>(plan.sort_count);
             _sort_temp_storage = radix_sort::temp_storage{
-                device, _config.thread_count, max_digit};
+                device, plan.sort_count, plan.max_digit};
             Callable<uint(uint, Buffer<uint>, ByteBuffer, uint, uint, uint)>
                 keep_index =
                     [](UInt index, BufferUInt values, ByteBufferVar,
@@ -1457,23 +1508,15 @@ public:
                     _config.shader_option};
             }
         }
-        _queue_indices = device.create_buffer<uint>(queue_element_count);
-        _queue_counts = device.create_buffer<uint>(queue_count);
-        _work_state = device.create_buffer<uint>(
-            _work_node_count_base + active_node_count);
+        _queue_indices = device.create_buffer<uint>(plan.queue_elements);
+        _queue_counts = device.create_buffer<uint>(plan.queues);
+        _work_state = device.create_buffer<uint>(plan.work_words);
         _dispatch_state = device.create_buffer<uint>(1u);
-        auto snapshot_count =
-            static_cast<uint64_t>(_snapshot_stride) *
-            _config.counter_readback_batch_size *
-            _config.counter_readback_pipeline_depth;
-        LUISA_ASSERT(
-            snapshot_count <= std::numeric_limits<uint>::max(),
-            "Graph wavefront counter snapshot ring is too large.");
-        _counter_snapshots = device.create_buffer<uint>(snapshot_count);
-        if (_config.tail_megakernel_threshold != 0u) {
-            _tail_offsets = device.create_buffer<uint>(_node_count);
+        _counter_snapshots = device.create_buffer<uint>(plan.snapshots);
+        if (plan.tail_offsets) {
+            _tail_offsets = device.create_buffer<uint>(plan.tail_offsets);
         }
-        _host_snapshots.resize(snapshot_count);
+        _host_snapshots.resize(plan.snapshots);
         if (!_config.read_counters_on_compute_stream) {
             _counter_readback_stream = device.create_stream(StreamTag::COPY);
             _counter_snapshot_ready_event = device.create_event();

@@ -968,22 +968,62 @@ int main(int argc, char *argv[]) {
             cfg.thread_count = 64u;
             cfg.execution_block_size = 32u;
             cfg.tail_megakernel_threshold = 0u;
+            using Graph = GraphWavefrontCoroScheduler<Buffer<uint>>;
+            auto quote_no_tail = Graph::quote_device_memory(device, simple, cfg);
             auto gw_no_tail =
                 std::make_unique<GraphWavefrontCoroScheduler<Buffer<uint>>>(device, simple, cfg);
             const uint node_count = gw_no_tail->node_count();
             CoroScheduler<Buffer<uint>> &base_no_tail = *gw_no_tail;
             const auto m0 = base_no_tail.device_memory_usage();
+            expect(quote_no_tail == m0);
+            expect(base_no_tail.planned_device_memory_usage() == m0);
             expect(m0.frame_bytes > 0ull);
             expect(m0.other_resident_bytes > 0ull);
             expect(m0.dispatch_transient_peak_bytes == 0ull);
 
             cfg.tail_megakernel_threshold = 16u;
+            auto quote_tail = Graph::quote_device_memory(device, simple, cfg);
             std::unique_ptr<CoroScheduler<Buffer<uint>>> base_tail =
                 std::make_unique<GraphWavefrontCoroScheduler<Buffer<uint>>>(device, simple, cfg);
             const auto m1 = base_tail->device_memory_usage();
+            expect(quote_tail == m1);
+            expect(base_tail->planned_device_memory_usage() == m1);
             expect(m1.frame_bytes == m0.frame_bytes);
             expect(m1.other_resident_bytes == m0.other_resident_bytes + node_count * sizeof(uint));
             expect(m1.dispatch_transient_peak_bytes == 0ull);
+
+            // Selective, single-slot scheduling can sort by a live exported
+            // key. Speculative readbacks disable the sort and all its storage.
+            Coroutine<void(Buffer<uint>)> hinted = [](BufferUInt out) noexcept {
+                UInt tid = dispatch_id().x;
+                UInt key = tid % 7u;
+                $suspend("sort_me", coro_frame_export("coro_hint", key));
+                out.write(tid, key);
+            };
+            cfg.thread_count = 67u;
+            cfg.global_memory_soa = false;
+            cfg.hint_fields = {"sort_me"};
+            cfg.hint_range = 7u;
+            cfg.selective_scheduling = true;
+            cfg.counter_readback_pipeline_depth = 1u;
+            cfg.hint_partition_size = 32u;
+            for (auto batch : {1u, 3u}) {
+                cfg.counter_readback_batch_size = batch;
+                const auto quote = Graph::quote_device_memory(device, hinted, cfg);
+                Graph graph{device, hinted, cfg};
+                expect(quote == graph.device_memory_usage());
+                expect(quote == graph.planned_device_memory_usage());
+                expect(graph.config().hint_fields.empty() == (batch != 1u));
+                auto no_hint = cfg;
+                no_hint.hint_fields.clear();
+                const auto unsorted = Graph::quote_device_memory(device, hinted, no_hint);
+                const auto expected_sort = batch != 1u ? 0ull :
+                    3ull * cfg.thread_count * sizeof(uint) +
+                        radix_sort::temp_storage::required_bytes(cfg.thread_count, 21u);
+                expect(quote.frame_bytes == unsorted.frame_bytes);
+                expect(quote.other_resident_bytes ==
+                       unsorted.other_resident_bytes + expected_sort);
+            }
         }
 
         // 4. FusedCoroScheduler: zero-cut == {0,0,0}; single-cut exact other_resident + transient.
