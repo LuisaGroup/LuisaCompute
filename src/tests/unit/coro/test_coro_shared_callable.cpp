@@ -413,4 +413,107 @@ int main(int argc, char *argv[]) {
             }
         }
     };
+
+    "shared_callable_transitive_chain_and_dedup_dispatch"_test = [&] {
+        constexpr uint32_t count = 64u;
+        auto buf_a = device.create_buffer<uint32_t>(count);
+        auto buf_b = device.create_buffer<uint32_t>(count);
+        auto output = device.create_buffer<uint32_t>(count);
+        luisa::vector<uint32_t> data_a(count), data_b(count);
+        for (uint32_t i = 0u; i < count; ++i) {
+            data_a[i] = i * 3u + 5u;
+            data_b[i] = i * 7u + 13u;
+        }
+        stream << buf_a.copy_from(luisa::span{data_a})
+               << buf_b.copy_from(luisa::span{data_b});
+
+        Callable<uint32_t(uint32_t)> leaf_c = [](UInt v) {
+            auto t = v * 2u + 1u;
+            $if ((v & 1u) != 0u) { $suspend("chain_leaf"); };
+            return t ^ 0x17u;
+        };
+        Callable<uint32_t(uint32_t)> mid_b = [&](UInt v) {
+            return leaf_c(v) + v * 3u;
+        };
+        Callable<uint32_t(uint32_t)> top_a = [&](UInt v) {
+            return mid_b(v + 1u) ^ 0x5au;
+        };
+        Callable<uint32_t(uint32_t)> sync_d = [](UInt v) {
+            return v * 7u + 11u;
+        };
+        Callable<uint32_t(Buffer<uint32_t>, uint32_t)> dup1 = [](BufferUInt src, UInt idx) {
+            auto val = src.read(idx);
+            $suspend(11u, "dedup_io");
+            return val + idx * 5u;
+        };
+        Callable<uint32_t(Buffer<uint32_t>, uint32_t)> dup2 = [](BufferUInt src, UInt idx) {
+            auto val = src.read(idx);
+            $suspend(11u, "dedup_io");
+            return val + idx * 5u;
+        };
+
+        expect(!sync_d.function().has_coro_features());
+        expect(leaf_c.function().direct_coro_features() == CoroFeature::SUSPEND);
+        expect(leaf_c.function().propagated_coro_features() == CoroFeature::SUSPEND);
+        expect(mid_b.function().direct_coro_features() == CoroFeature::NONE);
+        expect(mid_b.function().propagated_coro_features() == CoroFeature::SUSPEND);
+        expect(top_a.function().direct_coro_features() == CoroFeature::NONE);
+        expect(top_a.function().propagated_coro_features() == CoroFeature::SUSPEND);
+        expect(dup1.function().hash() == dup2.function().hash());
+        expect(dup1.function_builder() != dup2.function_builder());
+
+        Coroutine<void(Buffer<uint32_t>, Buffer<uint32_t>, Buffer<uint32_t>)> task =
+            [&](BufferUInt out, BufferUInt a, BufferUInt b) {
+                auto x = dispatch_x();
+                auto va = top_a(x);
+                auto vb = sync_d(x);
+                auto vc = dup1(a, x);
+                auto vd = dup2(b, x);
+                out.write(x, va + vb + vc + vd);
+            };
+
+        expect(task.function().direct_coro_features() == CoroFeature::NONE);
+        expect(task.function().propagated_coro_features() == CoroFeature::SUSPEND);
+        // top_a, sync_d, and one deduplicated dup (dup2 merged into dup1)
+        expect(task.function().custom_callables().size() == 3u);
+        // Call graph keeps root + top_a + mid_b + leaf_c + single deduped dup (sync_d is non-suspending)
+        expect(task.graph().call_graph().functions.size() == 5u);
+
+        auto reference = [&](uint32_t x) {
+            auto c_fn = [](uint32_t v) { return ((v * 2u + 1u) ^ 0x17u); };
+            auto b_fn = [&](uint32_t v) { return c_fn(v) + v * 3u; };
+            auto a_fn = [&](uint32_t v) { return b_fn(v + 1u) ^ 0x5au; };
+            auto d_fn = [](uint32_t v) { return v * 7u + 11u; };
+            return a_fn(x) + d_fn(x) + (data_a[x] + x * 5u) + (data_b[x] + x * 5u);
+        };
+        auto check = [&](luisa::string_view tag) {
+            luisa::vector<uint32_t> host(count, 0u);
+            stream << output.copy_to(luisa::span{host}) << synchronize();
+            for (uint32_t i = 0u; i < count; ++i) {
+                expect(host[i] == reference(i)) << tag << " mismatch at " << i;
+            }
+        };
+        {
+            StateMachineCoroScheduler scheduler{device, task};
+            stream << scheduler(output, buf_a, buf_b).dispatch(count);
+            check("state_machine");
+        }
+        for (bool soa : {false, true}) {
+            WavefrontCoroSchedulerConfig config;
+            config.thread_count = count;
+            config.global_memory_soa = soa;
+            config.frame_buffer_compaction = true;
+            WavefrontCoroScheduler scheduler{device, task, config};
+            stream << scheduler(output, buf_a, buf_b).dispatch(count);
+            check(soa ? "wavefront_soa" : "wavefront_aos");
+        }
+        {
+            PersistentThreadsCoroSchedulerConfig config;
+            config.thread_count = 64u;
+            config.block_size = 64u;
+            PersistentThreadsCoroScheduler scheduler{device, task, config};
+            stream << scheduler(output, buf_a, buf_b).dispatch(count);
+            check("persistent");
+        }
+    };
 }

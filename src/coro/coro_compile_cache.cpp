@@ -48,9 +48,9 @@ constexpr uint32_t kCacheFormatVersion = 1u;
 // Also key on lowering semantics. The file format did not change, but
 // cached subroutines from earlier lowering passes must not be reused after
 // semantic fixes (merge-phi normalization, loop-redefined SSA spilling,
-// default full-XIR retention, xir2ast structured exit lowering and
-// scope-local return-dispatch reachability pruning).
-constexpr uint32_t kCoroLoweringRevision = 4u;
+// default full-XIR retention, xir2ast structured exit lowering,
+// scope-local return-dispatch reachability pruning and AST coro-feature propagation).
+constexpr uint32_t kCoroLoweringRevision = 5u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;

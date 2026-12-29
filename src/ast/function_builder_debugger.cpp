@@ -499,7 +499,7 @@ private:
                     "The debug function generator does not support "
                     "coroutines (return-path rewrite is ill-defined there).");
         }
-        if (f.may_suspend()) {
+        if (f.has_coro_features()) {
             LUISA_ERROR(
                 "The debug function generator does not support suspending "
                 "functions (function '{}').",

@@ -154,6 +154,8 @@ private:
     CurveBasisSet _required_curve_bases;
     Tag _tag;
     uint8_t _allowed_warp_size{255u};
+    CoroFeature _direct_coro_features{CoroFeature::NONE};
+    CoroFeature _propagated_coro_features{CoroFeature::NONE};
     bool _hash_computed{false};
     bool _requires_atomic_float{false};
     bool _requires_printing{false};
@@ -161,7 +163,9 @@ private:
     bool _use_cooperative_operations{false};
     bool _requires_noinline{false};
     uint32_t _inline_outline_region_depth{0u};
+    uint32_t _ray_query_callback_depth{0u};
     uint32_t _next_coro_suspend_token{1u};
+    luisa::vector<const ScopeStmt *> _ray_query_callback_scopes;
     // Codegen Comment
     mutable luisa::string _name;
     mutable luisa::vector<luisa::string> _variables_names;
@@ -172,6 +176,8 @@ protected:
     [[nodiscard]] uint32_t _next_variable_uid() noexcept;
     [[nodiscard]] uint32_t _next_suspend_token() noexcept;
     [[nodiscard]] const Expression *_internalize(const Expression *expr) noexcept;
+    void _mark_direct_coro_feature(CoroFeature feature) noexcept;
+    [[nodiscard]] bool _is_ray_query_callback_scope(const ScopeStmt *s) const noexcept;
     void _append(const Statement *statement) noexcept;
 
     [[nodiscard]] const RefExpr *_builtin(Type const *type, Variable::Tag tag) noexcept;
@@ -275,9 +281,17 @@ public:
     [[nodiscard]] auto required_curve_bases() const noexcept { return _required_curve_bases; }
     /// Return tag(KERNEL, CALLABLE).
     [[nodiscard]] auto tag() const noexcept { return _tag; }
+    /// Return coroutine features used directly by this function.
+    [[nodiscard]] auto direct_coro_features() const noexcept { return _direct_coro_features; }
+    /// Return coroutine features used directly or transitively by this function.
+    [[nodiscard]] auto propagated_coro_features() const noexcept { return _propagated_coro_features; }
+    /// Return whether this function or any transitive callee uses coroutine features.
+    [[nodiscard]] bool has_coro_features() const noexcept { return _propagated_coro_features != CoroFeature::NONE; }
     /// Return pointer to body.
-    /// Inferred from this definition and its statically bound callees.
-    [[nodiscard]] bool may_suspend() const noexcept;
+    /// Inferred in O(1) from this definition and its statically bound callees.
+    [[nodiscard]] bool may_suspend() const noexcept { return has_coro_feature(_propagated_coro_features, CoroFeature::SUSPEND); }
+    /// Inferred in O(1) from this definition and its statically bound callees.
+    [[nodiscard]] bool may_spawn() const noexcept { return has_coro_feature(_propagated_coro_features, CoroFeature::SPAWN); }
 
     [[nodiscard]] auto body() noexcept { return &_body; }
     /// Return const pointer to body.
@@ -360,7 +374,8 @@ public:
     /// Define a coroutine function with given definition
     template<typename Def>
     static auto define_coroutine(Def &&def) {
-        return _define(Function::Tag::COROUTINE, std::forward<Def>(def));
+        auto k = _define(Function::Tag::COROUTINE, std::forward<Def>(def));
+        return k->_duplicate_if_necessary();
     }
 
     // config

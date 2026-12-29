@@ -16,12 +16,15 @@
 #include "ut/ut.hpp"
 
 #include <array>
+#include <optional>
 
+#include <luisa/ast/callable_library.h>
 #include <luisa/ast/function.h>
 #include <luisa/ast/function_builder.h>
 #include <luisa/ast/op.h>
 #include <luisa/core/magic_enum.h>
 #include <luisa/dsl/builtin.h>
+#include <luisa/dsl/coro_func.h>
 #include <luisa/dsl/func.h>
 #include <luisa/dsl/sugar.h>
 
@@ -128,5 +131,141 @@ int main(int argc, char *argv[]) {
         expect(luisa::to_string(CallOp::ERFC) == "ERFC");
         expect(luisa::to_string(CallOp::EXPM1) == "EXPM1");
         expect(luisa::to_string(CallOp::LDEXP) == "LDEXP");
+    };
+
+    "coro_features_propagate_transitively_in_o1_without_marking_sync_siblings"_test = [] {
+        Callable<int(int)> sync_d = [](Int x) noexcept {
+            return x * 2 + 1;
+        };
+        Callable<int(int)> leaf_c = [](Int x) noexcept {
+            $if (x > 0) { $suspend("leaf"); };
+            return x + 3;
+        };
+        Callable<int(int)> mid_b = [&](Int x) noexcept {
+            return leaf_c(x) + 5;
+        };
+        Callable<int(int)> top_a = [&](Int x) noexcept {
+            return mid_b(x) + sync_d(x);
+        };
+        Coroutine<void(Buffer<int>, int)> root = [&](BufferInt out, Int x) noexcept {
+            out.write(0u, top_a(x) + sync_d(x + 1));
+        };
+
+        auto check_sync = [](Function f) {
+            expect(f.direct_coro_features() == CoroFeature::NONE);
+            expect(f.propagated_coro_features() == CoroFeature::NONE);
+            expect(!f.has_coro_features());
+            expect(!f.may_suspend());
+            expect(!f.may_spawn());
+        };
+        check_sync(sync_d.function());
+
+        expect(leaf_c.function().direct_coro_features() == CoroFeature::SUSPEND);
+        expect(leaf_c.function().propagated_coro_features() == CoroFeature::SUSPEND);
+        expect(leaf_c.function().has_coro_features());
+        expect(leaf_c.function().may_suspend());
+        expect(!leaf_c.function().may_spawn());
+
+        for (auto f : {mid_b.function(), top_a.function(), root.function()}) {
+            expect(f.direct_coro_features() == CoroFeature::NONE);
+            expect(f.propagated_coro_features() == CoroFeature::SUSPEND);
+            expect(f.has_coro_features());
+            expect(f.may_suspend());
+            expect(!f.may_spawn());
+        }
+    };
+
+    "callable_library_preserves_coro_feature_masks_across_both_codecs"_test = [] {
+        Callable<int(int)> sync_d = [](Int x) noexcept {
+            return x * 3 + 7;
+        };
+        Callable<int(int)> leaf_c = [](Int x) noexcept {
+            $suspend(9u, "codec_leaf");
+            return x + 11;
+        };
+        Callable<int(int)> top_a = [&](Int x) noexcept {
+            return leaf_c(x) + sync_d(x);
+        };
+        Coroutine<void(Buffer<int>, int)> root = [&](BufferInt out, Int x) noexcept {
+            out.write(0u, top_a(x) + sync_d(x));
+        };
+
+        // Codec 1: serialize_function_graph / deserialize_function_graph
+        std::array roots_in{
+            root.function_builder(),
+            top_a.function_builder(),
+            sync_d.function_builder(),
+        };
+        auto graph_bytes = CallableLibrary::serialize_function_graph(roots_in);
+        expect(!graph_bytes.empty()) << fatal;
+        luisa::vector<luisa::shared_ptr<const luisa::compute::detail::FunctionBuilder>> roots_out;
+        expect(CallableLibrary::deserialize_function_graph(graph_bytes, roots_out, nullptr, {})) << fatal;
+        expect(roots_out.size() == roots_in.size()) << fatal;
+        for (size_t i = 0u; i < roots_in.size(); ++i) {
+            expect(roots_out[i]->direct_coro_features() == roots_in[i]->direct_coro_features());
+            expect(roots_out[i]->propagated_coro_features() == roots_in[i]->propagated_coro_features());
+            expect(roots_out[i]->hash() == roots_in[i]->hash());
+        }
+
+        // Codec 2: legacy CallableLibrary serialize() / load()
+        CallableLibrary lib;
+        lib.add_callable("top_a", top_a.function_builder());
+        lib.add_callable("leaf_c", leaf_c.function_builder());
+        lib.add_callable("sync_d", sync_d.function_builder());
+        auto lib_bytes = lib.serialize();
+        expect(!lib_bytes.empty()) << fatal;
+        CallableLibrary loaded;
+        loaded.load(lib_bytes);
+        for (auto &&[name, expected] : std::array<std::pair<luisa::string_view, Function>, 3u>{
+                 std::pair{"top_a", top_a.function()},
+                 std::pair{"leaf_c", leaf_c.function()},
+                 std::pair{"sync_d", sync_d.function()},
+             }) {
+            auto f = loaded.get_function(name);
+            expect(f.direct_coro_features() == expected.direct_coro_features());
+            expect(f.propagated_coro_features() == expected.propagated_coro_features());
+            expect(f.hash() == expected.hash());
+        }
+    };
+
+    "define_coroutine_deduplicates_identical_callables_and_duplicates_leaked_outlines"_test = [] {
+        Callable<int(int)> c1 = [](Int x) noexcept {
+            $suspend(7u, "dup_leaf");
+            return x * 5 + 2;
+        };
+        Callable<int(int)> c2 = [](Int x) noexcept {
+            $suspend(7u, "dup_leaf");
+            return x * 5 + 2;
+        };
+        expect(c1.function_builder() != c2.function_builder());
+        expect(c1.function().hash() == c2.function().hash());
+
+        Coroutine<void(Buffer<int>, int)> dedup_coro = [&](BufferInt out, Int x) noexcept {
+            out.write(0u, c1(x) + c2(x + 1));
+        };
+        expect(dedup_coro.function().custom_callables().size() == 1_u);
+
+        luisa::optional<Callable<int(int)>> escaped_reader;
+        Callable<void()> leaker = [&]() noexcept {
+            Int leaked_local = 19;
+            escaped_reader.emplace([&](Int x) noexcept {
+                $suspend("leaked_suspend");
+                return leaked_local + x;
+            });
+        };
+        Coroutine<void(Buffer<int>, int)> leaked_coro = [&](BufferInt out, Int x) noexcept {
+            leaker();
+            auto a = (*escaped_reader)(x);
+            auto b = c1(x);
+            auto c = c2(x + 1);
+            out.write(0u, a + b + c);
+        };
+        auto fb = leaked_coro.function_builder();
+        expect(fb != nullptr) << fatal;
+        expect(fb->arguments().size() == 2_u);
+        expect(fb->arguments().size() == fb->bound_arguments().size());
+        expect(fb->may_suspend());
+        // Only leaker, escaped_reader, and the single deduplicated leaf remain in direct custom_callables
+        expect(fb->custom_callables().size() == 3_u);
     };
 }

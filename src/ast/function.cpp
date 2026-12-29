@@ -67,6 +67,26 @@ CallOpSet Function::propagated_builtin_callables() const noexcept {
     return _builder->propagated_builtin_callables();
 }
 
+CoroFeature Function::direct_coro_features() const noexcept {
+    return _builder->direct_coro_features();
+}
+
+CoroFeature Function::propagated_coro_features() const noexcept {
+    return _builder->propagated_coro_features();
+}
+
+bool Function::has_coro_features() const noexcept {
+    return _builder->has_coro_features();
+}
+
+bool Function::may_suspend() const noexcept {
+    return _builder->may_suspend();
+}
+
+bool Function::may_spawn() const noexcept {
+    return _builder->may_spawn();
+}
+
 const Type *Function::return_type() const noexcept {
     return _builder->return_type();
 }

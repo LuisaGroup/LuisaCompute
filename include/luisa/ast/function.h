@@ -40,6 +40,35 @@ class Expression;
 
 class ExternalFunction;
 
+namespace detail::coro_feature_enum {
+enum class CoroFeature : uint8_t {
+    NONE = 0u,
+    SUSPEND = 1u << 0u,
+    SPAWN = 1u << 1u,
+};
+
+[[nodiscard]] constexpr CoroFeature operator|(CoroFeature lhs, CoroFeature rhs) noexcept {
+    return static_cast<CoroFeature>(static_cast<uint8_t>(lhs) | static_cast<uint8_t>(rhs));
+}
+
+[[nodiscard]] constexpr CoroFeature operator&(CoroFeature lhs, CoroFeature rhs) noexcept {
+    return static_cast<CoroFeature>(static_cast<uint8_t>(lhs) & static_cast<uint8_t>(rhs));
+}
+
+constexpr CoroFeature &operator|=(CoroFeature &lhs, CoroFeature rhs) noexcept {
+    lhs = lhs | rhs;
+    return lhs;
+}
+}// namespace detail::coro_feature_enum
+
+// Keep bitwise operators in the nested enum namespace so ADL resolves them for
+// CoroFeature without polluting luisa::compute unqualified lookup against DSL operators.
+using CoroFeature = detail::coro_feature_enum::CoroFeature;
+
+[[nodiscard]] constexpr bool has_coro_feature(CoroFeature mask, CoroFeature flag) noexcept {
+    return (static_cast<uint8_t>(mask) & static_cast<uint8_t>(flag)) != 0u;
+}
+
 /**
  * @brief Function class
  * 
@@ -148,6 +177,16 @@ public:
     [[nodiscard]] CallOpSet direct_builtin_callables() const noexcept;
     /// Return builtin callables that are used by this function and the functions it calls
     [[nodiscard]] CallOpSet propagated_builtin_callables() const noexcept;
+    /// Return coro features that are *directly* used by this function
+    [[nodiscard]] CoroFeature direct_coro_features() const noexcept;
+    /// Return coro features that are used by this function and the functions it calls
+    [[nodiscard]] CoroFeature propagated_coro_features() const noexcept;
+    /// Return whether this function or any transitive callee uses coroutine features
+    [[nodiscard]] bool has_coro_features() const noexcept;
+    /// Return whether this function or any transitive callee may suspend
+    [[nodiscard]] bool may_suspend() const noexcept;
+    /// Return whether this function or any transitive callee may spawn child tasks
+    [[nodiscard]] bool may_spawn() const noexcept;
     /// Return block size
     [[nodiscard]] uint3 block_size() const noexcept;
     /// Return name

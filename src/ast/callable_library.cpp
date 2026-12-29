@@ -989,6 +989,8 @@ void CallableLibrary::deserialize_func_builder(detail::FunctionBuilder &builder,
     ptr += luisa::size_bytes(builder._variable_usages);
     builder._direct_builtin_callables = deser_value<CallOpSet>(ptr, pack);
     builder._propagated_builtin_callables = deser_value<CallOpSet>(ptr, pack);
+    builder._direct_coro_features = deser_value<CoroFeature>(ptr, pack);
+    builder._propagated_coro_features = deser_value<CoroFeature>(ptr, pack);
     builder._tag = deser_value<Function::Tag>(ptr, pack);
     builder._requires_atomic_float = deser_value<bool>(ptr, pack);
     builder._requires_printing = deser_value<bool>(ptr, pack);
@@ -1049,6 +1051,9 @@ void CallableLibrary::serialize_func_builder(detail::FunctionBuilder const &buil
     ser_value(builder._direct_builtin_callables, vec);
     // propagated builtin callables
     ser_value(builder._propagated_builtin_callables, vec);
+    // coro features
+    ser_value(builder._direct_coro_features, vec);
+    ser_value(builder._propagated_coro_features, vec);
     // tag
     ser_value(builder._tag, vec);
     // requires_atomic_float
@@ -1163,7 +1168,7 @@ namespace callable_graph_codec_detail {
 constexpr std::array<std::byte, 8u> kGraphMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'A'}, std::byte{'S'},
     std::byte{'T'}, std::byte{'G'}, std::byte{0u}, std::byte{1u}};
-constexpr uint32_t kGraphVersion = 1u;
+constexpr uint32_t kGraphVersion = 2u;
 constexpr uint32_t kMaxTableCount = 1u << 24u;
 constexpr size_t kMaxAstDepth = 4096u;
 
@@ -2103,6 +2108,8 @@ bool CallableLibrary::_fg_write_func(detail::FunctionBuilder const &fb, GraphWri
     };
     write_call_ops(fb._direct_builtin_callables);
     write_call_ops(fb._propagated_builtin_callables);
+    w.write<uint8_t>(to_underlying(fb._direct_coro_features));
+    w.write<uint8_t>(to_underlying(fb._propagated_coro_features));
 
     luisa::vector<uint32_t> callee_ids;
     callee_ids.reserve(fb._used_custom_callables.size());
@@ -2752,6 +2759,17 @@ bool CallableLibrary::_fg_read_func(detail::FunctionBuilder &fb, GraphReadCtx &c
         !read_call_ops(fb._propagated_builtin_callables)) {
         return false;
     }
+    uint8_t raw_direct_coro = 0u;
+    uint8_t raw_prop_coro = 0u;
+    if (!r.read(raw_direct_coro) || !r.read(raw_prop_coro)) { return false; }
+    constexpr uint8_t kValidCoroMask =
+        to_underlying(CoroFeature::SUSPEND | CoroFeature::SPAWN);
+    if (((raw_direct_coro | raw_prop_coro) & ~kValidCoroMask) != 0u ||
+        (raw_direct_coro & ~raw_prop_coro) != 0u) {
+        return false;
+    }
+    fb._direct_coro_features = static_cast<CoroFeature>(raw_direct_coro);
+    fb._propagated_coro_features = static_cast<CoroFeature>(raw_prop_coro);
 
     uint32_t callee_count = 0u;
     if (!r.read(callee_count) || callee_count > callable_graph_codec_detail::kMaxTableCount) {

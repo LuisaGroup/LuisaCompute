@@ -544,6 +544,9 @@ protected:
     [[nodiscard]] uint64_t _compute_hash() const noexcept override;
 public:
     [[nodiscard]] auto func() const noexcept { return _func; }
+    void _unsafe_set_func(detail::FunctionBuilder const *func) const noexcept {
+        const_cast<FuncRefExpr *>(this)->_func = func;
+    }
     FuncRefExpr(detail::FunctionBuilder const *func) noexcept : Expression(Tag::FUNC_REF, Type::of<uint64_t>()), _func{func} {}
     LUISA_EXPRESSION_COMMON()
 };

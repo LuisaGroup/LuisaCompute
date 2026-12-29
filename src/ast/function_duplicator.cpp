@@ -200,25 +200,35 @@ private:
         fb->_requires_cpu_custom_op = f.requires_cpu_custom_op();
         if (f.requires_noinline()) { fb->mark_noinline(); }
         fb->set_name(f.name());
-        if (f.tag() == Function::Tag::KERNEL) {
-            fb->set_block_size(f.block_size());
+        if (auto ws = f.allowed_warp_size()) { fb->set_allowed_warp_size(*ws); }
+        fb->_func_attributes = f._func_attributes;
+        if (f.tag() == Function::Tag::KERNEL || f.tag() == Function::Tag::COROUTINE) {
+            if (f.tag() == Function::Tag::KERNEL) {
+                fb->set_block_size(f.block_size());
+            }
             luisa::unordered_map<LeakedRefKey, LeakedRefInfo, LeakedRefKeyHash> collected;
             luisa::unordered_set<const FunctionBuilder *> visited;
             _collect_leaked_refs(collected, visited, f, f);
             _hoist_leaked_refs(collected);
         }
-        auto dup_arg = [this, fb](Variable original) noexcept {
-            auto dup = [&] {
-                switch (original.tag()) {
-                    case Variable::Tag::REFERENCE: return fb->reference(original.type());
-                    case Variable::Tag::BUFFER: return fb->buffer(original.type());
-                    case Variable::Tag::TEXTURE: return fb->texture(original.type());
-                    case Variable::Tag::BINDLESS_ARRAY: return fb->bindless_array();
-                    case Variable::Tag::ACCEL: return fb->accel();
-                    default: return fb->argument(original.type());
-                }
-            }();
-            _contexts.back()->var_map.emplace(original.uid(), dup);
+        auto create_dup_arg = [fb](Variable original) noexcept -> const RefExpr * {
+            switch (original.tag()) {
+                case Variable::Tag::REFERENCE: return fb->reference(original.type());
+                case Variable::Tag::BUFFER: return fb->buffer(original.type());
+                case Variable::Tag::TEXTURE: return fb->texture(original.type());
+                case Variable::Tag::BINDLESS_ARRAY: return fb->bindless_array();
+                case Variable::Tag::ACCEL: return fb->accel();
+                default: return fb->argument(original.type());
+            }
+        };
+        auto record_var = [this, &f, fb](Variable original, const RefExpr *copy) noexcept {
+            _contexts.back()->var_map.emplace(original.uid(), copy);
+            if (auto vname = f.get_variable_name(original.uid()); !vname.empty()) {
+                fb->set_variable_name(copy->variable().uid(), vname);
+            }
+        };
+        auto dup_arg = [&](Variable original) noexcept {
+            record_var(original, create_dup_arg(original));
         };
         if (f.tag() == Function::Tag::CALLABLE) {// captures are already lowered to arguments
             for (auto &arg : f.arguments()) { dup_arg(arg); }
@@ -229,7 +239,9 @@ private:
                 auto copy = luisa::visit(
                     [&]<typename B>(B &&bb) noexcept -> const RefExpr * {
                         using T = std::remove_cvref_t<B>;
-                        if constexpr (std::is_same_v<T, Function::BufferBinding>) {
+                        if constexpr (std::is_same_v<T, luisa::monostate>) {
+                            return create_dup_arg(a);
+                        } else if constexpr (std::is_same_v<T, Function::BufferBinding>) {
                             return fb->buffer_binding(a.type(), bb.handle, bb.offset, bb.size);
                         } else if constexpr (std::is_same_v<T, Function::TextureBinding>) {
                             return fb->texture_binding(a.type(), bb.handle, bb.level);
@@ -242,23 +254,25 @@ private:
                         }
                     },
                     b);
-                _contexts.back()->var_map.emplace(a.uid(), copy);
+                record_var(a, copy);
             }
             for (auto &arg : f.unbound_arguments()) { dup_arg(arg); }
             for (auto &b : f.builtin_variables()) {
                 auto copy = fb->_builtin(b.type(), b.tag());
-                _contexts.back()->var_map.emplace(b.uid(), copy);
+                record_var(b, copy);
             }
         }
         for (auto &shared : f.shared_variables()) {
-            auto s = fb->shared(shared.type());
-            _contexts.back()->var_map.emplace(shared.uid(), s);
+            record_var(shared, fb->shared(shared.type()));
         }
         for (auto &local : f.local_variables()) {
-            auto l = fb->local(local.type());
-            _contexts.back()->var_map.emplace(local.uid(), l);
+            record_var(local, fb->local(local.type()));
         }
         _dup_scope(f.body(), fb->body());
+        fb->_next_coro_suspend_token = std::max(fb->_next_coro_suspend_token, f._next_coro_suspend_token);
+        LUISA_ASSERT(fb->_direct_coro_features == f._direct_coro_features &&
+                         fb->_propagated_coro_features == f._propagated_coro_features,
+                     "FunctionDuplicator lost coroutine feature bits.");
     }
 
     [[nodiscard]] const Expression *_dup_expr(const Expression *original) noexcept {
@@ -610,6 +624,18 @@ private:
                             call->_unsafe_set_custom(f);
                         }
                     }
+                } else if (expr->tag() == Expression::Tag::FUNC_REF) {
+                    auto fref = static_cast<const FuncRefExpr *>(expr);
+                    auto *orig = fref->func();
+                    auto [iter, is_new] = unique.try_emplace(
+                        orig->hash(), orig->shared_from_this());
+                    auto f = iter->second.get();
+                    used.emplace(f);
+                    if (is_new) {
+                        _deduplicate_custom_callables_impl(unique, f);
+                    } else {
+                        fref->_unsafe_set_func(f);
+                    }
                 }
             });
         builder->_used_custom_callables.clear();
@@ -657,6 +683,9 @@ luisa::shared_ptr<const FunctionBuilder> FunctionBuilder::_duplicate_if_necessar
                         function_worklist.emplace_back(
                             call->custom().builder());
                     }
+                } else if (expression->tag() == Expression::Tag::FUNC_REF) {
+                    auto *fref = static_cast<const FuncRefExpr *>(expression);
+                    function_worklist.emplace_back(fref->func());
                 }
             });
     }

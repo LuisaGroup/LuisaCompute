@@ -149,6 +149,21 @@ public:
     }
 };
 
+void FunctionBuilder::_mark_direct_coro_feature(CoroFeature feature) noexcept {
+    LUISA_ASSERT(_tag == Tag::COROUTINE || _tag == Tag::CALLABLE,
+                 "Coroutine operations require a coroutine or callable.");
+    LUISA_ASSERT(_ray_query_callback_depth == 0u,
+                 "Coroutine operations cannot be used inside a synchronous RayQuery candidate callback.");
+    _direct_coro_features |= feature;
+    _propagated_coro_features |= feature;
+}
+
+bool FunctionBuilder::_is_ray_query_callback_scope(const ScopeStmt *s) const noexcept {
+    return !_ray_query_callback_scopes.empty() &&
+           std::find(_ray_query_callback_scopes.cbegin(),
+                     _ray_query_callback_scopes.cend(), s) != _ray_query_callback_scopes.cend();
+}
+
 void FunctionBuilder::suspend_() noexcept {
     suspend_(_next_suspend_token(), luisa::string{}, {});
 }
@@ -218,8 +233,7 @@ void FunctionBuilder::suspend_(
     luisa::vector<CoroSuspendExtensionPtr> extensions,
     luisa::vector<const Expression *>
         extension_binding_values) noexcept {
-    LUISA_ASSERT(_tag == Tag::COROUTINE || _tag == Tag::CALLABLE,
-                 "Coroutine suspension requires a coroutine or callable.");
+    _mark_direct_coro_feature(CoroFeature::SUSPEND);
     LUISA_ASSERT(token != 0u, "Coroutine suspend token 0 is reserved for coroutine entry.");
     luisa::unordered_set<luisa::string> names;
     for (auto &&frame_export : frame_exports) {
@@ -254,7 +268,10 @@ void FunctionBuilder::suspend_(
 RayQueryStmt *FunctionBuilder::ray_query_(const RefExpr *query) noexcept {
     LUISA_ASSERT(query->builder() == this,
                  "Ray query must be created by the same function builder.");
-    return _create_and_append_statement<RayQueryStmt>(query);
+    auto *rq = _create_and_append_statement<RayQueryStmt>(query);
+    _ray_query_callback_scopes.emplace_back(rq->on_triangle_candidate());
+    _ray_query_callback_scopes.emplace_back(rq->on_procedural_candidate());
+    return rq;
 }
 
 AutoDiffStmt *FunctionBuilder::autodiff_() noexcept {
@@ -661,6 +678,9 @@ const Statement *FunctionBuilder::pop_stmt() noexcept {
 }
 
 void FunctionBuilder::push_scope(ScopeStmt *s) noexcept {
+    if (_is_ray_query_callback_scope(s)) {
+        ++_ray_query_callback_depth;
+    }
     _scope_stack.emplace_back(s);
 }
 
@@ -669,7 +689,13 @@ void FunctionBuilder::pop_scope(const ScopeStmt *s) noexcept {
         (s != nullptr && _scope_stack.back() != s)) [[unlikely]] {
         LUISA_ERROR_WITH_LOCATION("Invalid scope stack pop.");
     }
+    auto *popped = _scope_stack.back();
     _scope_stack.pop_back();
+    if (_is_ray_query_callback_scope(popped)) {
+        LUISA_ASSERT(_ray_query_callback_depth > 0u,
+                     "Unbalanced RayQuery candidate scope depth.");
+        --_ray_query_callback_depth;
+    }
 }
 
 bool FunctionBuilder::inside_function_scope() const noexcept {
@@ -855,7 +881,9 @@ void FunctionBuilder::_compute_hash() noexcept {
         static_cast<uint64_t>(_requires_printing) << 1u |
         static_cast<uint64_t>(_use_cooperative_operations) << 2u |
         static_cast<uint64_t>(_requires_noinline) << 3u |
-        static_cast<uint64_t>(_requires_cpu_custom_op) << 4u);
+        static_cast<uint64_t>(_requires_cpu_custom_op) << 4u |
+        static_cast<uint64_t>(to_underlying(_direct_coro_features)) << 5u |
+        static_cast<uint64_t>(to_underlying(_propagated_coro_features)) << 13u);
 
 
     // Only a translation root publishes a retained-XIR fingerprint. A shared
@@ -1007,40 +1035,27 @@ void FunctionBuilder::call(luisa::shared_ptr<const ExternalFunction> func,
 
 // call custom functions
 
-bool FunctionBuilder::may_suspend() const noexcept {
-    luisa::vector<const FunctionBuilder *> pending{this};
-    luisa::unordered_set<const FunctionBuilder *> visited;
-    while (!pending.empty()) {
-        auto *function = pending.back();
-        pending.pop_back();
-        if (!visited.emplace(function).second) { continue; }
-        for (auto &&stmt : function->_all_statements) {
-            if (stmt->tag() == Statement::Tag::SUSPEND) { return true; }
-        }
-        for (auto &&callee : function->_used_custom_callables) {
-            pending.emplace_back(callee.get());
-        }
-    }
-    return false;
-}
-
 const FuncRefExpr *FunctionBuilder::func_ref(Function custom) noexcept {
     if (custom.tag() != Function::Tag::CALLABLE) {
         LUISA_ERROR_WITH_LOCATION(
             "Calling non-callable function in device code.");
     }
+    auto *callee = custom.builder();
+    LUISA_ASSERT(_tag == Tag::COROUTINE || _tag == Tag::CALLABLE || !callee->has_coro_features(),
+                 "A synchronous entry cannot reference a coroutine-enabled callable #{:016x}.", custom.hash());
+    LUISA_ASSERT(_ray_query_callback_depth == 0u || !callee->has_coro_features(),
+                 "A synchronous RayQuery candidate callback cannot reference a coroutine-enabled callable #{:016x}.", custom.hash());
     auto iter = _used_custom_callables.emplace(custom.shared_builder());
     auto f = iter.first->get();
-    LUISA_ASSERT(_tag == Tag::COROUTINE || _tag == Tag::CALLABLE || !f->may_suspend(),
-                 "A synchronous entry cannot reference a suspending callable #{:016x}.", custom.hash());
     if (iter.second) {
         // propagate used builtin/custom callables and constants
         _propagated_builtin_callables.propagate(f->_propagated_builtin_callables);
+        _propagated_coro_features |= f->_propagated_coro_features;
         _required_curve_bases.propagate(f->_required_curve_bases);
         _use_cooperative_operations |= f->_use_cooperative_operations;
         _requires_atomic_float |= f->_requires_atomic_float;
         _requires_printing |= f->_requires_printing;
-    _requires_cpu_custom_op |= f->_requires_cpu_custom_op;
+        _requires_cpu_custom_op |= f->_requires_cpu_custom_op;
     }
     auto expr = _create_expression<FuncRefExpr>(f);
     return expr;
@@ -1052,8 +1067,10 @@ const CallExpr *FunctionBuilder::call(const Type *type, Function custom, luisa::
             "Calling non-callable function in device code.");
     }
     auto f = custom.builder();
-    LUISA_ASSERT(_tag == Tag::COROUTINE || _tag == Tag::CALLABLE || !f->may_suspend(),
-                 "A synchronous entry cannot call a suspending callable #{:016x}.", custom.hash());
+    LUISA_ASSERT(_tag == Tag::COROUTINE || _tag == Tag::CALLABLE || !f->has_coro_features(),
+                 "A synchronous entry cannot call a coroutine-enabled callable #{:016x}.", custom.hash());
+    LUISA_ASSERT(_ray_query_callback_depth == 0u || !f->has_coro_features(),
+                 "A synchronous RayQuery candidate callback cannot call a coroutine-enabled callable #{:016x}.", custom.hash());
     auto iter = _used_custom_callables.emplace(custom.shared_builder());
     f = iter.first->get();
     CallExpr::ArgumentList call_args(f->_arguments.size(), nullptr);
@@ -1117,11 +1134,12 @@ const CallExpr *FunctionBuilder::call(const Type *type, Function custom, luisa::
     if (iter.second) {
         // propagate used builtin/custom callables and constants
         _propagated_builtin_callables.propagate(f->_propagated_builtin_callables);
+        _propagated_coro_features |= f->_propagated_coro_features;
         _required_curve_bases.propagate(f->_required_curve_bases);
         _use_cooperative_operations |= f->_use_cooperative_operations;
         _requires_atomic_float |= f->_requires_atomic_float;
         _requires_printing |= f->_requires_printing;
-    _requires_cpu_custom_op |= f->_requires_cpu_custom_op;
+        _requires_cpu_custom_op |= f->_requires_cpu_custom_op;
     }
     auto expr = _create_expression<CallExpr>(type, Function(iter.first->get()), std::move(call_args));
     return expr;
