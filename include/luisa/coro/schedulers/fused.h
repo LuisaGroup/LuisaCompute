@@ -161,7 +161,7 @@ private:
     Shader1D<Buffer<uint>, Buffer<uint>, uint4> _unwrap_ring_shader;
     Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, uint4> _enqueue_contiguous_shader;
     Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>, uint4, uint4> _enqueue_filtered_shader;
-    Shader1D<Buffer<uint>, Buffer<uint>, uint, uint, uint3, Args...> _entry_shader;
+    Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, uint4, uint4, Args...> _domain0_shader;
     luisa::vector<Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, uint4, Args...>> _resume_shaders;
     luisa::vector<Shader1D<Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>, uint, uint>> _admit_shaders;
 
@@ -503,12 +503,92 @@ private:
             }
             auto spill = detail::fused_plan_live_fields_for_node(
                 _plan, d, b.to_index, soa, extra);
+            std::sort(spill.begin(), spill.end());
             node_ext_cuts[b.from_index].emplace_back(CutEdge{
                 .raw_token = static_cast<uint32_t>(b.token),
                 .resume_token = _trigger_tokens[b.to_index],
                 .queue_id = eq,
                 .spill_fields = std::move(spill)});
             append_unique_node(domain_cut_entry_nodes[d], b.to_index);
+        }
+
+        // Factor identical per-domain extension cut tails out of individual
+        // continuation switch cases into one shared post-step switch per domain.
+        // A raw_token is hoisted only when EVERY outgoing transition in domain `d`
+        // that can produce `raw_token` is an active cut with the exact same
+        // (resume_token, queue_id, spill_fields) contract and does not collide with
+        // any non-cut boundary, plain continuation edge, spawn token, or child exit.
+        luisa::vector<luisa::vector<CutEdge>> shared_ext_cuts(G);
+        for (size_t d = 0u; d < G; ++d) {
+            if (!_domain_active[d]) { continue; }
+            luisa::unordered_set<uint32_t> blocked_tokens;
+            for (size_t bi = 0u; bi < _boundaries.size(); ++bi) {
+                if (_plan.boundary_domains[bi] == d &&
+                    _boundary_entry_queue[bi] == detail::kFusedInvalidQueue) {
+                    blocked_tokens.emplace(static_cast<uint32_t>(_boundaries[bi].token));
+                }
+            }
+            for (size_t se_i = 0u; se_i < _plan.spawn_sites.size(); ++se_i) {
+                if (!_site_needs_cut[se_i]) { continue; }
+                const auto &site = _plan.spawn_sites[se_i];
+                if (site.parent_domain_id == d) {
+                    blocked_tokens.emplace(site.spawn_token);
+                    if (site.has_stolen_job && site.is_joined) {
+                        blocked_tokens.emplace(site.join_token);
+                    }
+                }
+            }
+            if (d > 0u && _plan.domains[d].owner_join_edge_idx < _plan.join_edges.size()) {
+                blocked_tokens.emplace(
+                    static_cast<uint32_t>(_plan.join_edges[_plan.domains[d].owner_join_edge_idx].child_exit_token));
+            }
+            luisa::unordered_map<uint32_t, const CutEdge *> canonical;
+            luisa::unordered_map<uint32_t, size_t> edge_counts;
+            luisa::vector<uint32_t> token_order;
+            for (size_t ni = 0u; ni < total_nodes; ++ni) {
+                if (_plan.nodes[ni].domain_id != d) { continue; }
+                for (const auto &ce : node_ext_cuts[ni]) {
+                    auto [it, inserted] = canonical.emplace(ce.raw_token, &ce);
+                    if (inserted) {
+                        token_order.emplace_back(ce.raw_token);
+                    } else if (it->second->resume_token != ce.resume_token ||
+                               it->second->queue_id != ce.queue_id ||
+                               it->second->spill_fields != ce.spill_fields) {
+                        blocked_tokens.emplace(ce.raw_token);
+                    }
+                    ++edge_counts[ce.raw_token];
+                }
+            }
+            for (size_t ni = 0u; ni < total_nodes; ++ni) {
+                if (_plan.nodes[ni].domain_id != d) { continue; }
+                for (size_t to_ni : _plan.nodes[ni].targets) {
+                    const uint32_t tok = _trigger_tokens[to_ni];
+                    if (!canonical.contains(tok)) { continue; }
+                    const bool has_cut = std::any_of(
+                        node_ext_cuts[ni].begin(), node_ext_cuts[ni].end(),
+                        [tok](const CutEdge &ce) noexcept { return ce.raw_token == tok; });
+                    if (!has_cut) { blocked_tokens.emplace(tok); }
+                }
+            }
+            luisa::unordered_set<uint32_t> hoisted;
+            for (uint32_t tok : token_order) {
+                if (!blocked_tokens.contains(tok) && edge_counts[tok] >= 1u) {
+                    shared_ext_cuts[d].emplace_back(*canonical[tok]);
+                    hoisted.emplace(tok);
+                }
+            }
+            if (!hoisted.empty()) {
+                for (size_t ni = 0u; ni < total_nodes; ++ni) {
+                    if (_plan.nodes[ni].domain_id != d || node_ext_cuts[ni].empty()) { continue; }
+                    auto &cuts = node_ext_cuts[ni];
+                    cuts.erase(
+                        std::remove_if(cuts.begin(), cuts.end(),
+                                       [&](const CutEdge &ce) noexcept {
+                                           return hoisted.contains(ce.raw_token);
+                                       }),
+                        cuts.end());
+                }
+            }
         }
 
         // Precompute per-spawn-site spill fields & domain cut-entry nodes for cut-bearing spawns.
@@ -656,12 +736,12 @@ private:
         }
 
         // Helper emitting the in-register continuation loop for domain `d`,
-        // shared between `_entry_shader` (domain 0, on-demand slot alloc) and
-        // `_resume_shaders[d]` (domains 0..G-1, pre-owned slot).
+        // shared between `_domain0_shader` (domain 0, unified entry + resume with
+        // on-demand slot alloc) and `_resume_shaders[d]` (child domains 1..G-1,
+        // pre-owned slot).
         auto emit_domain_body =
-            [this, &node_ext_cuts, view, soa](
+            [this, &node_ext_cuts, &shared_ext_cuts, view, soa](
                 size_t d,
-                bool is_entry,
                 CoroFrame &frame,
                 UInt &slot,
                 Bool &has_slot,
@@ -680,7 +760,7 @@ private:
                         nullptr;
 
                 auto ensure_slot = [&]() noexcept {
-                    if (is_entry) {
+                    if (d == 0u) {
                         $if (!has_slot) {
                             auto fpos = tails.atomic(_plan.d0_free_head_tail_index).fetch_add(1u);
                             slot = rings.read(d0_free_q.ring_base + (fpos % d0_free_q.ring_cap));
@@ -795,12 +875,40 @@ private:
                     }
                 };
 
-                if (is_entry) {
-                    _subroutines[0u](frame, k_args...);
-                    emit_after_step(0u);
-                }
+                auto emit_shared_after_step = [&]() noexcept {
+                    if (shared_ext_cuts[d].empty()) { return; }
+                    $if ((!spilled) & (!frame.is_terminated())) {
+                        auto raw_next = def(frame.target_token);
+                        if (shared_ext_cuts[d].size() == 1u) {
+                            const auto &ce = shared_ext_cuts[d].front();
+                            $if (raw_next == ce.raw_token) {
+                                ensure_slot();
+                                frame.target_token = ce.resume_token;
+                                coro_frame_store(
+                                    dom_buf, slot, dom.capacity, frame, dom.layout, soa,
+                                    luisa::span{ce.spill_fields}, false, false);
+                                _emit_enqueue(rings, tails, _plan.queues[ce.queue_id], slot);
+                                spilled = true;
+                            };
+                        } else {
+                            auto sw = switch_(raw_next);
+                            for (const auto &ce : shared_ext_cuts[d]) {
+                                sw = std::move(sw).case_(ce.raw_token, [&] {
+                                    ensure_slot();
+                                    frame.target_token = ce.resume_token;
+                                    coro_frame_store(
+                                        dom_buf, slot, dom.capacity, frame, dom.layout, soa,
+                                        luisa::span{ce.spill_fields}, false, false);
+                                    _emit_enqueue(rings, tails, _plan.queues[ce.queue_id], slot);
+                                    spilled = true;
+                                });
+                            }
+                            std::move(sw).default_([] {});
+                        }
+                    };
+                };
 
-                $while ((!spilled) & (!frame.is_terminated())) {
+                auto emit_continuation_switch = [&]() noexcept {
                     auto dispatch = switch_(frame.target_token);
                     for (size_t ni = 0u; ni < _plan.nodes.size(); ++ni) {
                         const auto &n = _plan.nodes[ni];
@@ -836,49 +944,115 @@ private:
                         frame.target_token = CoroFrame::TERMINAL_TOKEN;
                     });
                 };
+
+                auto entered = def(d != 0u);
+                $while ((!spilled) & (!frame.is_terminated())) {
+                    if (d == 0u) {
+                        $if ((!entered) & (!has_slot)) {
+                            entered = true;
+                            frame.target_token = CoroFrame::TERMINAL_TOKEN;
+                            _subroutines[0u](frame, k_args...);
+                            emit_after_step(0u);
+                        } $else {
+                            entered = true;
+                            emit_continuation_switch();
+                        };
+                    } else {
+                        emit_continuation_switch();
+                    }
+                    emit_shared_after_step();
+                };
             };
 
-        // 4. Domain-0 fused entry kernel.
+        // 4. Unified Domain-0 entry + resume kernel.
+        //    Entry and Domain-0 resume share the single continuation switch loop
+        //    behind a wave-uniform `entry_desc.w != 0u` branch, avoiding compiling
+        //    every Domain-0 continuation twice while keeping the entry fast path
+        //    register-resident with zero frame spills unless a cut is taken.
         {
+            luisa::vector<std::pair<uint32_t, luisa::vector<size_t>>> entry_loads;
+            for (size_t ni : domain_cut_entry_nodes[0]) {
+                auto fields = detail::fused_plan_live_fields_for_node(_plan, 0u, ni, soa);
+                entry_loads.emplace_back(_trigger_tokens[ni], std::move(fields));
+            }
             auto *d0_buf_ptr = &_frame_buffers[0];
             auto *jc_ptr = &_join_counters;
-            const auto &root_desc = _plan.domains[0].frame_desc;
-            Kernel1D entry_k =
-                [this, emit_domain_body, d0_buf_ptr, jc_ptr, root_desc](
-                    BufferUInt rings, BufferUInt tails,
-                    UInt global_start, UInt count, UInt3 dispatch_shape,
+            Kernel1D domain0_k =
+                [this, emit_domain_body, soa, d0_buf_ptr, jc_ptr,
+                 entry_loads = std::move(entry_loads)](
+                    BufferUInt external_indices, BufferUInt rings,
+                    BufferUInt tails, UInt4 index_desc, UInt4 entry_desc,
                     Var<Args>... k_args) noexcept {
                     set_block_size(_config.execution_block_size);
                     auto x = dispatch_x();
-                    $if (x >= count) { $return(); };
-                    auto logical_id = _dispatch_id_from_linear_index(
-                        global_start + x, dispatch_shape);
-                    auto frame = CoroFrame::create(&root_desc);
-                    frame.coro_id = logical_id;
-                    frame.dispatch_size_x = dispatch_shape.x;
-                    frame.dispatch_size_y = dispatch_shape.y;
-                    frame.dispatch_size_z = dispatch_shape.z;
-                    frame.target_token = 0u;
+                    $if (x >= index_desc.w) { $return(); };
 
+                    const auto &dom_ref = _plan.domains[0];
                     luisa::unordered_map<size_t, Expr<ByteBuffer>> buf_exprs;
                     buf_exprs.emplace(0u, Expr<ByteBuffer>{*d0_buf_ptr});
+                    const auto &dom_buf = buf_exprs.at(0u);
+
+                    auto frame = CoroFrame::create(&dom_ref.frame_desc);
                     auto slot = def(0u);
                     auto has_slot = def(false);
                     auto spilled = def(false);
+
+                    $if (entry_desc.w != 0u) {
+                        auto logical_id = _dispatch_id_from_linear_index(
+                            index_desc.z + x, entry_desc.xyz());
+                        frame.coro_id = logical_id;
+                        frame.dispatch_size_x = entry_desc.x;
+                        frame.dispatch_size_y = entry_desc.y;
+                        frame.dispatch_size_z = entry_desc.z;
+                        frame.target_token = 0u;
+                    } $else {
+                        $if (index_desc.y != 0u) {
+                            auto rcap = compute::max(index_desc.y, 1u);
+                            slot = rings.read(index_desc.x + ((index_desc.z + x) % rcap));
+                        } $else {
+                            slot = external_indices.read(index_desc.x + x);
+                        };
+                        auto start_tok = coro_frame_read_field<uint>(
+                            dom_buf, slot, dom_ref.capacity, dom_ref.layout, soa, 6u);
+                        if (entry_loads.size() == 1u) {
+                            if (!entry_loads.front().second.empty()) {
+                                coro_frame_load_into(
+                                    frame, dom_buf, slot, dom_ref.capacity, dom_ref.layout, soa,
+                                    luisa::span{entry_loads.front().second}, false, false);
+                            }
+                        } else if (!entry_loads.empty()) {
+                            auto sw = switch_(start_tok);
+                            for (const auto &[tok, fields] : entry_loads) {
+                                if (fields.empty()) { continue; }
+                                sw = std::move(sw).case_(tok, [&, fields = fields] {
+                                    coro_frame_load_into(
+                                        frame, dom_buf, slot, dom_ref.capacity, dom_ref.layout, soa,
+                                        luisa::span{fields}, false, false);
+                                });
+                            }
+                            std::move(sw).default_([] {});
+                        }
+                        frame.target_token = start_tok;
+                        has_slot = true;
+                    };
+
                     emit_domain_body(
-                        0u, true, frame, slot, has_slot, spilled,
+                        0u, frame, slot, has_slot, spilled,
                         rings, tails, Expr<Buffer<uint>>{*jc_ptr},
                         buf_exprs, k_args...);
+                    $if ((!spilled) & has_slot & frame.is_terminated()) {
+                        _emit_enqueue(rings, tails, _plan.queues[dom_ref.free_queue_id], slot);
+                    };
                 };
             enqueue_compile(
-                _entry_shader, std::move(entry_k),
-                detail::coro_scheduler_shader_option(_config.shader_option, "fused_entry"),
-                "fused_entry");
+                _domain0_shader, std::move(domain0_k),
+                detail::coro_scheduler_shader_option(_config.shader_option, "fused_d0"),
+                "fused_d0");
         }
 
-        // 5. One fused resume kernel per active domain `d` (0..G-1).
+        // 5. One fused resume kernel per active child domain `d` (1..G-1).
         _resume_shaders.resize(G);
-        for (size_t d = 0u; d < G; ++d) {
+        for (size_t d = 1u; d < G; ++d) {
             if (!_domain_active[d]) { continue; }
             const auto &dom = _plan.domains[d];
             luisa::unordered_map<size_t, ByteBuffer *> needed_bufs;
@@ -979,7 +1153,7 @@ private:
                     auto has_slot = def(true);
                     auto spilled = def(false);
                     emit_domain_body(
-                        d, false, frame, slot, has_slot, spilled,
+                        d, frame, slot, has_slot, spilled,
                         rings, tails, Expr<Buffer<uint>>{*jc_ptr},
                         buf_exprs, k_args...);
                     $if ((!spilled) & frame.is_terminated()) {
@@ -1451,11 +1625,20 @@ private:
                 const uint32_t head = heads[best_q];
                 const uint32_t count = q_count(best_q);
                 heads[best_q] += count;
-                cmds << _resume_shaders[q.domain_id](
-                            _ext_scratch_indices, _ring_slots, _tails,
-                            make_uint4(q.ring_base, q.ring_cap, head, count),
-                            args...)
-                            .dispatch(count);
+                if (q.domain_id == 0u) {
+                    cmds << _domain0_shader(
+                                _ext_scratch_indices, _ring_slots, _tails,
+                                make_uint4(q.ring_base, q.ring_cap, head, count),
+                                make_uint4(0u, 0u, 0u, 0u),
+                                args...)
+                                .dispatch(count);
+                } else {
+                    cmds << _resume_shaders[q.domain_id](
+                                _ext_scratch_indices, _ring_slots, _tails,
+                                make_uint4(q.ring_base, q.ring_cap, head, count),
+                                args...)
+                                .dispatch(count);
+                }
                 resumed_count += count;
                 tails_dirty = true;
                 return true;
@@ -1600,11 +1783,20 @@ private:
                     }
                     extension_count += count;
                 }
-                cmds << _resume_shaders[reg.domain_id](
-                            indices, _ring_slots, _tails,
-                            make_uint4(0u, 0u, 0u, count),
-                            args...)
-                            .dispatch(count);
+                if (reg.domain_id == 0u) {
+                    cmds << _domain0_shader(
+                                indices, _ring_slots, _tails,
+                                make_uint4(0u, 0u, 0u, count),
+                                make_uint4(0u, 0u, 0u, 0u),
+                                args...)
+                                .dispatch(count);
+                } else {
+                    cmds << _resume_shaders[reg.domain_id](
+                                indices, _ring_slots, _tails,
+                                make_uint4(0u, 0u, 0u, count),
+                                args...)
+                                .dispatch(count);
+                }
                 resumed_count += count;
             } else {
                 CommandList *h_cmds = reg.handler->supports_command_list() ? &cmds : nullptr;
@@ -1691,8 +1883,11 @@ private:
             const uint32_t free0 = q_count(d0_free_q);
             if (dispatched < N && free0 > 0u) {
                 const uint32_t batch = std::min<uint32_t>(N - dispatched, free0);
-                cmds << _entry_shader(
-                            _ring_slots, _tails, dispatched, batch, dispatch_size, args...)
+                cmds << _domain0_shader(
+                            _ext_scratch_indices, _ring_slots, _tails,
+                            make_uint4(0u, 0u, dispatched, batch),
+                            make_uint4(dispatch_size.x, dispatch_size.y, dispatch_size.z, 1u),
+                            args...)
                             .dispatch(batch);
                 dispatched += batch;
                 entry_dispatched += batch;

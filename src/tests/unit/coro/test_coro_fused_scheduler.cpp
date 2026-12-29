@@ -306,6 +306,9 @@ int main(int argc, char *argv[]) {
             });
         fused.finalize();
         expect(fused.uses_cut_runtime());
+        // Single-domain filtered cut runtime compiles 4 tiny utility kernels +
+        // 1 unified Domain-0 entry/resume kernel (5 total, not 6 duplicated).
+        expect(fused.compiled_shader_count() == 5u);
 
         // Pass 1: 100% resident (miss_divisor == 0) -> 0 global spills, 0 extension dispatches!
         std::vector<uint> res_out(N, 0u);
@@ -436,6 +439,8 @@ int main(int argc, char *argv[]) {
             });
         fused.finalize();
         expect(fused.uses_cut_runtime());
+        // 3 utility (non-filtered) + 1 admit + 1 unified Domain-0 + 1 child-domain resume = 6.
+        expect(fused.compiled_shader_count() == 6u);
 
         // Verify shared_read omission on child domain SOA layout.
         const auto &child_layout = fused.domain_frame_layout(child_d);
@@ -1254,6 +1259,92 @@ int main(int argc, char *argv[]) {
                 expect(counts.submitted == counts.published);
                 for (uint t = 0u; t < N; ++t) { expect(got[t] == 2u * (t + 10u) + 3u); }
             }
+        }
+    };
+
+    "fused_shared_spill_tail_loop_fanin"_test = [&] {
+        // Loop with two conditional extension cuts: entry and both resume
+        // continuations fan into the same two extension cut tokens, exercising
+        // shared post-step spill tail deduplication across multiple rounds.
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        constexpr uint N = 96u;
+        auto out_buf = device.create_buffer<uint>(N);
+
+        Coroutine<void(Buffer<uint>, uint)> coro = [](BufferUInt out, UInt miss_mask) {
+            UInt tid = dispatch_id().x;
+            UInt acc = tid + 1u;
+            UInt step = 0u;
+            $while (step < 3u) {
+                UInt bit = (miss_mask >> step) & 1u;
+                $if ((bit != 0u) & (((tid + step) & 1u) == 0u)) {
+                    $suspend("fanin_a", coro_stage("luisa.test.fanin.a")
+                                            .read_write("val", acc)
+                                            .blocking_async());
+                };
+                $if ((bit != 0u) & (((tid + step) & 1u) == 1u)) {
+                    $suspend("fanin_b", coro_stage("luisa.test.fanin.b")
+                                            .read_write("val", acc)
+                                            .blocking_async());
+                };
+                acc = acc + (step + 1u);
+                step = step + 1u;
+            };
+            out.write(tid, acc);
+        };
+
+        auto stats_a = std::make_shared<AsyncOpStats>();
+        auto stats_b = std::make_shared<AsyncOpStats>();
+        FusedCoroScheduler fused{
+            device, coro,
+            FusedCoroSchedulerConfig{
+                .thread_count = 32u,
+                .execution_block_size = 32u,
+                .report_stats = true}};
+        fused.register_extension_handler(
+            stream,
+            [&](WavefrontCoroExtensionPrepareContext &ctx,
+                const WavefrontCoroExtensionStage &stage)
+                -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                if (!stage.extension) { return nullptr; }
+                if (stage.extension->schema() == "luisa.test.fanin.a") {
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        "fanin-a", 10u, false, ctx, stage, stats_a);
+                }
+                if (stage.extension->schema() == "luisa.test.fanin.b") {
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        "fanin-b", 100u, false, ctx, stage, stats_b);
+                }
+                return nullptr;
+            });
+        fused.finalize();
+        expect(fused.uses_cut_runtime());
+        // 3 utility (non-filtered) + 1 unified Domain-0 = 4.
+        expect(fused.compiled_shader_count() == 4u);
+
+        // Resident pass: 0 spills, 0 extensions.
+        std::vector<uint> got(N, 0u);
+        stream << out_buf.copy_from(got.data()) << synchronize();
+        stream << fused(out_buf, 0u).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
+        expect(fused.last_dispatch_stats().cut_spills == 0u);
+        expect(fused.last_dispatch_stats().extension_count == 0u);
+        for (uint t = 0u; t < N; ++t) {
+            expect(got[t] == t + 1u + 1u + 2u + 3u);
+        }
+
+        // All 3 loop rounds trigger alternating A/B cuts per lane.
+        std::fill(got.begin(), got.end(), 0u);
+        stream << out_buf.copy_from(got.data()) << synchronize();
+        stream << fused(out_buf, 7u).dispatch(N) << out_buf.copy_to(got.data()) << synchronize();
+        expect(fused.last_dispatch_stats().cut_spills == N);
+        expect(fused.last_dispatch_stats().extension_count == 3u * N);
+        for (uint t = 0u; t < N; ++t) {
+            uint exp_v = t + 1u;
+            for (uint s = 0u; s < 3u; ++s) {
+                exp_v += (((t + s) & 1u) == 0u) ? 10u : 100u;
+                exp_v += (s + 1u);
+            }
+            expect(got[t] == exp_v);
         }
     };
 
