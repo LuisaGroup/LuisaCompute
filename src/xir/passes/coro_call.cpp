@@ -100,24 +100,9 @@ class Lowering {
     luisa::unordered_map<Function *, bool> _suspending;
     luisa::vector<Function *> _order;
     luisa::unordered_map<Function *, luisa::unique_ptr<Region>> _regions;
-    luisa::unordered_set<uint32_t> _used_tokens;
-    uint32_t _next_token{1u};
+    CoroTokenAllocator &_tokens;
     CoroCallInfo _info;
     luisa::unordered_map<CallInst *, uint32_t> _call_owners;
-
-    uint32_t _allocate_token() {
-        // Root IDs belong to the public coroutine ABI and can be sparse,
-        // including TERMINAL_TOKEN - 1. Allocate from the unused IDs instead
-        // of incrementing the largest source ID into the reserved terminal.
-        while (_next_token != TERMINAL_TOKEN && _used_tokens.contains(_next_token)) {
-            ++_next_token;
-        }
-        LUISA_ASSERT(_next_token != TERMINAL_TOKEN,
-                     "Coroutine suspend token space is exhausted.");
-        auto token = _next_token++;
-        _used_tokens.emplace(token);
-        return token;
-    }
 
     // Sibling tasks have distinct activations. Sharing a call region across
     // them would turn its return dispatch into a control-flow edge between
@@ -145,9 +130,18 @@ class Lowering {
             auto children = _child_blocks(def);
             suspends = !children.empty();
             for (auto *bb : def->basic_blocks()) {
-                if (children.contains(bb)) { continue; }
+                const bool child = children.contains(bb);
+                if (child && f != _root) { continue; }
                 for (auto *inst : bb->instructions()) {
-                    suspends |= inst->isa<CoroSuspendInst>();
+                    if (inst->isa<CoroSuspendInst>()) {
+                        // Reserve every source ID even if no callees are
+                        // lowered yet. Child regions may be taken over later.
+                        if (f == _root) {
+                            _tokens.reserve(static_cast<CoroSuspendInst *>(inst)->token());
+                        }
+                        suspends = true;
+                    }
+                    if (child) { continue; }
                     if (inst->isa<CallInst>()) {
                         suspends |= _visit(static_cast<CallInst *>(inst)->callee());
                     } else {
@@ -169,7 +163,8 @@ class Lowering {
     }
 
 public:
-    explicit Lowering(Function *root) noexcept : _root{root} {}
+    Lowering(Function *root, CoroTokenAllocator &tokens) noexcept
+        : _root{root}, _tokens{tokens} {}
 
     CoroCallInfo run() {
         _visit(_root);
@@ -191,7 +186,6 @@ public:
                 if (inst->isa<CoroSuspendInst>()) {
                     auto token = static_cast<CoroSuspendInst *>(inst)->token();
                     _info.graph.functions.front().resume_tokens.emplace_back(token);
-                    _used_tokens.emplace(token);
                 }
             }
         }
@@ -236,7 +230,7 @@ public:
                         auto local_token = static_cast<CoroSuspendInst *>(inst)->token();
                         LUISA_ASSERT(!r.tokens.contains(local_token),
                                      "Duplicate suspend token in a coroutine callable.");
-                        r.tokens.emplace(local_token, _allocate_token());
+                        r.tokens.emplace(local_token, _tokens.allocate());
                     }
                 }
             }
@@ -1293,7 +1287,22 @@ void coro_call_structure_continuation(Function *function) {
     }
 }
 
+uint32_t CoroTokenAllocator::allocate() noexcept {
+    // The public root may use sparse IDs right up to TERMINAL_TOKEN - 1.
+    // Fill unused IDs rather than incrementing the largest source token.
+    while (_next != TERMINAL_TOKEN && _used.contains(_next)) { ++_next; }
+    LUISA_ASSERT(_next != TERMINAL_TOKEN, "Coroutine suspend token space is exhausted.");
+    auto token = _next++;
+    _used.emplace(token);
+    return token;
+}
+
+CoroCallInfo coro_call_pass_run_on_function(Function *root, CoroTokenAllocator &tokens) {
+    return Lowering{root, tokens}.run();
+}
+
 CoroCallInfo coro_call_pass_run_on_function(Function *root) {
-    return Lowering{root}.run();
+    CoroTokenAllocator tokens;
+    return coro_call_pass_run_on_function(root, tokens);
 }
 }// namespace luisa::compute::xir

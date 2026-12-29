@@ -222,51 +222,6 @@ xir::Function *XIRModuleCloneContext::get_or_clone_function(const xir::Function 
     return dst_fn;
 }
 
-xir::CoroSuspendInst *clone_suspend_with_token(
-    xir::CoroSuspendInst *sp,
-    uint32_t new_token) noexcept {
-    xir::XIRBuilder b;
-    b.set_insertion_point(sp->prev());
-    luisa::vector<xir::Value *> ex_vals;
-    ex_vals.reserve(sp->frame_export_count());
-    for (size_t i = 0u; i < sp->frame_export_count(); ++i) {
-        ex_vals.emplace_back(sp->frame_export_value(i));
-    }
-    luisa::vector<CoroSuspendExtensionPtr> exts;
-    exts.reserve(sp->extensions().size());
-    for (auto &&e : sp->extensions()) { exts.emplace_back(e->clone()); }
-    luisa::vector<xir::Value *> bind_vals;
-    bind_vals.reserve(sp->extension_binding_value_count());
-    for (size_t i = 0u; i < sp->extension_binding_value_count(); ++i) {
-        bind_vals.emplace_back(sp->extension_binding_value(i));
-    }
-    luisa::vector<xir::Value *> bridge_vals;
-    bridge_vals.reserve(sp->bridge_slot_count());
-    for (size_t i = 0u; i < sp->bridge_slot_count(); ++i) {
-        bridge_vals.emplace_back(sp->bridge_slot_value(i));
-    }
-    auto *ns = b.coro_suspend(
-        new_token, luisa::string{sp->name()}, sp->frame(),
-        sp->frame_export_names(), ex_vals, std::move(exts), bind_vals,
-        sp->bridge_slot_accesses(), bridge_vals);
-    for (auto *md : sp->metadata_list()) { ns->metadata_list().push_front(md->clone()); }
-    sp->set_operands({});
-    sp->remove_self();
-    return ns;
-}
-
-xir::CoroResumeInst *clone_resume_with_token(
-    xir::CoroResumeInst *rs,
-    uint32_t new_token) noexcept {
-    xir::XIRBuilder b;
-    b.set_insertion_point(rs->prev());
-    auto *nr = b.coro_resume(new_token, rs->frame());
-    for (auto *md : rs->metadata_list()) { nr->metadata_list().push_front(md->clone()); }
-    rs->set_operands({});
-    rs->remove_self();
-    return nr;
-}
-
 void erase_dead_callables(
     xir::Module *module,
     xir::Function *root_func) noexcept {
@@ -411,7 +366,7 @@ void coro_spawn_resolve_domain_slots(
 
 MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
     luisa::vector<CompiledCoroDomainData> &domains,
-    SpawnTokenAllocator &token_allocator) noexcept {
+    xir::CoroTokenAllocator &token_allocator) noexcept {
 
     MergedSpawnDomainsResult out;
     LUISA_ASSERT(!domains.empty(), "Expected at least root domain 0.");

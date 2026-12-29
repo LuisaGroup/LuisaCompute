@@ -505,6 +505,63 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "await_takeover_call_tokens_cannot_alias_uncompiled_children"_test = [&] {
+        ScopedTempDir dir{"takeover_tokens"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache_dir{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        // Each function owns tokens 1 and 2. Lowering the parent-taken
+        // task expands this to four continuations after allocating the
+        // second task's entry and exit, before compiling its domain.
+        auto record = [] {
+            Callable<uint(uint)> first = [](UInt x) {
+                $suspend(1u, "first.a");
+                UInt y = x + 3u;
+                $suspend(2u, "first.b");
+                return y * 2u;
+            };
+            Callable<uint(uint)> second = [](UInt x) {
+                $suspend(1u, "second.a");
+                UInt y = x + 7u;
+                $suspend(2u, "second.b");
+                return y * 3u;
+            };
+            return Coroutine<void(Buffer<uint>)>{[&](BufferUInt out) {
+                const UInt i = dispatch_x();
+                UInt left = 0u, right = 0u;
+                $await {
+                    $async("left_path") { left = second(first(i)); };
+                    $async("right_path") { right = first(i + 1u); };
+                };
+                out.write(i, left + right);
+            }};
+        };
+        for (uint run = 0u; run < 2u; run++) {
+            auto task = record();
+            const auto &graph = task.graph();
+            expect(graph.spawn_edge_count() == 1u);
+            expect(graph.frame_domain_count() == 2u);
+            expect(graph.spawn_edges().front().has_stolen_job);
+            expect(graph.node_by_name("right_path", 1u) != nullptr);
+            expect(graph.node_by_name("first.a", 0u) != nullptr);
+            expect(graph.node_by_name("first.a", 1u) != nullptr);
+            expect(graph.node_by_name("second.b", 0u) != nullptr);
+            constexpr uint count = 37u;
+            auto output = device.create_buffer<uint>(count);
+            luisa::vector<uint> values(count, 0xdeadbeefu);
+            WavefrontCoroSchedulerConfig config;
+            config.thread_count = 13u;
+            config.child_frame_capacity = 3u;
+            WavefrontCoroScheduler scheduler{device, task, config};
+            stream << output.copy_from(luisa::span{values});
+            stream << scheduler(output).dispatch(count);
+            stream << output.copy_to(luisa::span{values}) << synchronize();
+            for (uint i = 0u; i < count; ++i) {
+                expect(values[i] == ((i + 3u) * 2u + 7u) * 3u + (i + 4u) * 2u) << "lane " << i;
+            }
+        }
+    };
+
     "queue_hints_follow_boundary_exports_through_calls_and_cache"_test = [&] {
         ScopedTempDir dir{"boundary_hints"};
         auto path = dir.narrow();

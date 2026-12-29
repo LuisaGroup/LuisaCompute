@@ -117,7 +117,7 @@ struct PostSpawnUsage {
 struct XIRModuleCloneContext {
     xir::Module *src_module{nullptr};
     xir::Module *dst_module{nullptr};
-    SpawnTokenAllocator *token_allocator{nullptr};
+    xir::CoroTokenAllocator *token_allocator{nullptr};
     luisa::unordered_map<const xir::Function *, xir::Function *> func_map;
     luisa::unordered_map<const xir::Constant *, xir::Constant *> const_map;
     luisa::unordered_map<const xir::Undefined *, xir::Undefined *> undef_map;
@@ -143,14 +143,6 @@ void clone_task_region(
     xir::BasicBlock *continuation,
     xir::BasicBlock *entry,
     xir::BasicBlock *exit) noexcept;
-
-[[nodiscard]] xir::CoroSuspendInst *clone_suspend_with_token(
-    xir::CoroSuspendInst *sp,
-    uint32_t new_token) noexcept;
-
-[[nodiscard]] xir::CoroResumeInst *clone_resume_with_token(
-    xir::CoroResumeInst *rs,
-    uint32_t new_token) noexcept;
 
 void erase_dead_callables(
     xir::Module *module,

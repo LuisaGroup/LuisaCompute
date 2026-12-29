@@ -13,51 +13,6 @@
 
 namespace luisa::compute::detail {
 
-void SpawnTokenAllocator::reserve_existing_tokens(const xir::Module *module) noexcept {
-    if (module == nullptr) { return; }
-    for (auto *f : module->function_list()) {
-        reserve_existing_tokens(f);
-    }
-}
-
-void SpawnTokenAllocator::reserve_existing_tokens(const xir::Function *function) noexcept {
-    if (function == nullptr) { return; }
-    if (auto *def = function->definition()) {
-        for (auto *bb : def->basic_blocks()) {
-            for (auto *inst : bb->instructions()) {
-                if (inst->isa<xir::CoroSuspendInst>()) {
-                    reserve(static_cast<const xir::CoroSuspendInst *>(inst)->token());
-                } else if (inst->isa<xir::CoroResumeInst>()) {
-                    reserve(static_cast<const xir::CoroResumeInst *>(inst)->token());
-                }
-            }
-        }
-    }
-}
-
-void SpawnTokenAllocator::reserve(uint32_t token) noexcept {
-    constexpr uint32_t kCoroTerminalToken = 0xFFFFFFFFu;
-    if (token != 0u && token != kCoroTerminalToken) {
-        _used.emplace(token);
-    }
-}
-
-bool SpawnTokenAllocator::is_reserved(uint32_t token) const noexcept {
-    return token != 0u && _used.contains(token);
-}
-
-uint32_t SpawnTokenAllocator::allocate() noexcept {
-    constexpr uint32_t kCoroTerminalToken = 0xFFFFFFFFu;
-    while (_next != kCoroTerminalToken && _used.contains(_next)) {
-        ++_next;
-    }
-    LUISA_ASSERT(_next != kCoroTerminalToken,
-                 "Coroutine spawn token space is exhausted.");
-    auto tok = _next++;
-    _used.emplace(tok);
-    return tok;
-}
-
 static void build_child_domain(
     xir::Module *module,
     const SpawnSiteDesc &site_rec,
@@ -68,7 +23,7 @@ static void build_child_domain(
     luisa::span<const TopRootArgumentSpec> top_root_arguments,
     luisa::span<const size_t> resource_root_arg_index,
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves,
-    SpawnTokenAllocator &token_allocator) noexcept {
+    xir::CoroTokenAllocator &token_allocator) noexcept {
     auto child_mod = luisa::make_unique<xir::Module>();
     auto *child_root = child_mod->create_callable(nullptr);
     child_root->set_name(luisa::format("__luisa_spawn_child_root_s{}_j{}",
@@ -260,7 +215,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
     xir::Module *module,
     xir::Function *coro_func,
     luisa::span<const TopRootArgumentSpec> top_root_arguments,
-    SpawnTokenAllocator &token_allocator,
+    xir::CoroTokenAllocator &token_allocator,
     const xir::XIRPassVerificationTransaction *verification_transaction,
     bool verify_intermediate_xir,
     size_t &next_site_global_id) noexcept {
@@ -282,10 +237,6 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         ++cur_arg_idx;
     }
 
-    // The module scan predates shared callable lowering. Its fresh local
-    // suspension IDs must be occupied before allocating admission and join
-    // tokens, or two unrelated continuations can acquire the same ID.
-    token_allocator.reserve_existing_tokens(coro_func);
     for (;;) {
         auto site_desc = find_spawn_site(def);
         auto *spawn = site_desc.group;
@@ -633,7 +584,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         }
 
         if (steal_first) {
-            auto sub_call_info = xir::coro_call_pass_run_on_function(coro_func);
+            auto sub_call_info = xir::coro_call_pass_run_on_function(coro_func, token_allocator);
             result.extra_coro_call_count += sub_call_info.callable_count;
             auto destr_info = xir::destructure_cfg_pass_run_on_function(
                 coro_func,
@@ -642,55 +593,11 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             result.nested_pass_boundary_verifier_count += destr_info.boundary_verifier_count;
             LUISA_ASSERT(destr_info.succeeded(),
                          "Destructuring stolen $await job inside coroutine failed.");
-            token_allocator.reserve_existing_tokens(coro_func);
         }
     }
 
     if (!result.sites.empty()) { erase_dead_callables(module, coro_func); }
     return result;
-}
-
-void coro_spawn_ensure_unique_domain_tokens(
-    xir::Function *coro_func,
-    SpawnTokenAllocator &token_allocator,
-    luisa::unordered_set<uint32_t> &reserved_elsewhere) noexcept {
-    if (coro_func == nullptr || coro_func->definition() == nullptr) { return; }
-    auto *def = coro_func->definition();
-    luisa::unordered_map<uint32_t, uint32_t> remapped;
-    luisa::vector<xir::CoroSuspendInst *> suspends;
-    luisa::vector<xir::CoroResumeInst *> resumes;
-    for (auto *bb : def->basic_blocks()) {
-        for (auto *inst : bb->instructions()) {
-            if (inst->isa<xir::CoroSuspendInst>()) {
-                auto *sp = static_cast<xir::CoroSuspendInst *>(inst);
-                if (reserved_elsewhere.contains(sp->token())) {
-                    suspends.emplace_back(sp);
-                } else {
-                    token_allocator.reserve(sp->token());
-                    reserved_elsewhere.emplace(sp->token());
-                }
-            } else if (inst->isa<xir::CoroResumeInst>()) {
-                auto *rs = static_cast<xir::CoroResumeInst *>(inst);
-                if (reserved_elsewhere.contains(rs->token())) {
-                    resumes.emplace_back(rs);
-                }
-            }
-        }
-    }
-    for (auto *sp : suspends) {
-        auto old_tok = sp->token();
-        auto [it, ins] = remapped.try_emplace(old_tok, 0u);
-        if (ins) {
-            it->second = token_allocator.allocate();
-            reserved_elsewhere.emplace(it->second);
-        }
-        static_cast<void>(clone_suspend_with_token(sp, it->second));
-    }
-    for (auto *rs : resumes) {
-        if (auto it = remapped.find(rs->token()); it != remapped.end()) {
-            static_cast<void>(clone_resume_with_token(rs, it->second));
-        }
-    }
 }
 
 }// namespace luisa::compute::detail
