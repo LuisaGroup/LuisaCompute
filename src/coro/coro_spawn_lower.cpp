@@ -372,7 +372,7 @@ void analyze_job_capture_accesses(
     luisa::span<const uint32_t> job_capture_indices,
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves,
     luisa::vector<CaptureLeafAccess> &out_access_by_capture) noexcept {
-    out_access_by_capture.assign(site_captures.size(), {});
+    out_access_by_capture.assign(site_captures.size(), CaptureLeafAccess{});
     for (size_t c = 0u; c < site_captures.size(); ++c) {
         out_access_by_capture[c].read_leaves.assign(capture_leaves[c].size(), 0u);
         out_access_by_capture[c].write_leaves.assign(capture_leaves[c].size(), 0u);
