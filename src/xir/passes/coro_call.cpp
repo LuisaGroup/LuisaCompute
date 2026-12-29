@@ -279,11 +279,9 @@ public:
                         b.br(r.return_dispatch->parent_block());
                     } else if (inst->isa<CoroSuspendInst>()) {
                         auto *s = static_cast<CoroSuspendInst *>(inst);
-                        luisa::vector<luisa::string> names;
                         luisa::vector<Value *> exports, bindings;
                         luisa::vector<CoroSuspendExtensionPtr> extensions;
                         for (size_t i = 0u; i < s->frame_export_count(); ++i) {
-                            names.emplace_back(luisa::format("callable{}.{}", r.id, s->frame_export_name(i)));
                             exports.emplace_back(r.resolve(s->frame_export_value(i)));
                         }
                         for (auto &&extension : s->extensions()) { extensions.emplace_back(extension->clone()); }
@@ -291,7 +289,7 @@ public:
                         luisa::vector<Value *> bridge_vals;
                         bridge_vals.reserve(s->bridge_slot_count());
                         for (size_t i = 0u; i < s->bridge_slot_count(); ++i) { bridge_vals.emplace_back(r.resolve(s->bridge_slot_value(i))); }
-                        b.coro_suspend(r.tokens.at(s->token()), s->name(), nullptr, names, exports, std::move(extensions), bindings,
+                        b.coro_suspend(r.tokens.at(s->token()), s->name(), nullptr, s->frame_export_names(), exports, std::move(extensions), bindings,
                                        s->bridge_slot_accesses(), bridge_vals);
                     } else if (inst->isa<CoroResumeInst>()) {
                         b.coro_resume(r.tokens.at(static_cast<CoroResumeInst *>(inst)->token()), nullptr);

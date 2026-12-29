@@ -795,49 +795,13 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
     const uint async_slot_count = has_d0_ext ? clamped_async_slots : 0u;
     const uint total_token_count = queue_count + async_slot_count;
 
-    // Resolve hint sort availability identically to WavefrontCoroScheduler::_create_shader.
-    size_t valid_hints = 0u;
-    for (const auto &name : config.hint_fields) {
-        if (const auto *node = graph.node_by_name(name)) {
-            if (node->index != 0u && node->index < nc) { ++valid_hints; }
-        }
-    }
-    size_t hint_field_index = static_cast<size_t>(-1);
-    if (valid_hints != 0u) {
-        for (size_t i = 0u; i < root_frame.frame_field_count(); ++i) {
-            if (root_frame.frame_field_name(i) == "coro_hint") {
-                hint_field_index = i;
-                break;
-            }
-        }
-        if (hint_field_index == static_cast<size_t>(-1) ||
-            root_frame.frame_field_type(hint_field_index) != Type::of<uint>()) {
-            valid_hints = 0u;
-            hint_field_index = static_cast<size_t>(-1);
-        }
-    }
-    uint hint_key_range = 0u;
-    if (valid_hints != 0u) {
-        uint partition_count = 1u;
-        if (config.hint_partition_size != 0u) {
-            partition_count =
-                config.thread_count / config.hint_partition_size +
-                static_cast<uint>(config.thread_count % config.hint_partition_size != 0u);
-        }
-        hint_key_range = static_cast<uint>(
-            static_cast<uint64_t>(std::max(config.hint_range, 1u)) * partition_count);
-        if (hint_key_range > radix_sort::hist_block_size &&
-            device_warp_size != radix_sort::warp_size) {
-            valid_hints = 0u;
-        }
-    }
-    const bool has_hint_sort = valid_hints != 0u;
+    auto hints = WavefrontHintPlan::resolve(graph, root_frame, nc, config, device_warp_size);
     const bool use_token_sort =
         config.gather_by_sorting && !config.incremental_continuation_counts;
-    const bool use_sort = use_token_sort || has_hint_sort;
+    const bool use_sort = use_token_sort || hints.enabled();
     const uint sort_max_digit = std::max<uint>(
         total_token_count,
-        std::min<uint>(hint_key_range, radix_sort::hist_block_size));
+        std::min<uint>(hints.key_range, radix_sort::hist_block_size));
 
     CoroFrameStorageLayout frame_layout;
     if (!config.global_memory_soa) {
@@ -846,8 +810,8 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
         frame_layout = CoroFrameStorageLayout::make_runtime_soa(root_frame, config.thread_count);
     } else {
         luisa::vector<size_t> standalone_fields{6u};
-        if (has_hint_sort && hint_field_index != static_cast<size_t>(-1)) {
-            coro_frame_append_unique(standalone_fields, hint_field_index);
+        for (auto field : hints.fields) {
+            coro_frame_append_unique(standalone_fields, field);
         }
         if (has_spawn) {
             for (size_t f : md_plan.d0_extra_standalone_fields) {

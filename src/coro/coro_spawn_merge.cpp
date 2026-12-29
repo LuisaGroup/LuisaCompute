@@ -509,6 +509,7 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
             for (auto &ext : b.extensions) {
                 copy.extensions.emplace_back(ext == nullptr ? nullptr : ext->clone());
             }
+            copy.exports = b.exports;
             copy.bindings = b.bindings;
             copy.source_store = b.source_store;
             copy.target_live = b.target_live;

@@ -633,6 +633,7 @@ public:
             lhs.token != rhs.token ||
             lhs.exit_block != rhs.exit_block ||
             lhs.is_suspend != rhs.is_suspend ||
+            lhs.exports != rhs.exports ||
             !same_suspend_extension_owner(
                 lhs.extension_owner, rhs.extension_owner) ||
             lhs.extension_binding_frame_value_indices !=
@@ -1044,6 +1045,13 @@ public:
             !coexisting_frame_values_are_disjoint(
                 edge.target_live_frame_value_indices)) {
             return false;
+        }
+        for (auto &item : edge.exports) {
+            if (!edge.is_suspend || item.name.empty() || item.frame_value_index >= result.frame_values.size() ||
+                std::find(edge.store_frame_value_indices.begin(), edge.store_frame_value_indices.end(),
+                          item.frame_value_index) == edge.store_frame_value_indices.end()) {
+                return false;
+            }
         }
         if (edge.extension_owner.binding_values.size() !=
                 edge.extension_binding_frame_value_indices.size() ||

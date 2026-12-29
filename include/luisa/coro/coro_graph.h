@@ -201,6 +201,11 @@ public:
     /// complete extension objects and their typed slot projections remain
     /// one-to-one with the source suspension site.
     struct Boundary {
+        struct Export {
+            luisa::string name;
+            CoroSlotAccess value;
+        };
+        luisa::vector<Export> exports;
         size_t index{0u};
         size_t from_index{0u};
         size_t to_index{0u};
@@ -275,6 +280,10 @@ public:
     [[nodiscard]] size_t boundary_count() const noexcept {
         return _boundaries.size();
     }
+    /// A queue observes a field only when every incoming suspension
+    /// exports the same name, logical type and physical projection.
+    [[nodiscard]] luisa::optional<size_t> exported_field(
+        size_t node_index, luisa::string_view name, const Type *type) const noexcept;
     [[nodiscard]] const Boundary &boundary(size_t index) const noexcept {
         return _boundaries[index];
     }

@@ -17,6 +17,7 @@
 #include <luisa/coro/schedulers/persistent_threads.h>
 #include <luisa/coro/schedulers/state_machine.h>
 #include <luisa/coro/schedulers/wavefront.h>
+#include <luisa/coro/schedulers/graph_wavefront.h>
 #include <luisa/dsl/coro_func.h>
 #include <luisa/dsl/sugar.h>
 
@@ -501,6 +502,117 @@ int main(int argc, char *argv[]) {
         stream << output.copy_to(luisa::span{values}) << synchronize();
         for (uint i = 0u; i < count; ++i) {
             expect(values[i] == (i + 3u) * 4u + 5u) << "lane " << i;
+        }
+    };
+
+    "queue_hints_follow_boundary_exports_through_calls_and_cache"_test = [&] {
+        ScopedTempDir dir{"boundary_hints"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache_dir{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+
+        auto record = [](bool siblings) {
+            Callable<uint(uint)> helper = [](UInt x) {
+                Expr<uint> hint = (x * 3u) & 7u;
+                $suspend("nested_key", coro_frame_export("second_value", hint),
+                         coro_frame_export("coro_hint", hint));
+                return x + hint;
+            };
+            return Coroutine<void(Buffer<uint>)>{[&](BufferUInt out) {
+                UInt i = dispatch_x();
+                UInt key = (7u - i) & 7u;
+                $suspend("root_key", coro_frame_export("coro_hint", key));
+                UInt v = helper(i);
+                // Both keys can be physically live here. Neither was exported
+                // at this suspension, and a debug label must not authorize it.
+                UInt debug = v + 2u;
+                debug.set_name("coro_hint");
+                $suspend("no_key");
+                UInt extra = 0u;
+                if (siblings) {
+                    $await {
+                        $async("use_debug") { extra = debug; };
+                        $async("use_key") {
+                            $suspend("after_fork");
+                            out.write(i, key + v);
+                        };
+                    };
+                } else {
+                    extra = debug;
+                    out.write(i, key + v);
+                }
+                out.write(i, out.read(i) + extra);
+            }};
+        };
+        constexpr uint n = 73u;
+        auto out = device.create_buffer<uint>(n);
+        auto verify = [&](auto &scheduler) {
+            std::array<uint, n> got{};
+            stream << out.copy_from(got.data());
+            stream << scheduler(out).dispatch(n);
+            stream << out.copy_to(got.data()) << synchronize();
+            for (uint i = 0u; i < n; ++i) {
+                auto v = i + ((i * 3u) & 7u);
+                expect(got[i] == ((7u - i) & 7u) + 2u * v + 2u) << i;
+            }
+        };
+        for (auto siblings : {false, true}) {
+            for (uint round = 0u; round < 2u; ++round) {
+                auto task = record(siblings);
+                auto &g = task.graph();
+                auto index = [&](auto name) {
+                    auto *node = g.node_by_name(name, 0u);
+                    expect(node != nullptr) << fatal;
+                    return node->index;
+                };
+                auto outer = index("root_key");
+                auto inner = index("nested_key");
+                auto plain = index("no_key");
+                auto a = g.exported_field(outer, "coro_hint", Type::of<uint>());
+                auto b = g.exported_field(inner, "coro_hint", Type::of<uint>());
+                expect(a.has_value() && b.has_value()) << fatal;
+                expect(*a != *b);
+                expect(b == g.exported_field(inner, "second_value", Type::of<uint>()));
+                expect(!g.exported_field(inner, "coro_hint", Type::of<float>()).has_value());
+                expect(!g.exported_field(plain, "coro_hint", Type::of<uint>()).has_value());
+                WavefrontCoroSchedulerConfig cfg;
+                cfg.thread_count = 37u;
+                cfg.child_frame_capacity = 3u;
+                cfg.hint_range = 8u;
+                cfg.hint_fields = {"root_key", "nested_key", "no_key", "nested_key"};
+                cfg.report_stats = true;
+                cfg.global_memory_soa = true;
+                using Wave = WavefrontCoroScheduler<Buffer<uint>>;
+                auto quote = Wave::quote_device_memory(device, task, cfg);
+                Wave wave{device, task, cfg};
+                expect(wave.config().hint_fields.size() == 2u);
+                expect(quote == wave.planned_device_memory_usage());
+                verify(wave);
+                expect(quote == wave.device_memory_usage());
+                auto &&stats = wave.last_dispatch_stats().continuations;
+                expect(stats[outer].hint_sort_count > 0u);
+                expect(stats[inner].hint_sort_count > 0u);
+                expect(stats[plain].hint_sort_count == 0u);
+                if (siblings) { continue; }
+                using Graph = GraphWavefrontCoroScheduler<Buffer<uint>>;
+                GraphWavefrontCoroSchedulerConfig policy;
+                policy.thread_count = cfg.thread_count;
+                policy.hint_fields = cfg.hint_fields;
+                policy.hint_range = cfg.hint_range;
+                policy.tail_megakernel_threshold = 0u;
+                policy.selective_scheduling = true;
+                policy.counter_readback_batch_size = 1u;
+                policy.counter_readback_pipeline_depth = 1u;
+                auto graph_quote = Graph::quote_device_memory(device, task, policy);
+                Graph graph{device, task, policy};
+                expect(graph.config().hint_fields.size() == 2u);
+                verify(graph);
+                expect(graph_quote == graph.device_memory_usage());
+                auto &&counts = graph.last_dispatch_stats().continuation_hint_sort_count;
+                expect(counts[outer] > 0u);
+                expect(counts[inner] > 0u);
+                expect(counts[plain] == 0u);
+            }
         }
     };
 

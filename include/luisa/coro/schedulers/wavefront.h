@@ -17,7 +17,7 @@
 #include <luisa/coro/schedulers/detail/token_index.h>
 #include <luisa/coro/schedulers/detail/wavefront_multidomain.h>
 #include <luisa/coro/coro_scheduler.h>
-#include <luisa/coro/radix_sort.h>
+#include <luisa/coro/schedulers/detail/wavefront_hint.h>
 #include <luisa/coro/schedulers/wavefront_auxiliary.h>
 #include <luisa/coro/schedulers/wavefront_extension.h>
 #include <luisa/coro/schedulers/wavefront_extension_batch.h>
@@ -191,6 +191,7 @@ struct WavefrontCoroContinuationStats {
     uint64_t dispatch_count{0u};
     uint64_t executed_count{0u};
     uint peak_queued_count{0u};
+    uint64_t hint_sort_count{0u};
 };
 
 struct WavefrontCoroAuxiliaryStats {
@@ -405,11 +406,10 @@ private:
     Buffer<uint> _sort_index;
     radix_sort::temp_storage _sort_temp_storage;
     radix_sort::instance<ByteBuffer, uint> _sort_token;
-    radix_sort::instance<Buffer<uint>, ByteBuffer, uint, uint, uint>
-        _sort_hint;
+    detail::WavefrontHintPlan _hint_plan;
+    luisa::vector<detail::WavefrontHintPlan::Sort> _hint_sorts;
     luisa::vector<uint> _host_count;
     luisa::vector<uint> _host_offset;
-    luisa::vector<bool> _have_hint;
     luisa::vector<bool> _block_local_sort_at;
     luisa::vector<bool> _refill_at;
     luisa::vector<bool> _collect_at;
@@ -495,8 +495,6 @@ private:
     luisa::vector<luisa::vector<ExtensionRoute>> _side_extension_routes;
     luisa::vector<RegisteredAuxiliaryWork> _auxiliary_work;
     Device *_device{nullptr};
-    size_t _hint_field_index{static_cast<size_t>(-1)};
-    uint _hint_key_range{0u};
     uint _continuation_count{0u};
     uint _d0_ext_queue_end{0u};
     uint _queue_count{0u};
@@ -508,7 +506,6 @@ private:
     uint _initialized_frame_capacity{0u};
     uint _identity_initialized_count{0u};
     uint _deterministic_entry_target{0u};
-    bool _has_hint_sort{false};
     bool _has_block_local_sort{false};
     bool _gather_selected_4x{false};
     bool _tail_unroll_supported{false};
@@ -550,21 +547,6 @@ private:
         value |= value >> 8u;
         value |= value >> 16u;
         return value + 1u;
-    }
-
-    [[nodiscard]] static auto _find_frame_field_index(const CoroFrameDesc &desc, luisa::string_view name) noexcept {
-        auto index = desc.field_index(name);
-        return index == static_cast<size_t>(-1) ?
-                   index :
-                   CoroFrameDesc::reserved_field_count + index;
-    }
-
-    [[nodiscard]] auto _valid_hint_field_count() const noexcept {
-        auto count = 0u;
-        for (auto hint : _have_hint) {
-            if (hint) { count++; }
-        }
-        return count;
     }
 
     [[nodiscard]] static bool _is_target_token_member(
@@ -1168,7 +1150,6 @@ private:
         _resume_kernels.resize(nc);
         _host_count.resize(_total_token_count);
         _host_offset.resize(_total_token_count);
-        _have_hint.resize(_queue_count, false);
         _block_local_sort_at.resize(_queue_count, false);
         _refill_at.resize(_queue_count, false);
         _collect_at.resize(_queue_count, false);
@@ -1209,21 +1190,9 @@ private:
             _collect_at[node->index] = true;
         }
 
-        luisa::vector<luisa::string> valid_hint_fields;
-        valid_hint_fields.reserve(_config.hint_fields.size());
-        for (auto &name : _config.hint_fields) {
-            if (auto node = coro.graph().node_by_name(name)) {
-                if (node->index == 0u || node->index >= nc) {
-                    LUISA_WARNING("Coroutine hint field '{}' resolves to invalid node {}; hint disabled.", name, node->index);
-                } else {
-                    _have_hint[node->index] = true;
-                    valid_hint_fields.emplace_back(name);
-                }
-            } else {
-                LUISA_WARNING("Coroutine hint field '{}' does not match a suspend name; hint disabled.", name);
-            }
-        }
-        _config.hint_fields = std::move(valid_hint_fields);
+        _hint_plan = detail::WavefrontHintPlan::resolve(
+            coro.graph(), coro.frame(), nc, _config, device.compute_warp_size());
+        _config.hint_fields = std::move(_hint_plan.names);
         using BucketBuilder = decltype(WavefrontCoroBlockSort::bucket);
         luisa::vector<std::pair<uint, BucketBuilder>> bucket_builders;
         if (device.compute_warp_size() == 32u && _config.incremental_continuation_counts) {
@@ -1242,64 +1211,10 @@ private:
         _has_block_local_sort = !bucket_builders.empty();
         const auto slots = std::clamp(_config.block_local_sort_tile_slots, 1024u, 32768u);
         _config.block_local_sort_tile_slots = (slots + 1023u) & ~1023u;
-        if (auto hint_count = _valid_hint_field_count(); hint_count != 0u) {
-            _hint_field_index = _find_frame_field_index(coro.frame(), "coro_hint");
-            if (_hint_field_index == static_cast<size_t>(-1)) {
-                LUISA_WARNING("WavefrontCoroSchedulerConfig hint requires a uint frame value explicitly exported as 'coro_hint'; disabled.");
-                std::fill(_have_hint.begin(), _have_hint.end(), false);
-                _config.hint_fields.clear();
-            } else if (coro.frame().frame_field_type(_hint_field_index) != Type::of<uint>()) {
-                LUISA_WARNING("Coroutine frame export 'coro_hint' must be uint; disabled.");
-                std::fill(_have_hint.begin(), _have_hint.end(), false);
-                _config.hint_fields.clear();
-            }
-        }
-        // Small hint ranges use the subgroup-independent bucket path. Larger
-        // ranges use one-sweep radix sorting, whose rank construction is
-        // explicitly defined for 32-lane subgroups. Hint sorting is only a
-        // scheduling optimization, so disable that hint when the device does
-        // not satisfy the algorithmic precondition; coroutine semantics and
-        // token gathering remain unchanged.
-        if (_valid_hint_field_count() != 0u) {
-            LUISA_ASSERT(
-                _config.hint_range != 0u,
-                "Wavefront hint range must be a positive exclusive bound.");
-            auto partition_count = 1u;
-            if (_config.hint_partition_size != 0u) {
-                partition_count =
-                    _config.thread_count /
-                        _config.hint_partition_size +
-                    static_cast<uint>(
-                        _config.thread_count %
-                            _config.hint_partition_size !=
-                        0u);
-            }
-            auto key_range =
-                static_cast<uint64_t>(std::max(_config.hint_range, 1u)) *
-                partition_count;
-            LUISA_ASSERT(
-                key_range <= std::numeric_limits<uint>::max(),
-                "Wavefront composite hint range {} x {} exceeds uint.",
-                _config.hint_range, partition_count);
-            _hint_key_range = static_cast<uint>(key_range);
-        }
-        if (_valid_hint_field_count() != 0u &&
-            _hint_key_range > radix_sort::hist_block_size &&
-            device.compute_warp_size() != radix_sort::warp_size) {
-            LUISA_WARNING(
-                "Wavefront coroutine hint sorting over range {} requires "
-                "{}-lane subgroups, but the device reports {}; hint sorting "
-                "is disabled.",
-                _hint_key_range, radix_sort::warp_size,
-                device.compute_warp_size());
-            std::fill(_have_hint.begin(), _have_hint.end(), false);
-            _config.hint_fields.clear();
-        }
-        _has_hint_sort = _valid_hint_field_count() != 0u;
         auto use_token_sort =
             _config.gather_by_sorting &&
             !_config.incremental_continuation_counts;
-        auto use_sort = use_token_sort || _has_hint_sort;
+        auto use_sort = use_token_sort || _hint_plan.enabled();
 
         auto queue_relocation_fields = _frame_io_plan.relocation_fields;
         queue_relocation_fields.resize(nc);
@@ -1339,10 +1254,8 @@ private:
                     coro.frame(), _config.thread_count);
             } else {
                 luisa::vector<size_t> standalone_fields{6u};
-                if (_has_hint_sort &&
-                    _hint_field_index != static_cast<size_t>(-1)) {
-                    coro_frame_append_unique(
-                        standalone_fields, _hint_field_index);
+                for (auto field : _hint_plan.fields) {
+                    coro_frame_append_unique(standalone_fields, field);
                 }
                 if (has_spawn) {
                     for (size_t f : _md_plan.d0_extra_standalone_fields) {
@@ -1454,7 +1367,7 @@ private:
             relocation_partition.residual_fields);
         const uint sort_max_digit = std::max<uint>(
             _total_token_count,
-            std::min<uint>(_hint_key_range, radix_sort::hist_block_size));
+            std::min<uint>(_hint_plan.key_range, radix_sort::hist_block_size));
         const auto buf_spec = detail::build_wavefront_coro_buffer_spec(
             detail::WavefrontCoroBufferSpecInput{
                 .md_plan = _md_plan,
@@ -1567,49 +1480,9 @@ private:
                 1u, _total_token_count, 0u, 31u,
                 "wavefront_token_sort", true, _config.shader_option};
         }
-        if (_has_hint_sort) {
-            Callable<uint(uint, Buffer<uint>, ByteBuffer, uint, uint, uint)>
-                keep_index = [](
-                                 UInt index, BufferUInt values,
-                                 ByteBufferVar, UInt, UInt, UInt) noexcept {
-                    return values.read(index);
-                };
-            Callable<uint(uint, Buffer<uint>, ByteBuffer, uint, uint, uint)>
-                get_coro_hint =
-                    [layout = _frame_layout,
-                     soa = _config.global_memory_soa,
-                     hint_field_index = static_cast<uint>(_hint_field_index)](
-                        UInt index, BufferUInt values,
-                        ByteBufferVar frame_buf, UInt frame_capacity,
-                        UInt hint_range, UInt partition_size) noexcept {
-                        auto frame_index = values.read(index);
-                        auto hint = coro_frame_read_field<uint>(
-                            frame_buf, frame_index, frame_capacity,
-                            layout, soa, hint_field_index);
-                        auto partition = def(0u);
-                        $if (partition_size != 0u) {
-                            partition = frame_index / partition_size;
-                        };
-                        return hint + partition * hint_range;
-                    };
-            if (_hint_key_range <= radix_sort::hist_block_size) {
-                auto hint_digit = std::max<uint>(_hint_key_range, 1u);
-                _sort_hint = radix_sort::instance<
-                    Buffer<uint>, ByteBuffer, uint, uint, uint>{
-                    device, _config.thread_count, _sort_temp_storage,
-                    &get_coro_hint, &keep_index, &get_coro_hint,
-                    1u, hint_digit, 0u, 31u,
-                    "wavefront_hint_sort", true, _config.shader_option};
-            } else {
-                auto high_bit = 0u;
-                while ((_hint_key_range >> high_bit) != 1u) { high_bit++; }
-                _sort_hint = radix_sort::instance<
-                    Buffer<uint>, ByteBuffer, uint, uint, uint>{
-                    device, _config.thread_count, _sort_temp_storage,
-                    &get_coro_hint, &keep_index, &get_coro_hint,
-                    0u, radix_sort::hist_block_size, 0u, high_bit,
-                    "wavefront_hint_sort", true, _config.shader_option};
-            }
+        if (_hint_plan.enabled()) {
+            _hint_sorts = _hint_plan.compile(device, _frame_layout, _config,
+                                             _sort_temp_storage, "wavefront_hint_sort");
         }
 
         const auto warp_aggregate_counts = device.compute_warp_size() == 32u;
@@ -3382,14 +3255,16 @@ private:
         }
     }
 
-    [[nodiscard]] auto _encode_sort_hint_range(CommandList &commands, uint offset, uint count) noexcept {
+    [[nodiscard]] auto _encode_sort_hint_range(CommandList &commands, size_t node, uint offset, uint count) noexcept {
         BufferView<uint> indices[2] = {
             _resume_index.view().subview(offset, count),
             _sort_index.view().subview(offset, count)};
         BufferView<uint> keys[2] = {
             _sort_key[0].view().subview(offset, count),
             _sort_key[1].view().subview(offset, count)};
-        return _sort_hint.encode_sort_switch(commands, keys, indices, count,
+        ++_last_dispatch_stats.continuations[node].hint_sort_count;
+        auto &sort = _hint_sorts[_hint_plan.sort_by_node[node]];
+        return sort.encode_sort_switch(commands, keys, indices, count,
                                              _resume_index.view().subview(offset, count),
                                              _frame_buffer, _config.thread_count,
                                              _config.hint_range,
@@ -3627,6 +3502,7 @@ private:
         _last_dispatch_stats.time_budget_overlap_waits = 0u;
         for (auto &continuation : _last_dispatch_stats.continuations) {
             continuation.dispatch_count = 0u;
+            continuation.hint_sort_count = 0u;
             continuation.executed_count = 0u;
             continuation.peak_queued_count = 0u;
         }
@@ -4052,7 +3928,7 @@ private:
             if (is_queue_async_unavailable(q)) { return false; }
             const auto owner = queue_owner(q);
             if (owner >= nc || logical_members[owner] != 1u || !drain_dependencies[owner].empty()) { return false; }
-            if (_has_hint_sort && owner < _have_hint.size() && _have_hint[owner]) {
+            if (_hint_plan.at(owner)) {
                 return false;
             }
             if (q >= nc) {
@@ -4076,7 +3952,7 @@ private:
             _config.largest_continuation_first &&
             _config.incremental_continuation_counts &&
             _config.fused_continuation_counts &&
-            !_has_hint_sort;
+            !_hint_plan.enabled();
         if (tail_unroll_graph_eligible) {
             for (const auto &reg : _extension_stages) {
                 if (reg.handler != nullptr &&
@@ -4207,9 +4083,7 @@ private:
             if (q >= nc && q < nq_ext_end) {
                 const auto &ext_stage = _extension_stages[q - nc];
                 if (!ext_stage.before_resume_chain.empty()) {
-                    const bool has_hint = _has_hint_sort &&
-                                          continuation < _have_hint.size() &&
-                                          _have_hint[continuation];
+                    const bool has_hint = _hint_plan.at(continuation);
                     if (!has_hint) {
                         const auto &first_handler =
                             *_extension_stages[ext_stage.before_resume_chain.front()].handler;
@@ -4219,7 +4093,7 @@ private:
                     }
                 }
             } else if (count == cur_scan_count &&
-                       !(_has_hint_sort && q < _have_hint.size() && _have_hint[q]) &&
+                       !_hint_plan.at(q) &&
                        (!(_has_block_local_sort && q < _block_local_sort_at.size() && _block_local_sort_at[q]) ||
                         (iteration_count == 0u && q == _deterministic_entry_target))) {
                 if (_identity_initialized_count < _config.thread_count) {
@@ -6525,7 +6399,7 @@ private:
                                 if (fq < _queue_deferred.size() && _queue_deferred[fq] != 0u) {
                                     continue;
                                 }
-                                if (_has_hint_sort && fq < _have_hint.size() && _have_hint[fq]) {
+                                if (_hint_plan.at(fq)) {
                                     continue;
                                 }
                                 const bool is_hub =
@@ -6684,7 +6558,7 @@ private:
                                         if (fed_by_prev[fq] == 0u) { continue; }
                                         if (!_resume_kernels[fq]) { continue; }
                                         if (fq < _queue_deferred.size() && _queue_deferred[fq] != 0u) { continue; }
-                                        if (_has_hint_sort && fq < _have_hint.size() && _have_hint[fq]) { continue; }
+                                        if (_hint_plan.at(fq)) { continue; }
                                         if (logical_members[fq] > 1u ||
                                             (logical_members[fq] == 1u && _host_count[fq] == 0u)) {
                                             continue;
@@ -6851,9 +6725,7 @@ private:
                             const auto &ext_stage = _extension_stages[selected - nc];
                             if (!ext_stage.before_resume_chain.empty()) {
                                 auto continuation = _queue_continuation[selected];
-                                bool has_hint = _has_hint_sort &&
-                                                continuation < _have_hint.size() &&
-                                                _have_hint[continuation];
+                                bool has_hint = _hint_plan.at(continuation);
                                 if (!has_hint) {
                                     const auto &first_handler =
                                         *_extension_stages[ext_stage.before_resume_chain.front()].handler;
@@ -6863,7 +6735,7 @@ private:
                                 }
                             }
                         } else if (selected < nc && selected_count == scan_count &&
-                                   !(_has_hint_sort && selected < _have_hint.size() && _have_hint[selected]) &&
+                                   !_hint_plan.at(selected) &&
                                    (!(_has_block_local_sort && selected < _block_local_sort_at.size() && _block_local_sort_at[selected]) ||
                                     (selected == _deterministic_entry_target))) {
                             if (_identity_initialized_count < _config.thread_count) {
@@ -7176,8 +7048,8 @@ private:
                         };
                         if (!registered.before_resume_chain.empty()) {
                             auto continuation = _queue_continuation[i];
-                            if (_has_hint_sort && _have_hint[continuation]) {
-                                auto sorted = _encode_sort_hint_range(pending_commands, _host_offset[i], count);
+                            if (_hint_plan.at(continuation)) {
+                                auto sorted = _encode_sort_hint_range(pending_commands, continuation, _host_offset[i], count);
                                 if (sorted != 0u) {
                                     indices = _sort_index.view().subview(_host_offset[i], count);
                                 }
@@ -7281,8 +7153,8 @@ private:
                     }
                     auto count = _host_count[i];
                     if (count == 0u) { continue; }
-                    if (_has_hint_sort && _have_hint[i]) {
-                        auto sorted_index = _encode_sort_hint_range(pending_commands, _host_offset[i], count);
+                    if (_hint_plan.at(i)) {
+                        auto sorted_index = _encode_sort_hint_range(pending_commands, i, _host_offset[i], count);
                         BufferView<uint> indices[2] = {
                             _resume_index.view().subview(_host_offset[i], count),
                             _sort_index.view().subview(_host_offset[i], count)};

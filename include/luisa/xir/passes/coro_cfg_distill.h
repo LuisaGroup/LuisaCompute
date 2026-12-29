@@ -191,6 +191,14 @@ struct CoroCfgDistillResult {
         uint32_t token{0u};
         BasicBlock *exit_block{nullptr};
         bool is_suspend{false};
+        // Names are local to a static suspension. Map the exact SSA snapshot
+        // to its logical frame value before interference coloring.
+        struct Export {
+            luisa::string name;
+            size_t frame_value_index;
+            bool operator==(const Export &) const noexcept = default;
+        };
+        luisa::vector<Export> exports;
         CoroSuspendExtensionOwner extension_owner;
         // For each owner binding, the logical frame-value pieces that encode
         // it after ABI decomposition. CoroGraph projects these through slot

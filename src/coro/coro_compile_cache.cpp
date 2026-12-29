@@ -45,7 +45,7 @@ namespace coro_compile_cache_detail {
 constexpr std::array<std::byte, 8u> kCacheMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'C'}, std::byte{'O'},
     std::byte{'R'}, std::byte{'O'}, std::byte{'C'}, std::byte{0u}};
-constexpr uint32_t kCacheFormatVersion = 3u;
+constexpr uint32_t kCacheFormatVersion = 4u;
 // Also key on lowering semantics. The file format did not change, but
 // cached subroutines from earlier lowering passes must not be reused after
 // semantic fixes (merge-phi normalization, loop-redefined SSA spilling,
@@ -782,6 +782,9 @@ struct CoroCompileCacheCodec {
             if (!intern_mapping_types(je.writeback_mappings)) { return false; }
         }
         for (auto const &b : result.graph._boundaries) {
+            for (auto const &e : b.exports) {
+                if (!collect_slot_access_types(e.value, body)) { return false; }
+            }
             for (auto const &acc : b.bindings) {
                 if (!collect_slot_access_types(acc, body)) { return false; }
             }
@@ -905,6 +908,11 @@ struct CoroCompileCacheCodec {
                         }
                     }, attr.value);
                 }
+            }
+            body.write<uint32_t>(static_cast<uint32_t>(b.exports.size()));
+            for (auto const &e : b.exports) {
+                body.write_string(e.name);
+                if (!write_slot_access(e.value, body)) { return false; }
             }
             body.write<uint32_t>(static_cast<uint32_t>(b.bindings.size()));
             for (auto const &acc : b.bindings) {
@@ -1278,6 +1286,18 @@ struct CoroCompileCacheCodec {
                             std::move(bindings), std::move(attributes)));
             }
 
+            uint32_t export_count = 0u;
+            if (!r.read(export_count) || export_count > coro_compile_cache_detail::kMaxMetaCount) {
+                return false;
+            }
+            luisa::unordered_set<luisa::string> exported;
+            for (uint32_t j = 0u; j < export_count; ++j) {
+                auto &e = b.exports.emplace_back();
+                if (!r.read_string(e.name) || e.name.empty() || !exported.emplace(e.name).second ||
+                    !read_slot_access(e.value, r) || e.value.pieces().size() != 1u ||
+                    e.value.access() != CoroSuspendBindingAccess::read ||
+                    e.value.lifetime() != CoroSuspendBindingLifetime::queued) { return false; }
+            }
             uint32_t bind_count = 0u;
             if (!r.read(bind_count) || bind_count > coro_compile_cache_detail::kMaxMetaCount) {
                 return false;

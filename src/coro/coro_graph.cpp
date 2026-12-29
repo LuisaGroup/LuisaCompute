@@ -314,7 +314,32 @@ void CoroSlotAccess::_write(
     return &_nodes[it->second];
 }
 
-[[nodiscard]] const CoroGraph::Node *CoroGraph::node_by_name(luisa::string_view name) const noexcept {
+[[nodiscard]] luisa::optional<size_t> CoroGraph::exported_field(
+    size_t node_index, luisa::string_view name, const Type *type) const noexcept {
+    if (node_index >= _nodes.size() || name.empty() || type == nullptr) { return {}; }
+    luisa::optional<size_t> field;
+    auto contains = [](auto &&set, size_t value) noexcept {
+        return std::find(set.begin(), set.end(), value) != set.end();
+    };
+    for (auto &&b : _boundaries) {
+        if (b.to_index != node_index) { continue; }
+        auto it = std::find_if(b.exports.begin(), b.exports.end(),
+                               [&](auto &&e) { return e.name == name; });
+        if (it == b.exports.end() || it->value.type() != type ||
+            it->value.pieces().size() != 1u) { return {}; }
+        auto &&piece = it->value.pieces().front();
+        if (piece.logical_type != type || piece.physical_type != type ||
+            piece.bit_offset || !piece.access_chain.empty() ||
+            (field && *field != piece.field_index) ||
+            !contains(b.source_store.frame_values, piece.frame_value_index) ||
+            !contains(b.source_store.slots, piece.field_index) ||
+            !contains(_nodes[node_index].relocation_fields, piece.field_index)) { return {}; }
+        field = piece.field_index;
+    }
+    return field;
+}
+
+const CoroGraph::Node *CoroGraph::node_by_name(luisa::string_view name) const noexcept {
     auto it = _name_to_index.find(luisa::string{name});
     if (it == _name_to_index.end()) { return nullptr; }
     return &_nodes[it->second];
@@ -555,6 +580,21 @@ void CoroSlotAccess::_write(
         boundary.from_index = transition.from_scope;
         boundary.to_index = transition.to_scope;
         boundary.token = transition.token;
+        for (auto &&item : transition.exports) {
+            auto &value = cfg.frame_values[item.frame_value_index];
+            auto &slot = cfg.frame_slots[value.slot];
+            luisa::vector<CoroSlotAccess::Piece> pieces;
+            pieces.emplace_back(CoroSlotAccess::Piece{
+                .frame_value_index = item.frame_value_index,
+                .field_index = CoroFrameDesc::reserved_field_count + value.slot,
+                .access_chain = value.access_chain,
+                .logical_type = value.type,
+                .physical_type = slot.type,
+                .bit_offset = value.bit_offset});
+            boundary.exports.emplace_back(Boundary::Export{
+                item.name, CoroSlotAccess{value.type, CoroSuspendBindingAccess::read,
+                                          CoroSuspendBindingLifetime::queued, std::move(pieces)}});
+        }
         boundary.extensions = clone_extensions(
             transition.extension_owner);
 
