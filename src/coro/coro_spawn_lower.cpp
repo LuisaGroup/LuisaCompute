@@ -2342,25 +2342,42 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
                 for (auto &m : jg.shared_read_mappings) { append_uniq(parent_spawn_fields, m.parent_field_index); }
                 for (auto &m : jg.seed_mappings) { append_uniq(parent_spawn_fields, m.parent_field_index); }
             }
-            const size_t wait_node_idx = se.has_stolen_job ? *se.join_wait_node_index : se.from_node_index;
+            const size_t admit_target_idx = se.has_stolen_job ?
+                                                *se.stolen_entry_node_index :
+                                                se.after_spawn_node_index;
             auto &after_node = dst_nodes[se.after_spawn_node_index];
-            for (size_t f : parent_spawn_fields) {
-                append_uniq(dst_nodes[se.from_node_index].output_fields, f);
-                append_uniq(dst_nodes[wait_node_idx].output_fields, f);
-                append_uniq(after_node.input_fields, f);
-                append_uniq(after_node.relocation_fields, f);
-                for (auto &e : dst_edges) {
-                    if ((e.from_index == se.from_node_index && e.to_index == (se.has_stolen_job ? *se.stolen_entry_node_index : se.after_spawn_node_index)) ||
-                        (e.from_index == wait_node_idx && e.to_index == se.after_spawn_node_index)) {
-                        append_uniq(e.store_fields, f);
-                        if (e.to_index == se.after_spawn_node_index) {
-                            append_uniq(e.load_fields, f);
-                        }
+            luisa::vector<size_t> touched_from_nodes;
+            append_uniq(touched_from_nodes, se.from_node_index);
+            if (se.join_wait_node_index) {
+                append_uniq(touched_from_nodes, *se.join_wait_node_index);
+            }
+            for (auto &e : dst_edges) {
+                if (e.to_index != admit_target_idx && e.to_index != se.after_spawn_node_index) {
+                    continue;
+                }
+                append_uniq(touched_from_nodes, e.from_index);
+                for (size_t f : parent_spawn_fields) {
+                    append_uniq(dst_nodes[e.from_index].output_fields, f);
+                    append_uniq(e.store_fields, f);
+                    if (e.to_index == se.after_spawn_node_index) {
+                        append_uniq(e.load_fields, f);
                     }
                 }
+                luisa::sort(e.store_fields.begin(), e.store_fields.end());
+                luisa::sort(e.load_fields.begin(), e.load_fields.end());
             }
-            luisa::sort(dst_nodes[se.from_node_index].output_fields.begin(), dst_nodes[se.from_node_index].output_fields.end());
-            luisa::sort(dst_nodes[wait_node_idx].output_fields.begin(), dst_nodes[wait_node_idx].output_fields.end());
+            for (size_t f : parent_spawn_fields) {
+                append_uniq(dst_nodes[se.from_node_index].output_fields, f);
+                if (se.join_wait_node_index) {
+                    append_uniq(dst_nodes[*se.join_wait_node_index].output_fields, f);
+                }
+                append_uniq(after_node.input_fields, f);
+                append_uniq(after_node.relocation_fields, f);
+            }
+            for (size_t from_ni : touched_from_nodes) {
+                luisa::sort(dst_nodes[from_ni].output_fields.begin(),
+                            dst_nodes[from_ni].output_fields.end());
+            }
             luisa::sort(after_node.input_fields.begin(), after_node.input_fields.end());
             luisa::sort(after_node.relocation_fields.begin(), after_node.relocation_fields.end());
         }

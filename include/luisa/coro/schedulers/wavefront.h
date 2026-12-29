@@ -31,6 +31,11 @@
 namespace luisa::compute::coro {
 
 namespace detail {
+template<typename... Args>
+class WavefrontSpawnScheduler;
+}// namespace detail
+
+namespace detail {
 LUISA_CORO_API void coro_scheduler_compile_shaders(
     luisa::span<luisa::move_only_function<void()>> jobs, uint max_threads);
 }// namespace detail
@@ -173,6 +178,9 @@ struct WavefrontCoroSchedulerConfig {
     uint successor_chain_steps = 0u;
     uint successor_chain_min_count = 1u;
     bool successor_chain_allow_split = false;
+    // Optional child-domain frame pool capacity for multi-domain $spawn coroutines.
+    // Zero defaults to `thread_count`.
+    uint child_frame_capacity = 0u;
 };
 
 /// Host-observed work executed by one coroutine graph node during the most
@@ -436,6 +444,7 @@ private:
     luisa::vector<WavefrontCoroShaderInfo> _shader_infos;
     luisa::vector<uint> _continuation_block_sizes;
     WavefrontCoroDispatchStats _last_dispatch_stats;
+    luisa::unique_ptr<detail::WavefrontSpawnScheduler<Args...>> _spawn_scheduler;
     luisa::vector<RegisteredAuxiliaryWork> _auxiliary_work;
     Device *_device{nullptr};
     size_t _hint_field_index{static_cast<size_t>(-1)};
@@ -813,9 +822,20 @@ private:
             _shader_infos.back().stage);
     }
 
+    void _init_spawn_scheduler(Device &device, const Coro &coro) noexcept;
+    template<typename Prepare>
+    void _claim_spawn_extension_stages(Stream &stream, Prepare &prepare) noexcept;
+    void _dispatch_spawn(
+        Stream &stream, uint3 dispatch_size,
+        compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept;
+
     void _create_shader(Device &device, const Coro &coro) {
         _shader_structure_hashes.clear();
         _shader_infos.clear();
+        if (coro.graph().spawn_edge_count() != 0u) {
+            _init_spawn_scheduler(device, coro);
+            return;
+        }
         auto nc = coro.subroutine_count();
         _continuation_count = static_cast<uint>(nc);
         _continuation_block_sizes.assign(
@@ -2477,6 +2497,10 @@ private:
     template<typename Prepare>
     void _claim_extension_stages(
         Stream &stream, Prepare &prepare) noexcept {
+        if (_spawn_scheduler != nullptr) {
+            _claim_spawn_extension_stages(stream, prepare);
+            return;
+        }
         auto context = WavefrontCoroExtensionPrepareContext{
             .device = *_device,
             .stream = stream,
@@ -2963,6 +2987,10 @@ private:
     void _dispatch(
         Stream &stream, uint3 dispatch_size,
         compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept override {
+        if (_spawn_scheduler != nullptr) {
+            _dispatch_spawn(stream, dispatch_size, args...);
+            return;
+        }
         _finalize_extension_handlers();
         if (!_timeline_labels_registered && _device != nullptr &&
             _device->backend_name() == "vk" &&
@@ -6678,6 +6706,8 @@ public:
     [[nodiscard]] const CoroFrameIOPlan &frame_io_plan() const noexcept {
         return _frame_io_plan;
     }
+    [[nodiscard]] const CoroFrameStorageLayout &domain_frame_layout(
+        size_t domain_id) const noexcept;
     [[nodiscard]] uint active_frame_capacity() const noexcept { return _active_frame_capacity; }
     [[nodiscard]] const WavefrontCoroDispatchStats &
     last_dispatch_stats() const noexcept {
@@ -6702,6 +6732,8 @@ public:
     }
     void register_auxiliary_work(
         luisa::shared_ptr<AuxiliaryWork> work) noexcept {
+        LUISA_ASSERT(_spawn_scheduler == nullptr,
+                     "Wavefront auxiliary work is not supported on multi-domain $spawn coroutines.");
         LUISA_ASSERT(work != nullptr,
                      "Cannot register null wavefront auxiliary work.");
         LUISA_ASSERT(!_has_dispatched,
@@ -6816,6 +6848,7 @@ public:
     }
     WavefrontCoroScheduler(Device &device, const Coro &coro) noexcept
         : WavefrontCoroScheduler{device, coro, Config{}} {}
+    ~WavefrontCoroScheduler() noexcept override;
 };
 
 template<typename... Args>
@@ -6826,5 +6859,61 @@ template<typename... Args>
 WavefrontCoroScheduler(Device &, const Coroutine<void(Args...)> &,
                        const WavefrontCoroSchedulerConfig &)
     -> WavefrontCoroScheduler<Args...>;
+
+}// namespace luisa::compute::coro
+
+#include <luisa/coro/schedulers/detail/wavefront_spawn.h>
+
+namespace luisa::compute::coro {
+
+template<typename... Args>
+WavefrontCoroScheduler<Args...>::~WavefrontCoroScheduler() noexcept = default;
+
+template<typename... Args>
+void WavefrontCoroScheduler<Args...>::_init_spawn_scheduler(
+    Device &device, const Coro &coro) noexcept {
+    _spawn_scheduler = luisa::make_unique<detail::WavefrontSpawnScheduler<Args...>>(
+        device, coro, _config);
+    _frame_layout = _spawn_scheduler->domain_frame_layout(0u);
+    _frame_io_plan = _spawn_scheduler->domain_io_plan(0u);
+    _active_frame_capacity = _spawn_scheduler->active_frame_capacity();
+    _shader_structure_hashes.assign(
+        _spawn_scheduler->shader_structure_hashes().begin(),
+        _spawn_scheduler->shader_structure_hashes().end());
+    _shader_infos.assign(
+        _spawn_scheduler->shader_infos().begin(),
+        _spawn_scheduler->shader_infos().end());
+    _last_dispatch_stats = _spawn_scheduler->last_dispatch_stats();
+}
+
+template<typename... Args>
+template<typename Prepare>
+void WavefrontCoroScheduler<Args...>::_claim_spawn_extension_stages(
+    Stream &stream, Prepare &prepare) noexcept {
+    _spawn_scheduler->claim_extension_stages(stream, prepare);
+    _last_dispatch_stats = _spawn_scheduler->last_dispatch_stats();
+}
+
+template<typename... Args>
+void WavefrontCoroScheduler<Args...>::_dispatch_spawn(
+    Stream &stream, uint3 dispatch_size,
+    compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept {
+    _spawn_scheduler->dispatch(stream, dispatch_size, args...);
+    _active_frame_capacity = _spawn_scheduler->active_frame_capacity();
+    _last_dispatch_stats = _spawn_scheduler->last_dispatch_stats();
+    _has_dispatched = true;
+}
+
+template<typename... Args>
+const CoroFrameStorageLayout &
+WavefrontCoroScheduler<Args...>::domain_frame_layout(size_t domain_id) const noexcept {
+    if (_spawn_scheduler != nullptr) {
+        return _spawn_scheduler->domain_frame_layout(domain_id);
+    }
+    LUISA_ASSERT(domain_id == 0u,
+                 "Single-domain coroutine has no domain {}.",
+                 domain_id);
+    return _frame_layout;
+}
 
 }// namespace luisa::compute::coro
