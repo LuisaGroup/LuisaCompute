@@ -23,6 +23,7 @@
 #include <luisa/xir/passes/coro_split.h>
 #include <luisa/xir/passes/destructure_cfg.h>
 #include <luisa/xir/passes/dom_tree.h>
+#include <luisa/xir/passes/reg2mem.h>
 #include <luisa/xir/verifier.h>
 
 #include <algorithm>
@@ -2319,6 +2320,182 @@ void reg_coro_split() {
             }
             expect(max_scalar_stores >= 2u);
             expect(max_scalar_loads >= 2u);
+        }
+    };
+
+    "rematerializes_non_dominating_in_scope_replayable_value_across_loop_backedge"_test = [] {
+        // Reproduces a loop-carried suspend where a replayable struct-argument
+        // extract is defined in `pre_suspend` (which is also reachable via the
+        // loop back-edge inside the resume scope) and used in `use_bb` after
+        // `resume_bb`. When DFS clones `pre_suspend` before `use_bb` via the
+        // skip-branch back-edge, `CoroSplitValueResolver` must NOT return the
+        // non-dominating `_value_map` clone from `pre_suspend`; it must
+        // rematerialize locally so SSA dominance holds and `reg2mem` never
+        // produces an uninitialized cross-block spill.
+        Module m;
+        BasicBlock *entry;
+        auto *kernel = make_kernel_with_body(m, entry);
+        auto *out_sink = kernel->create_resource_argument(Type::of<Buffer<uint>>());
+        auto *params_type = Type::structure({
+            Type::of<uint>(), Type::of<uint>(),
+            Type::of<uint>(), Type::of<uint>(),
+        });
+        auto *params_arg = kernel->create_value_argument(params_type);
+        auto *flag_arg = kernel->create_value_argument(Type::of<uint>());
+
+        auto *loop_header = kernel->create_basic_block();
+        auto *pre_suspend = kernel->create_basic_block();
+        auto *suspend_bb = kernel->create_basic_block();
+        auto *resume_bb = kernel->create_basic_block();
+        auto *post_suspend = kernel->create_basic_block();
+        auto *use_bb = kernel->create_basic_block();
+        auto *use_bb2 = kernel->create_basic_block();
+        auto *loop_inc = kernel->create_basic_block();
+        auto *exit_bb = kernel->create_basic_block();
+
+        auto *zero_u = m.create_constant_zero(Type::of<uint>());
+        auto *one_u = m.create_constant_one(Type::of<uint>());
+        uint32_t two_v = 2u;
+        uint32_t three_v = 3u;
+        auto *two_u = m.create_constant(Type::of<uint>(), &two_v);
+        auto *three_u = m.create_constant(Type::of<uint>(), &three_v);
+
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *iter_slot = b.alloca_local(Type::of<uint>());
+        iter_slot->set_name("iter");
+        b.store(iter_slot, zero_u);
+        b.br(loop_header);
+
+        b.set_insertion_point(loop_header);
+        auto *cur_i = b.load(Type::of<uint>(), iter_slot);
+        auto *cont = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {cur_i, two_u});
+        b.cond_br(cont, pre_suspend, exit_bb);
+
+        b.set_insertion_point(pre_suspend);
+        auto *lim0 = b.call(Type::of<uint>(), ArithmeticOp::EXTRACT, {params_arg, zero_u});
+        auto *lim1 = b.call(Type::of<uint>(), ArithmeticOp::EXTRACT, {params_arg, one_u});
+        auto *lim2 = b.call(Type::of<uint>(), ArithmeticOp::EXTRACT, {params_arg, two_u});
+        auto *lim3 = b.call(Type::of<uint>(), ArithmeticOp::EXTRACT, {params_arg, three_u});
+        auto *lim_sum = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD, {lim0, lim1});
+        auto *cur_i_pre = b.load(Type::of<uint>(), iter_slot);
+        auto *do_susp = b.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {cur_i_pre, zero_u});
+        b.cond_br(do_susp, suspend_bb, post_suspend);
+
+        b.set_insertion_point(suspend_bb);
+        b.coro_suspend(601u, "loop_replayable", nullptr);
+
+        b.set_insertion_point(resume_bb);
+        b.coro_resume(601u, nullptr);
+        b.br(post_suspend);
+
+        // True branch goes straight to `loop_inc` -> `loop_header` -> `pre_suspend`,
+        // forcing DFS clone_order in `resume_bb`'s scope to visit `pre_suspend`
+        // BEFORE `use_bb` and `use_bb2`.
+        b.set_insertion_point(post_suspend);
+        auto *skip = b.call(Type::of<bool>(), ArithmeticOp::BINARY_EQUAL, {flag_arg, zero_u});
+        b.cond_br(skip, loop_inc, use_bb);
+
+        b.set_insertion_point(use_bb);
+        auto *acc1 = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD, {lim_sum, lim2});
+        b.call(ResourceWriteOp::BUFFER_WRITE, {out_sink, zero_u, acc1});
+        b.br(use_bb2);
+
+        b.set_insertion_point(use_bb2);
+        auto *acc2 = b.call(Type::of<uint>(), ArithmeticOp::BINARY_ADD, {lim0, lim3});
+        b.call(ResourceWriteOp::BUFFER_WRITE, {out_sink, one_u, acc2});
+        b.br(loop_inc);
+
+        b.set_insertion_point(loop_inc);
+        auto *next_i = b.call(
+            Type::of<uint>(), ArithmeticOp::BINARY_ADD,
+            {b.load(Type::of<uint>(), iter_slot), one_u});
+        b.store(iter_slot, next_i);
+        b.br(loop_header);
+
+        b.set_insertion_point(exit_bb);
+        b.return_void();
+
+        expect(xir_verify_module(&m).succeeded());
+        auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+        expect(cfg.succeeded());
+        auto split = coro_split_pass_run_on_module_with_cfg_and_frame_info(
+            &m, cfg, nullptr);
+        expect(split.succeeded());
+        expect(split.subroutines.size() == 2u);
+
+        auto verification = xir_verify_module(&m);
+        expect(verification.succeeded())
+            << (verification.errors.empty() ?
+                    "unknown XIR verification error" :
+                    verification.errors.front().message.c_str());
+
+        CallableFunction *scope_r = nullptr;
+        for (auto &sub : split.subroutines) {
+            if (sub.trigger_token == 601u) { scope_r = sub.callable; }
+        }
+        expect(scope_r != nullptr);
+        if (scope_r != nullptr) {
+            // Verify strict SSA dominance in the resume callable before reg2mem.
+            auto dom = compute_dom_tree(scope_r);
+            for (auto *bb : scope_r->basic_blocks()) {
+                for (auto *inst : bb->instructions()) {
+                    for (auto *use : inst->operand_uses()) {
+                        auto *val = use == nullptr ? nullptr : use->value();
+                        if (val == nullptr || !val->isa<Instruction>()) { continue; }
+                        auto *def_inst = static_cast<Instruction *>(val);
+                        auto *def_bb = def_inst->parent_block();
+                        expect(def_bb != nullptr && dom.dominates(def_bb, bb))
+                            << "Non-dominating SSA operand in resume scope!";
+                    }
+                }
+            }
+
+            // Also run reg2mem and verify no local alloca has an uninitialized
+            // entry-to-load path bypassing all stores.
+            (void)reg2mem_pass_run_on_function(scope_r);
+            auto verify_after_reg2mem = xir_verify_module(&m);
+            expect(verify_after_reg2mem.succeeded());
+            for (auto *bb : scope_r->basic_blocks()) {
+                for (auto *inst : bb->instructions()) {
+                    if (inst->derived_instruction_tag() != DerivedInstructionTag::ALLOCA) {
+                        continue;
+                    }
+                    auto *slot = static_cast<AllocaInst *>(inst);
+                    // BFS from entry without passing through any block that stores before load.
+                    luisa::unordered_set<const BasicBlock *> visited;
+                    luisa::vector<const BasicBlock *> worklist{scope_r->body_block()};
+                    bool found_uninit_load = false;
+                    while (!worklist.empty() && !found_uninit_load) {
+                        auto *cur = worklist.back();
+                        worklist.pop_back();
+                        if (!visited.emplace(cur).second) { continue; }
+                        bool stored_here = false;
+                        for (auto *ci : cur->instructions()) {
+                            if (ci->isa<LoadInst>() &&
+                                static_cast<const LoadInst *>(ci)->variable() == slot) {
+                                if (!stored_here) {
+                                    found_uninit_load = true;
+                                    break;
+                                }
+                            } else if (ci->isa<StoreInst>() &&
+                                       static_cast<const StoreInst *>(ci)->variable() == slot) {
+                                stored_here = true;
+                            }
+                        }
+                        if (!stored_here && !found_uninit_load) {
+                            const_cast<BasicBlock *>(cur)->traverse_successors(
+                                false, [&](BasicBlock *succ) noexcept {
+                                    if (!visited.contains(succ)) {
+                                        worklist.emplace_back(succ);
+                                    }
+                                });
+                        }
+                    }
+                    expect(!found_uninit_load)
+                        << "Found uninitialized entry-to-load path for reg2mem alloca in resume scope!";
+                }
+            }
         }
     };
 }

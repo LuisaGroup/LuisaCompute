@@ -5,6 +5,7 @@
 
 #include <luisa/luisa-compute.h>
 #include <luisa/dsl/coro_func.h>
+#include <luisa/coro/schedulers/fused.h>
 #include <luisa/coro/schedulers/state_machine.h>
 #include <luisa/coro/schedulers/wavefront.h>
 
@@ -21,6 +22,14 @@ struct CoroLoopRedefPayload {
     float weight;
 };
 LUISA_STRUCT(CoroLoopRedefPayload, key, weight) {};
+
+struct CoroLoopReplayParams {
+    uint limit;
+    uint diffuse;
+    uint glossy;
+    uint transmission;
+};
+LUISA_STRUCT(CoroLoopReplayParams, limit, diffuse, glossy, transmission) {};
 
 int main(int argc, char *argv[]) {
     auto options = luisa::test::coro_test::parse_options(argc, argv);
@@ -230,6 +239,96 @@ int main(int argc, char *argv[]) {
                 stream << scheduler(in_vecs, in_payloads, output, mask_a, mask_b).dispatch(count);
                 check(soa ? "wavefront_soa" : "wavefront_aos");
             }
+        }
+    };
+
+    "loop_replayable_struct_extract_across_retry_suspend_fork"_test = [&] {
+        // Outer grid-stride loop extracts 4 struct-argument members before an
+        // inner retry suspend loop; post-suspend fork's even arm skips using
+        // them and jumps to the loop back-edge while the odd arm reads all 4.
+        // Without dominance checking in CoroSplitValueResolver::_value_map,
+        // the resume scope reuses the non-dominating next-iteration extracts,
+        // turning them into uninitialized reg2mem spills on resumed odd lanes.
+        constexpr uint32_t count = 128u;
+        constexpr uint32_t passes = 2u;
+        constexpr uint32_t total = count * passes;
+        auto output = device.create_buffer<uint4>(total);
+        auto waits = device.create_buffer<uint>(total);
+        luisa::vector<uint> host_waits(total);
+        for (uint32_t i = 0u; i < total; ++i) {
+            host_waits[i] = (i % count) % 3u;
+        }
+        stream << waits.copy_from(host_waits.data()) << synchronize();
+
+        Coroutine<void(Buffer<uint4>, Buffer<uint>, CoroLoopReplayParams, uint, uint)> coroutine =
+            [](BufferUInt4 out, BufferUInt missing, Var<CoroLoopReplayParams> p,
+               UInt n, UInt stride) {
+                UInt tid = dispatch_x();
+                $while (tid < n) {
+                    const UInt wait = missing.read(tid);
+                    const UInt lim0 = p.limit;
+                    const UInt lim1 = p.diffuse;
+                    const UInt lim2 = p.glossy;
+                    const UInt lim3 = p.transmission;
+                    UInt i = 0u;
+                    $loop {
+                        const Bool ready = (i >= wait);
+                        $if (ready) {
+                            $if ((tid & 1u) == 0u) {
+                                out.write(tid, make_uint4(101u, 202u, 303u, 404u));
+                            } $else {
+                                out.write(tid, make_uint4(lim0, lim1, lim2, lim3));
+                            };
+                        };
+                        $if (ready) { $break; };
+                        i += 1u;
+                        $suspend("retry");
+                    };
+                    tid += stride;
+                };
+            };
+
+        auto run_and_verify = [&](luisa::string_view label, auto &scheduler) {
+            luisa::vector<uint4> got(total);
+            for (auto params : {CoroLoopReplayParams{13u, 29u, 43u, 59u},
+                                CoroLoopReplayParams{127u, 3u, 9u, 55u}}) {
+                std::fill(got.begin(), got.end(), make_uint4(0xccccccccu));
+                stream << output.copy_from(got.data()) << synchronize();
+                stream << scheduler(output, waits, params, total, count).dispatch(count);
+                stream << output.copy_to(got.data()) << synchronize();
+                for (uint32_t i = 0u; i < total; ++i) {
+                    const uint4 exp = ((i & 1u) == 0u) ?
+                                          make_uint4(101u, 202u, 303u, 404u) :
+                                          make_uint4(params.limit, params.diffuse,
+                                                     params.glossy, params.transmission);
+                    expect(got[i].x == exp.x && got[i].y == exp.y &&
+                           got[i].z == exp.z && got[i].w == exp.w)
+                        << label << " i=" << i << " wait=" << host_waits[i]
+                        << " got=(" << got[i].x << "," << got[i].y << ","
+                        << got[i].z << "," << got[i].w << ") exp=("
+                        << exp.x << "," << exp.y << "," << exp.z << "," << exp.w << ")";
+                }
+            }
+        };
+
+        {
+            StateMachineCoroScheduler scheduler{device, coroutine};
+            run_and_verify("state_machine", scheduler);
+        }
+        for (bool soa : {false, true}) {
+            WavefrontCoroSchedulerConfig config;
+            config.thread_count = 64u;
+            config.global_memory_soa = soa;
+            config.frame_buffer_compaction = true;
+            WavefrontCoroScheduler scheduler{device, coroutine, config};
+            run_and_verify(soa ? "wavefront_soa" : "wavefront_aos", scheduler);
+        }
+        for (bool soa : {false, true}) {
+            FusedCoroSchedulerConfig config;
+            config.thread_count = 64u;
+            config.global_memory_soa = soa;
+            FusedCoroScheduler scheduler{device, coroutine, config};
+            run_and_verify(soa ? "fused_soa" : "fused_aos", scheduler);
         }
     };
 

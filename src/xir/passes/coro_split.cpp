@@ -84,6 +84,7 @@ private:
     const BasicBlock *_scope_root{nullptr};
     const CoroCfgDistillResult::Scope *_scope{nullptr};
     const BasicBlock *_current_orig_block{nullptr};
+    bool _allow_remat_cache{true};
     detail::CoroReplayableValueAnalysis _replayable;
 
 private:
@@ -274,9 +275,15 @@ public:
         return _current_orig_block;
     }
 
-    void set_active_builder(XIRBuilder *b, const BasicBlock *orig_bb) noexcept {
+    [[nodiscard]] bool allow_remat_cache() const noexcept {
+        return _allow_remat_cache;
+    }
+
+    void set_active_builder(XIRBuilder *b, const BasicBlock *orig_bb,
+                            bool allow_remat_cache = true) noexcept {
         _builder = b;
         _current_orig_block = orig_bb;
+        _allow_remat_cache = allow_remat_cache;
     }
 
     void set_current_original_block(const BasicBlock *bb) noexcept {
@@ -387,8 +394,23 @@ public:
                         return entry_it->second;
                     }
                 }
+                // A cloned instruction in `_value_map` may live in a block
+                // reached only via an in-scope loop back-edge (for example, a
+                // replayable value defined before a suspend and re-executed on
+                // the next iteration). Only reuse `_value_map` when its
+                // defining block dominates the current use block in this scope;
+                // otherwise fall through to dominating rematerialization so
+                // SSA dominance holds and `reg2mem` never synthesizes an
+                // uninitialized spill.
                 auto it = _value_map.find(inst);
-                if (it != _value_map.end()) { return it->second; }
+                if (it != _value_map.end()) {
+                    auto *def_block = inst->parent_block();
+                    if (inst->derived_instruction_tag() == DerivedInstructionTag::ALLOCA ||
+                        (def_block != nullptr && _current_orig_block != nullptr &&
+                         _scope_dominates(def_block, _current_orig_block))) {
+                        return it->second;
+                    }
+                }
                 if (entry_it != _entry_value_map.end()) { return entry_it->second; }
                 if (_current_orig_block != nullptr) {
                     if (auto remat = _rematerialized_values.find(inst);
@@ -421,7 +443,7 @@ public:
                     if (_replayable.detect(inst)) {
                         auto *cloned = inst->clone_with_metadata(
                             *_builder, *this);
-                        if (_current_orig_block != nullptr) {
+                        if (_allow_remat_cache && _current_orig_block != nullptr) {
                             _rematerialized_values[inst].emplace_back(
                                 RematerializedValue{
                                     .original_block =
@@ -1511,7 +1533,8 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
         fb_builder.set_insertion_point(fb);
         auto *saved_builder = resolver.active_builder();
         auto *saved_orig_bb = resolver.current_original_block();
-        resolver.set_active_builder(&fb_builder, nullptr);
+        const bool saved_allow_remat = resolver.allow_remat_cache();
+        resolver.set_active_builder(&fb_builder, source, false);
         if (auto target_scope = block_to_scope_index.find(target);
             target_scope != block_to_scope_index.end()) {
             auto values = store_values_for_branch_transition(
@@ -1522,7 +1545,7 @@ static void clone_scope(Module *mod, const CoroCfgDistillResult::Scope &scope,
         } else {
             store_frame_token(fb_builder, frame_arg, mod, TERMINAL_TOKEN);
         }
-        resolver.set_active_builder(saved_builder, saved_orig_bb);
+        resolver.set_active_builder(saved_builder, saved_orig_bb, saved_allow_remat);
         fb_builder.return_void();
         by_target.emplace(target, fb);
         return fb;
