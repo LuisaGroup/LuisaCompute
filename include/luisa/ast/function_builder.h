@@ -598,7 +598,7 @@ public:
     [[nodiscard]] SpawnStmt *spawn_(luisa::string name = {}) noexcept;
     void push_spawn_scope(SpawnStmt *stmt) noexcept;
     void pop_spawn_scope(SpawnStmt *stmt) noexcept;
-    [[nodiscard]] ScopeStmt *spawn_job_(luisa::string name = {}) noexcept;
+    [[nodiscard]] ScopeStmt *spawn_job_(luisa::string name) noexcept;
     /// Add print statement
     void print_(luisa::string format, luisa::span<const Expression *const> args) noexcept;
     /// Add debug break statement

@@ -13,12 +13,6 @@
 #ifdef $job
 #error "$job must not be defined when LUISA_COMPUTE_DESUGAR is set"
 #endif
-#ifdef $spawn_with_name
-#error "$spawn_with_name must not be defined when LUISA_COMPUTE_DESUGAR is set"
-#endif
-#ifdef $job_with_name
-#error "$job_with_name must not be defined when LUISA_COMPUTE_DESUGAR is set"
-#endif
 
 [[nodiscard]] luisa::compute::Coroutine<void(luisa::compute::Buffer<luisa::uint>)>
 make_desugared_spawn_coro() {
@@ -46,7 +40,7 @@ make_desugared_spawn_coro() {
 
         auto s = spawn_("desugar_loop");
         for (luisa::uint k = 0u; k < 2u; ++k) {
-            s = std::move(s).job([&, k] {
+            s = std::move(s).job(luisa::format("loop_j{}", k), [&, k] {
                 suspend_step(luisa::format("desugar_loop_j{}", k));
                 out.atomic(tid).fetch_add(k + 1u);
             });

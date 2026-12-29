@@ -202,11 +202,6 @@ public:
     }
 
     template<typename Body>
-    auto job(Body &&job_body) && noexcept {
-        return std::move(*this).job(luisa::string_view{}, std::forward<Body>(job_body));
-    }
-
-    template<typename Body>
     void operator%(Body &&body) && noexcept {
         auto *f = FunctionBuilder::current();
         f->push_spawn_scope(_stmt);
@@ -226,14 +221,8 @@ private:
     ScopeStmt *_body;
 
 public:
-    explicit SpawnJobStmtBuilder(luisa::string_view name = {}) noexcept
+    explicit SpawnJobStmtBuilder(luisa::string_view name) noexcept
         : _body{FunctionBuilder::current()->spawn_job_(luisa::string{name})} {}
-
-    template<typename S>
-    [[nodiscard]] static auto create_with_comment(S &&s) noexcept {
-        luisa::compute::detail::comment(std::forward<S>(s));
-        return SpawnJobStmtBuilder{};
-    }
 
     template<typename S>
     [[nodiscard]] static auto create_with_comment(
@@ -627,11 +616,6 @@ inline void device_log(FMT &&fmt, Args &&...args) noexcept {
 template<typename Body>
 inline void job_(luisa::string_view name, Body &&body) noexcept {
     detail::SpawnJobStmtBuilder{name} % std::forward<Body>(body);
-}
-
-template<typename Body>
-inline void job_(Body &&body) noexcept {
-    detail::SpawnJobStmtBuilder{} % std::forward<Body>(body);
 }
 
 }// namespace dsl

@@ -126,16 +126,16 @@ int main(int argc, char *argv[]) {
         Coroutine<void(Buffer<uint>)> c = [](BufferUInt out) {
             UInt tid = dispatch_id().x;
             UInt x = tid + 1u;
-            $spawn_with_name("site_alpha") {
-                $job_with_name("worker_0") {
+            dsl::spawn_("site_alpha") % [&] {
+                $job("worker_0") {
                     $if (x > 10u) { $break; };
                     out.write(tid, x * 2u);
                 };
                 for (uint i = 0u; i < 3u; ++i) {
-                    dsl::job_(luisa::format("unroll_{}", i), [&, i] {
+                    $job(luisa::format("unroll_{}", i)) {
                         $if (i == 2u) { $break; };
                         out.atomic(tid).fetch_add(i + 1u);
-                    });
+                    };
                 }
             };
         };
@@ -176,8 +176,8 @@ int main(int argc, char *argv[]) {
                 UInt p3 = parent_only_buf.read(base * 4u + 3u);
                 $suspend("before_detach");
                 UInt local_seed = base + 3u;
-                $spawn_with_name("det_site") {
-                    $job_with_name("det_job") {
+                dsl::spawn_("det_site") % [&] {
+                    $job("det_job") {
                         $suspend("inner_detached");
                         detached_out.write(base, local_seed + 99u);
                     };
@@ -273,12 +273,12 @@ int main(int argc, char *argv[]) {
             UInt base = tid * 4u;
             UInt s = 0u;
             $spawn {
-                $job {
+                $job("outer_worker") {
                     $suspend("same_name");
                     UInt inner_acc = base;
                     $spawn {
                         for (uint k = 0u; k < 2u; ++k) {
-                            $job {
+                            $job(luisa::format("inner_k{}", k)) {
                                 out.atomic(tid).fetch_add(inner_acc + k);
                             };
                         }
@@ -315,11 +315,11 @@ int main(int argc, char *argv[]) {
                 UInt tid = dispatch_id().x;
                 UInt s1 = 0u;
                 $spawn {
-                    $job {
+                    $job("cached_s1") {
                         $suspend("child_step");
                         s1 = tid + 10u;
                     };
-                    $job {
+                    $job("cached_loop") {
                         $for (k, 0u, n) {
                             out.atomic(tid).fetch_add(k + 1u);
                         };
@@ -400,11 +400,11 @@ int main(int argc, char *argv[]) {
             UInt local_k = io_val + extra;
             UInt wb = io_val;
             $spawn {
-                $job {
+                $job("callable_stolen") {
                     $suspend("callable_job0");
                     wb = local_k * 3u + 1u;
                 };
-                $job {
+                $job("callable_aux") {
                     $for (i, 0u, tid & 3u) {
                         aux.atomic(tid).fetch_add(i + local_k);
                     };
@@ -430,12 +430,12 @@ int main(int argc, char *argv[]) {
                     UInt base = acc + step * 3u;
                     Int signed_cnt = cast<int>(tid % 5u) - 2;// -2, -1, 0, 1, 2 (tests negative clamp & count==0)
                     $spawn {
-                        $job {
+                        $job("stolen_branch") {
                             $if (tid == 999999u) { $break; };
                             $suspend("stolen_inner");
                             stolen_out = base + 7u;
                         };
-                        $job {
+                        $job("sib_branch") {
                             $suspend("sib_inner");
                             $if ((tid & 1u) == 0u) {
                                 b3.x = true;
@@ -445,19 +445,19 @@ int main(int argc, char *argv[]) {
                             $if (tid == 0u) { $break; };
                             b3.z = true;
                         };
-                        $job {
+                        $job("nested_parent") {
                             pair.b = pair.b + base;
                             // Nested $spawn inside $job with C++ recording-time unrolling
                             $spawn {
                                 for (uint k = 0u; k < 2u; ++k) {
-                                    $job {
+                                    $job(luisa::format("nested_k{}", k)) {
                                         aux.atomic(N + tid).fetch_add(k + 10u);
                                     };
                                 }
                             };
                         };
                         for (uint r = 0u; r < 2u; ++r) {
-                            $job {
+                            $job(luisa::format("unroll_r{}", r)) {
                                 UInt cnt = ite(signed_cnt > 0, cast<uint>(signed_cnt), 0u);
                                 $if (cnt == 0u) { $break; };
                                 $for (j, 0u, cnt) {
@@ -475,7 +475,7 @@ int main(int argc, char *argv[]) {
                 // Verify dispatch_id inside detached job
                 UInt captured_tid = tid;
                 $spawn {
-                    $job {
+                    $job("detached_dispatch_id") {
                         aux.write(3u * N + dispatch_id().x, captured_tid + 1u);
                     };
                 };
@@ -672,12 +672,12 @@ int main(int argc, char *argv[]) {
                 UInt4 tags = tag_buf.read(tid);
                 UInt stolen_out = 0u;
                 UInt worker_out = 0u;
-                $spawn_with_name("ext_site") {
-                    $job_with_name("stolen") {
+                $spawn {
+                    $job("stolen") {
                         $suspend("stolen_step");
                         stolen_out = tid + 5u;
                     };
-                    $job_with_name("worker") {
+                    $job("worker") {
                         UInt child_acc = tid * 3u + 1u;
                         $suspend("child_ext_step",
                                  coro_stage("luisa.test.child_spawn.add")
@@ -808,22 +808,22 @@ int main(int argc, char *argv[]) {
                     UInt base = acc + iter * 5u;
                     UInt j0_res = 0u;
                     UInt j1_res = 0u;
-                    $spawn_with_name("outer") {
-                        $job_with_name("j0_stolen") {
+                    $spawn {
+                        $job("j0_stolen") {
                             $suspend("d0_stolen");
                             j0_res = base + 3u;
                         };
-                        $job_with_name("j1_nested") {
+                        $job("j1_nested") {
                             UInt inner_acc = base * 2u;
                             $for (r, 0u, 2u) {
                                 $suspend("d1_step");
                                 UInt sub_out = 0u;
-                                $spawn_with_name("inner") {
-                                    $job_with_name("inner_stolen") {
+                                $spawn {
+                                    $job("inner_stolen") {
                                         $suspend("d1_stolen");
                                         sub_out = inner_acc + r + 7u;
                                     };
-                                    $job_with_name("inner_leaf") {
+                                    $job("inner_leaf") {
                                         $suspend("d2_step");
                                         inner_acc = inner_acc + 11u;
                                     };
@@ -836,8 +836,8 @@ int main(int argc, char *argv[]) {
                     acc = j0_res + j1_res;
                 };
                 UInt det_val = acc + 17u;
-                $spawn_with_name("tail_det") {
-                    $job_with_name("fire") {
+                $spawn {
+                    $job("fire") {
                         $suspend("det_step");
                         det.write(dispatch_id().x, det_val);
                     };
@@ -912,14 +912,14 @@ int main(int argc, char *argv[]) {
                     UInt shared_val = tid * 13u + 7u;
                     UInt r0 = 0u;
                     UInt r1 = 0u;
-                    $spawn_with_name("live_compact_spawn") {
-                        $job_with_name("stolen_half") {
+                    $spawn {
+                        $job("stolen_half") {
                             $suspend("d0_stolen_a");
                             UInt tmp = shared_val + 50u;
                             $suspend("d0_stolen_b");
                             r0 = tmp + 50u;
                         };
-                        $job_with_name("child_half") {
+                        $job("child_half") {
                             $suspend("child_a");
                             UInt c = shared_val * 2u;
                             $suspend("child_b");
@@ -1043,8 +1043,8 @@ int main(int argc, char *argv[]) {
                 $suspend("d0_pre_spawn", coro_frame_export("coro_hint", sort_hint));
                 UInt shared_v = tid * 3u + sort_hint;
                 UInt c_res = 0u;
-                $spawn_with_name("policy_spawn") {
-                    $job_with_name("policy_child") {
+                $spawn {
+                    $job("policy_child") {
                         $suspend("policy_child_mid");
                         c_res = shared_v * 2u + 11u;
                     };
@@ -1128,8 +1128,8 @@ int main(int argc, char *argv[]) {
                              .read_write("val", d0_val)
                              .blocking_async());
                 UInt child_res = 0u;
-                $spawn_with_name("async_both_spawn") {
-                    $job_with_name("async_child") {
+                $spawn {
+                    $job("async_child") {
                         UInt c_val = d0_val * 2u;
                         $suspend("child_async_cut",
                                  coro_stage("luisa.test.spawn.child_async")

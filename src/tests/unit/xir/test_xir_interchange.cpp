@@ -1581,6 +1581,24 @@ void reg_remaining_misc_instruction_round_trip() {
             b.coro_suspend(1u, "bad_bridge", nullptr, {}, {}, {}, {}, acc, vals);
             expect(!xir_verify_module(&bad).succeeded());
         }
+        // Negative 7: CoroSpawnRole::JOB with empty name is rejected.
+        {
+            expect(!is_valid_coro_spawn_descriptor(
+                CoroSpawnDescriptor{.role = CoroSpawnRole::JOB, .job_index = 0u, .name = ""}));
+            Module bad;
+            auto *site_b = bad.create_callable(nullptr);
+            auto *job_b = bad.create_callable(nullptr);
+            attach_spawn_attrs(site_b, CoroSpawnRole::SITE, 0u, "");
+            attach_spawn_attrs(job_b, CoroSpawnRole::JOB, 0u, "");
+            XIRBuilder jb;
+            jb.set_insertion_point(job_b->create_body_block());
+            jb.return_void();
+            XIRBuilder sb;
+            sb.set_insertion_point(site_b->create_body_block());
+            sb.call(nullptr, job_b, {});
+            sb.return_void();
+            expect(!xir_verify_module(&bad).succeeded());
+        }
     };
 
     "xir_interchange_preserves_complete_suspend_extensions"_test = [] {

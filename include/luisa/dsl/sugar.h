@@ -662,18 +662,9 @@ inline void suspend_impl(uint32_t token, const char *name,
     ::luisa::compute::detail::SpawnStmtBuilder::create_with_comment(              \
         ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
         [&]() noexcept -> void
-#define $spawn_with_name(spawn_name)                                              \
-    ::luisa::compute::detail::SpawnStmtBuilder::create_with_comment(              \
-        spawn_name,                                                               \
-        ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
-        [&]() noexcept -> void
-#define $job                                                                      \
+#define $job(job_name)                                                            \
     ::luisa::compute::detail::SpawnJobStmtBuilder::create_with_comment(           \
-        ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
-        [&]() noexcept -> void
-#define $job_with_name(job_name)                                                  \
-    ::luisa::compute::detail::SpawnJobStmtBuilder::create_with_comment(           \
-        job_name,                                                                 \
+        (job_name),                                                               \
         ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
         [&]() noexcept -> void
 

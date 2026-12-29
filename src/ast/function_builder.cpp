@@ -310,6 +310,7 @@ void FunctionBuilder::pop_spawn_scope(SpawnStmt *stmt) noexcept {
 }
 
 ScopeStmt *FunctionBuilder::spawn_job_(luisa::string name) noexcept {
+    LUISA_ASSERT(!name.empty(), "$job name must be non-empty.");
     LUISA_ASSERT(!_active_spawn_stack.empty() && !_scope_stack.empty() &&
                      _scope_stack.back() == &_active_spawn_stack.back()->_staging_scope,
                  "$job must appear directly inside a $spawn block.");

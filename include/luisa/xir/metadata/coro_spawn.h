@@ -24,7 +24,7 @@ struct CoroSpawnDescriptor {
         case CoroSpawnRole::SITE:
             return descriptor.job_index == 0u;
         case CoroSpawnRole::JOB:
-            return true;
+            return !descriptor.name.empty();
     }
     return false;
 }
