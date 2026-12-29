@@ -91,6 +91,7 @@ private:
         uint32_t next_queue_id{detail::kFusedInvalidQueue};
         WavefrontCoroExtensionExecution execution{WavefrontCoroExtensionExecution::stage};
         bool is_blocking_async{false};
+        bool is_self_loop{false};
         size_t async_domain_index{0u};
         luisa::vector<size_t> before_resume_chain;
     };
@@ -155,6 +156,8 @@ private:
     Buffer<uint> _join_counters;
     Buffer<uint> _ext_scratch_indices;
     Buffer<uint> _admit_child_heads;
+    uint64_t _continuation_dispatch_seq{0ull};
+    uint64_t _async_consumer_dispatch_seq{0ull};
     Buffer<uint> _advance_ready_flags;
 
     Shader1D<Buffer<uint>, Buffer<uint>, uint> _init_shader;
@@ -1421,6 +1424,18 @@ private:
         uint64_t cut_spills = 0u;
         uint64_t resumed_count = 0u;
         uint64_t extension_count = 0u;
+        auto &continuation_dispatch_seq = _continuation_dispatch_seq;
+        auto &async_consumer_dispatch_seq = _async_consumer_dispatch_seq;
+        luisa::vector<uint32_t> filtered_zero_streak(_ext_stages.size(), 0u);
+        struct PendingFilteredCheck {
+            size_t stage_idx{0u};
+            uint32_t next_tail_index{0u};
+            uint32_t prev_tail_value{0u};
+        };
+        luisa::vector<PendingFilteredCheck> pending_filtered_checks;
+        uint64_t last_progress_remaining = std::numeric_limits<uint64_t>::max();
+        uint32_t deferred_stall_rounds = 0u;
+        uint32_t focus_slice_limit = 0u;
 
         auto q_count = [&](uint32_t qid) noexcept -> uint32_t {
             if (qid == d0_free_q) {
@@ -1432,21 +1447,62 @@ private:
         auto make_snapshot = [&]() noexcept -> WavefrontCoroSchedulerSnapshot {
             const uint32_t free0 = q_count(d0_free_q);
             const uint32_t active0 = active_cap0 >= free0 ? active_cap0 - free0 : 0u;
+            uint deferred_frames = 0u;
+            uint non_deferred_frames = 0u;
+            uint non_deferred_largest = 0u;
+            for (size_t qid = 0u; qid < Q; ++qid) {
+                const auto &qq = _plan.queues[qid];
+                if (qq.kind == detail::FusedQueueInfo::Kind::free_pool) { continue; }
+                const uint c = q_count(static_cast<uint32_t>(qid));
+                if (c == 0u) { continue; }
+                bool is_def = false;
+                if (qq.kind == detail::FusedQueueInfo::Kind::extension) {
+                    const auto &r = _ext_stages[qq.owner_index];
+                    is_def = r.handler != nullptr && r.handler->defer_while_other_queues_nonempty();
+                }
+                if (is_def) {
+                    deferred_frames += c;
+                } else {
+                    non_deferred_frames += c;
+                    non_deferred_largest = std::max(non_deferred_largest, c);
+                }
+            }
             return WavefrontCoroSchedulerSnapshot{
                 .iteration = iteration,
                 .active_frames = active0,
+                .deferred_frames = deferred_frames,
+                .non_deferred_frames = non_deferred_frames,
+                .non_deferred_largest = non_deferred_largest,
                 .unspawned_threads = N >= dispatched ? N - dispatched : 0u,
                 .empty_frame_slots = free0,
                 .active_frame_capacity = active_cap0,
                 .refill_threshold = active_cap0 / 2u,
                 .valid = true,
+                .continuation_dispatch_seq = continuation_dispatch_seq,
+                .async_consumer_dispatch_seq = async_consumer_dispatch_seq,
                 .in_flight_async_batches = static_cast<uint>(in_flight_async.size()),
                 .max_async_batch_slots = _global_async_max_slots};
         };
 
+        auto notify_active_async_handlers = [&](bool waiting_for_progress) noexcept {
+            if (in_flight_async.empty()) { return; }
+            const auto snap = make_snapshot();
+            luisa::vector<ExtensionHandler *> notified;
+            notified.reserve(in_flight_async.size());
+            for (const auto &b : in_flight_async) {
+                auto *handler = _ext_stages[b.stage_idx].handler.get();
+                if (handler == nullptr) { continue; }
+                if (std::find(notified.begin(), notified.end(), handler) != notified.end()) {
+                    continue;
+                }
+                notified.push_back(handler);
+                handler->on_async_scheduler_progress(snap, waiting_for_progress);
+            }
+        };
+
         auto poll_async = [&](bool wait_one) noexcept -> bool {
             if (in_flight_async.empty()) { return false; }
-            auto complete_batch = [&](size_t idx) noexcept {
+            auto complete_batch = [&](size_t idx) noexcept -> bool {
                 auto batch = std::move(in_flight_async[idx]);
                 in_flight_async.erase(in_flight_async.begin() + static_cast<std::ptrdiff_t>(idx));
                 auto &reg = _ext_stages[batch.stage_idx];
@@ -1467,7 +1523,15 @@ private:
                         .async_ticket = batch.ticket});
                 }
                 const auto &next_q = _plan.queues[reg.next_queue_id];
+                bool use_filtered = false;
                 if (reg.handler->supports_filtered_advance() && _advance_ready_flags) {
+                    if (filtered_zero_streak[batch.stage_idx] >= 2u) {
+                        filtered_zero_streak[batch.stage_idx] = 0u;
+                    } else {
+                        use_filtered = true;
+                    }
+                }
+                if (use_filtered) {
                     reg.handler->encode_advance_filter(WavefrontCoroAdvanceFilterContext{
                         .stream = stream,
                         .command_list = cmds,
@@ -1484,6 +1548,10 @@ private:
                                 make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, batch.frame_count),
                                 make_uint4(retry_q.ring_base, retry_q.ring_cap, retry_q.tail_index, batch.frame_count))
                                 .dispatch(batch.frame_count);
+                    pending_filtered_checks.emplace_back(PendingFilteredCheck{
+                        .stage_idx = batch.stage_idx,
+                        .next_tail_index = next_q.tail_index,
+                        .prev_tail_value = tails[next_q.tail_index]});
                 } else {
                     cmds << _enqueue_contiguous_shader(
                                 idx_view, _ring_slots, _tails,
@@ -1501,6 +1569,7 @@ private:
                 }
                 retired_async_buffers.emplace_back(std::move(batch.indices_buffer));
                 tails_dirty = true;
+                return use_filtered;
             };
 
             auto find_matching_batch = [&](size_t stage_idx,
@@ -1522,44 +1591,64 @@ private:
                 return in_flight_async.size();
             };
 
-            bool any_completed = false;
-            luisa::vector<ExtensionHandler *> rejected_handlers;
-            for (;;) {
-                bool round_progressed = false;
-                for (size_t i = 0u; i < in_flight_async.size(); ++i) {
-                    const size_t st_idx = in_flight_async[i].stage_idx;
-                    auto *handler = _ext_stages[st_idx].handler.get();
-                    if (handler == nullptr) { continue; }
-                    if (std::find(rejected_handlers.begin(), rejected_handlers.end(), handler) !=
-                        rejected_handlers.end()) {
-                        continue;
-                    }
-                    WavefrontCoroAsyncBatchTicket ready_ticket{};
-                    if (!handler->poll_async_ready(ready_ticket)) { continue; }
-                    const size_t match = find_matching_batch(st_idx, ready_ticket);
-                    if (match < in_flight_async.size()) {
-                        complete_batch(match);
-                        any_completed = true;
-                        round_progressed = true;
-                        break;
-                    }
-                    rejected_handlers.push_back(handler);
-                }
-                if (!round_progressed) { break; }
-            }
-            if (!any_completed && wait_one && !in_flight_async.empty()) {
-                flush_cmds();
-                const size_t st_idx = in_flight_async.front().stage_idx;
-                auto *handler = _ext_stages[st_idx].handler.get();
-                if (handler != nullptr) {
-                    for (uint attempt = 0u; attempt < 64u && !in_flight_async.empty(); ++attempt) {
+            auto poll_ready_pass = [&]() noexcept -> bool {
+                bool progressed_any = false;
+                luisa::vector<ExtensionHandler *> rejected_handlers;
+                for (;;) {
+                    bool round_progressed = false;
+                    for (size_t i = 0u; i < in_flight_async.size(); ++i) {
+                        const size_t st_idx = in_flight_async[i].stage_idx;
+                        auto *handler = _ext_stages[st_idx].handler.get();
+                        if (handler == nullptr) { continue; }
+                        if (std::find(rejected_handlers.begin(), rejected_handlers.end(), handler) !=
+                            rejected_handlers.end()) {
+                            continue;
+                        }
                         WavefrontCoroAsyncBatchTicket ready_ticket{};
-                        if (!handler->wait_async_any(ready_ticket)) { break; }
+                        if (!handler->poll_async_ready(ready_ticket)) { continue; }
                         const size_t match = find_matching_batch(st_idx, ready_ticket);
                         if (match < in_flight_async.size()) {
-                            complete_batch(match);
-                            any_completed = true;
+                            const bool used_filtered = complete_batch(match);
+                            progressed_any = true;
+                            round_progressed = true;
+                            // Drain ready continuations immediately after a filtered publish
+                            // before another async batch can publish and evict them.
+                            if (used_filtered) { return true; }
                             break;
+                        }
+                        rejected_handlers.push_back(handler);
+                    }
+                    if (!round_progressed) { break; }
+                }
+                return progressed_any;
+            };
+
+            bool any_completed = poll_ready_pass();
+            if (!any_completed && wait_one && !in_flight_async.empty()) {
+                flush_cmds();
+                notify_active_async_handlers(true);
+                any_completed = poll_ready_pass();
+                if (!any_completed && !in_flight_async.empty()) {
+                    const size_t st_idx = in_flight_async.front().stage_idx;
+                    auto *handler = _ext_stages[st_idx].handler.get();
+                    if (handler != nullptr) {
+                        for (uint attempt = 0u; attempt < 64u && !in_flight_async.empty(); ++attempt) {
+                            WavefrontCoroAsyncBatchTicket ready_ticket{};
+                            if (!handler->wait_async_any(ready_ticket)) {
+                                any_completed = poll_ready_pass();
+                                break;
+                            }
+                            const size_t match = find_matching_batch(st_idx, ready_ticket);
+                            if (match < in_flight_async.size()) {
+                                static_cast<void>(complete_batch(match));
+                                any_completed = true;
+                                break;
+                            }
+                            // Another boundary sharing the same async domain may have become ready.
+                            if (poll_ready_pass()) {
+                                any_completed = true;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1570,6 +1659,7 @@ private:
         auto step_queue = [&](bool allow_deferred) noexcept -> bool {
             uint32_t best_q = detail::kFusedInvalidQueue;
             uint32_t best_depth = 0u;
+            uint32_t best_kind_prio = 0u;
             uint32_t best_count = 0u;
             for (size_t qid = 0u; qid < Q; ++qid) {
                 const auto &q = _plan.queues[qid];
@@ -1592,7 +1682,8 @@ private:
                     if (is_def != allow_deferred) { continue; }
                     if (reg.is_blocking_async) {
                         if (_global_async_max_slots == 0u ||
-                            in_flight_async.size() >= _global_async_max_slots) {
+                            in_flight_async.size() >= _global_async_max_slots ||
+                            (focus_slice_limit != 0u && !in_flight_async.empty())) {
                             continue;
                         }
                         const size_t adom = reg.async_domain_index;
@@ -1610,11 +1701,51 @@ private:
                 } else if (allow_deferred) {
                     continue;
                 }
-                if (best_q == detail::kFusedInvalidQueue ||
-                    q.depth > best_depth ||
-                    (q.depth == best_depth && c > best_count)) {
+                // Strictly drain ready resume continuations before launching another
+                // extension batch at the same depth so newly loaded resident pages
+                // are consumed before a larger retry queue can evict them.
+                const uint32_t kind_prio =
+                    (q.kind == detail::FusedQueueInfo::Kind::resume) ? 2u :
+                    (q.kind == detail::FusedQueueInfo::Kind::spawner) ? 1u : 0u;
+                bool better = false;
+                if (best_q == detail::kFusedInvalidQueue || q.depth > best_depth) {
+                    better = true;
+                } else if (q.depth == best_depth) {
+                    if (kind_prio != best_kind_prio) {
+                        better = kind_prio > best_kind_prio;
+                    } else if (allow_deferred &&
+                               q.kind == detail::FusedQueueInfo::Kind::extension &&
+                               _plan.queues[best_q].kind == detail::FusedQueueInfo::Kind::extension) {
+                        const auto &cand_reg = _ext_stages[q.owner_index];
+                        const auto &best_reg = _ext_stages[_plan.queues[best_q].owner_index];
+                        if (cand_reg.is_self_loop != best_reg.is_self_loop) {
+                            const bool cand_is_entry = !cand_reg.is_self_loop;
+                            if (focus_slice_limit != 0u) {
+                                // In narrow-cache focus recovery, finish already-started
+                                // self-loop paths before admitting more entry paths.
+                                better = !cand_is_entry;
+                            } else {
+                                const auto &entry_reg = cand_is_entry ? cand_reg : best_reg;
+                                const uint32_t entry_c = cand_is_entry ? c : best_count;
+                                const uint32_t self_c = cand_is_entry ? best_count : c;
+                                const bool prefer_entry =
+                                    (entry_reg.handler != nullptr &&
+                                     entry_reg.handler->prefer_deferred_entry_drain()) ||
+                                    (static_cast<uint64_t>(entry_c) * 8ull >=
+                                     static_cast<uint64_t>(self_c));
+                                better = cand_is_entry ? prefer_entry : !prefer_entry;
+                            }
+                        } else {
+                            better = c > best_count;
+                        }
+                    } else {
+                        better = c > best_count;
+                    }
+                }
+                if (better) {
                     best_q = static_cast<uint32_t>(qid);
                     best_depth = q.depth;
+                    best_kind_prio = kind_prio;
                     best_count = c;
                 }
             }
@@ -1640,6 +1771,9 @@ private:
                                 .dispatch(count);
                 }
                 resumed_count += count;
+                ++continuation_dispatch_seq;
+                ++async_consumer_dispatch_seq;
+                notify_active_async_handlers(false);
                 tails_dirty = true;
                 return true;
             }
@@ -1675,16 +1809,60 @@ private:
             auto &reg = _ext_stages[si];
             const auto &dom = _plan.domains[reg.domain_id];
             const uint32_t head = heads[best_q];
-            const uint32_t count = q_count(best_q);
-            heads[best_q] += count;
+            const uint32_t full_count = q_count(best_q);
+            if (allow_deferred) {
+                uint64_t cur_remaining = (N >= dispatched) ? (N - dispatched) : 0ull;
+                for (size_t qid = 0u; qid < Q; ++qid) {
+                    if (_plan.queues[qid].kind != detail::FusedQueueInfo::Kind::free_pool) {
+                        cur_remaining += q_count(static_cast<uint32_t>(qid));
+                    }
+                }
+                for (const auto &b : in_flight_async) {
+                    cur_remaining += b.frame_count;
+                }
+                if (cur_remaining < last_progress_remaining) {
+                    last_progress_remaining = cur_remaining;
+                    deferred_stall_rounds = 0u;
+                    if (focus_slice_limit != 0u) {
+                        const uint32_t grown =
+                            focus_slice_limit <= (dom.capacity / 2u) ? (focus_slice_limit * 2u) : dom.capacity;
+                        focus_slice_limit = (grown >= dom.capacity) ? 0u : grown;
+                    }
+                } else {
+                    ++deferred_stall_rounds;
+                    const uint32_t threshold = (focus_slice_limit == 0u) ? 16u : 8u;
+                    if (deferred_stall_rounds >= threshold) {
+                        deferred_stall_rounds = 0u;
+                        const uint32_t base = (focus_slice_limit == 0u) ? full_count : focus_slice_limit;
+                        focus_slice_limit = std::max<uint32_t>(1u, base / 2u);
+                    }
+                }
+            }
+            const bool use_focus_slice =
+                allow_deferred && focus_slice_limit != 0u &&
+                in_flight_async.empty() && full_count > focus_slice_limit;
+            const uint32_t count = use_focus_slice ? focus_slice_limit : full_count;
+            uint32_t slice_head = head;
+            if (use_focus_slice) {
+                // Pop a small working set from the tail (LIFO) so re-spilled retries
+                // return to the tail and finish without thrashing against parked frames.
+                slice_head = tails[best_q] - count;
+                tails[best_q] = slice_head;
+            } else {
+                heads[best_q] += count;
+            }
             const auto snap = make_snapshot();
 
             if (reg.is_blocking_async) {
                 auto indices_buf = _device->create_buffer<uint>(count);
                 cmds << _unwrap_ring_shader(
                             _ring_slots, indices_buf,
-                            make_uint4(q.ring_base, q.ring_cap, head, count))
+                            make_uint4(q.ring_base, q.ring_cap, slice_head, count))
                             .dispatch(count);
+                if (use_focus_slice) {
+                    auto &staged_tails = pending_uploads.emplace_back(tails);
+                    cmds << _tails.copy_from(luisa::span{staged_tails});
+                }
                 const size_t adom = reg.async_domain_index;
                 uint max_slots = (adom < _domain_max_async_slots.size()) ?
                                      _domain_max_async_slots[adom] :
@@ -1757,8 +1935,12 @@ private:
 
             cmds << _unwrap_ring_shader(
                         _ring_slots, _ext_scratch_indices,
-                        make_uint4(q.ring_base, q.ring_cap, head, count))
+                        make_uint4(q.ring_base, q.ring_cap, slice_head, count))
                         .dispatch(count);
+            if (use_focus_slice) {
+                auto &staged_tails = pending_uploads.emplace_back(tails);
+                cmds << _tails.copy_from(luisa::span{staged_tails});
+            }
             auto indices = _ext_scratch_indices.view(0u, count);
             if (!reg.before_resume_chain.empty()) {
                 for (size_t chain_si : reg.before_resume_chain) {
@@ -1798,6 +1980,9 @@ private:
                                 .dispatch(count);
                 }
                 resumed_count += count;
+                ++continuation_dispatch_seq;
+                ++async_consumer_dispatch_seq;
+                notify_active_async_handlers(false);
             } else {
                 CommandList *h_cmds = reg.handler->supports_command_list() ? &cmds : nullptr;
                 if (h_cmds == nullptr) { flush_cmds(); }
@@ -1818,7 +2003,15 @@ private:
                         .scheduler_snapshot = snap});
                 }
                 const auto &next_q = _plan.queues[reg.next_queue_id];
+                bool use_sync_filtered = false;
                 if (reg.handler->supports_filtered_advance() && _advance_ready_flags) {
+                    if (filtered_zero_streak[si] >= 2u) {
+                        filtered_zero_streak[si] = 0u;
+                    } else {
+                        use_sync_filtered = true;
+                    }
+                }
+                if (use_sync_filtered) {
                     reg.handler->encode_advance_filter(WavefrontCoroAdvanceFilterContext{
                         .stream = stream,
                         .command_list = cmds,
@@ -1834,6 +2027,10 @@ private:
                                 make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, count),
                                 make_uint4(q.ring_base, q.ring_cap, q.tail_index, count))
                                 .dispatch(count);
+                    pending_filtered_checks.emplace_back(PendingFilteredCheck{
+                        .stage_idx = si,
+                        .next_tail_index = next_q.tail_index,
+                        .prev_tail_value = tails[next_q.tail_index]});
                 } else {
                     cmds << _enqueue_contiguous_shader(
                                 indices, _ring_slots, _tails,
@@ -1857,6 +2054,16 @@ private:
                     cut_spills += cur_d0_free_head - prev_d0_free_head;
                 }
                 prev_d0_free_head = cur_d0_free_head;
+                if (!pending_filtered_checks.empty()) {
+                    for (const auto &chk : pending_filtered_checks) {
+                        if (tails[chk.next_tail_index] == chk.prev_tail_value) {
+                            ++filtered_zero_streak[chk.stage_idx];
+                        } else {
+                            filtered_zero_streak[chk.stage_idx] = 0u;
+                        }
+                    }
+                    pending_filtered_checks.clear();
+                }
             }
 
             if (poll_async(false)) { continue; }
@@ -1891,6 +2098,9 @@ private:
                             .dispatch(batch);
                 dispatched += batch;
                 entry_dispatched += batch;
+                ++continuation_dispatch_seq;
+                ++async_consumer_dispatch_seq;
+                notify_active_async_handlers(false);
                 tails_dirty = true;
                 continue;
             }
@@ -1969,7 +2179,8 @@ public:
                         .dataflow = &b.stages[sp.stage_index_in_boundary]},
                     .domain_id = sp.domain_id,
                     .depth = sp.depth,
-                    .queue_id = sp.queue_id});
+                    .queue_id = sp.queue_id,
+                    .is_self_loop = (b.from_index == b.to_index)});
             }
         } else {
             _compile_zero_cut_shader();

@@ -1348,5 +1348,420 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "fused_narrow_cache_resume_priority_and_filtered_zero_streak_no_livelock"_test = [&] {
+        // Regression test for narrow-cache filtered_advance thrashing:
+        // 64 lanes across 16 distinct pages with a 4-page resident cache and a
+        // non-deferred blocking_async handler (defer_while_other_queues_nonempty() == false).
+        // Each lane needs its page resident to complete; when the handler loads 4 pages
+        // and splits 16 ready lanes into resume_q vs 48 unready lanes back into retry_q,
+        // FusedCoroScheduler MUST drain resume_q BEFORE running retry_q again so the
+        // 4 newly loaded pages are consumed instead of immediately evicted!
+        // Also verifies the filtered_zero_streak >= 2 escape hatch guarantees progress
+        // if an advance filter returns 0 ready lanes twice in a row.
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        constexpr uint N = 64u;
+        constexpr uint num_pages = 16u;
+        constexpr uint cache_cap = 4u;
+        auto page_table = device.create_buffer<uint>(num_pages);
+        auto out_buf = device.create_buffer<uint>(N);
+
+        struct SharedNarrowCache {
+            uint num_pages;
+            uint cache_cap;
+            uint zero_rounds_left;
+            uint next_group{0u};
+            uint publish_calls{0u};
+            uint progress_notifications{0u};
+            uint64_t max_consumer_seq{0u};
+            luisa::vector<uint> host_table;
+            luisa::vector<WavefrontCoroAsyncBatchTicket> pending;
+
+            SharedNarrowCache(uint num_p, uint cap, uint force_zero)
+                : num_pages{num_p}, cache_cap{cap}, zero_rounds_left{force_zero},
+                  host_table(num_p, 0u) {}
+        };
+
+        struct NarrowCacheHandler final : public WavefrontCoroSchedulerExtensionHandler {
+            BufferView<uint> _page_table;
+            std::shared_ptr<SharedNarrowCache> _shared;
+            Shader1D<ByteBuffer, Buffer<uint>, Buffer<uint>, Buffer<uint>, uint, uint> _filter_shader;
+
+            NarrowCacheHandler(BufferView<uint> pt, std::shared_ptr<SharedNarrowCache> shared,
+                               WavefrontCoroExtensionPrepareContext &ctx,
+                               const WavefrontCoroExtensionStage &stage)
+                : _page_table{pt}, _shared{std::move(shared)} {
+                auto *desc = &ctx.frame_desc;
+                auto *page_bind = &stage.binding("page");
+                const auto raw_fields = page_bind->reconstruct_slots();
+                luisa::vector<size_t> fields{raw_fields.begin(), raw_fields.end()};
+                const uint num_p = _shared->num_pages;
+                Kernel1D fk = [desc, page_bind, fields = std::move(fields), num_p,
+                               layout = ctx.frame_layout, soa = ctx.global_memory_soa](
+                                  ByteBufferVar storage, BufferUInt indices,
+                                  BufferUInt table, BufferUInt flags,
+                                  UInt capacity, UInt count) {
+                    auto x = dispatch_x();
+                    $if (x >= count) { $return(); };
+                    auto slot = indices.read(x);
+                    auto frame = CoroFrame::create(desc);
+                    if (layout.has_runtime_capacity()) {
+                        coro_frame_load_into(frame, storage, slot, capacity, layout, soa,
+                                             luisa::span{fields}, false, false);
+                    } else {
+                        coro_frame_load_into(frame, storage, slot, layout, soa,
+                                             luisa::span{fields}, false, false);
+                    }
+                    UInt p = page_bind->read<uint>(frame);
+                    UInt r = def(0u);
+                    $if (p < num_p) {
+                        r = ite(table.read(p) != 0u, 1u, 0u);
+                    };
+                    flags.write(x, r);
+                };
+                _filter_shader = ctx.device.compile(fk);
+            }
+
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "narrow-cache"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool defer_while_other_queues_nonempty() const noexcept override {
+                return false;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] bool supports_filtered_advance() const noexcept override { return true; }
+            [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return 1u; }
+            void on_async_scheduler_progress(const WavefrontCoroSchedulerSnapshot &snap,
+                                             bool) noexcept override {
+                ++_shared->progress_notifications;
+                _shared->max_consumer_seq =
+                    std::max(_shared->max_consumer_seq, snap.async_consumer_dispatch_seq);
+            }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                _shared->max_consumer_seq =
+                    std::max(_shared->max_consumer_seq, ctx.scheduler_snapshot.async_consumer_dispatch_seq);
+                _shared->pending.push_back(ctx.async_ticket);
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &out_ticket) noexcept override {
+                if (_shared->pending.empty()) { return false; }
+                out_ticket = _shared->pending.front();
+                return true;
+            }
+            [[nodiscard]] bool wait_async_any(WavefrontCoroAsyncBatchTicket &out_ticket) noexcept override {
+                return poll_async_ready(out_ticket);
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                auto it = std::find(_shared->pending.begin(), _shared->pending.end(), ctx.async_ticket);
+                if (it != _shared->pending.end()) {
+                    _shared->pending.erase(it);
+                }
+                ++_shared->publish_calls;
+                std::fill(_shared->host_table.begin(), _shared->host_table.end(), 0u);
+                if (_shared->zero_rounds_left > 0u) {
+                    --_shared->zero_rounds_left;
+                    // Leave page table empty to force filtered_zero_streak!
+                } else {
+                    const uint base =
+                        (_shared->next_group % (_shared->num_pages / _shared->cache_cap)) *
+                        _shared->cache_cap;
+                    for (uint k = 0u; k < _shared->cache_cap; ++k) {
+                        _shared->host_table[base + k] = (base + k) + 1000u;
+                    }
+                    ++_shared->next_group;
+                }
+                ctx.command_list << _page_table.copy_from(_shared->host_table.data());
+            }
+            void encode_advance_filter(const WavefrontCoroAdvanceFilterContext &ctx) noexcept override {
+                ctx.command_list << _filter_shader(
+                                        ctx.frame_buffer, ctx.frame_indices,
+                                        _page_table, ctx.ready_flags,
+                                        ctx.frame_capacity, ctx.frame_count)
+                                        .dispatch(ctx.frame_count);
+            }
+        };
+
+        Coroutine<void(Buffer<uint>, Buffer<uint>)> coro = [num_pages](BufferUInt table, BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            UInt page = tid % num_pages;
+            UInt val = 0u;
+            $loop {
+                UInt v = table.read(page);
+                $if (v != 0u) {
+                    val = v;
+                    $break;
+                };
+                $suspend("narrow_wait",
+                         coro_stage("luisa.test.narrow_cache")
+                             .read("page", page)
+                             .blocking_async()
+                             .async_domain("luisa.test.narrow_cache"));
+            };
+            out.write(tid, val + tid);
+        };
+
+        for (uint force_zero : {0u, 2u}) {
+            std::vector<uint> zeros(num_pages, 0u);
+            std::vector<uint> got(N, 0u);
+            stream << page_table.copy_from(zeros.data())
+                   << out_buf.copy_from(got.data())
+                   << synchronize();
+            auto shared = std::make_shared<SharedNarrowCache>(num_pages, cache_cap, force_zero);
+            FusedCoroScheduler fused{
+                device, coro,
+                FusedCoroSchedulerConfig{
+                    .thread_count = N,
+                    .execution_block_size = 32u,
+                    .report_stats = true}};
+            fused.register_extension_handler(
+                stream,
+                [&](WavefrontCoroExtensionPrepareContext &ctx,
+                    const WavefrontCoroExtensionStage &stage)
+                    -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (stage.extension && stage.extension->schema() == "luisa.test.narrow_cache") {
+                        return luisa::make_unique<NarrowCacheHandler>(
+                            page_table.view(), shared, ctx, stage);
+                    }
+                    return nullptr;
+                });
+            stream << fused(page_table, out_buf).dispatch(N)
+                   << out_buf.copy_to(got.data())
+                   << synchronize();
+            // Must finish in exact publish rounds (4 groups + force_zero),
+            // NOT livelock evicting freshly loaded pages before resume consumes them!
+            expect(shared->publish_calls == (force_zero == 0u ? 4u : 6u))
+                << "force_zero=" << force_zero << " publish_calls=" << shared->publish_calls;
+            expect(shared->max_consumer_seq >= 1u);
+            for (uint t = 0u; t < N; ++t) {
+                const uint page = t % num_pages;
+                expect(got[t] == (page + 1000u) + t) << "t=" << t << " got=" << got[t];
+            }
+        }
+    };
+
+    "fused_sync_five_texture_narrow_cache_no_livelock"_test = [&] {
+        // Synchronous multi-texture narrow-cache thrash reproduction:
+        // 90 lanes = 10 equal-demand tiles * 9 lanes/tile, each lane reads 5 distinct
+        // textures (restarting from texture 0 on any miss) with cache cap=10 (fits at
+        // most 2 complete tiles). The synchronous handler uses adversarial FIFO eviction
+        // and lowest-source-first single-tile admission when full (which livelocks
+        // indefinitely if all 90 lanes are serviced together). FusedCoroScheduler's
+        // zero-progress LIFO focus-slice backoff must still complete every lane cleanly.
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        constexpr uint num_tiles = 10u;
+        constexpr uint lanes_per_tile = 9u;
+        constexpr uint num_tex = 5u;
+        constexpr uint N = num_tiles * lanes_per_tile;
+        constexpr uint total_pages = num_tiles * num_tex;
+        constexpr uint cache_cap = 10u;
+
+        auto page_table = device.create_buffer<uint>(total_pages);
+        auto out_buf = device.create_buffer<uint>(N);
+        auto demand_buf = device.create_buffer<uint>(total_pages);
+
+        struct SharedSyncFiveTexCache {
+            uint total_pages;
+            uint cache_cap;
+            uint num_tiles;
+            uint dispatch_calls{0u};
+            uint min_batch_seen{0xffffffffu};
+            uint evictions{0u};
+            uint fifo_cursor{0u};
+            luisa::vector<uint> host_slots;
+            luisa::vector<uint> host_table;
+            luisa::vector<uint> host_demand;
+
+            SharedSyncFiveTexCache(uint tp, uint cap, uint nt)
+                : total_pages{tp}, cache_cap{cap}, num_tiles{nt},
+                  host_slots(cap, 0xffffffffu), host_table(tp, 0u), host_demand(tp, 0u) {}
+        };
+
+        struct SyncFiveTexHandler final : public WavefrontCoroSchedulerExtensionHandler {
+            BufferView<uint> _page_table;
+            BufferView<uint> _demand_buf;
+            std::shared_ptr<SharedSyncFiveTexCache> _shared;
+            Shader1D<ByteBuffer, Buffer<uint>, Buffer<uint>, uint, uint> _collect_shader;
+            Shader1D<ByteBuffer, Buffer<uint>, Buffer<uint>, Buffer<uint>, uint, uint> _filter_shader;
+
+            SyncFiveTexHandler(BufferView<uint> pt, BufferView<uint> dem,
+                               std::shared_ptr<SharedSyncFiveTexCache> shared,
+                               WavefrontCoroExtensionPrepareContext &ctx,
+                               const WavefrontCoroExtensionStage &stage)
+                : _page_table{pt}, _demand_buf{dem}, _shared{std::move(shared)} {
+                auto *desc = &ctx.frame_desc;
+                auto *page_bind = &stage.binding("page");
+                const auto raw_fields = page_bind->reconstruct_slots();
+                luisa::vector<size_t> fields{raw_fields.begin(), raw_fields.end()};
+                const uint tp = _shared->total_pages;
+                auto emit_page = [desc, page_bind, fields, layout = ctx.frame_layout,
+                                  soa = ctx.global_memory_soa](
+                                     const ByteBufferVar &storage, const UInt &slot,
+                                     const UInt &capacity) noexcept -> UInt {
+                    auto frame = CoroFrame::create(desc);
+                    if (layout.has_runtime_capacity()) {
+                        coro_frame_load_into(frame, storage, slot, capacity, layout, soa,
+                                             luisa::span{fields}, false, false);
+                    } else {
+                        coro_frame_load_into(frame, storage, slot, layout, soa,
+                                             luisa::span{fields}, false, false);
+                    }
+                    return page_bind->read<uint>(frame);
+                };
+                Kernel1D ck = [emit_page, tp](ByteBufferVar storage, BufferUInt indices,
+                                              BufferUInt demand, UInt capacity, UInt count) {
+                    auto x = dispatch_x();
+                    $if (x >= count) { $return(); };
+                    auto p = emit_page(storage, indices.read(x), capacity);
+                    $if (p < tp) {
+                        static_cast<void>(demand.atomic(p).fetch_add(1u));
+                    };
+                };
+                Kernel1D fk = [emit_page, tp](ByteBufferVar storage, BufferUInt indices,
+                                              BufferUInt table, BufferUInt flags,
+                                              UInt capacity, UInt count) {
+                    auto x = dispatch_x();
+                    $if (x >= count) { $return(); };
+                    auto p = emit_page(storage, indices.read(x), capacity);
+                    UInt r = def(0u);
+                    $if (p < tp) {
+                        r = ite(table.read(p) != 0u, 1u, 0u);
+                    };
+                    flags.write(x, r);
+                };
+                _collect_shader = ctx.device.compile(ck);
+                _filter_shader = ctx.device.compile(fk);
+            }
+
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "sync-5tex"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::stage;
+            }
+            [[nodiscard]] bool defer_while_other_queues_nonempty() const noexcept override {
+                return true;
+            }
+            [[nodiscard]] bool prefer_deferred_entry_drain() const noexcept override {
+                return true;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] bool supports_filtered_advance() const noexcept override { return true; }
+
+            void dispatch(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                ++_shared->dispatch_calls;
+                _shared->min_batch_seen = std::min(_shared->min_batch_seen, ctx.frame_count);
+                std::fill(_shared->host_demand.begin(), _shared->host_demand.end(), 0u);
+                CommandList local_cmd;
+                CommandList &cmd = ctx.command_list != nullptr ? *ctx.command_list : local_cmd;
+                cmd << _demand_buf.copy_from(_shared->host_demand.data())
+                    << _collect_shader(ctx.frame_buffer, ctx.frame_indices, _demand_buf,
+                                       ctx.frame_capacity, ctx.frame_count)
+                           .dispatch(ctx.frame_count)
+                    << _demand_buf.copy_to(_shared->host_demand.data());
+                ctx.stream << cmd.commit() << synchronize();
+
+                // Adversarial admission: highest demand, tie-breaking by LOWEST source_index
+                // (breadth-first), loading 1 page when full and evicting FIFO.
+                uint best_page = 0xffffffffu;
+                uint best_dem = 0u;
+                for (uint p = 0u; p < _shared->total_pages; ++p) {
+                    if (_shared->host_table[p] != 0u) { continue; }
+                    const uint d = _shared->host_demand[p];
+                    if (d > best_dem) {
+                        best_dem = d;
+                        best_page = p;
+                    }
+                }
+                if (best_page != 0xffffffffu) {
+                    const uint slot = _shared->fifo_cursor % _shared->cache_cap;
+                    ++_shared->fifo_cursor;
+                    if (_shared->host_slots[slot] != 0xffffffffu) {
+                        _shared->host_table[_shared->host_slots[slot]] = 0u;
+                        ++_shared->evictions;
+                    }
+                    _shared->host_slots[slot] = best_page;
+                    _shared->host_table[best_page] = best_page + 100u;
+                    ctx.stream << _page_table.copy_from(_shared->host_table.data()) << synchronize();
+                }
+            }
+
+            void encode_advance_filter(const WavefrontCoroAdvanceFilterContext &ctx) noexcept override {
+                ctx.command_list << _filter_shader(
+                                        ctx.frame_buffer, ctx.frame_indices,
+                                        _page_table, ctx.ready_flags,
+                                        ctx.frame_capacity, ctx.frame_count)
+                                        .dispatch(ctx.frame_count);
+            }
+        };
+
+        Coroutine<void(Buffer<uint>, Buffer<uint>)> coro = [num_tiles, num_tex](
+                                                               BufferUInt table, BufferUInt out) {
+            UInt tid = dispatch_id().x;
+            UInt tile = tid % num_tiles;
+            UInt sum = 0u;
+            $loop {
+                UInt acc = 0u;
+                UInt miss_page = 0xffffffffu;
+                for (uint k = 0u; k < num_tex; ++k) {
+                    $if (miss_page == 0xffffffffu) {
+                        UInt p = tile + k * num_tiles;
+                        UInt v = table.read(p);
+                        $if (v == 0u) {
+                            miss_page = p;
+                        } $else {
+                            acc = acc + v;
+                        };
+                    };
+                }
+                $if (miss_page == 0xffffffffu) {
+                    sum = acc;
+                    $break;
+                };
+                $suspend("sync_5tex_wait",
+                         coro_stage("luisa.test.sync_5tex")
+                             .read("page", miss_page));
+            };
+            out.write(tid, sum + tid);
+        };
+
+        std::vector<uint> zeros(total_pages, 0u);
+        std::vector<uint> got(N, 0u);
+        stream << page_table.copy_from(zeros.data())
+               << out_buf.copy_from(got.data())
+               << synchronize();
+        auto shared = std::make_shared<SharedSyncFiveTexCache>(total_pages, cache_cap, num_tiles);
+        FusedCoroScheduler fused{
+            device, coro,
+            FusedCoroSchedulerConfig{
+                .thread_count = N,
+                .execution_block_size = 32u,
+                .report_stats = true}};
+        fused.register_extension_handler(
+            stream,
+            [&](WavefrontCoroExtensionPrepareContext &ctx,
+                const WavefrontCoroExtensionStage &stage)
+                -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                if (stage.extension && stage.extension->schema() == "luisa.test.sync_5tex") {
+                    return luisa::make_unique<SyncFiveTexHandler>(
+                        page_table.view(), demand_buf.view(), shared, ctx, stage);
+                }
+                return nullptr;
+            });
+        stream << fused(page_table, out_buf).dispatch(N)
+               << out_buf.copy_to(got.data())
+               << synchronize();
+
+        expect(shared->evictions > 0u);
+        expect(shared->dispatch_calls < 500u) << "dispatch_calls=" << shared->dispatch_calls;
+        for (uint t = 0u; t < N; ++t) {
+            const uint tile = t % num_tiles;
+            uint expected = t;
+            for (uint k = 0u; k < num_tex; ++k) {
+                expected += (tile + k * num_tiles) + 100u;
+            }
+            expect(got[t] == expected) << "t=" << t << " got=" << got[t] << " exp=" << expected;
+        }
+    };
+
     return luisa::test::coro_test::run_tests(argc, argv);
 }
