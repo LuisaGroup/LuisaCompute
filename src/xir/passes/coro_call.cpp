@@ -26,6 +26,7 @@
 #include <limits>
 #include <utility>
 #include "coro_call_alias.h"
+#include "coro_semantic_cfg.h"
 #include "helpers.h"
 
 namespace luisa::compute::xir {
@@ -56,6 +57,42 @@ struct Region final : InstructionCloneValueResolver {
         LUISA_ERROR("Shared coroutine callable has an unresolved value.");
     }
 };
+
+[[nodiscard]] luisa::vector<BasicBlock *> coroutine_reverse_post_order(FunctionDefinition *def) {
+    detail::CoroTransferGraph transfers{def};
+    luisa::unordered_set<BasicBlock *> visited;
+    luisa::vector<BasicBlock *> order;
+    luisa::vector<std::pair<BasicBlock *, bool>> stack;
+    luisa::vector<BasicBlock *> successors;
+    stack.emplace_back(def->body_block(), false);
+    while (!stack.empty()) {
+        auto [block, expanded] = stack.back();
+        stack.pop_back();
+        if (expanded) {
+            order.emplace_back(block);
+            continue;
+        }
+        if (!visited.emplace(block).second) { continue; }
+        stack.emplace_back(block, true);
+        successors.clear();
+        if (block->is_terminated()) {
+            if (block->terminator()->isa<CoroSuspendInst>()) {
+                transfers.traverse_successors(block, [&](BasicBlock *next) noexcept {
+                    successors.emplace_back(next);
+                });
+            } else {
+                block->traverse_successors(false, [&](BasicBlock *next) noexcept {
+                    successors.emplace_back(next);
+                });
+            }
+        }
+        for (auto it = successors.rbegin(); it != successors.rend(); ++it) {
+            stack.emplace_back(*it, false);
+        }
+    }
+    std::reverse(order.begin(), order.end());
+    return order;
+}
 
 class Lowering {
     Function *_root;
@@ -207,8 +244,9 @@ public:
             _info.graph.functions.emplace_back(std::move(function));
             _regions.emplace(f, std::move(region));
         }
-        // Clone each definition once. RPO includes the synthetic resume edge
-        // emitted by AST-to-XIR; all allocas and blocks are already mapped.
+        // A resume is still live after simplification removes its synthetic
+        // branch. Visit the token edges as well as ordinary successors to
+        // resolve each definition before cloning its uses.
         for (auto *f : _order) {
             auto &r = *_regions.at(f);
             XIRBuilder b;
@@ -217,7 +255,7 @@ public:
             for (auto *arg : f->arguments()) {
                 if (auto *slot = r.parameters[index++]) { r.values[arg] = b.load(arg->type(), slot); }
             }
-            f->definition()->traverse_basic_blocks(BasicBlockTraversalOrder::REVERSE_POST_ORDER, [&](BasicBlock *bb) noexcept {
+            for (auto *bb : coroutine_reverse_post_order(f->definition())) {
                 b.set_insertion_point(static_cast<BasicBlock *>(r.resolve(bb)));
                 for (auto *inst : bb->instructions()) {
                     if (inst->isa<AllocaInst>()) { continue; }
@@ -251,7 +289,7 @@ public:
                         }
                     }
                 }
-            });
+            }
         }
         for (auto *f : _order) {
             auto &r = *_regions.at(f);
