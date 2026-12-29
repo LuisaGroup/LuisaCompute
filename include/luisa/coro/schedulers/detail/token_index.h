@@ -22,8 +22,9 @@ namespace luisa::compute::coro::detail {
 /// both AST size and lookup cost independent of the numeric token range.
 template<typename... Args>
 [[nodiscard]] Callable<uint(uint)> make_coro_token_index_callable(
-    const Coroutine<void(Args...)> &coro) noexcept {
-    auto count = coro.subroutine_count();
+    const Coroutine<void(Args...)> &coro,
+    size_t max_subroutine_count = static_cast<size_t>(-1)) noexcept {
+    auto count = std::min(coro.subroutine_count(), max_subroutine_count);
     LUISA_ASSERT(count != 0u &&
                      count <= std::numeric_limits<uint>::max(),
                  "Coroutine subroutine count ({}) is outside the supported uint range.",

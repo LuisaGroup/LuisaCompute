@@ -898,5 +898,378 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "spawn_wavefront_domain0_compaction_with_live_joined_children"_test = [&] {
+        constexpr uint N = 256u;
+        auto out_buf = device.create_buffer<uint>(N);
+
+        Coroutine<void(Buffer<uint>)> coro =
+            [](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                $if ((tid & 1u) == 0u) {
+                    $suspend("fast_exit");
+                    out.write(tid, tid * 5u + 3u);
+                } $else {
+                    UInt shared_val = tid * 13u + 7u;
+                    UInt r0 = 0u;
+                    UInt r1 = 0u;
+                    $spawn_with_name("live_compact_spawn") {
+                        $job_with_name("stolen_half") {
+                            $suspend("d0_stolen_a");
+                            UInt tmp = shared_val + 50u;
+                            $suspend("d0_stolen_b");
+                            r0 = tmp + 50u;
+                        };
+                        $job_with_name("child_half") {
+                            $suspend("child_a");
+                            UInt c = shared_val * 2u;
+                            $suspend("child_b");
+                            r1 = c + shared_val + 17u;
+                        };
+                    };
+                    $suspend("post_join");
+                    out.write(tid, r0 + r1 + shared_val);
+                };
+            };
+
+        for (const auto &b : coro.graph().boundaries()) {
+            expect(b.extensions.empty());
+            expect(b.stages.empty());
+        }
+
+        auto run_and_read = [&](auto &sched) {
+            std::vector<uint> got(N, 0u);
+            stream << out_buf.copy_from(got.data()) << synchronize();
+            stream << sched(out_buf).dispatch(N)
+                   << out_buf.copy_to(got.data())
+                   << synchronize();
+            return got;
+        };
+
+        StateMachineCoroScheduler sm{device, coro};
+        auto expected = run_and_read(sm);
+        for (uint t = 0u; t < N; ++t) {
+            if ((t & 1u) == 0u) {
+                expect(expected[t] == t * 5u + 3u);
+            } else {
+                const uint sv = t * 13u + 7u;
+                expect(expected[t] == (sv + 100u) + (sv * 3u + 17u) + sv);
+            }
+        }
+
+        // 1. Compacting + incremental + fused + VERIFY_QUEUES, forcing refill compaction
+        //    while earlier threads' joined children are still live in child domain.
+        {
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 64u;
+            cfg.refill_threshold = 48u;
+            cfg.frame_buffer_compaction = true;
+            cfg.largest_continuation_first = true;
+            cfg.incremental_continuation_counts = true;
+            cfg.fused_continuation_counts = true;
+            cfg.report_stats = true;
+            cfg.execution_block_size = 64u;
+            cfg.child_frame_capacity = 128u;
+            WavefrontCoroScheduler wf_fused{device, coro, cfg};
+            ScopedEnvVar verify_queues{"LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", "1"};
+            auto got = run_and_read(wf_fused);
+            expect(wf_fused.last_dispatch_stats().compact_scan_count > 0u);
+            for (uint t = 0u; t < N; ++t) { expect(got[t] == expected[t]); }
+        }
+
+        // 2. Compacting + incremental + non-fused count publication + VERIFY_QUEUES.
+        {
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 64u;
+            cfg.refill_threshold = 48u;
+            cfg.frame_buffer_compaction = true;
+            cfg.largest_continuation_first = true;
+            cfg.incremental_continuation_counts = true;
+            cfg.fused_continuation_counts = false;
+            cfg.report_stats = true;
+            cfg.execution_block_size = 64u;
+            cfg.child_frame_capacity = 128u;
+            WavefrontCoroScheduler wf_nonfused{device, coro, cfg};
+            ScopedEnvVar verify_queues{"LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", "1"};
+            auto got = run_and_read(wf_nonfused);
+            expect(wf_nonfused.last_dispatch_stats().compact_scan_count > 0u);
+            for (uint t = 0u; t < N; ++t) { expect(got[t] == expected[t]); }
+        }
+
+        // 3. Legacy gather_by_sorting (non-incremental, non-greedy).
+        {
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 64u;
+            cfg.refill_threshold = 48u;
+            cfg.frame_buffer_compaction = false;
+            cfg.gather_by_sorting = true;
+            cfg.largest_continuation_first = false;
+            cfg.incremental_continuation_counts = false;
+            cfg.fused_continuation_counts = false;
+            cfg.execution_block_size = 64u;
+            cfg.child_frame_capacity = 128u;
+            WavefrontCoroScheduler wf_sort{device, coro, cfg};
+            auto got = run_and_read(wf_sort);
+            for (uint t = 0u; t < N; ++t) { expect(got[t] == expected[t]); }
+        }
+
+        // 4. Legacy gather_shader + compaction (non-incremental, non-greedy).
+        {
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 64u;
+            cfg.refill_threshold = 48u;
+            cfg.frame_buffer_compaction = true;
+            cfg.gather_by_sorting = false;
+            cfg.largest_continuation_first = false;
+            cfg.incremental_continuation_counts = false;
+            cfg.fused_continuation_counts = false;
+            cfg.report_stats = true;
+            cfg.execution_block_size = 64u;
+            cfg.child_frame_capacity = 128u;
+            WavefrontCoroScheduler wf_legacy_compact{device, coro, cfg};
+            auto got = run_and_read(wf_legacy_compact);
+            expect(wf_legacy_compact.last_dispatch_stats().compact_scan_count > 0u);
+            for (uint t = 0u; t < N; ++t) { expect(got[t] == expected[t]); }
+        }
+    };
+
+    "spawn_wavefront_production_scheduling_policies"_test = [&] {
+        constexpr uint N = 512u;
+        auto out_buf = device.create_buffer<uint>(N);
+
+        Coroutine<void(Buffer<uint>)> coro =
+            [](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt sort_hint = tid & 7u;
+                $suspend("d0_pre_spawn", coro_frame_export("coro_hint", sort_hint));
+                UInt shared_v = tid * 3u + sort_hint;
+                UInt c_res = 0u;
+                $spawn_with_name("policy_spawn") {
+                    $job_with_name("policy_child") {
+                        $suspend("policy_child_mid");
+                        c_res = shared_v * 2u + 11u;
+                    };
+                };
+                $suspend("d0_post_spawn");
+                out.write(tid, shared_v + c_res);
+            };
+
+        for (const auto &b : coro.graph().boundaries()) {
+            expect(b.extensions.empty());
+            expect(b.stages.empty());
+        }
+
+        auto run_and_read = [&](auto &sched) {
+            std::vector<uint> got(N, 0u);
+            stream << out_buf.copy_from(got.data()) << synchronize();
+            stream << sched(out_buf).dispatch(N)
+                   << out_buf.copy_to(got.data())
+                   << synchronize();
+            return got;
+        };
+
+        StateMachineCoroScheduler sm{device, coro};
+        auto expected = run_and_read(sm);
+
+        // Incremental + refill_continuations + collect_continuations +
+        // block_local_sorts + parallel shader_compile_threads = 4.
+        {
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 512u;
+            cfg.refill_threshold = 256u;
+            cfg.frame_buffer_compaction = true;
+            cfg.largest_continuation_first = true;
+            cfg.incremental_continuation_counts = true;
+            cfg.fused_continuation_counts = true;
+            cfg.execution_block_size = 64u;
+            cfg.shader_compile_threads = 4u;
+            cfg.child_frame_capacity = 256u;
+            cfg.refill_continuations = {"d0_pre_spawn"};
+            cfg.collect_continuations = {"d0_post_spawn"};
+            cfg.block_local_sorts.push_back(WavefrontCoroBlockSort{
+                .continuation = "d0_pre_spawn",
+                .bucket = [](const WavefrontCoroSortInput &in) -> UInt {
+                    return in.read<uint>("coro_hint") & 7u;
+                }});
+            WavefrontCoroScheduler wf{device, coro, cfg};
+            ScopedEnvVar verify_queues{"LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", "1"};
+            auto got = run_and_read(wf);
+            for (uint t = 0u; t < N; ++t) { expect(got[t] == expected[t]); }
+        }
+
+        // Hint-field sorting on domain 0 (with gather_by_sorting = true).
+        {
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 512u;
+            cfg.frame_buffer_compaction = true;
+            cfg.gather_by_sorting = true;
+            cfg.largest_continuation_first = true;
+            cfg.incremental_continuation_counts = false;
+            cfg.fused_continuation_counts = false;
+            cfg.execution_block_size = 64u;
+            cfg.child_frame_capacity = 128u;
+            cfg.hint_range = 8u;
+            cfg.hint_fields = {"d0_pre_spawn"};
+            WavefrontCoroScheduler wf{device, coro, cfg};
+            auto got = run_and_read(wf);
+            for (uint t = 0u; t < N; ++t) { expect(got[t] == expected[t]); }
+        }
+    };
+
+    "spawn_wavefront_deferred_and_blocking_async_both_domains"_test = [&] {
+        constexpr uint N = 128u;
+        auto out_buf = device.create_buffer<uint>(N);
+
+        Coroutine<void(Buffer<uint>)> coro =
+            [](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt d0_val = tid + 10u;
+                $suspend("d0_async_cut",
+                         coro_stage("luisa.test.spawn.d0_async")
+                             .read_write("val", d0_val)
+                             .blocking_async());
+                UInt child_res = 0u;
+                $spawn_with_name("async_both_spawn") {
+                    $job_with_name("async_child") {
+                        UInt c_val = d0_val * 2u;
+                        $suspend("child_async_cut",
+                                 coro_stage("luisa.test.spawn.child_async")
+                                     .read_write("val", c_val)
+                                     .blocking_async());
+                        child_res = c_val + 1u;
+                    };
+                };
+                out.write(tid, d0_val + child_res);
+            };
+
+        struct AsyncStats {
+            uint submit_visits{0u};
+            uint publish_visits{0u};
+        };
+        auto d0_stats = std::make_shared<AsyncStats>();
+        auto child_stats = std::make_shared<AsyncStats>();
+
+        class DeferredAsyncAddHandler final : public WavefrontCoroSchedulerExtensionHandler {
+            luisa::string _name;
+            uint _delta;
+            std::shared_ptr<AsyncStats> _stats;
+            Shader1D<ByteBuffer, Buffer<uint>, uint, uint> _shader;
+            struct Pending {
+                WavefrontCoroAsyncBatchTicket ticket{};
+                uint polls_remaining{0u};
+            };
+            luisa::vector<Pending> _pending;
+
+        public:
+            DeferredAsyncAddHandler(luisa::string name, uint delta,
+                                    WavefrontCoroExtensionPrepareContext &ctx,
+                                    const WavefrontCoroExtensionStage &stage,
+                                    std::shared_ptr<AsyncStats> stats)
+                : _name{std::move(name)}, _delta{delta}, _stats{std::move(stats)} {
+                auto *desc = &ctx.frame_desc;
+                auto *val = &stage.binding("val");
+                auto fields = stage.dataflow->reconstruct_slots;
+                auto writes = stage.dataflow->required_def.slots;
+                Kernel1D k = [desc, val, delta, fields, writes,
+                              layout = ctx.frame_layout, soa = ctx.global_memory_soa](
+                                 ByteBufferVar storage, BufferUInt indices,
+                                 UInt capacity, UInt count) {
+                    auto x = dispatch_x();
+                    $if (x >= count) { $return(); };
+                    auto slot = indices.read(x);
+                    auto frame = CoroFrame::create(desc);
+                    coro_frame_load_into(frame, storage, slot, capacity, layout, soa,
+                                         luisa::span{fields}, false, false);
+                    val->write<uint>(frame, val->read<uint>(frame) + delta);
+                    coro_frame_store(storage, slot, capacity, frame, layout, soa,
+                                     luisa::span{writes}, false, false);
+                };
+                _shader = ctx.device.compile(k);
+            }
+            [[nodiscard]] luisa::string_view name() const noexcept override { return _name; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool defer_while_other_queues_nonempty() const noexcept override {
+                return true;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] uint max_async_in_flight_batches() const noexcept override { return 2u; }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                _stats->submit_visits += ctx.frame_count;
+                _pending.push_back(Pending{.ticket = ctx.async_ticket, .polls_remaining = 1u});
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &out_ticket) noexcept override {
+                for (size_t i = 0u; i < _pending.size(); ++i) {
+                    if (_pending[i].polls_remaining == 0u) {
+                        out_ticket = _pending[i].ticket;
+                        _pending.erase(_pending.begin() + static_cast<std::ptrdiff_t>(i));
+                        return true;
+                    }
+                    --_pending[i].polls_remaining;
+                }
+                return false;
+            }
+            [[nodiscard]] bool wait_async_any(WavefrontCoroAsyncBatchTicket &out_ticket) noexcept override {
+                if (_pending.empty()) { return false; }
+                out_ticket = _pending.front().ticket;
+                _pending.erase(_pending.begin());
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                _stats->publish_visits += ctx.frame_count;
+                ctx.command_list << _shader(ctx.frame_buffer, ctx.frame_indices,
+                                            ctx.frame_capacity, ctx.frame_count)
+                                        .dispatch(ctx.frame_count);
+            }
+        };
+
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = 64u;
+        cfg.refill_threshold = 32u;
+        cfg.frame_buffer_compaction = true;
+        cfg.largest_continuation_first = true;
+        cfg.incremental_continuation_counts = true;
+        cfg.fused_continuation_counts = true;
+        cfg.execution_block_size = 64u;
+        cfg.max_async_in_flight_batches = 2u;
+        cfg.child_frame_capacity = 32u;
+        WavefrontCoroScheduler wf{device, coro, cfg};
+        wf.register_extension_handler(
+            stream,
+            [&](WavefrontCoroExtensionPrepareContext &ctx,
+                const WavefrontCoroExtensionStage &stage)
+                -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                if (stage.extension == nullptr) { return nullptr; }
+                if (stage.extension->schema() == "luisa.test.spawn.d0_async") {
+                    return luisa::make_unique<DeferredAsyncAddHandler>(
+                        "d0-async-add", 100u, ctx, stage, d0_stats);
+                }
+                if (stage.extension->schema() == "luisa.test.spawn.child_async") {
+                    return luisa::make_unique<DeferredAsyncAddHandler>(
+                        "child-async-add", 500u, ctx, stage, child_stats);
+                }
+                return nullptr;
+            });
+
+        std::vector<uint> got(N, 0u);
+        {
+            ScopedEnvVar verify_queues{"LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", "1"};
+            stream << out_buf.copy_from(got.data()) << synchronize();
+            stream << wf(out_buf).dispatch(N)
+                   << out_buf.copy_to(got.data())
+                   << synchronize();
+        }
+        expect(d0_stats->submit_visits == N);
+        expect(d0_stats->publish_visits == N);
+        expect(child_stats->submit_visits == N);
+        expect(child_stats->publish_visits == N);
+        for (uint t = 0u; t < N; ++t) {
+            const uint d0_v = t + 10u + 100u;
+            const uint c_v = d0_v * 2u + 500u + 1u;
+            expect(got[t] == d0_v + c_v);
+        }
+    };
+
     return luisa::test::coro_test::run_tests(argc, argv);
 }

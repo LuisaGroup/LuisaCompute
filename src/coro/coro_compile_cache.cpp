@@ -51,7 +51,7 @@ constexpr uint32_t kCacheFormatVersion = 2u;
 // default full-XIR retention, xir2ast structured exit lowering,
 // scope-local return-dispatch reachability pruning, AST coro-feature propagation,
 // and structured $spawn multi-domain CoroGraph).
-constexpr uint32_t kCoroLoweringRevision = 8u;
+constexpr uint32_t kCoroLoweringRevision = 9u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;

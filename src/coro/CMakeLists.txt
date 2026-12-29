@@ -9,6 +9,7 @@ set(LUISA_COMPUTE_CORO_SOURCES
         schedulers/graph_wavefront_policy.cpp
         schedulers/state_machine.cpp
         schedulers/wavefront.cpp
+        schedulers/wavefront_multidomain.cpp
         schedulers/persistent.cpp)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "iOS")
