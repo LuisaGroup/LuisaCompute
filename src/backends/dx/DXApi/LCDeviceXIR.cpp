@@ -5,7 +5,8 @@
 // into a DirectX shader, and the whole route is:
 //
 //   AST kernel -> lc::dxil::compile_dxil -> DXIL container
-//              -> v8 native artifact (root signature + DXIL + requirements)
+//              -> v9 native artifact (root signature + DXIL + requirements,
+//                 including the emitted wave-size contract)
 //              -> ID3D12RootSignature / ID3D12ComputePipelineState
 //
 // Nothing here includes an `src/backends/common/hlsl/*` header, refers to
@@ -26,26 +27,10 @@
 #include <dxil_codegen/target.h>
 #include "../../common/shader_cost/opcode_cost_table.h"
 
-namespace lc::dx {
-namespace {
+  namespace lc::dx {
+  namespace {
 
-/// Rounds a device-reported wave lane count down to a valid DXIL wave size
-/// (a power of two in `[4, 128]`), falling back to `fallback` when the device
-/// reports nothing.
-///
-/// `DxilTarget::validate()` rejects anything else, so a driver that reports an
-/// unusual value (e.g. 0 on a runtime that does not fill the field, or an
-/// out-of-range value) must be normalized here instead of aborting later.
-[[nodiscard]] uint32_t normalize_wave_lane_count(uint32_t raw, uint32_t fallback) noexcept {
-    if (raw == 0u) { return fallback; }
-    if (raw < 4u) { return 4u; }
-    if (raw > 128u) { return 128u; }
-    auto lanes = 4u;
-    while ((lanes << 1u) <= raw && lanes < 128u) { lanes <<= 1u; }
-    return lanes;
-}
-
-/// Snapshot of the device's native compile target.
+  /// Snapshot of the device's native compile target.
 ///
 /// The snapshot is a pure value (`DxilTarget` holds no device), which is what lets
 /// it be hashed into the artifact key and, later, persisted in an AOT manifest.
@@ -54,25 +39,31 @@ namespace {
     auto &feature_check = const_cast<Device &>(native_device).feature_check;
     lc::dxil::DxilTarget target{};
     target.min_shader_model = luisa::dxil::ShaderModel::cs(6u, 5u);
-    if (feature_check.shader_model_6_9_supported()) {
-        target.max_shader_model = luisa::dxil::ShaderModel::cs(6u, 9u);
-    } else if (feature_check.shader_model_6_6_supported()) {
-        target.max_shader_model = luisa::dxil::ShaderModel::cs(6u, 6u);
-    } else {
-        target.max_shader_model = luisa::dxil::ShaderModel::cs(6u, 5u);
+    // Preserve the exact probed model instead of rounding 6.7/6.8 down to 6.6
+    // (or overstating 6.0..6.4 as 6.5): a sub-6.5 device is rejected by target
+    // validation, while SM 6.7/6.8 targets keep every capability they report.
+    auto highest_sm = static_cast<uint32_t>(feature_check.highest_shader_model());
+    if (highest_sm < 0x60u || (highest_sm >> 4u) > 6u) {
+        highest_sm = 0x60u;
     }
-    // Subgroup/wave operations (M3b): every DirectX 12 device that reports a
-    // non-zero maximum wave lane count implements the DXIL wave intrinsics.
-    target.enable_wave_ops = feature_check.wave_operation_supported();
-    target.wave_lane_count_min = normalize_wave_lane_count(feature_check.wave_lane_count_min(), 32u);
-    target.wave_lane_count_max = normalize_wave_lane_count(feature_check.wave_lane_count_max(), 32u);
-    if (target.wave_lane_count_min > target.wave_lane_count_max) {
-        // A driver that reports reversed bounds is normalized to a fixed wave so
-        // the target stays self-consistent instead of being rejected later.
-        target.wave_lane_count_max = target.wave_lane_count_min;
-    }
+    target.max_shader_model =
+        luisa::dxil::ShaderModel::cs(6u, highest_sm & 0x0fu);
+      // Subgroup/wave operations (M3b): the D3D12 capability bit and a non-zero
+      // maximum lane count are both required.
+      auto wave_bounds = dx_subgroup_detail::query_wave_bounds(feature_check);
+      target.enable_wave_ops = wave_bounds.supported;
+      if (target.enable_wave_ops) {
+          target.wave_lane_count_min = wave_bounds.min_lanes;
+          target.wave_lane_count_max = wave_bounds.max_lanes;
+      } else {
+          // No wave intrinsics: represent the lane interval as empty (0, 0)
+          // rather than silently fabricating a fixed 32-lane wave.
+          target.wave_lane_count_min = 0u;
+          target.wave_lane_count_max = 0u;
+      }
     // Wave-size metadata is only meaningful from Shader Model 6.6 on.
-    if (native_device.prefers_default_wave32() &&
+    if (target.enable_wave_ops &&
+        native_device.prefers_default_wave32() &&
         target.max_shader_model.at_least(6u, 6u) &&
         target.wave_lane_count_min <= 32u && 32u <= target.wave_lane_count_max) {
         target.default_wave_size = luisa::dxil::WaveSize{.lane_count = 32u};
@@ -193,17 +184,160 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
     // M4b: an autodiff kernel is lowered natively in XIR by the DXIL compiler
     // (`normalize_ast_to_dxil_xir`); it never re-enters the AST/HLSL path and
     // therefore needs no special case here.
-    auto target = build_dxil_target(native_device, use_fallback_rtx());
-    // A kernel-declared warp size wins over the device default, but only when the
-    // device can actually run it: an out-of-range value would make the target
-    // snapshot invalid, so it is dropped (codegen then falls back to the default).
-    if (auto allowed = kernel.allowed_warp_size()) {
-        if (*allowed >= target.wave_lane_count_min && *allowed <= target.wave_lane_count_max &&
-            (*allowed >= 4u && *allowed <= 128u) && ((*allowed & (*allowed - 1u)) == 0u)) {
-            target.default_wave_size = luisa::dxil::WaveSize{.lane_count = *allowed};
-        }
-    }
-    if (!target.validate()) {
+      auto target = build_dxil_target(native_device, use_fallback_rtx());
+      // Resolve the kernel's subgroup contract against the device snapshot. A
+      // required single size becomes a `WaveSize(N)` record (SM 6.6+), a
+      // required range becomes a ranged `WaveSize(min, max, preferred)` record
+      // (SM 6.8+), and a hint falls back to the device default with a warning
+      // when the device cannot honor it.
+      {
+          auto config = kernel.subgroup_config();
+          auto block_size = kernel.block_size();
+          auto block_threads = static_cast<uint64_t>(block_size.x) *
+                               static_cast<uint64_t>(block_size.y) *
+                               static_cast<uint64_t>(block_size.z);
+          auto requested_single_lanes = [&config]() noexcept -> uint32_t {
+              if (auto single = config.single_lane_count(); single != 0u) {
+                  return single;
+              }
+              if (config.min_lanes != 0u) { return config.min_lanes; }
+              if (config.max_lanes != 0u) { return config.max_lanes; }
+              return config.preferred_lanes;
+          };
+          auto wave_ops = target.enable_wave_ops;
+          auto bounds_min = target.wave_lane_count_min;
+          auto bounds_max = target.wave_lane_count_max;
+          auto sm66 = target.max_shader_model.at_least(6u, 6u);
+          auto sm68 = target.max_shader_model.at_least(6u, 8u);
+          auto sm_text = static_cast<uint32_t>(target.max_shader_model.minor);
+          if (config.mode == SubgroupSizeMode::Required) {
+              if (config.is_range()) {
+                  auto min_lanes = static_cast<uint32_t>(config.min_lanes);
+                  auto max_lanes = static_cast<uint32_t>(config.max_lanes);
+                  if (!wave_ops || !sm68 ||
+                      !dx_subgroup_detail::is_valid_dxil_wave_lane_count(min_lanes) ||
+                      !dx_subgroup_detail::is_valid_dxil_wave_lane_count(max_lanes) ||
+                      min_lanes < bounds_min || max_lanes > bounds_max) [[unlikely]] {
+                      LUISA_ERROR_WITH_LOCATION(
+                          "DirectX kernel requires subgroup size range [{}, {}], but "
+                          "this device supports wave operations={} in [{}, {}] at "
+                          "shader model cs_6_{} (a required range needs SM 6.8+).",
+                          min_lanes, max_lanes, wave_ops, bounds_min, bounds_max,
+                          sm_text);
+                  }
+                  target.default_wave_size = luisa::dxil::WaveSize{
+                      .lane_count = 0u,
+                      .min_lanes = min_lanes,
+                      .max_lanes = max_lanes,
+                      .preferred_lanes = config.preferred_lanes};
+              } else {
+                  auto requested = requested_single_lanes();
+                  if (requested != 0u) {
+                      if (!wave_ops || !sm66 ||
+                          !dx_subgroup_detail::is_valid_dxil_wave_lane_count(requested) ||
+                          requested < bounds_min || requested > bounds_max) [[unlikely]] {
+                          LUISA_ERROR_WITH_LOCATION(
+                              "DirectX kernel requires subgroup size {}, but this "
+                              "device supports wave operations={} in [{}, {}] at "
+                              "shader model cs_6_{} (a required size needs SM 6.6+).",
+                              requested, wave_ops, bounds_min, bounds_max, sm_text);
+                      }
+                      target.default_wave_size = luisa::dxil::WaveSize{.lane_count = requested};
+                  }
+              }
+          } else if (config.mode == SubgroupSizeMode::Hint) {
+              if (config.is_range()) {
+                  auto min_lanes = static_cast<uint32_t>(config.min_lanes);
+                  auto max_lanes = static_cast<uint32_t>(config.max_lanes);
+                  auto supported =
+                      wave_ops && sm68 &&
+                      dx_subgroup_detail::is_valid_dxil_wave_lane_count(min_lanes) &&
+                      dx_subgroup_detail::is_valid_dxil_wave_lane_count(max_lanes) &&
+                      min_lanes >= bounds_min && max_lanes <= bounds_max;
+                  if (supported) {
+                      target.default_wave_size = luisa::dxil::WaveSize{
+                          .lane_count = 0u,
+                          .min_lanes = min_lanes,
+                          .max_lanes = max_lanes,
+                          .preferred_lanes = config.preferred_lanes};
+                  } else {
+                      LUISA_WARNING_WITH_LOCATION(
+                          "DirectX kernel prefers subgroup size range [{}, {}], which "
+                          "this device (wave ops={}, [{}, {}], shader model cs_6_{}) "
+                          "cannot honor; running at the device default wave size.",
+                          min_lanes, max_lanes, wave_ops, bounds_min, bounds_max,
+                          sm_text);
+                  }
+              } else if (auto requested = requested_single_lanes(); requested != 0u) {
+                  auto supported =
+                      wave_ops && sm66 &&
+                      dx_subgroup_detail::is_valid_dxil_wave_lane_count(requested) &&
+                      requested >= bounds_min && requested <= bounds_max;
+                  if (supported) {
+                      target.default_wave_size = luisa::dxil::WaveSize{.lane_count = requested};
+                  } else {
+                      LUISA_WARNING_WITH_LOCATION(
+                          "DirectX kernel prefers subgroup size {}, which this device "
+                          "(wave ops={}, [{}, {}], shader model cs_6_{}) cannot honor; "
+                          "running at the device default wave size.",
+                          requested, wave_ops, bounds_min, bounds_max, sm_text);
+                  }
+              }
+          }
+          if (config.require_full_subgroups) {
+              uint32_t effective_single = 0u;
+              uint32_t range_min = 0u;
+              uint32_t range_max = 0u;
+              if (target.default_wave_size.has_value()) {
+                  auto const &wave_size = *target.default_wave_size;
+                  if (wave_size.lane_count != 0u) {
+                      effective_single = wave_size.lane_count;
+                  } else {
+                      range_min = wave_size.min_lanes;
+                      range_max = wave_size.max_lanes;
+                  }
+              } else if (wave_ops && bounds_min == bounds_max) {
+                  effective_single = bounds_min;
+              }
+              if (effective_single != 0u) {
+                  if ((block_threads % effective_single) != 0u) [[unlikely]] {
+                      LUISA_ERROR_WITH_LOCATION(
+                          "DirectX kernel requires full subgroups, but its block size "
+                          "({}, {}, {}) is not a multiple of the effective wave size {}.",
+                          block_size.x, block_size.y, block_size.z, effective_single);
+                  }
+              } else if (range_min != 0u && range_max != 0u) {
+                  if ((block_threads % range_min) != 0u) [[unlikely]] {
+                      LUISA_ERROR_WITH_LOCATION(
+                          "DirectX kernel requires full subgroups, but its block size "
+                          "({}, {}, {}) is not a multiple of the minimum wave size {}.",
+                          block_size.x, block_size.y, block_size.z, range_min);
+                  }
+                  if ((block_threads % range_max) != 0u) [[unlikely]] {
+                      LUISA_WARNING_WITH_LOCATION(
+                          "DirectX kernel requires full subgroups, but its block size "
+                          "({}, {}, {}) is not a multiple of the maximum wave size {}; "
+                          "a selected wave size may leave partial subgroups.",
+                          block_size.x, block_size.y, block_size.z, range_max);
+                  }
+              } else if (wave_ops) {
+                  if ((block_threads % bounds_min) != 0u) [[unlikely]] {
+                      LUISA_ERROR_WITH_LOCATION(
+                          "DirectX kernel requires full subgroups, but its block size "
+                          "({}, {}, {}) is not a multiple of the minimum wave size {}.",
+                          block_size.x, block_size.y, block_size.z, bounds_min);
+                  }
+                  if (bounds_min != bounds_max && (block_threads % bounds_max) != 0u) [[unlikely]] {
+                      LUISA_WARNING_WITH_LOCATION(
+                          "DirectX kernel requires full subgroups, but its block size "
+                          "({}, {}, {}) is not a multiple of the maximum supported wave "
+                          "size {}.",
+                          block_size.x, block_size.y, block_size.z, bounds_max);
+                  }
+              }
+          }
+      }
+      if (!target.validate()) {
         LUISA_ERROR("DirectX native XIR-to-DXIL target snapshot is invalid: {}",
                     target.validate_reason());
     }
@@ -216,7 +350,7 @@ ShaderCreationInfo LCDevice::create_shader(const ShaderOption &option, Function 
         LUISA_ASSERT(!option.name.empty(),
                      "AOT compilation (ShaderOption::compile_only) requires a non-empty "
                      "ShaderOption::name, which is the artifact file name.");
-        // AOT: compile, then persist the v8 native artifact. No device object is
+        // AOT: compile, then persist the v9 native artifact. No device object is
         // created, so this works in a headless process with no GPU and no DXC.
         auto compile_clock = Clock{};
         auto result = [&] {
@@ -293,7 +427,7 @@ ShaderCreationInfo LCDevice::load_shader(
     vstd::string_view file_name,
     vstd::span<Type const *const> types) noexcept {
         auto _hp = luisa::host_profiler::zone("luisa.dx.load_shader");
-    // Reads back a v8 native artifact written by the AOT path. The artifact is
+    // Reads back a v9 native artifact written by the AOT path. The artifact is
     // validated against this device's shader model and feature mask, so a file
     // built for a different target is reported as invalid instead of being handed
     // to the driver.

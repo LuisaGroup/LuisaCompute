@@ -23,7 +23,7 @@ namespace lc::dxil {
 // persisted in every produced artifact and participates in the native cache
 // identity, so a plan/target built for another codegen contract is rejected
 // instead of being reinterpreted (plans 05 §6.1 and 05 §7).
-constexpr uint32_t kDxilCodegenAbiVersion = 3u;
+constexpr uint32_t kDxilCodegenAbiVersion = 4u;
 
 // Target capabilities a kernel may require from the selected device. This is a
 // *requirement* mask: codegen only sets a bit that the emitted DXIL really
@@ -44,6 +44,15 @@ enum class DxilTargetFeatureMask : uint64_t {
     CooperativeVector = 1ull << 9ull,
     Dot2AddHalf = 1ull << 10ull,
     Dot4AddPacked = 1ull << 11ull,
+    // SM 6.5+ wave collectives (`dx.op.waveMatch` / `dx.op.waveMultiPrefix*`).
+    WaveMatch = 1ull << 12ull,
+    WaveMultiPrefix = 1ull << 13ull,
+    // SM 6.7+ quad-wide vote (`dx.op.quadVote`).
+    QuadVote = 1ull << 14ull,
+    // SM 6.10+ group-relative wave index (`dx.op.getGroupWaveIndex`).
+    GroupWaveId = 1ull << 15ull,
+    // SM 6.8+ ranged `WaveSize(min, max, preferred)` metadata (tag 23).
+    WaveSizeRangeSM68 = 1ull << 16ull,
 };
 
 [[nodiscard]] constexpr DxilTargetFeatureMask operator|(DxilTargetFeatureMask lhs,

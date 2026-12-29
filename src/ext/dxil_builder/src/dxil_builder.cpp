@@ -1581,6 +1581,18 @@ void Builder::set_compute_props(uint32_t num_threads_x, uint32_t num_threads_y,
                              _impl->error("Builder::set_compute_props: invalid wave size specification");
                              return;
                          }
+                         if (ws.lane_count == 0u && ws.max_lanes > ws.min_lanes) {
+                             if (!_impl->model.at_least(6u, 8u)) {
+                                 _impl->error("Builder::set_compute_props: a ranged wave size requires "
+                                              "shader model 6.8 or higher");
+                                 return;
+                             }
+                             if (_impl->validator_minor < 8u) {
+                                 _impl->error("Builder::set_compute_props: a ranged wave size requires "
+                                              "DXIL validator version 1.8 or higher");
+                                 return;
+                             }
+                         }
                          if (ws.lane_count != 0u) {
                              props->WaveSize = hlsl::DxilWaveSize::Translate(ws.lane_count);
                          } else {

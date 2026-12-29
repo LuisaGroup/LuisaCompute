@@ -61,11 +61,32 @@ namespace {
     auto inspect = [&](auto &&self, Function f) noexcept -> void {
         auto visit = [&](const Expression *expr) noexcept {
             if (!error.empty()) { return; }
-            switch (expr->tag()) {
-                case Expression::Tag::CPUCUSTOM: error = "Raster stages cannot invoke a CpuCallable."; break;
-                case Expression::Tag::GPUCUSTOM: error = "Unsupported custom GPU expression in raster stage."; break;
-                case Expression::Tag::FUNC_REF: error = "Raster stages cannot use function references."; break;
-                case Expression::Tag::CALL: {
+              switch (expr->tag()) {
+                  case Expression::Tag::CPUCUSTOM: error = "Raster stages cannot invoke a CpuCallable."; break;
+                  case Expression::Tag::GPUCUSTOM: error = "Unsupported custom GPU expression in raster stage."; break;
+                  case Expression::Tag::FUNC_REF: error = "Raster stages cannot use function references."; break;
+                  case Expression::Tag::REF: {
+                      // SubgroupId / NumSubgroups are compute/mesh/task only in
+                      // SPIR-V/Vulkan. Reject them before translation with the
+                      // exact restriction instead of producing a module that the
+                      // validator would reject later.
+                      auto tag = static_cast<const RefExpr *>(expr)->variable().tag();
+                      if (tag == Variable::Tag::SUBGROUP_COUNT) {
+                          error =
+                              "Invalid raster special register 'subgroup_count': "
+                              "BuiltIn NumSubgroups is only valid in compute, mesh, "
+                              "and task execution models (VUID-NumSubgroups-NumSubgroups-04293); "
+                              "vertex and fragment shaders cannot use it.";
+                      } else if (tag == Variable::Tag::SUBGROUP_ID) {
+                          error =
+                              "Invalid raster special register 'subgroup_id': "
+                              "BuiltIn SubgroupId is only valid in compute, mesh, "
+                              "and task execution models (VUID-SubgroupId-SubgroupId-04367); "
+                              "vertex and fragment shaders cannot use it.";
+                      }
+                      break;
+                  }
+                  case Expression::Tag::CALL: {
                     auto call = static_cast<const CallExpr *>(expr);
                     if (call->is_custom()) {
                         auto callee = call->custom();

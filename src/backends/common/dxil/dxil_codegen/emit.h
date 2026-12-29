@@ -415,9 +415,22 @@ public:
     // One scalar cross-lane operation (`dx.op.wave*`). Every collective is
     // scalarized per lane (and per matrix column) before it reaches this helper,
     // because a DXIL wave intrinsic never takes a vector operand.
-    [[nodiscard]] luisa::dxil::ValueId emit_wave_scalar_op(luisa::dxil::DxilOpCode op, luisa::dxil::TypeId overload_type,
-                                                          luisa::span<const luisa::dxil::ValueId> args) noexcept;
-    // True when `_resources` declares any UAV: `SYNCHRONIZE_BLOCK` then has to fence
+      [[nodiscard]] luisa::dxil::ValueId emit_wave_scalar_op(luisa::dxil::DxilOpCode op, luisa::dxil::TypeId overload_type,
+                                                            luisa::span<const luisa::dxil::ValueId> args) noexcept;
+      // `wave.cpp`: extracts bit `lane` (0..127) from a 4-word (`<4 x i32>`) ballot
+      // mask value; a lane index outside [0, 128) yields false.
+      [[nodiscard]] luisa::dxil::ValueId emit_ballot_bit_extract(luisa::dxil::ValueId mask_words,
+                                                                 luisa::dxil::ValueId lane) noexcept;
+      // `wave.cpp`: the exact 128-bit `lane < lid` mask of the current wave, with
+      // every lane `>= lane_count` cleared to zero.
+      [[nodiscard]] luisa::dxil::ValueId emit_warp_lane_mask_lt(luisa::dxil::ValueId lid,
+                                                                luisa::dxil::ValueId lane_count) noexcept;
+      // `wave.cpp`: builds the 128-bit `WARP_LANE_MASK_{EQ,GE,GT,LE,LT}` value from
+      // the current lane index and wave lane count (unused lanes zeroed).
+      [[nodiscard]] luisa::dxil::ValueId emit_warp_lane_mask(xir::DerivedSpecialRegisterTag tag,
+                                                             luisa::dxil::ValueId lid,
+                                                             luisa::dxil::ValueId lane_count) noexcept;
+      // True when `_resources` declares any UAV: `SYNCHRONIZE_BLOCK` then has to fence
     // the block-level UAV writes of the other invocations as well.
     [[nodiscard]] bool has_uav_resources() const noexcept;
 

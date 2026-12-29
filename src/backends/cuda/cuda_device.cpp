@@ -1524,8 +1524,58 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
 
 ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
     auto _hp = host_profiler::zone("luisa.cuda.create_shader");
-    if (kernel.allowed_warp_size().value_or(32) != 32) [[unlikely]] {
-        LUISA_ERROR("CUDA backend only support warp size 32.");
+    {
+        auto config = kernel.subgroup_config();
+        auto block_size = kernel.block_size();
+        auto block_threads = static_cast<uint64_t>(block_size.x) *
+                             static_cast<uint64_t>(block_size.y) *
+                             static_cast<uint64_t>(block_size.z);
+        if (config.mode == SubgroupSizeMode::Required) {
+            if (config.is_range()) {
+                  if (32u < config.min_lanes || 32u > config.max_lanes) [[unlikely]] {
+                      LUISA_ERROR_WITH_LOCATION(
+                          "CUDA backend only supports a fixed subgroup size of 32, but "
+                          "the kernel requires a subgroup size in [{}, {}].",
+                          static_cast<uint32_t>(config.min_lanes),
+                          static_cast<uint32_t>(config.max_lanes));
+                  }
+              } else if ((config.min_lanes != 0u && config.min_lanes != 32u) ||
+                         (config.max_lanes != 0u && config.max_lanes != 32u) ||
+                         (config.preferred_lanes != 0u && config.preferred_lanes != 32u)) [[unlikely]] {
+                  LUISA_ERROR_WITH_LOCATION(
+                      "CUDA backend only supports a fixed subgroup size of 32, but "
+                      "the kernel requires a subgroup size of {} (min={}, max={}, "
+                      "preferred={}).",
+                      static_cast<uint32_t>(config.min_lanes != 0u ? config.min_lanes : config.max_lanes),
+                      static_cast<uint32_t>(config.min_lanes),
+                      static_cast<uint32_t>(config.max_lanes),
+                      static_cast<uint32_t>(config.preferred_lanes));
+              }
+        } else if (config.mode == SubgroupSizeMode::Hint) {
+            auto fits_32 = [&config]() noexcept {
+                if (config.is_range()) {
+                    return 32u >= config.min_lanes && 32u <= config.max_lanes;
+                }
+                return (config.min_lanes == 0u || config.min_lanes == 32u) &&
+                       (config.max_lanes == 0u || config.max_lanes == 32u) &&
+                       (config.preferred_lanes == 0u || config.preferred_lanes == 32u);
+            }();
+            if (config.has_size_request() && !fits_32) [[unlikely]] {
+                  LUISA_WARNING_WITH_LOCATION(
+                      "CUDA backend only supports a fixed subgroup size of 32; the "
+                      "kernel's requested subgroup configuration (min={}, max={}, "
+                      "preferred={}) is treated as a hint and runs at 32.",
+                      static_cast<uint32_t>(config.min_lanes),
+                      static_cast<uint32_t>(config.max_lanes),
+                      static_cast<uint32_t>(config.preferred_lanes));
+            }
+        }
+        if (config.require_full_subgroups && (block_threads % 32u) != 0u) [[unlikely]] {
+            LUISA_ERROR_WITH_LOCATION(
+                "Kernel requires full subgroups, but its block size ({}, {}, {}) "
+                "is not a multiple of the CUDA warp size 32.",
+                block_size.x, block_size.y, block_size.z);
+        }
     }
     // CUDA-only launch attributes: validate the device/driver tier before any
     // codegen or cache lookup so an unsupported request fails closed early and

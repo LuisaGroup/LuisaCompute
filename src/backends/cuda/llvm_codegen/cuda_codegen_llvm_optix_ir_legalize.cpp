@@ -409,6 +409,7 @@ struct SurfaceMemoryOperation {
             fn_type);
         if (auto *fn = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
             fn->addFnAttr(llvm::Attribute::NoUnwind);
+            fn->addFnAttr(llvm::Attribute::Convergent);
         }
         llvm::IRBuilder<> builder{call};
         builder.SetCurrentDebugLocation(call->getDebugLoc());
@@ -416,6 +417,52 @@ struct SurfaceMemoryOperation {
         auto *val = call->getArgOperand(1u);
         auto *replacement = builder.CreateCall(fn_type, callee.getCallee(), {mask, val});
         replacement->setDoesNotThrow();
+        replacement->setConvergent();
+        replacement->setDebugLoc(call->getDebugLoc());
+        replacement->takeName(call);
+        call->replaceAllUsesWith(replacement);
+        call->eraseFromParent();
+    }
+    for (auto *decl : declarations) {
+        if (decl->use_empty() && !decl->isUsedByMetadata()) { decl->eraseFromParent(); }
+    }
+    return static_cast<unsigned>(calls.size());
+}
+
+[[nodiscard]] unsigned legalize_match_any_operations(llvm::Module &module) noexcept {
+    llvm::SmallVector<llvm::CallInst *, 16u> calls;
+    llvm::SmallVector<llvm::Function *, 2u> declarations;
+    for (auto &function : module) {
+        auto id = function.getIntrinsicID();
+        if (id == llvm::Intrinsic::nvvm_match_any_sync_i32 ||
+            id == llvm::Intrinsic::nvvm_match_any_sync_i64) {
+            declarations.emplace_back(&function);
+            for (auto *user : function.users()) {
+                if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) {
+                    calls.emplace_back(call);
+                }
+            }
+        }
+    }
+    auto *i32 = llvm::Type::getInt32Ty(module.getContext());
+    auto *i64 = llvm::Type::getInt64Ty(module.getContext());
+    for (auto *call : calls) {
+        auto is_i64 = call->getCalledFunction()->getIntrinsicID() == llvm::Intrinsic::nvvm_match_any_sync_i64;
+        auto *val_type = is_i64 ? i64 : i32;
+        // The OptiX LLVM 7 reader does not expose the newer match.any NVVM
+        // intrinsic; lower to the equivalent PTX instruction through inline asm
+        // (value first, membermask second, matching the PTX operand order).
+        auto *fn_type = llvm::FunctionType::get(i32, {i32, val_type}, false);
+        auto *body = llvm::InlineAsm::get(
+            fn_type,
+            is_i64 ? "match.any.sync.b64 $0, $1, $2;" : "match.any.sync.b32 $0, $1, $2;",
+            is_i64 ? "=r,l,r" : "=r,r,r", true);
+        llvm::IRBuilder<> builder{call};
+        builder.SetCurrentDebugLocation(call->getDebugLoc());
+        auto *replacement = builder.CreateCall(
+            fn_type, body, {call->getArgOperand(1u), call->getArgOperand(0u)});
+        replacement->setDoesNotThrow();
+        replacement->setConvergent();
         replacement->setDebugLoc(call->getDebugLoc());
         replacement->takeName(call);
         call->replaceAllUsesWith(replacement);
@@ -447,7 +494,9 @@ struct SurfaceMemoryOperation {
             case llvm::Intrinsic::nvvm_redux_sync_min:
             case llvm::Intrinsic::nvvm_redux_sync_max:
             case llvm::Intrinsic::nvvm_redux_sync_umin:
-            case llvm::Intrinsic::nvvm_redux_sync_umax: return true;
+            case llvm::Intrinsic::nvvm_redux_sync_umax:
+            case llvm::Intrinsic::nvvm_redux_sync_fmin:
+            case llvm::Intrinsic::nvvm_redux_sync_fmax: return true;
             default: return false;
         }
     };
@@ -490,7 +539,6 @@ struct SurfaceMemoryOperation {
             }
             case llvm::Intrinsic::nvvm_vote_all_sync:
             case llvm::Intrinsic::nvvm_vote_any_sync:
-            case llvm::Intrinsic::nvvm_bar_warp_sync:
             case llvm::Intrinsic::nvvm_vote_ballot_sync: {
                 auto *fn_type = llvm::FunctionType::get(pair_type, {i32, i32, i1}, false);
                 auto callee = get_nvvm_fn("llvm.nvvm.vote.sync", fn_type, true);
@@ -536,7 +584,7 @@ struct SurfaceMemoryOperation {
             case llvm::Intrinsic::nvvm_redux_sync_or:
             case llvm::Intrinsic::nvvm_redux_sync_xor: {
                 auto *fn_type = llvm::FunctionType::get(i32, {i32, i32, i32}, false);
-                auto callee = get_nvvm_fn("llvm.nvvm.redux.sync", fn_type, false);
+                auto callee = get_nvvm_fn("llvm.nvvm.redux.sync", fn_type, true);
                 auto mode = id == llvm::Intrinsic::nvvm_redux_sync_add  ? 1u :
                             id == llvm::Intrinsic::nvvm_redux_sync_umin ? 2u :
                             id == llvm::Intrinsic::nvvm_redux_sync_min  ? 3u :
@@ -549,10 +597,17 @@ struct SurfaceMemoryOperation {
                     fn_type, callee.getCallee(),
                     {builder.getInt32(mode), call->getArgOperand(0u), call->getArgOperand(1u)});
                 redux_call->setDoesNotThrow();
+                redux_call->setConvergent();
                 redux_call->setDebugLoc(call->getDebugLoc());
                 replacement = redux_call;
                 break;
             }
+            case llvm::Intrinsic::nvvm_redux_sync_fmin:
+            case llvm::Intrinsic::nvvm_redux_sync_fmax:
+                LUISA_ERROR_WITH_LOCATION(
+                    "OptiX IR legalizer cannot lower FP32 redux.sync min/max; "
+                    "the f32 redux intrinsics require an sm_100a target and have "
+                    "no equivalent in the OptiX IR reader.");
             default: LUISA_ERROR_WITH_LOCATION("Unhandled warp-sync intrinsic in OptiX IR legalizer.");
         }
         replacement->takeName(call);
@@ -794,10 +849,11 @@ void luisa_compute_cuda_llvm_legalize_optix_ir(llvm::Module &module) noexcept {
     auto activemasks = legalize_activemask_operations(module);
     auto lanemasks = legalize_lanemask_operations(module);
     auto match_alls = legalize_match_all_operations(module);
+    auto match_anys = legalize_match_any_operations(module);
     auto warp_syncs = legalize_warp_sync_operations(module);
     auto freezes = legalize_freeze_instructions(module);
-    LUISA_VERBOSE("Legalized {} intrinsic call(s), {} surface operation(s), {} boolean mask(s), {} activemask(s), {} lanemask(s), {} match.all(s), {} warp-sync op(s), and {} freeze(s) for the OptiX IR reader.",
-                  worklist.size(), surface_operations, bool_masks, activemasks, lanemasks, match_alls, warp_syncs, freezes);
+    LUISA_VERBOSE("Legalized {} intrinsic call(s), {} surface operation(s), {} boolean mask(s), {} activemask(s), {} lanemask(s), {} match.all(s), {} match.any(s), {} warp-sync op(s), and {} freeze(s) for the OptiX IR reader.",
+                  worklist.size(), surface_operations, bool_masks, activemasks, lanemasks, match_alls, match_anys, warp_syncs, freezes);
 }
 
 }// namespace luisa::compute::cuda

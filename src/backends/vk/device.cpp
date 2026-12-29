@@ -581,33 +581,38 @@ namespace vk_device_detail {
     return requires_anisotropy;
 }
 
-[[nodiscard]] SpirvArtifactFeatureRequirements
-validated_spirv_artifact_requirements(
-    const Device *device,
-    lc::spirv::SpirvTargetFeatureMask required) noexcept {
-    auto check = lc::spirv::check_spirv_target_feature_requirements(
-        required, device->enabled_spirv_artifact_features());
-    LUISA_ASSERT(
-        static_cast<bool>(check),
-        "Vulkan attempted to create or persist a SPIR-V artifact with "
-        "unknown requirements 0x{:016x} or unavailable requirements "
-        "0x{:016x}.",
-        check.unknown_required_bits, check.missing_required_bits);
-    return SpirvArtifactFeatureRequirements{required};
-}
+  [[nodiscard]] SpirvArtifactFeatureRequirements
+  validated_spirv_artifact_requirements(
+      const Device *device,
+      lc::spirv::SpirvTargetFeatureMask required,
+      lc::spirv::SpirvTargetFeatureMask2 required2 = 0ull) noexcept {
+      auto check = lc::spirv::check_spirv_target_feature_requirements(
+          required, device->enabled_spirv_artifact_features());
+      auto check2 = lc::spirv::check_spirv_target_feature_requirements2(
+          required2, enabled_spirv_artifact_features2(device));
+      LUISA_ASSERT(
+          static_cast<bool>(check) && static_cast<bool>(check2),
+          "Vulkan attempted to create or persist a SPIR-V artifact with "
+          "unknown requirements 0x{:016x}/0x{:016x} or unavailable "
+          "requirements 0x{:016x}/0x{:016x}.",
+          check.unknown_required_bits, check2.unknown_required_bits,
+          check.missing_required_bits, check2.missing_required_bits);
+      return SpirvArtifactFeatureRequirements{required, required2};
+  }
 
-[[nodiscard]] SpirvArtifactFeatureRequirements
-conservative_spirv_artifact_requirements(
-    const Device *device, bool requires_sampler_anisotropy) noexcept {
-    auto required = device->enabled_spirv_artifact_features();
-    if (requires_sampler_anisotropy) {
-        required |= lc::spirv::target_feature::sampler_anisotropy;
-    }
-    return validated_spirv_artifact_requirements(device, required);
-}
+  [[nodiscard]] SpirvArtifactFeatureRequirements
+  conservative_spirv_artifact_requirements(
+      const Device *device, bool requires_sampler_anisotropy) noexcept {
+      auto required = device->enabled_spirv_artifact_features();
+      if (requires_sampler_anisotropy) {
+          required |= lc::spirv::target_feature::sampler_anisotropy;
+      }
+      auto required2 = enabled_spirv_artifact_features2(device);
+      return validated_spirv_artifact_requirements(device, required, required2);
+  }
 
-}  // namespace vk_device_detail
-}// namespace
+  }  // namespace vk_device_detail
+  }// namespace
 #ifndef LC_NO_HLSL_BUILTIN
 namespace vk_device_detail_2 {
 static luisa::spin_mutex g_dxc_mutex;
@@ -1204,18 +1209,355 @@ ResourceCreationInfo Device::create_procedural_primitive(
     return create_mesh(option);
 }
 
-uint Device::compute_warp_size() const noexcept {
-    if (prefers_default_wave32()) {
-        return 32u;
+  uint Device::compute_warp_size() const noexcept {
+      if (prefers_default_wave32()) {
+          return 32u;
+      }
+      VkPhysicalDeviceSubgroupProperties subgroup_properties{
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+      VkPhysicalDeviceProperties2 properties2{
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+          .pNext = &subgroup_properties};
+      vkGetPhysicalDeviceProperties2(physical_device(), &properties2);
+      return subgroup_properties.subgroupSize;
+  }
+
+    SubgroupCapabilities Device::query_subgroup_capabilities() const noexcept {
+        VkPhysicalDeviceSubgroupProperties subgroup_properties{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &subgroup_properties};
+        vkGetPhysicalDeviceProperties2(physical_device(), &properties2);
+        SubgroupCapabilities caps{};
+        if (subgroup_properties.subgroupSize == 0u) {
+            return caps;
+        }
+        const auto supported_stages = subgroup_properties.supportedStages;
+        const auto compute_stage_supported =
+            (supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
+        // RasterStages advertises the two raster stages this backend actually
+        // compiles (vertex and fragment). It is set only when the physical
+        // device reports subgroup support in *both* stages; tessellation and
+        // geometry are deliberately not part of this predicate because the
+        // native raster path never emits them. A device that supports subgroup
+        // operations only in one raster stage therefore stays fail-closed.
+        constexpr auto required_raster_stages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+        const auto raster_stages_supported =
+            (supported_stages & required_raster_stages) == required_raster_stages;
+        const auto uniform_control_flow_enabled =
+            optional_extension_enabled(
+                detail::OptionalExtension::
+                    SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW);
+        if (!compute_stage_supported && !raster_stages_supported &&
+            !uniform_control_flow_enabled) {
+            return caps;
+        }
+        caps.supported = compute_stage_supported;
+        auto default_size = prefers_default_wave32() ?
+                                32u :
+                                static_cast<uint32_t>(subgroup_properties.subgroupSize);
+        if (subgroup_size_control_enabled &&
+            _subgroup_size_control_properties.minSubgroupSize != 0u &&
+            _subgroup_size_control_properties.maxSubgroupSize != 0u) {
+            caps.min_size = static_cast<uint32_t>(_subgroup_size_control_properties.minSubgroupSize);
+            caps.max_size = static_cast<uint32_t>(_subgroup_size_control_properties.maxSubgroupSize);
+        } else {
+            caps.min_size = default_size;
+            caps.max_size = default_size;
+        }
+        if (caps.min_size > caps.max_size) { caps.max_size = caps.min_size; }
+        if (default_size < caps.min_size) { default_size = caps.min_size; }
+        if (default_size > caps.max_size) { default_size = caps.max_size; }
+        caps.default_size = default_size;
+
+        auto features = SubgroupFeatureFlags::None;
+        if (raster_stages_supported) {
+            features |= SubgroupFeatureFlags::RasterStages;
+        }
+        if (uniform_control_flow_enabled) {
+            features |= SubgroupFeatureFlags::UniformControlFlow;
+        }
+        auto ops = subgroup_properties.supportedOperations;
+        auto has_op = [ops](VkSubgroupFeatureFlagBits bit) noexcept {
+            return (ops & bit) != 0u;
+        };
+        if (compute_stage_supported || raster_stages_supported) {
+            if (has_op(VK_SUBGROUP_FEATURE_BASIC_BIT)) {
+                features |= SubgroupFeatureFlags::Basic;
+                features |= SubgroupFeatureFlags::SubgroupBarrier;
+            }
+            if (has_op(VK_SUBGROUP_FEATURE_VOTE_BIT)) {
+                features |= SubgroupFeatureFlags::Vote;
+            }
+            if (has_op(VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)) {
+                features |= SubgroupFeatureFlags::Arithmetic;
+            }
+            if (has_op(VK_SUBGROUP_FEATURE_BALLOT_BIT)) {
+                features |= SubgroupFeatureFlags::Ballot;
+            }
+            if (has_op(VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) {
+                features |= SubgroupFeatureFlags::Shuffle;
+            }
+            if (has_op(VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT)) {
+                features |= SubgroupFeatureFlags::ShuffleRelative;
+            }
+            if (has_op(VK_SUBGROUP_FEATURE_CLUSTERED_BIT)) {
+                features |= SubgroupFeatureFlags::Clustered;
+            }
+            if (has_op(VK_SUBGROUP_FEATURE_QUAD_BIT)) {
+                features |= SubgroupFeatureFlags::Quad;
+            }
+            if (has_op(VK_SUBGROUP_FEATURE_ROTATE_BIT)) {
+                features |= SubgroupFeatureFlags::Rotate;
+            }
+            auto partitioned_active =
+                _capability_status.subgroup_partitioned_active ||
+                optional_extension_enabled(detail::OptionalExtension::SHADER_SUBGROUP_PARTITIONED);
+            if (partitioned_active &&
+                has_op(VK_SUBGROUP_FEATURE_PARTITIONED_BIT_EXT)) {
+                features |= SubgroupFeatureFlags::Partitioned;
+            }
+            if (shader_subgroup_clock_enabled) {
+                features |= SubgroupFeatureFlags::SubgroupClock;
+            }
+            if (subgroup_extended_types_enabled) {
+                if (_numeric_features.shader_int8) {
+                    features |= SubgroupFeatureFlags::ExtendedTypesInt8;
+                }
+                if (_numeric_features.shader_int16) {
+                    features |= SubgroupFeatureFlags::ExtendedTypesInt16;
+                }
+                if (_numeric_features.shader_int64) {
+                    features |= SubgroupFeatureFlags::ExtendedTypesInt64;
+                }
+                if (_numeric_features.shader_float16) {
+                    features |= SubgroupFeatureFlags::ExtendedTypesFloat16;
+                }
+                if (_numeric_features.shader_float64) {
+                    features |= SubgroupFeatureFlags::ExtendedTypesFloat64;
+                }
+                if (_numeric_features.shader_bfloat16) {
+                    features |= SubgroupFeatureFlags::ExtendedTypesBFloat16;
+                }
+            }
+        }
+        if (compute_stage_supported) {
+            if (subgroup_size_control_enabled) {
+                features |= SubgroupFeatureFlags::SizeControl;
+            }
+            if (compute_full_subgroups_enabled) {
+                features |= SubgroupFeatureFlags::FullSubgroups;
+            }
+        }
+        caps.features = features;
+        return caps;
     }
-    VkPhysicalDeviceSubgroupProperties subgroup_properties{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-    VkPhysicalDeviceProperties2 properties2{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-        .pNext = &subgroup_properties};
-    vkGetPhysicalDeviceProperties2(physical_device(), &properties2);
-    return subgroup_properties.subgroupSize;
-}
+
+    bool Device::subgroup_quad_operations_in_all_stages() const noexcept {
+        VkPhysicalDeviceSubgroupProperties subgroup_properties{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &subgroup_properties};
+        vkGetPhysicalDeviceProperties2(physical_device(), &properties2);
+        return subgroup_properties.quadOperationsInAllStages == VK_TRUE;
+    }
+
+  bool Device::effective_require_full_subgroups(
+      Function kernel, bool compile_only) const noexcept {
+      static_cast<void>(compile_only);
+      auto require_full = kernel.subgroup_config().require_full_subgroups;
+      if (require_full && !compute_full_subgroups_enabled) {
+          LUISA_ERROR(
+              "Vulkan kernel '{}' requires full subgroups, but computeFullSubgroups "
+              "is not enabled on this device. Enable it through "
+              "VulkanDeviceConfigExt or compile the kernel without "
+              "set_require_full_subgroups().",
+              kernel.name());
+      }
+      return require_full;
+  }
+
+  luisa::optional<uint8_t> Device::effective_required_subgroup_size(
+      Function kernel, bool compile_only) const noexcept {
+      auto config = kernel.subgroup_config();
+      auto block_size = kernel.block_size();
+      auto block_threads = static_cast<uint64_t>(block_size.x) *
+                           static_cast<uint64_t>(block_size.y) *
+                           static_cast<uint64_t>(block_size.z);
+      auto native_size = compute_warp_size();
+      auto size_control_compute =
+          subgroup_size_control_enabled &&
+          (_subgroup_size_control_properties.requiredSubgroupSizeStages &
+           VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+          _subgroup_size_control_properties.minSubgroupSize != 0u &&
+          _subgroup_size_control_properties.maxSubgroupSize != 0u;
+      auto device_min = static_cast<uint32_t>(_subgroup_size_control_properties.minSubgroupSize);
+      auto device_max = static_cast<uint32_t>(_subgroup_size_control_properties.maxSubgroupSize);
+      auto can_pin = [this](uint32_t size) noexcept {
+          return supports_required_subgroup_size(size);
+      };
+      auto auto_default_size = [&]() noexcept -> luisa::optional<uint8_t> {
+          if (!compile_only && prefers_default_wave32()) {
+              const uint64_t needed_subgroups = (block_threads + 31u) / 32u;
+              if (needed_subgroups <=
+                  _subgroup_size_control_properties.maxComputeWorkgroupSubgroups) {
+                  return static_cast<uint8_t>(32u);
+              }
+          }
+          return luisa::nullopt;
+      };
+      auto single_requested_lanes = [&config]() noexcept -> uint32_t {
+          if (auto single = config.single_lane_count(); single != 0u) {
+              return single;
+          }
+          if (config.min_lanes != 0u) { return config.min_lanes; }
+          if (config.max_lanes != 0u) { return config.max_lanes; }
+          return config.preferred_lanes;
+      };
+      auto pick_supported_in_range = [&](uint32_t min_lanes, uint32_t max_lanes) noexcept -> uint32_t {
+          if (config.preferred_lanes != 0u &&
+              config.preferred_lanes >= min_lanes &&
+              config.preferred_lanes <= max_lanes &&
+              can_pin(config.preferred_lanes)) {
+              return config.preferred_lanes;
+          }
+          if (native_size >= min_lanes && native_size <= max_lanes &&
+              can_pin(native_size)) {
+              return native_size;
+          }
+          for (uint32_t lanes = 4u; lanes <= 128u; lanes <<= 1u) {
+              if (lanes >= min_lanes && lanes <= max_lanes && can_pin(lanes)) {
+                  return lanes;
+              }
+          }
+          return 0u;
+      };
+
+      luisa::optional<uint8_t> pinned{};
+      if (config.mode == SubgroupSizeMode::Auto) {
+          pinned = auto_default_size();
+      } else if (config.mode == SubgroupSizeMode::Required) {
+          if (config.is_range()) {
+              auto min_lanes = static_cast<uint32_t>(config.min_lanes);
+              auto max_lanes = static_cast<uint32_t>(config.max_lanes);
+              if (size_control_compute) {
+                  auto lower = std::max(min_lanes, device_min);
+                  auto upper = std::min(max_lanes, device_max);
+                  if (lower > upper) [[unlikely]] {
+                      LUISA_ERROR(
+                          "Vulkan kernel requires subgroup size range [{}, {}], but this "
+                          "device's supported compute subgroup sizes are [{}, {}].",
+                          min_lanes, max_lanes, device_min, device_max);
+                  }
+                  auto chosen = pick_supported_in_range(min_lanes, max_lanes);
+                  if (chosen == 0u) [[unlikely]] {
+                      LUISA_ERROR(
+                          "Vulkan kernel requires subgroup size range [{}, {}], but no "
+                          "supported compute subgroup size lies inside that range "
+                          "(device supports [{}, {}]).",
+                          min_lanes, max_lanes, device_min, device_max);
+                  }
+                  pinned = static_cast<uint8_t>(chosen);
+              } else {
+                  if (native_size < min_lanes || native_size > max_lanes) [[unlikely]] {
+                      LUISA_ERROR(
+                          "Vulkan kernel requires subgroup size range [{}, {}], but this "
+                          "device has no subgroup-size control and its native compute "
+                          "subgroup size is {}.",
+                          min_lanes, max_lanes, native_size);
+                  }
+                  pinned = luisa::nullopt;
+              }
+          } else if (auto requested = single_requested_lanes(); requested != 0u) {
+              if (!can_pin(requested)) [[unlikely]] {
+                  LUISA_ERROR(
+                      "Vulkan kernel requires subgroup size {}, but this device "
+                      "cannot honor it for compute shaders (subgroup size control={}, "
+                      "compute supported sizes [{}, {}]).",
+                      requested, subgroup_size_control_enabled,
+                      device_min, device_max);
+              }
+              pinned = static_cast<uint8_t>(requested);
+          } else {
+              pinned = auto_default_size();
+          }
+      } else if (config.mode == SubgroupSizeMode::Hint) {
+          if (config.is_range()) {
+              auto min_lanes = static_cast<uint32_t>(config.min_lanes);
+              auto max_lanes = static_cast<uint32_t>(config.max_lanes);
+              if (size_control_compute) {
+                  auto chosen = pick_supported_in_range(min_lanes, max_lanes);
+                  if (chosen != 0u) {
+                      pinned = static_cast<uint8_t>(chosen);
+                  } else {
+                      LUISA_WARNING(
+                          "Vulkan kernel prefers subgroup size range [{}, {}], but this "
+                          "device supports compute subgroup sizes [{}, {}]; using the "
+                          "native subgroup size.",
+                          min_lanes, max_lanes, device_min, device_max);
+                      pinned = auto_default_size();
+                  }
+              } else if (native_size < min_lanes || native_size > max_lanes) {
+                  LUISA_WARNING(
+                      "Vulkan kernel prefers subgroup size range [{}, {}], but this "
+                      "device has no subgroup-size control and its native compute "
+                      "subgroup size is {}; running at the native subgroup size.",
+                      min_lanes, max_lanes, native_size);
+                  pinned = luisa::nullopt;
+              } else {
+                  pinned = auto_default_size();
+              }
+          } else if (auto requested = single_requested_lanes(); requested != 0u) {
+              if (can_pin(requested)) {
+                  pinned = static_cast<uint8_t>(requested);
+              } else {
+                  LUISA_WARNING(
+                      "Vulkan kernel prefers subgroup size {}, but this device cannot "
+                      "honor it for compute shaders (subgroup size control={}, compute "
+                      "supported sizes [{}, {}]); running at the native subgroup size.",
+                      requested, subgroup_size_control_enabled, device_min, device_max);
+                  pinned = auto_default_size();
+              }
+          } else {
+              pinned = auto_default_size();
+          }
+      }
+
+      if (config.require_full_subgroups) {
+          static_cast<void>(effective_require_full_subgroups(kernel, compile_only));
+          if (pinned.has_value()) {
+              auto size = static_cast<uint32_t>(*pinned);
+              if (size == 0u || (block_threads % size) != 0u) [[unlikely]] {
+                  LUISA_ERROR(
+                      "Vulkan kernel requires full subgroups with a required subgroup "
+                      "size of {}, but its block size ({}, {}, {}) is not a multiple "
+                      "of that size.",
+                      size, block_size.x, block_size.y, block_size.z);
+              }
+          } else if (config.is_range()) {
+              auto min_lanes = static_cast<uint32_t>(config.min_lanes);
+              auto max_lanes = static_cast<uint32_t>(config.max_lanes);
+              if (min_lanes != 0u && (block_threads % min_lanes) != 0u) [[unlikely]] {
+                  LUISA_ERROR(
+                      "Vulkan kernel requires full subgroups, but its block size "
+                      "({}, {}, {}) is not a multiple of the minimum subgroup size {}.",
+                      block_size.x, block_size.y, block_size.z, min_lanes);
+              }
+              if (max_lanes != 0u && max_lanes != min_lanes &&
+                  (block_threads % max_lanes) != 0u) [[unlikely]] {
+                  LUISA_WARNING(
+                      "Vulkan kernel requires full subgroups, but its block size "
+                      "({}, {}, {}) is not a multiple of the maximum subgroup size {}; "
+                      "a larger subgroup size may leave partial subgroups.",
+                      block_size.x, block_size.y, block_size.z, max_lanes);
+              }
+          }
+      }
+      return pinned;
+  }
 size_t Device::compute_max_shared_memory_size() const noexcept {
     auto limit = static_cast<size_t>(properties().limits.maxComputeSharedMemorySize);
     if (optional_extension_enabled(detail::OptionalExtension::SHADER_SPLIT_BARRIER)) {
@@ -2219,9 +2561,20 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
     bool enable_shared_float32_atomic_min_max = false;
     bool enable_buffer_float64_atomics = false;
     bool enable_buffer_float64_atomic_add = false;
-    bool enable_subgroup_size_control = false;
-    bool enable_subgroup_extended_types = false;
-    bool enable_shader_device_clock = false;
+      bool enable_subgroup_size_control = false;
+      bool enable_subgroup_extended_types = false;
+      bool enable_shader_device_clock = false;
+      bool enable_shader_subgroup_clock = false;
+      bool enable_compute_full_subgroups = false;
+      bool probed_subgroup_size_control_supported = false;
+      bool probed_subgroup_extended_types_supported = false;
+      bool probed_compute_full_subgroups_supported = false;
+      bool probed_shader_subgroup_clock_supported = false;
+      bool probed_shader_device_clock_supported = false;
+      VkPhysicalDeviceSubgroupSizeControlProperties probed_subgroup_size_control_properties{
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+      const bool has_shader_clock_extension =
+          supported_ext.find(VK_KHR_SHADER_CLOCK_EXTENSION_NAME) != supported_ext.end();
     // VK_KHR_shader_integer_dot_product (core in Vulkan 1.3). The feature
     // struct is probed below and chained into vkCreateDevice when the physical
     // device reports shaderIntegerDotProduct == VK_TRUE; the extension name is
@@ -2383,23 +2736,36 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
             vk12_vmm_features.vulkanMemoryModel == VK_TRUE &&
             vk12_vmm_features.vulkanMemoryModelDeviceScope == VK_TRUE;
     }
-#ifndef NDEBUG
-    if (supported_ext.find(VK_KHR_SHADER_CLOCK_EXTENSION_NAME) !=
-        supported_ext.end()) {
-        VkPhysicalDeviceShaderClockFeaturesKHR supported_shader_clock{
-            .sType =
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
-            .pNext = nullptr};
-        VkPhysicalDeviceFeatures2 features2{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-            .pNext = &supported_shader_clock};
-        vkGetPhysicalDeviceFeatures2(physical_device, &features2);
-        if (supported_shader_clock.shaderDeviceClock == VK_TRUE) {
-            enable_device_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
-            enable_shader_device_clock = true;
-        }
-    }
-#endif
+      if (has_shader_clock_extension) {
+          VkPhysicalDeviceShaderClockFeaturesKHR supported_shader_clock{
+              .sType =
+                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
+              .pNext = nullptr};
+          VkPhysicalDeviceFeatures2 features2{
+              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+              .pNext = &supported_shader_clock};
+          vkGetPhysicalDeviceFeatures2(physical_device, &features2);
+          probed_shader_subgroup_clock_supported =
+              supported_shader_clock.shaderSubgroupClock == VK_TRUE;
+          probed_shader_device_clock_supported =
+              supported_shader_clock.shaderDeviceClock == VK_TRUE;
+  #ifndef NDEBUG
+          if (probed_shader_device_clock_supported) {
+              enable_device_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+              enable_shader_device_clock = true;
+          }
+  #endif
+          // shaderSubgroupClock is a controlled opt-in: only backend policy
+          // (`VulkanDeviceConfigExt::enable_shader_subgroup_clock()`) or a
+          // caller-supplied feature node can enable it, and only when the
+          // physical device supports it.
+          if (external_device == VK_NULL_HANDLE && _config_ext &&
+              _config_ext->enable_shader_subgroup_clock() &&
+              probed_shader_subgroup_clock_supported) {
+              enable_device_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+              enable_shader_subgroup_clock = true;
+          }
+      }
     auto device_supports_untyped_pointers =
         supported_ext.find(VK_KHR_SHADER_UNTYPED_POINTERS_EXTENSION_NAME) !=
         supported_ext.end();
@@ -2429,18 +2795,19 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
                 "leaving the extension disabled.");
         }
     }
-    {
-        VkPhysicalDeviceVulkan12Features vk12_subgroup_features{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-            .pNext = nullptr};
-        VkPhysicalDeviceFeatures2 features2{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-            .pNext = &vk12_subgroup_features};
-        vkGetPhysicalDeviceFeatures2(physical_device, &features2);
-        if (vk12_subgroup_features.shaderSubgroupExtendedTypes == VK_TRUE) {
-            enable_subgroup_extended_types = true;
-        }
-    }
+      {
+          VkPhysicalDeviceVulkan12Features vk12_subgroup_features{
+              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+              .pNext = nullptr};
+          VkPhysicalDeviceFeatures2 features2{
+              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+              .pNext = &vk12_subgroup_features};
+          vkGetPhysicalDeviceFeatures2(physical_device, &features2);
+          probed_subgroup_extended_types_supported =
+              vk12_subgroup_features.shaderSubgroupExtendedTypes == VK_TRUE;
+          enable_subgroup_extended_types =
+              probed_subgroup_extended_types_supported;
+      }
 #ifdef LUISA_VULKAN_ENABLE_CUDA_INTEROP
     // VK_NV_cuda_kernel_launch can only be requested on logical devices we
     // create ourselves; an imported device cannot be re-created with the
@@ -2945,29 +3312,51 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
     } else if (cooperative_vector_plan.ext_physical_support) {
         LUISA_INFO("VK_EXT_cooperative_vector disabled: vulkanMemoryModel or shaderReplicatedComposites is unavailable.");
     }
-    {
-        VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES};
-        VkPhysicalDeviceFeatures2 features2{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-            .pNext = &subgroup_size_control_features};
-        vkGetPhysicalDeviceFeatures2(physical_device, &features2);
-        VkPhysicalDeviceSubgroupSizeControlProperties subgroup_size_control_properties{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
-        VkPhysicalDeviceProperties2 properties2{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-            .pNext = &subgroup_size_control_properties};
-        vkGetPhysicalDeviceProperties2(physical_device, &properties2);
-        if (subgroup_size_control_features.subgroupSizeControl == VK_TRUE &&
-            (subgroup_size_control_properties.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) {
-            enable_subgroup_size_control = true;
-            subgroup_size_control_enabled = true;
-            _subgroup_size_control_properties = subgroup_size_control_properties;
-            if (supported_ext.find(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) != supported_ext.end()) {
-                enable_device_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
-            }
-        }
-    }
+      // VK_EXT_subgroup_size_control is core Vulkan 1.3; below that, chaining
+      // its feature/properties structures is only legal once the physical
+      // device has attested the extension. Probe the feature and bounds once,
+      // then apply the owned-device policy or the imported-device attestation
+      // below.
+      const bool has_subgroup_size_control =
+          api_version >= VK_API_VERSION_1_3 ||
+          supports_device_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+      if (has_subgroup_size_control) {
+          VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_features{
+              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+              .pNext = nullptr,
+              .subgroupSizeControl = VK_FALSE,
+              .computeFullSubgroups = VK_FALSE};
+          VkPhysicalDeviceFeatures2 features2{
+              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+              .pNext = &subgroup_size_control_features};
+          vkGetPhysicalDeviceFeatures2(physical_device, &features2);
+          probed_subgroup_size_control_properties =
+              VkPhysicalDeviceSubgroupSizeControlProperties{
+                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+          VkPhysicalDeviceProperties2 properties2{
+              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+              .pNext = &probed_subgroup_size_control_properties};
+          vkGetPhysicalDeviceProperties2(physical_device, &properties2);
+          probed_subgroup_size_control_supported =
+              subgroup_size_control_features.subgroupSizeControl == VK_TRUE &&
+              (probed_subgroup_size_control_properties.requiredSubgroupSizeStages &
+               VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+              probed_subgroup_size_control_properties.minSubgroupSize != 0u &&
+              probed_subgroup_size_control_properties.maxSubgroupSize != 0u;
+          probed_compute_full_subgroups_supported =
+              subgroup_size_control_features.computeFullSubgroups == VK_TRUE;
+          if (probed_subgroup_size_control_supported) {
+              enable_subgroup_size_control = true;
+              if (external_device == VK_NULL_HANDLE &&
+                  supports_device_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+                  enable_device_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+              }
+              enable_compute_full_subgroups =
+                  probed_compute_full_subgroups_supported &&
+                  external_device == VK_NULL_HANDLE && _config_ext &&
+                  _config_ext->enable_compute_full_subgroups();
+          }
+      }
 #if ENABLE_HIDDEN_FEATURES
     VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_memory_explicit_layout_features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR,
@@ -3308,13 +3697,37 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
         enable_shared_float32_atomic_min_max = false;
         enable_buffer_float64_atomics = false;
         enable_buffer_float64_atomic_add = false;
-        enable_subgroup_size_control = false;
-        subgroup_size_control_enabled = false;
-        _subgroup_size_control_properties = {};
-        enable_subgroup_extended_types = false;
-#ifndef NDEBUG
-        enable_shader_device_clock = false;
-#endif
+          // Optional subgroup feature attestations: Vulkan cannot report which
+          // feature bits an imported VkDevice was created with, so the importer
+          // may opt in through the config extension; physical support is still
+          // required. Unattested features stay off (the pre-existing
+          // fail-closed behavior).
+          const bool attest_subgroup_size_control =
+              _config_ext &&
+              _config_ext->attest_external_device_subgroup_size_control();
+          const bool attest_subgroup_extended_types =
+              _config_ext &&
+              _config_ext->attest_external_device_subgroup_extended_types();
+          const bool attest_compute_full_subgroups =
+              _config_ext &&
+              _config_ext->attest_external_device_compute_full_subgroups();
+          const bool attest_shader_subgroup_clock =
+              _config_ext &&
+              _config_ext->attest_external_device_shader_subgroup_clock();
+          enable_subgroup_size_control =
+              probed_subgroup_size_control_supported &&
+              attest_subgroup_size_control;
+          enable_subgroup_extended_types =
+              probed_subgroup_extended_types_supported &&
+              attest_subgroup_extended_types;
+          enable_compute_full_subgroups =
+              enable_subgroup_size_control &&
+              probed_compute_full_subgroups_supported &&
+              attest_compute_full_subgroups;
+          enable_shader_device_clock = false;
+          enable_shader_subgroup_clock =
+              probed_shader_subgroup_clock_supported &&
+              attest_shader_subgroup_clock;
           enabled_cooperative_matrix_ext = CooperativeMatrixExt::None;
           cooperative_vector_enabled = false;
           cooperative_vector_fp32_enabled = false;
@@ -3360,9 +3773,24 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
           interop_enabled = false;
           device_address_enabled = false;
           surface_enabled = false;
-          _enable_device_exts.clear();
+            _enable_device_exts.clear();
+        }
+      // Finalize the subgroup policy from either the owned-device probe or the
+      // imported-device attestation above. Physical support is recorded
+      // separately from the logical enabled state for status reporting.
+      this->subgroup_size_control_supported = probed_subgroup_size_control_supported;
+      this->subgroup_extended_types_supported = probed_subgroup_extended_types_supported;
+      this->shader_subgroup_clock_supported = probed_shader_subgroup_clock_supported;
+      this->subgroup_size_control_enabled = enable_subgroup_size_control;
+      this->subgroup_extended_types_enabled = enable_subgroup_extended_types;
+      this->compute_full_subgroups_enabled = enable_compute_full_subgroups;
+      this->shader_subgroup_clock_enabled = enable_shader_subgroup_clock;
+      if (subgroup_size_control_enabled) {
+          _subgroup_size_control_properties = probed_subgroup_size_control_properties;
+      } else {
+          _subgroup_size_control_properties = {};
       }
-      // Record which cooperative-matrix twin was enabled (if any), for
+        // Record which cooperative-matrix twin was enabled (if any), for
       // VulkanExtensionStatusExt::cooperative_status(). Done after the
       // imported-device reset above so an imported VkDevice reports none: its
       // enabled feature chain cannot be attested. "Enabled" is all this says --
@@ -3586,9 +4014,34 @@ if (_optional_extensions.requested(
         cooperative_vector_ext_enabled &&
         optional_extension_enabled(detail::OptionalExtension::SHADER_LONG_VECTOR);
     _frame_boundary_enabled = optional_extension_enabled(detail::OptionalExtension::FRAME_BOUNDARY);
-    for (auto name : _optional_extensions.enabled_extension_names()) {
-        enable_device_extension(name);
-    }
+      for (auto name : _optional_extensions.enabled_extension_names()) {
+          enable_device_extension(name);
+      }
+      // Optional shader-capability extensions have no per-dispatch runtime
+      // fallback once negotiated: `enabled_spirv_artifact_features()` publishes
+      // their target-feature bit to codegen, so the backend routes matching
+      // instructions through the extension whenever they appear. Mark the
+      // enabled ones active so the status surface distinguishes a negotiated
+      // capability extension from an inactive one.
+      for (auto ext : {
+               detail::OptionalExtension::SHADER_FMA,
+               detail::OptionalExtension::SHADER_64BIT_INDEXING,
+               detail::OptionalExtension::SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY,
+               detail::OptionalExtension::SHADER_LONG_VECTOR,
+               detail::OptionalExtension::SHADER_SUBGROUP_PARTITIONED,
+               detail::OptionalExtension::SHADER_SPLIT_BARRIER,
+               detail::OptionalExtension::SHADER_OCP_MICROSCALING_TYPES,
+               detail::OptionalExtension::SHADER_CONSTANT_DATA,
+               detail::OptionalExtension::SHADER_ABORT,
+               detail::OptionalExtension::SHADER_MIXED_FLOAT_DOT_PRODUCT,
+                 detail::OptionalExtension::SHADER_EXPECT_ASSUME,
+                 detail::OptionalExtension::SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW,
+                 detail::OptionalExtension::SHADER_MAXIMAL_RECONVERGENCE,
+             }) {
+          if (optional_extension_enabled(ext)) {
+              mark_optional_extension_active(ext);
+          }
+      }
     void *feature_next{nullptr};
     if (_config_ext && external_device == VK_NULL_HANDLE) {
         feature_next = _config_ext->device_feature_settings();
@@ -3641,17 +4094,78 @@ if (_optional_extensions.requested(
     if (auto status = _optional_extensions.status_string(); !status.empty()) {
         LUISA_INFO("Vulkan optional device extensions:\n{}", status);
     }
-    // A caller-supplied demote node is already in the tail. Respect its
-    // enable bit, including an explicit opt-out, without editing the chain.
-    if (auto requested = custom_feature_chain_validation.demote) {
-        if (requested->shaderDemoteToHelperInvocation && !_shader_demote_enabled) {
-            LUISA_ERROR("Vulkan device_feature_settings() requested unsupported shaderDemoteToHelperInvocation.");
-        }
-        _shader_demote_enabled = requested->shaderDemoteToHelperInvocation == VK_TRUE;
-    } else if (_shader_demote_enabled) {
-        demote.pNext = feature_next;
-        feature_next = &demote;
-    }
+      // A caller-supplied demote node is already in the tail. Respect its
+      // enable bit, including an explicit opt-out, without editing the chain.
+      if (auto requested = custom_feature_chain_validation.demote) {
+          if (requested->shaderDemoteToHelperInvocation && !_shader_demote_enabled) {
+              LUISA_ERROR("Vulkan device_feature_settings() requested unsupported shaderDemoteToHelperInvocation.");
+          }
+          _shader_demote_enabled = requested->shaderDemoteToHelperInvocation == VK_TRUE;
+      } else if (_shader_demote_enabled) {
+          demote.pNext = feature_next;
+          feature_next = &demote;
+      }
+      // A caller-supplied shader-clock node is already in the tail. Respect its
+      // enable bits (including explicit opt-outs) instead of chaining a
+      // duplicate backend-owned structure, and reject unsupported requests.
+      bool user_shader_clock_node = false;
+      if (auto requested = custom_feature_chain_validation.shader_clock) {
+          user_shader_clock_node = true;
+          if (requested->shaderDeviceClock == VK_TRUE &&
+              !probed_shader_device_clock_supported) {
+              LUISA_ERROR("Vulkan device_feature_settings() requested unsupported shaderDeviceClock.");
+          }
+          if (requested->shaderSubgroupClock == VK_TRUE &&
+              !probed_shader_subgroup_clock_supported) {
+              LUISA_ERROR("Vulkan device_feature_settings() requested unsupported shaderSubgroupClock.");
+          }
+          enable_shader_device_clock = requested->shaderDeviceClock == VK_TRUE;
+          enable_shader_subgroup_clock = requested->shaderSubgroupClock == VK_TRUE;
+          if ((enable_shader_device_clock || enable_shader_subgroup_clock) &&
+              !has_shader_clock_extension) {
+              LUISA_ERROR("Vulkan device_feature_settings() requested shader clock features, but VK_KHR_shader_clock is not supported by this device.");
+          }
+          if (enable_shader_device_clock || enable_shader_subgroup_clock) {
+              enable_device_extension(VK_KHR_SHADER_CLOCK_EXTENSION_NAME);
+          }
+      }
+      // Same contract for a caller-supplied VkPhysicalDeviceSubgroupSizeControlFeatures
+      // node: its bits drive the policy state instead of a duplicate structure.
+      bool user_subgroup_size_control_node = false;
+      if (auto requested = custom_feature_chain_validation.subgroup_size_control) {
+          user_subgroup_size_control_node = true;
+          if (requested->subgroupSizeControl == VK_TRUE) {
+              if (!probed_subgroup_size_control_supported) {
+                  LUISA_ERROR("Vulkan device_feature_settings() requested unsupported subgroupSizeControl.");
+              }
+              enable_subgroup_size_control = true;
+              subgroup_size_control_enabled = true;
+              _subgroup_size_control_properties =
+                  probed_subgroup_size_control_properties;
+              if (supports_device_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME)) {
+                  enable_device_extension(VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+              }
+              if (requested->computeFullSubgroups == VK_TRUE) {
+                  if (!probed_compute_full_subgroups_supported) {
+                      LUISA_ERROR("Vulkan device_feature_settings() requested unsupported computeFullSubgroups.");
+                  }
+                  enable_compute_full_subgroups = true;
+                  compute_full_subgroups_enabled = true;
+              } else {
+                  enable_compute_full_subgroups = false;
+                  compute_full_subgroups_enabled = false;
+              }
+          } else {
+              if (requested->computeFullSubgroups == VK_TRUE) {
+                  LUISA_ERROR("Vulkan device_feature_settings() requested computeFullSubgroups without subgroupSizeControl.");
+              }
+              enable_subgroup_size_control = false;
+              subgroup_size_control_enabled = false;
+              _subgroup_size_control_properties = {};
+              enable_compute_full_subgroups = false;
+              compute_full_subgroups_enabled = false;
+          }
+      }
     _raster_barycentrics_enabled = enable_barycentric;
     VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR raster_bary{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
@@ -3779,26 +4293,29 @@ if (_optional_extensions.requested(
         integer_dot_product_features.shaderIntegerDotProduct = VK_TRUE;
         feature_next = &integer_dot_product_features;
     }
-#ifndef NDEBUG
-    VkPhysicalDeviceShaderClockFeaturesKHR shader_clock_features{
-        .sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
-        .pNext = feature_next,
-        .shaderSubgroupClock = VK_FALSE,
-        .shaderDeviceClock =
-            enable_shader_device_clock ? VK_TRUE : VK_FALSE};
-    if (enable_shader_device_clock) {
-        feature_next = &shader_clock_features;
-    }
-#endif
-    VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_feature{
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
-        .pNext = feature_next,
-        .subgroupSizeControl = VK_TRUE,
-        .computeFullSubgroups = VK_FALSE};
-    if (enable_subgroup_size_control) {
-        feature_next = &subgroup_size_control_feature;
-    }
+      VkPhysicalDeviceShaderClockFeaturesKHR shader_clock_features{
+          .sType =
+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
+          .pNext = feature_next,
+          .shaderSubgroupClock =
+              enable_shader_subgroup_clock ? VK_TRUE : VK_FALSE,
+          .shaderDeviceClock =
+              enable_shader_device_clock ? VK_TRUE : VK_FALSE};
+      if (!user_shader_clock_node &&
+          (enable_shader_subgroup_clock || enable_shader_device_clock)) {
+          feature_next = &shader_clock_features;
+      }
+      VkPhysicalDeviceSubgroupSizeControlFeatures subgroup_size_control_feature{
+          .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
+          .pNext = feature_next,
+          .subgroupSizeControl =
+              enable_subgroup_size_control ? VK_TRUE : VK_FALSE,
+          .computeFullSubgroups =
+              enable_compute_full_subgroups ? VK_TRUE : VK_FALSE};
+      if (!user_subgroup_size_control_node &&
+          (enable_subgroup_size_control || enable_compute_full_subgroups)) {
+          feature_next = &subgroup_size_control_feature;
+      }
     if (enabled_cooperative_matrix_ext != CooperativeMatrixExt::None) {
         switch (enabled_cooperative_matrix_ext) {
             case CooperativeMatrixExt::KHRAndNV2:
@@ -3988,15 +4505,30 @@ if (_optional_extensions.requested(
         _vk_device->queue_family_indices.sparse =
             VK_QUEUE_FAMILY_IGNORED;
     }
-    // Vulkan cannot query which optional features were enabled on an imported
-    // logical device. Be conservative there: only advertise the features that
-    // this backend itself requested while creating the device.
-    subgroup_extended_types_enabled =
-        external_device == VK_NULL_HANDLE && enable_subgroup_extended_types;
-#ifndef NDEBUG
-    _shader_device_clock_enabled =
-        external_device == VK_NULL_HANDLE && enable_shader_device_clock;
-#endif
+      // Vulkan cannot query which optional features were enabled on an imported
+      // logical device. The subgroup flags above therefore only reflect the
+      // owned-device probe or an explicit imported-device attestation.
+      subgroup_size_control_enabled = enable_subgroup_size_control;
+      subgroup_extended_types_enabled = enable_subgroup_extended_types;
+      compute_full_subgroups_enabled = enable_compute_full_subgroups;
+      shader_subgroup_clock_enabled = enable_shader_subgroup_clock;
+      _shader_device_clock_enabled =
+          external_device == VK_NULL_HANDLE && enable_shader_device_clock;
+      if (subgroup_size_control_enabled) {
+          _subgroup_size_control_properties =
+              probed_subgroup_size_control_properties;
+      } else {
+          _subgroup_size_control_properties = {};
+      }
+      _capability_status.subgroup_size_control_enabled =
+          subgroup_size_control_enabled;
+      _capability_status.subgroup_extended_types_enabled =
+          subgroup_extended_types_enabled;
+      _capability_status.subgroup_full_groups_enabled =
+          compute_full_subgroups_enabled;
+      _capability_status.subgroup_partitioned_active =
+          _optional_extensions.enabled(
+              detail::OptionalExtension::SHADER_SUBGROUP_PARTITIONED);
     if (external_device == VK_NULL_HANDLE) {
         _numeric_features = {
             .shader_float8 = enable_float8,
@@ -5571,10 +6103,11 @@ namespace vk_device_detail_2 {
 
 }// namespace vk_device_detail_2
 namespace vk_device_detail_2 {
-[[nodiscard]] static vstd::MD5 compute_shader_cache_md5(
-    Function kernel, const ShaderOption &option,
-    lc::spirv::SpirvTargetFeatures target_features,
-    luisa::optional<uint8_t> required_subgroup_size) noexcept {
+  [[nodiscard]] static vstd::MD5 compute_shader_cache_md5(
+      Function kernel, const ShaderOption &option,
+      lc::spirv::SpirvTargetFeatures target_features,
+      luisa::optional<uint8_t> required_subgroup_size,
+      bool require_full_subgroups) noexcept {
     using namespace std::string_view_literals;
     auto option_flags =
         (static_cast<uint64_t>(option.enable_fast_math) << 0u) |
@@ -5625,15 +6158,17 @@ uint64_t data[] = {
         static_cast<uint64_t>(option.max_registers),
         luisa::hash_value(option.native_include),
         option.native_include.size(),
-        target_features.enabled_mask(),
-        static_cast<uint64_t>(
-            target_features.buffer_float32_atomic_rmw_policy),
-        // ROUND lowering is a codegen policy, not a feature bit, so it must be
-        // part of the cache identity as well.
-        static_cast<uint64_t>(target_features.round_policy),
-        vk_device_detail_2::xir_spirv_environment_hash(),
-        static_cast<uint64_t>(required_subgroup_size.value_or(0u)),
-        captured_texture_formats(),
+          target_features.enabled_mask(),
+          target_features.enabled_mask2(),
+          static_cast<uint64_t>(
+              target_features.buffer_float32_atomic_rmw_policy),
+          // ROUND lowering is a codegen policy, not a feature bit, so it must be
+          // part of the cache identity as well.
+          static_cast<uint64_t>(target_features.round_policy),
+          vk_device_detail_2::xir_spirv_environment_hash(),
+          static_cast<uint64_t>(required_subgroup_size.value_or(0u)),
+          static_cast<uint64_t>(require_full_subgroups ? 1u : 0u),
+          captured_texture_formats(),
     };
     return vstd::MD5{vstd::span<const uint8_t>{
         reinterpret_cast<const uint8_t *>(data), sizeof(data)}};
@@ -5718,11 +6253,13 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             "is not enabled on this device.",
             kernel.name());
     }
-    ShaderCreationInfo info;
-    auto required_subgroup_size =
-        effective_required_subgroup_size(kernel, option.compile_only);
-    uint mask = 0u;
-    if (option.enable_fast_math) { mask |= 1u; }
+        ShaderCreationInfo info;
+        uint mask = 0u;
+        auto required_subgroup_size =
+            effective_required_subgroup_size(kernel, option.compile_only);
+        auto require_full_subgroups =
+            effective_require_full_subgroups(kernel, option.compile_only);
+      if (option.enable_fast_math) { mask |= 1u; }
     if (option.enable_debug_info) { mask |= 2u; }
     if (required_subgroup_size) {
         mask |= (static_cast<uint>(*required_subgroup_size) << 8u);
@@ -5810,13 +6347,13 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             "is unavailable. Async copy will use per-thread copy + barrier "
             "instead of hardware-accelerated OpGroupAsyncCopy.");
     }
-    auto shader_model = [&]() noexcept -> uint {
-        if (kernel.use_cooperative_operations()) { return kTensorShaderModel; }
-        if (kernel.allowed_warp_size().has_value() || requires_async_copy) {
-            return kHighShaderModel;
-        }
-        return kShaderModel;
-    }();
+      auto shader_model = [&]() noexcept -> uint {
+          if (kernel.use_cooperative_operations()) { return kTensorShaderModel; }
+          if (kernel.subgroup_config().has_size_request() || requires_async_copy) {
+              return kHighShaderModel;
+          }
+          return kShaderModel;
+      }();
 
     auto profiler_label = kernel_profiler_label(option, kernel);
     const bool manifest_enabled =
@@ -5838,10 +6375,11 @@ ShaderCreationInfo Device::_create_shader_hlsl(
                 this,
                 {.shader_md5 = check_md5,
                  .type_md5 = code.typeMD5,
-                 .codegen_dialect =
-                     detail::ShaderCodegenDialect::HLSL_SPIRV,
-                 .required_subgroup_size = required_subgroup_size},
-                shader_abi::binding_to_arg(kernel.bound_arguments()),
+                   .codegen_dialect =
+                       detail::ShaderCodegenDialect::HLSL_SPIRV,
+                   .required_subgroup_size = required_subgroup_size,
+                   .require_full_subgroups = require_full_subgroups},
+                  shader_abi::binding_to_arg(kernel.bound_arguments()),
                 option.name,
                 SerdeType::kByteCode,
                 _binary_io,
@@ -5906,10 +6444,11 @@ ShaderCreationInfo Device::_create_shader_hlsl(
                 code.validation_count,
                 {},
                 required_subgroup_size,
-                vk_device_detail::conservative_spirv_artifact_requirements(
-                    this, requires_sampler_anisotropy),
-                detail::ShaderCodegenDialect::HLSL_SPIRV,
-                push_constant_size);
+                  vk_device_detail::conservative_spirv_artifact_requirements(
+                      this, requires_sampler_anisotropy),
+                  detail::ShaderCodegenDialect::HLSL_SPIRV,
+                  push_constant_size,
+                  require_full_subgroups);
         }
         if (collect_stats) {
             static_cast<void>(cost_detail::write_serial_spirv_cost_report(
@@ -5980,9 +6519,10 @@ ShaderCreationInfo Device::_create_shader_hlsl(
             detail::ShaderCodegenDialect::HLSL_SPIRV,
             option.enable_driver_optimization,
             dump_name_view,
-            /*bypass_cache_read=*/collect_stats || manifest_enabled,
-            collect_stats ? &stats_report : nullptr,
-            std::move(manifest_observer));
+              /*bypass_cache_read=*/collect_stats || manifest_enabled,
+              collect_stats ? &stats_report : nullptr,
+              std::move(manifest_observer),
+              require_full_subgroups);
         if (collect_stats && shader != nullptr &&
             !stats_report.stages.empty()) {
             cost_detail::query_vk_pipeline_executable_stats(
@@ -6158,30 +6698,37 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         prepared.fallback_rtx = requires_fallback_rtx_traversal;
         return prepared;
     }
-    auto enabled_spirv_features = enabled_spirv_artifact_features();
-    auto target_features =
-        lc::spirv::SpirvTargetFeatures::from_enabled_mask(
-            enabled_spirv_features);
-    target_features.profile = lc::cost::profile_from_pci_vendor_device(
-        _vk_device->properties.vendorID,
-        _vk_device->properties.deviceID,
-        _vk_device->properties.deviceName);
-    auto float_atomic_policy = detail::plan_vulkan_float_atomic_codegen(
-        _vk_device->properties.vendorID);
-    if (float_atomic_policy
-            .native_xir_spirv_prefers_software_buffer_float32_rmw) {
-        target_features.buffer_float32_atomic_rmw_policy =
-            lc::spirv::SpirvBufferFloat32AtomicRmwPolicy::PREFER_WORD_CAS;
-    }
-    LUISA_ASSERT(target_features.enabled_mask() == enabled_spirv_features,
-                 "Vulkan SPIR-V target-feature mask did not round-trip.");
-    vstd::optional<lc::spirv::SpirvResult> spv_result;
-    auto profile =
-        luisa::compute::detail::env_flag("LUISA_VULKAN_PROFILE_COMPILATION");
-    auto required_subgroup_size =
-        effective_required_subgroup_size(kernel, option.compile_only);
-    auto shader_md5 = vk_device_detail_2::compute_shader_cache_md5(
-        kernel, option, target_features, required_subgroup_size);
+      auto enabled_spirv_features = enabled_spirv_artifact_features();
+      auto enabled_spirv_features2 =
+          enabled_spirv_artifact_features2(this);
+      auto target_features =
+          lc::spirv::SpirvTargetFeatures::from_enabled_mask(
+              enabled_spirv_features, 0u, enabled_spirv_features2);
+      target_features.profile = lc::cost::profile_from_pci_vendor_device(
+          _vk_device->properties.vendorID,
+          _vk_device->properties.deviceID,
+          _vk_device->properties.deviceName);
+      auto float_atomic_policy = detail::plan_vulkan_float_atomic_codegen(
+          _vk_device->properties.vendorID);
+      if (float_atomic_policy
+              .native_xir_spirv_prefers_software_buffer_float32_rmw) {
+          target_features.buffer_float32_atomic_rmw_policy =
+              lc::spirv::SpirvBufferFloat32AtomicRmwPolicy::PREFER_WORD_CAS;
+      }
+      LUISA_ASSERT(target_features.enabled_mask() == enabled_spirv_features,
+                   "Vulkan SPIR-V target-feature mask did not round-trip.");
+      LUISA_ASSERT(target_features.enabled_mask2() == enabled_spirv_features2,
+                   "Vulkan SPIR-V target-feature2 mask did not round-trip.");
+      vstd::optional<lc::spirv::SpirvResult> spv_result;
+      auto profile =
+          luisa::compute::detail::env_flag("LUISA_VULKAN_PROFILE_COMPILATION");
+        auto required_subgroup_size =
+            effective_required_subgroup_size(kernel, option.compile_only);
+        auto require_full_subgroups =
+            effective_require_full_subgroups(kernel, option.compile_only);
+        auto shader_md5 = vk_device_detail_2::compute_shader_cache_md5(
+          kernel, option, target_features, required_subgroup_size,
+          require_full_subgroups);
       auto require_print_code = print_code();
       const bool collect_stats = !option.stats_file_path.empty();
       auto type_md5 = shader_abi::get_type_md5(kernel);
@@ -6239,8 +6786,10 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         LUISA_ASSERT(
             indirect.properties.size() == direct.properties.size() + 1u &&
                 indirect_property_index != ~size_t{0u} &&
-                indirect.required_target_features ==
-                    direct.required_target_features &&
+                  indirect.required_target_features ==
+                      direct.required_target_features &&
+                  indirect.required_target_features2 ==
+                      direct.required_target_features2 &&
                 indirect.useTex2DBindless == direct.useTex2DBindless &&
                 indirect.useTex3DBindless == direct.useTex3DBindless &&
                 indirect.useBufferBindless == direct.useBufferBindless,
@@ -6279,13 +6828,14 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
         direct.properties = std::move(indirect.properties);
         return std::move(direct);
     };
-    auto artifact_requirements = [&]() noexcept {
-        return ComputeShaderArtifactLoadRequirements{
-            .shader_md5 = shader_md5,
-            .type_md5 = type_md5,
-            .codegen_dialect = detail::ShaderCodegenDialect::XIR_SPIRV,
-            .required_subgroup_size = required_subgroup_size};
-    };
+      auto artifact_requirements = [&]() noexcept {
+          return ComputeShaderArtifactLoadRequirements{
+              .shader_md5 = shader_md5,
+              .type_md5 = type_md5,
+              .codegen_dialect = detail::ShaderCodegenDialect::XIR_SPIRV,
+              .required_subgroup_size = required_subgroup_size,
+              .require_full_subgroups = require_full_subgroups};
+      };
     // Reads and writes of the shader cache are serialized device-wide (plan P5.1):
     // a `BinaryIO` is one resource that a user implementation need not make
     // thread-safe, and one writer keeps the artifact sequence deterministic. Only
@@ -6335,9 +6885,10 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     }
 
     if (spv_result) {
-        auto artifact_requirements =
-            vk_device_detail::validated_spirv_artifact_requirements(
-                this, spv_result->required_target_features);
+          auto artifact_requirements =
+              vk_device_detail::validated_spirv_artifact_requirements(
+                  this, spv_result->required_target_features,
+                  spv_result->required_target_features2);
         for (size_t i = 0; i < spv_result->properties.size(); ++i) {
             auto &p = spv_result->properties[i];
             LUISA_VERBOSE("  prop[{}]: type={}, space={}, reg={}, array_size={}", i, (int)p.type, p.space_index, p.register_index, p.array_size);
@@ -6382,9 +6933,10 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
                 spv_result->constant_ubo_data,
                 required_subgroup_size,
                 artifact_requirements,
-                detail::ShaderCodegenDialect::XIR_SPIRV,
-                vstd::span<const uint>{indirect_spirv.data(), indirect_spirv.size()},
-                spv_result->push_constant_size);
+                  detail::ShaderCodegenDialect::XIR_SPIRV,
+                  vstd::span<const uint>{indirect_spirv.data(), indirect_spirv.size()},
+                  spv_result->push_constant_size,
+                  require_full_subgroups);
             prepared.write_artifact = true;
             prepared.artifact_name = shader_name;
             prepared.artifact_type = serde_type;
@@ -6503,11 +7055,15 @@ ShaderCreationInfo Device::_create_shader_serial(
         }
         LUISA_VERBOSE("SPIRV-LLVM printed to {}.", filename);
     }
-    record_vk_shader_manifest(
-        option, kernel, profiler_label,
-        luisa::span<const uint32_t>{llvm_result.spv_bin.data(), llvm_result.spv_bin.size()},
-        "llvm_spirv", llvm_compile_ms, llvm_disassembly_path);
-    if (option.compile_only) {
+      record_vk_shader_manifest(
+          option, kernel, profiler_label,
+          luisa::span<const uint32_t>{llvm_result.spv_bin.data(), llvm_result.spv_bin.size()},
+          "llvm_spirv", llvm_compile_ms, llvm_disassembly_path);
+      auto required_subgroup_size =
+          effective_required_subgroup_size(kernel, option.compile_only);
+      auto require_full_subgroups =
+          effective_require_full_subgroups(kernel, option.compile_only);
+      if (option.compile_only) {
         LUISA_DEBUG_ASSERT(!option.name.empty(),
                            "A compile-only shader needs an explicit name.");
         info.invalidate();
@@ -6530,11 +7086,13 @@ ShaderCreationInfo Device::_create_shader_serial(
             llvm_result.useBufferBindless,
             llvm_result.printers,
             0,
-            {},// LLVM constants are embedded in the module; no constant UBO.
-            kernel.allowed_warp_size(),
-            vk_device_detail::conservative_spirv_artifact_requirements(
-                this, requires_sampler_anisotropy),
-              detail::ShaderCodegenDialect::LLVM_SPIRV);
+              {},// LLVM constants are embedded in the module; no constant UBO.
+              required_subgroup_size,
+              vk_device_detail::conservative_spirv_artifact_requirements(
+                  this, requires_sampler_anisotropy),
+                detail::ShaderCodegenDialect::LLVM_SPIRV,
+                32u,
+                require_full_subgroups);
           if (!option.stats_file_path.empty()) {
               static_cast<void>(cost_detail::write_serial_spirv_cost_report(
                   kernel, option,
@@ -6557,15 +7115,17 @@ ShaderCreationInfo Device::_create_shader_serial(
               llvm_result.useTex3DBindless,
               llvm_result.useBufferBindless,
               std::move(llvm_result.printers),
-              {},// LLVM constants are embedded in the module; no constant UBO.
-              0,
-              kernel.allowed_warp_size(),
-              32u,
-              detail::ShaderCodegenDialect::LLVM_SPIRV,
-              option.enable_driver_optimization,
-              /*allow_push_descriptors=*/true,
-              /*capture_pipeline_stats=*/collect_stats,
-              vstd::string_view{profiler_label.data(), profiler_label.size()});
+                {},// LLVM constants are embedded in the module; no constant UBO.
+                0,
+                required_subgroup_size,
+                32u,
+                detail::ShaderCodegenDialect::LLVM_SPIRV,
+                option.enable_driver_optimization,
+                /*allow_push_descriptors=*/true,
+                /*capture_pipeline_stats=*/collect_stats,
+                vstd::string_view{profiler_label.data(), profiler_label.size()},
+                {},
+                require_full_subgroups);
           if (collect_stats) {
               static_cast<void>(cost_detail::write_serial_spirv_cost_report(
                   kernel, option,
@@ -6640,30 +7200,33 @@ ShaderCreationInfo Device::_publish_compute_shader(
     auto profile =
         luisa::compute::detail::env_flag("LUISA_VULKAN_PROFILE_COMPILATION");
     Clock pipeline_clock;
-    const bool collect_stats =
-        !option.stats_file_path.empty() && prepared.cost_report.has_value();
-    auto shader = new ComputeShader(
-        this,
-        prepared.block_size,
-        prepared.properties,
-        std::move(prepared.saved_arguments),
-        {reinterpret_cast<const uint *>(prepared.spirv.data()), prepared.spirv.size()},
-        std::move(prepared.captured),
-        prepared.use_tex2d_bindless,
-        prepared.use_tex3d_bindless,
-        prepared.use_buffer_bindless,
-        std::move(prepared.printers),
-        {prepared.constant_ubo_data.data(), prepared.constant_ubo_data.size()},
-        prepared.validation_count,
-        prepared.required_subgroup_size,
-        prepared.push_constant_size,
-        prepared.codegen_dialect,
-        prepared.enable_driver_optimization,
-        /*allow_push_descriptors=*/true,
-        /*capture_pipeline_stats=*/collect_stats,
-        vstd::string_view{profiler_label.data(), profiler_label.size()},
-        vstd::span<uint const>{prepared.indirect_spirv.data(),
-                               prepared.indirect_spirv.size()});
+      const bool collect_stats =
+          !option.stats_file_path.empty() && prepared.cost_report.has_value();
+        auto require_full_subgroups =
+            effective_require_full_subgroups(kernel, option.compile_only);
+        auto shader = new ComputeShader(
+          this,
+          prepared.block_size,
+          prepared.properties,
+          std::move(prepared.saved_arguments),
+          {reinterpret_cast<const uint *>(prepared.spirv.data()), prepared.spirv.size()},
+          std::move(prepared.captured),
+          prepared.use_tex2d_bindless,
+          prepared.use_tex3d_bindless,
+          prepared.use_buffer_bindless,
+          std::move(prepared.printers),
+          {prepared.constant_ubo_data.data(), prepared.constant_ubo_data.size()},
+          prepared.validation_count,
+          prepared.required_subgroup_size,
+          prepared.push_constant_size,
+          prepared.codegen_dialect,
+          prepared.enable_driver_optimization,
+          /*allow_push_descriptors=*/true,
+          /*capture_pipeline_stats=*/collect_stats,
+          vstd::string_view{profiler_label.data(), profiler_label.size()},
+          vstd::span<uint const>{prepared.indirect_spirv.data(),
+                                 prepared.indirect_spirv.size()},
+          require_full_subgroups);
     if (profile) {
         LUISA_INFO(
             "Vulkan native ComputeShader construction: {:.3f} ms",
@@ -7167,7 +7730,30 @@ void Device::set_stream_log_callback(uint64_t stream_handle,
     reinterpret_cast<Stream *>(stream_handle)->logger = callback;
 }
 
-void Device::VulkanExtensionStatusExtImpl::build() noexcept {
+  namespace {
+  enum class SubgroupLogicalQuery : uint8_t {
+      NONE,
+      SIZE_CONTROL,
+      EXTENDED_TYPES
+  };
+
+  [[nodiscard]] SubgroupLogicalQuery subgroup_logical_query(
+      luisa::string_view name) noexcept {
+      if (name == "VK_EXT_subgroup_size_control") {
+          return SubgroupLogicalQuery::SIZE_CONTROL;
+      }
+      // shaderSubgroupExtendedTypes is a Vulkan 1.2 core feature (promoted from
+      // VK_KHR_shader_subgroup_extended_types); accept the feature key, the
+      // promoted extension name and the KHR alias spelling.
+      if (name == "shaderSubgroupExtendedTypes" ||
+          name == "VK_KHR_shader_subgroup_extended_types") {
+          return SubgroupLogicalQuery::EXTENDED_TYPES;
+      }
+      return SubgroupLogicalQuery::NONE;
+  }
+  }// namespace
+
+  void Device::VulkanExtensionStatusExtImpl::build() noexcept {
     if (!_cache.empty()) { return; }
     auto states = _device->optional_extensions();
     _cache.reserve(states.size());
@@ -7192,10 +7778,20 @@ Device::VulkanExtensionStatusExtImpl::extensions() const noexcept {
                                                    self->_cache.size()};
 }
 
-bool Device::VulkanExtensionStatusExtImpl::is_supported(
-    luisa::string_view extension) const noexcept {
-    // The cooperative families are negotiated outside the registry; answer for
-    // them from the recorded negotiation instead of reporting "unknown name".
+  bool Device::VulkanExtensionStatusExtImpl::is_supported(
+      luisa::string_view extension) const noexcept {
+      // Subgroup features negotiated outside the optional-extension registry
+      // (subgroup size control / shaderSubgroupExtendedTypes) answer from the
+      // physical-device probe recorded on the device.
+      switch (subgroup_logical_query(extension)) {
+          case SubgroupLogicalQuery::SIZE_CONTROL:
+              return _device->subgroup_size_control_supported;
+          case SubgroupLogicalQuery::EXTENDED_TYPES:
+              return _device->subgroup_extended_types_supported;
+          case SubgroupLogicalQuery::NONE: break;
+      }
+      // The cooperative families are negotiated outside the registry; answer for
+      // them from the recorded negotiation instead of reporting "unknown name".
     auto cooperative = detail::cooperative_name_answer(
         extension,
         detail::CooperativeNameQuery{
@@ -7211,9 +7807,19 @@ bool Device::VulkanExtensionStatusExtImpl::is_supported(
            _device->_optional_extensions.supported(id);
 }
 
-bool Device::VulkanExtensionStatusExtImpl::is_enabled(
-    luisa::string_view extension) const noexcept {
-    auto cooperative = detail::cooperative_name_answer(
+  bool Device::VulkanExtensionStatusExtImpl::is_enabled(
+      luisa::string_view extension) const noexcept {
+      // Logical-device subgroup features (not registry entries) report their
+      // actually-enabled state here; an imported VkDevice without an explicit
+      // attestation stays false even when the physical device supports them.
+      switch (subgroup_logical_query(extension)) {
+          case SubgroupLogicalQuery::SIZE_CONTROL:
+              return _device->subgroup_size_control_enabled;
+          case SubgroupLogicalQuery::EXTENDED_TYPES:
+              return _device->subgroup_extended_types_enabled;
+          case SubgroupLogicalQuery::NONE: break;
+      }
+      auto cooperative = detail::cooperative_name_answer(
         extension,
         detail::CooperativeNameQuery{
             .matrix_extension = _device->cooperative_matrix_extension,
@@ -7228,9 +7834,16 @@ bool Device::VulkanExtensionStatusExtImpl::is_enabled(
            _device->_optional_extensions.enabled(id);
 }
 
-bool Device::VulkanExtensionStatusExtImpl::is_active(
-    luisa::string_view extension) const noexcept {
-    auto cooperative = detail::cooperative_name_answer(
+  bool Device::VulkanExtensionStatusExtImpl::is_active(
+      luisa::string_view extension) const noexcept {
+      switch (subgroup_logical_query(extension)) {
+          case SubgroupLogicalQuery::SIZE_CONTROL:
+              return _device->subgroup_size_control_enabled;
+          case SubgroupLogicalQuery::EXTENDED_TYPES:
+              return _device->subgroup_extended_types_enabled;
+          case SubgroupLogicalQuery::NONE: break;
+      }
+      auto cooperative = detail::cooperative_name_answer(
         extension,
         detail::CooperativeNameQuery{
             .matrix_extension = _device->cooperative_matrix_extension,

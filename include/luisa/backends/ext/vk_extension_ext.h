@@ -191,7 +191,11 @@ struct VulkanDescriptorHeapStatus {
 //    false, and `Device::query("min_subgroup_size"/"max_subgroup_size")` returns
 //    an empty string. They are never fabricated from
 //    VkPhysicalDeviceSubgroupProperties::subgroupSize, which is a single value
-//    with no lower/upper bound.
+//    with no lower/upper bound. `subgroup_size_control_available` is a physical
+//    fact only; the logical device state (the feature actually enabled, which
+//    allows VkPipelineShaderStageRequiredSubgroupSizeCreateInfo) is reported by
+//    `subgroup_size_control_enabled` (and per-name by
+//    `VulkanExtensionStatusExt::is_enabled("VK_EXT_subgroup_size_control")`).
 //  - SUBGROUP_OPS is VkPhysicalDeviceSubgroupProperties::supportedOperations (a
 //    VkSubgroupFeatureFlags bitmask, reported as an integer). It is 0 with
 //    `subgroup_ops_available == false` only when the device could not be asked.
@@ -203,8 +207,30 @@ struct VulkanCapabilityStatus {
     // 0 = unknown (see SUBGROUP_SIZE_CONTROL_AVAILABLE).
     uint32_t min_subgroup_size{0u};
     uint32_t max_subgroup_size{0u};
-    // True when the two subgroup-size bounds above are real.
+    // True when the two subgroup-size bounds above are real (the physical
+    // VkPhysicalDeviceSubgroupSizeControlProperties query was legal and
+    // returned non-zero bounds). This is a *physical* fact and does NOT imply
+    // the logical device enabled subgroup-size control: check
+    // SUBGROUP_SIZE_CONTROL_ENABLED for that.
     bool subgroup_size_control_available{false};
+    // ---- logical subgroup feature state ------------------------------------
+    // True when the logical device enabled subgroupSizeControl (with compute
+    // stage support and valid min/max bounds), so a compute pipeline may carry
+    // VkPipelineShaderStageRequiredSubgroupSizeCreateInfo. False on an owned
+    // device whose feature bit was unavailable and on an imported VkDevice
+    // whose importer did not attest the feature; the physical bounds above may
+    // still be readable in that case.
+    bool subgroup_size_control_enabled{false};
+    // True when the logical device enabled
+    // VkPhysicalDeviceVulkan12Features::shaderSubgroupExtendedTypes.
+    bool subgroup_extended_types_enabled{false};
+    // True when the logical device enabled
+    // VkPhysicalDeviceSubgroupSizeControlFeatures::computeFullSubgroups.
+    bool subgroup_full_groups_enabled{false};
+    // True when VK_EXT_shader_subgroup_partitioned (or its
+    // VK_NV_shader_subgroup_partitioned alias) is enabled on the logical device
+    // and published to the shader codegen.
+    bool subgroup_partitioned_active{false};
     // VkSubgroupFeatureFlags bitmask; 0 = unknown when SUBGROUP_OPS_AVAILABLE is false.
     uint32_t subgroup_ops{0u};
     bool subgroup_ops_available{false};
@@ -241,10 +267,16 @@ public:
     // VK_KHR_cooperative_matrix / VK_NV_cooperative_vector: they are not
     // registry entries, so an entry for them would have to invent a
     // `requested`/`active` answer. Use cooperative_status() for those.
-    [[nodiscard]] virtual luisa::span<const VulkanExtensionStatus> extensions() const noexcept = 0;
-    [[nodiscard]] virtual bool is_supported(luisa::string_view extension) const noexcept = 0;
-    [[nodiscard]] virtual bool is_enabled(luisa::string_view extension) const noexcept = 0;
-    [[nodiscard]] virtual bool is_active(luisa::string_view extension) const noexcept = 0;
+      [[nodiscard]] virtual luisa::span<const VulkanExtensionStatus> extensions() const noexcept = 0;
+      // Per-name queries answer registered optional extensions plus the features
+      // negotiated outside the registry: the cooperative matrix/vector twins,
+      // "VK_EXT_subgroup_size_control" and the
+      // "shaderSubgroupExtendedTypes" / "VK_KHR_shader_subgroup_extended_types"
+      // spellings. For the subgroup names is_supported is physical support,
+      // is_enabled/is_active report the logical-device feature state.
+      [[nodiscard]] virtual bool is_supported(luisa::string_view extension) const noexcept = 0;
+      [[nodiscard]] virtual bool is_enabled(luisa::string_view extension) const noexcept = 0;
+      [[nodiscard]] virtual bool is_active(luisa::string_view extension) const noexcept = 0;
     // Negotiated state of VK_KHR_cooperative_matrix / VK_NV_cooperative_vector.
     // The per-name queries above also answer for these two names
     // (is_supported = physical support, is_requested is not exposed, is_enabled =

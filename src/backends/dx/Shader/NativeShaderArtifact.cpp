@@ -1,4 +1,4 @@
-// Device-free native DX shader artifact serialization and validation (v8 XIR_DXIL).
+// Device-free native DX shader artifact serialization and validation (v9 XIR_DXIL).
 // Kept in its own translation unit so both `luisa-compute-backend-dx` and host-only
 // unit tests (`test_dxil_shader_artifact`) can link/compile it without any D3D12
 // device or backend MODULE_LIBRARY dependency.
@@ -361,6 +361,14 @@ vstd::vector<std::byte> ShaderSerializer::SerializeNativeRaw(
     header.codegenAbiVersion = metadata.codegen_abi_version;
     header.requiredShaderModel = metadata.required_shader_model;
     header.requiredTargetFeatures = metadata.required_target_features;
+    // The wave-size block is field-copied so its reserved tail is always written
+    // as zero, regardless of what padding bytes a caller may have left set.
+    header.requiredWaveSize = NativeWaveSizeMetadata{};
+    header.requiredWaveSize.lane_count = metadata.required_wave_size.lane_count;
+    header.requiredWaveSize.min_lanes = metadata.required_wave_size.min_lanes;
+    header.requiredWaveSize.max_lanes = metadata.required_wave_size.max_lanes;
+    header.requiredWaveSize.preferred_lanes = metadata.required_wave_size.preferred_lanes;
+    header.requiredWaveSize.require_full_subgroups = metadata.required_wave_size.require_full_subgroups;
     header.md5 = checkMD5;
     header.typeMD5 = typeMD5;
     header.rootSigBytes = static_cast<uint64_t>(rootSigBytes.size_bytes());
@@ -393,7 +401,8 @@ bool ShaderSerializer::ParseNativeArtifact(
     uint32_t maxSupportedShaderModel,
     uint64_t supportedTargetFeatures,
     ParsedNativeArtifact &out,
-    vstd::string *out_error) {
+    vstd::string *out_error,
+    NativeDeviceWaveSizeLimits waveLimits) {
     auto reject = [out_error](luisa::string message) noexcept {
         if (out_error != nullptr) { *out_error = std::move(message); }
         return false;
@@ -424,15 +433,110 @@ bool ShaderSerializer::ParseNativeArtifact(
             header.codegenAbiVersion, lc::dxil::kDxilCodegenAbiVersion));
     }
     // The header stores the shader model as `major << 4 | minor` (0x65 == 6.5).
-    // Only the Shader Model 6.5..6.9 range the native compiler can emit is a valid
+    // Only the Shader Model 6.5..6.11 range the native compiler can emit is a valid
     // requirement, whatever the receiving device advertises.
     auto required_major = header.requiredShaderModel >> 4u;
     auto required_minor = header.requiredShaderModel & 0x0fu;
-    if (required_major != 6u || required_minor < 5u || required_minor > 9u) {
+    if (required_major != 6u || required_minor < 5u || required_minor > 11u) {
         return reject(luisa::format(
             "native artifact: required shader model 0x{:x} is not a Shader Model "
-            "6.5..6.9 model",
+            "6.5..6.11 model",
             header.requiredShaderModel));
+    }
+    // D-X4: the packed wave-size contract. Structurally invalid metadata is
+    // rejected first, then the requirement is reconciled against the artifact's
+    // own shader model and the receiving device (shader model, wave-operation
+    // capability and the [WaveLaneCountMin, WaveLaneCountMax] interval). This
+    // check is unconditional: `load_shader` passes no compile key.
+    if (header.requiredWaveSize.reserved[0] != 0u ||
+        header.requiredWaveSize.reserved[1] != 0u ||
+        header.requiredWaveSize.reserved[2] != 0u) {
+        return reject(luisa::string{
+            "native artifact: wave size metadata reserved bytes must be zero"});
+    }
+    if (header.requiredWaveSize.require_full_subgroups > 1u) {
+        return reject(luisa::format(
+            "native artifact: require_full_subgroups must be 0 or 1, got {}",
+            header.requiredWaveSize.require_full_subgroups));
+    }
+    auto required_wave_size = luisa::dxil::WaveSize{
+        .lane_count = header.requiredWaveSize.lane_count,
+        .min_lanes = header.requiredWaveSize.min_lanes,
+        .max_lanes = header.requiredWaveSize.max_lanes,
+        .preferred_lanes = header.requiredWaveSize.preferred_lanes};
+    if (!required_wave_size.is_valid()) {
+        return reject(luisa::format(
+            "native artifact: invalid required wave size (lane_count={}, min={}, "
+            "max={}, preferred={})",
+            required_wave_size.lane_count, required_wave_size.min_lanes,
+            required_wave_size.max_lanes, required_wave_size.preferred_lanes));
+    }
+    auto const single_wave_size =
+        required_wave_size.lane_count != 0u ||
+        (required_wave_size.min_lanes != 0u && required_wave_size.max_lanes == 0u);
+    auto const single_lanes = required_wave_size.lane_count != 0u ?
+                                  required_wave_size.lane_count :
+                                  required_wave_size.min_lanes;
+    auto const ranged_wave_size =
+        required_wave_size.lane_count == 0u &&
+        required_wave_size.min_lanes != 0u &&
+        required_wave_size.max_lanes > required_wave_size.min_lanes;
+    if (single_wave_size) {
+        if (header.requiredShaderModel < shader_model_to_header_value(6u, 6u)) {
+            return reject(luisa::format(
+                "native artifact: single required wave size {} requires shader "
+                "model 6.6 or higher (artifact declares 0x{:x})",
+                single_lanes, header.requiredShaderModel));
+        }
+        if (maxSupportedShaderModel < shader_model_to_header_value(6u, 6u)) {
+            return reject(luisa::format(
+                "native artifact: single required wave size {} requires shader "
+                "model 6.6 on the device (device supports at most 0x{:x})",
+                single_lanes, maxSupportedShaderModel));
+        }
+        if (!waveLimits.wave_ops_supported) {
+            return reject(luisa::format(
+                "native artifact: required wave size {} requires wave operations, "
+                "which the device does not support",
+                single_lanes));
+        }
+        if (single_lanes < waveLimits.min_lanes ||
+            single_lanes > waveLimits.max_lanes) {
+            return reject(luisa::format(
+                "native artifact: required wave size {} is outside the device "
+                "wave-size interval [{}, {}]",
+                single_lanes, waveLimits.min_lanes, waveLimits.max_lanes));
+        }
+    } else if (ranged_wave_size) {
+        auto range_max = required_wave_size.max_lanes == 0u ?
+                             required_wave_size.min_lanes :
+                             required_wave_size.max_lanes;
+        if (header.requiredShaderModel < shader_model_to_header_value(6u, 8u)) {
+            return reject(luisa::format(
+                "native artifact: ranged required wave size [{}, {}] requires "
+                "shader model 6.8 or higher (artifact declares 0x{:x})",
+                required_wave_size.min_lanes, range_max, header.requiredShaderModel));
+        }
+        if (maxSupportedShaderModel < shader_model_to_header_value(6u, 8u)) {
+            return reject(luisa::format(
+                "native artifact: ranged required wave size [{}, {}] requires "
+                "shader model 6.8 on the device (device supports at most 0x{:x})",
+                required_wave_size.min_lanes, range_max, maxSupportedShaderModel));
+        }
+        if (!waveLimits.wave_ops_supported) {
+            return reject(luisa::format(
+                "native artifact: required wave size range [{}, {}] requires wave "
+                "operations, which the device does not support",
+                required_wave_size.min_lanes, range_max));
+        }
+        if (required_wave_size.min_lanes < waveLimits.min_lanes ||
+            range_max > waveLimits.max_lanes) {
+            return reject(luisa::format(
+                "native artifact: required wave size range [{}, {}] is outside the "
+                "device wave-size interval [{}, {}]",
+                required_wave_size.min_lanes, range_max,
+                waveLimits.min_lanes, waveLimits.max_lanes));
+        }
     }
     if (header.requiredShaderModel > maxSupportedShaderModel) {
         return reject(luisa::format(
@@ -544,7 +648,8 @@ bool ShaderSerializer::ParseNativeArtifact(
     out.metadata = NativeShaderArtifactMetadata{
         .codegen_abi_version = header.codegenAbiVersion,
         .required_shader_model = header.requiredShaderModel,
-        .required_target_features = header.requiredTargetFeatures};
+        .required_target_features = header.requiredTargetFeatures,
+        .required_wave_size = header.requiredWaveSize};
     out.md5 = header.md5;
     out.type_md5 = header.typeMD5;
     out.bindless_count = header.bindless_count;
@@ -575,7 +680,7 @@ bool ShaderSerializer::CheckNativeMD5(
     auto binStream = streamFunc.read_shader_bytecode(fileName);
     if (binStream == nullptr) { return false; }
     auto blob = binStream->read(binStream->length());
-    auto native_device_max = shader_model_to_header_value(6u, 9u);
+    auto native_device_max = shader_model_to_header_value(6u, 11u);
     auto all_features = ~0ull;
     ParsedNativeArtifact parsed;
     return ParseNativeArtifact(
@@ -585,7 +690,10 @@ bool ShaderSerializer::CheckNativeMD5(
         native_device_max,
         all_features,
         parsed,
-        nullptr);
+        nullptr,
+        NativeDeviceWaveSizeLimits{.min_lanes = 4u,
+                                   .max_lanes = 128u,
+                                   .wave_ops_supported = true});
 }
 
 namespace {

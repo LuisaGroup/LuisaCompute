@@ -238,10 +238,23 @@ private:
                                         case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS:
                                         case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID:
                                             LUISA_NOT_IMPLEMENTED();
-                                        case xir::DerivedSpecialRegisterTag::BLOCK_SIZE: usage |= (1u << CurrentFunction::builtin_variable_index_block_size); break;
-                                        case xir::DerivedSpecialRegisterTag::WARP_SIZE: break;
-                                        case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: usage |= (1u << CurrentFunction::builtin_variable_index_dispatch_size); break;
-                                    }
+                                          case xir::DerivedSpecialRegisterTag::BLOCK_SIZE: usage |= (1u << CurrentFunction::builtin_variable_index_block_size); break;
+                                          case xir::DerivedSpecialRegisterTag::WARP_SIZE: break;
+                                          case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: usage |= (1u << CurrentFunction::builtin_variable_index_dispatch_size); break;
+                                          // Fallback exposes a single-lane subgroup. The subgroup count
+                                          // depends on the block dimensions, while the subgroup id is the
+                                          // flattened linear thread index within the block.
+                                          case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT: usage |= (1u << CurrentFunction::builtin_variable_index_block_size); break;
+                                          case xir::DerivedSpecialRegisterTag::SUBGROUP_ID:
+                                              usage |= (1u << CurrentFunction::builtin_variable_index_thread_id);
+                                              usage |= (1u << CurrentFunction::builtin_variable_index_block_size);
+                                              break;
+                                          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+                                          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+                                          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+                                          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+                                          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT: break;
+                                      }
                                     break;
                                 }
                                 default: break;
@@ -484,14 +497,16 @@ private:
             case Type::Tag::FLOAT16: return llvm::Type::getHalfTy(_llvm_context);
             case Type::Tag::FLOAT32: return llvm::Type::getFloatTy(_llvm_context);
             case Type::Tag::FLOAT64: return llvm::Type::getDoubleTy(_llvm_context);
-            case Type::Tag::INT8: return llvm::Type::getInt8Ty(_llvm_context);
-            case Type::Tag::INT16: return llvm::Type::getInt16Ty(_llvm_context);
-            case Type::Tag::INT32: return llvm::Type::getInt32Ty(_llvm_context);
-            case Type::Tag::INT64: return llvm::Type::getInt64Ty(_llvm_context);
-            case Type::Tag::UINT8: return llvm::Type::getInt8Ty(_llvm_context);
-            case Type::Tag::UINT16: return llvm::Type::getInt16Ty(_llvm_context);
-            case Type::Tag::UINT32: return llvm::Type::getInt32Ty(_llvm_context);
-            case Type::Tag::UINT64: return llvm::Type::getInt64Ty(_llvm_context);
+              case Type::Tag::INT8: return llvm::Type::getInt8Ty(_llvm_context);
+              case Type::Tag::INT16: return llvm::Type::getInt16Ty(_llvm_context);
+              case Type::Tag::INT32: return llvm::Type::getInt32Ty(_llvm_context);
+              case Type::Tag::INT64: return llvm::Type::getInt64Ty(_llvm_context);
+              case Type::Tag::UINT8: return llvm::Type::getInt8Ty(_llvm_context);
+              case Type::Tag::UINT16: return llvm::Type::getInt16Ty(_llvm_context);
+              case Type::Tag::UINT32: return llvm::Type::getInt32Ty(_llvm_context);
+              case Type::Tag::UINT64: return llvm::Type::getInt64Ty(_llvm_context);
+              // The software bfloat16 payload is the exact 16-bit register image.
+              case Type::Tag::BFLOAT16: return llvm::Type::getInt16Ty(_llvm_context);
             case Type::Tag::VECTOR: {
                 // note: we have to pad 3-element vectors to be 4-element
                 auto elem_type = _translate_type(t->element(), false);
@@ -562,7 +577,8 @@ private:
             case Type::Tag::UINT32: return llvm::ConstantInt::get(llvm_type, *static_cast<const uint32_t *>(data));
             case Type::Tag::INT64: return llvm::ConstantInt::get(llvm_type, *static_cast<const uint64_t *>(data));
             case Type::Tag::UINT64: return llvm::ConstantInt::get(llvm_type, *static_cast<const uint64_t *>(data));
-            case Type::Tag::FLOAT16: return llvm::ConstantFP::get(llvm_type, *static_cast<const half *>(data));
+                          case Type::Tag::FLOAT16: return llvm::ConstantFP::get(llvm_type, *static_cast<const half *>(data));
+              case Type::Tag::BFLOAT16: return llvm::ConstantInt::get(llvm_type, *static_cast<const uint16_t *>(data));
             case Type::Tag::FLOAT32: return llvm::ConstantFP::get(llvm_type, *static_cast<const float *>(data));
             case Type::Tag::FLOAT64: return llvm::ConstantFP::get(llvm_type, *static_cast<const double *>(data));
             case Type::Tag::VECTOR: {
@@ -686,10 +702,48 @@ private:
             case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS:
             case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID:
                 LUISA_NOT_IMPLEMENTED();
-            case xir::DerivedSpecialRegisterTag::BLOCK_SIZE: return current.builtin_variables[CurrentFunction::builtin_variable_index_block_size];
-            case xir::DerivedSpecialRegisterTag::WARP_SIZE: return llvm::ConstantInt::get(b.getInt32Ty(), 1);// CPU only has one lane
-            case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: return current.builtin_variables[CurrentFunction::builtin_variable_index_dispatch_size];
-        }
+              case xir::DerivedSpecialRegisterTag::BLOCK_SIZE: return current.builtin_variables[CurrentFunction::builtin_variable_index_block_size];
+              case xir::DerivedSpecialRegisterTag::WARP_SIZE: return llvm::ConstantInt::get(b.getInt32Ty(), 1);// CPU only has one lane
+              case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: return current.builtin_variables[CurrentFunction::builtin_variable_index_dispatch_size];
+              case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT: {
+                  // One lane per subgroup: every thread of the block is a subgroup.
+                  auto block_size = current.builtin_variables[CurrentFunction::builtin_variable_index_block_size];
+                  auto x = b.CreateExtractElement(block_size, static_cast<uint64_t>(0u));
+                  auto y = b.CreateExtractElement(block_size, static_cast<uint64_t>(1u));
+                  auto z = b.CreateExtractElement(block_size, static_cast<uint64_t>(2u));
+                  return b.CreateMul(b.CreateMul(x, y), z);
+              }
+              case xir::DerivedSpecialRegisterTag::SUBGROUP_ID: {
+                  // Linear thread index in the block (x + block_size.x * (y + block_size.y * z)).
+                  auto thread_id = current.builtin_variables[CurrentFunction::builtin_variable_index_thread_id];
+                  auto block_size = current.builtin_variables[CurrentFunction::builtin_variable_index_block_size];
+                  auto tx = b.CreateExtractElement(thread_id, static_cast<uint64_t>(0u));
+                  auto ty = b.CreateExtractElement(thread_id, static_cast<uint64_t>(1u));
+                  auto tz = b.CreateExtractElement(thread_id, static_cast<uint64_t>(2u));
+                  auto bx = b.CreateExtractElement(block_size, static_cast<uint64_t>(0u));
+                  auto by = b.CreateExtractElement(block_size, static_cast<uint64_t>(1u));
+                  auto yz = b.CreateMul(by, tz);
+                  yz = b.CreateAdd(ty, yz);
+                  auto linear = b.CreateAdd(tx, b.CreateMul(bx, yz));
+                  return linear;
+              }
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE: {
+                  // Lane 0 is the only lane: equal/ge/le masks contain bit 0 only.
+                  auto one = b.getInt32(1u);
+                  auto zero = b.getInt32(0u);
+                  return llvm::ConstantVector::get(
+                      std::array<llvm::Constant *, 4u>{one, zero, zero, zero});
+              }
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT: {
+                  // No lane is strictly greater/less than lane 0.
+                  auto zero = llvm::ConstantInt::get(b.getInt32Ty(), 0u);
+                  return llvm::ConstantVector::get(
+                      std::array<llvm::Constant *, 4u>{zero, zero, zero, zero});
+              }
+          }
         LUISA_ERROR_WITH_LOCATION("Invalid special register.");
     }
 
@@ -4348,22 +4402,123 @@ private:
                 auto src_is_scalar = src_type->is_scalar();
                 auto dst_elem_type = dst_is_scalar ? dst_type : dst_type->element();
                 auto src_elem_type = src_is_scalar ? src_type : src_type->element();
-                // typeN -> boolN
-                if (dst_elem_type->is_bool()) {
-                    auto cmp = _cmp_ne_zero(b, llvm_value);
-                    return _zext_i1_to_i8(b, cmp);
-                }
-                // general case
-                auto classify = [](const Type *t) noexcept {
-                    return std::make_tuple(
-                        t->is_float16() || t->is_float32() || t->is_float64(),
-                        t->is_int8() || t->is_int16() || t->is_int32() || t->is_int64(),
-                        t->is_uint8() || t->is_uint16() || t->is_uint32() || t->is_uint64() || t->is_bool());
-                };
-                auto llvm_dst_type = _translate_type(dst_type, true);
-                auto [dst_float, dst_int, dst_uint] = classify(dst_elem_type);
-                auto [src_float, src_int, src_uint] = classify(src_elem_type);
-                if (dst_float) {
+                  // typeN -> boolN
+                  if (dst_elem_type->is_bool()) {
+                      if (src_elem_type->is_bfloat16()) {
+                          auto is_vector = dst_type->is_vector();
+                          auto dim = is_vector ? dst_type->dimension() : 1u;
+                          auto *f32_scalar = llvm::Type::getFloatTy(_llvm_context);
+                          auto *f32_type = is_vector ?
+                                               static_cast<llvm::Type *>(
+                                                   llvm::FixedVectorType::get(
+                                                       f32_scalar, dim)) :
+                                               static_cast<llvm::Type *>(f32_scalar);
+                          auto *i32_type = is_vector ?
+                                               static_cast<llvm::Type *>(
+                                                   llvm::FixedVectorType::get(
+                                                       b.getInt32Ty(), dim)) :
+                                               static_cast<llvm::Type *>(b.getInt32Ty());
+                          auto *wide = b.CreateZExt(llvm_value, i32_type);
+                          auto *shift = is_vector ?
+                                            static_cast<llvm::Value *>(
+                                                llvm::ConstantVector::getSplat(
+                                                    llvm::ElementCount::getFixed(dim),
+                                                    b.getInt32(16u))) :
+                                            static_cast<llvm::Value *>(b.getInt32(16u));
+                          wide = b.CreateShl(wide, shift);
+                          auto *float_value = b.CreateBitCast(wide, f32_type);
+                          auto cmp = b.CreateFCmpUNE(
+                              float_value,
+                              llvm::Constant::getNullValue(f32_type));
+                          return _zext_i1_to_i8(b, cmp);
+                      }
+                      auto cmp = _cmp_ne_zero(b, llvm_value);
+                      return _zext_i1_to_i8(b, cmp);
+                  }
+                  // general case
+                  auto classify = [](const Type *t) noexcept {
+                      return std::make_tuple(
+                          t->is_float16() || t->is_float32() || t->is_float64(),
+                          t->is_int8() || t->is_int16() || t->is_int32() || t->is_int64(),
+                          t->is_uint8() || t->is_uint16() || t->is_uint32() || t->is_uint64() || t->is_bool());
+                  };
+                  auto llvm_dst_type = _translate_type(dst_type, true);
+                  auto [dst_float, dst_int, dst_uint] = classify(dst_elem_type);
+                  auto [src_float, src_int, src_uint] = classify(src_elem_type);
+                  auto dst_bf16 = dst_elem_type->is_bfloat16();
+                  auto src_bf16 = src_elem_type->is_bfloat16();
+                  if (dst_bf16 || src_bf16) {
+                      auto is_vector = dst_type->is_vector();
+                      auto *f32_scalar = llvm::Type::getFloatTy(_llvm_context);
+                      auto *f32_type = is_vector ?
+                                           static_cast<llvm::Type *>(
+                                               llvm::FixedVectorType::get(
+                                                   f32_scalar, dst_type->dimension())) :
+                                           static_cast<llvm::Type *>(f32_scalar);
+                      auto *i32_type = is_vector ?
+                                           static_cast<llvm::Type *>(
+                                               llvm::FixedVectorType::get(
+                                                   b.getInt32Ty(), dst_type->dimension())) :
+                                           static_cast<llvm::Type *>(b.getInt32Ty());
+                      auto *i16_type = is_vector ?
+                                           static_cast<llvm::Type *>(
+                                               llvm::FixedVectorType::get(
+                                                   b.getInt16Ty(), dst_type->dimension())) :
+                                           static_cast<llvm::Type *>(b.getInt16Ty());
+                      auto splat_i32 = [&](uint32_t value) noexcept -> llvm::Value * {
+                          if (is_vector) {
+                              return llvm::ConstantVector::getSplat(
+                                  llvm::ElementCount::getFixed(dst_type->dimension()),
+                                  b.getInt32(value));
+                          }
+                          return b.getInt32(value);
+                      };
+                      auto widen = [&](llvm::Value *value) noexcept -> llvm::Value * {
+                          auto *wide = b.CreateZExt(value, i32_type);
+                          wide = b.CreateShl(wide, splat_i32(16u));
+                          return b.CreateBitCast(wide, f32_type);
+                      };
+                      auto narrow = [&](llvm::Value *value) noexcept -> llvm::Value * {
+                          auto *bits = b.CreateBitCast(value, i32_type);
+                          auto *abs_bits = b.CreateAnd(bits, splat_i32(0x7fffffffu));
+                          auto *is_nan = b.CreateICmpUGT(abs_bits, splat_i32(0x7f800000u));
+                          auto *hi = b.CreateLShr(bits, splat_i32(16u));
+                          auto *nan_bits = b.CreateOr(hi, splat_i32(0x0040u));
+                          auto *lsb = b.CreateAnd(hi, splat_i32(1u));
+                          auto *biased = b.CreateAdd(bits, splat_i32(0x7fffu));
+                          auto *with_tie = b.CreateAdd(biased, lsb);
+                          auto *rounded = b.CreateLShr(with_tie, splat_i32(16u));
+                          auto *selected = b.CreateSelect(is_nan, nan_bits, rounded);
+                          return b.CreateTrunc(selected, i16_type);
+                      };
+                      if (dst_bf16) {
+                          if (src_bf16) { return llvm_value; }
+                          llvm::Value *wide = nullptr;
+                          if (src_float) {
+                              wide = llvm_value->getType() == f32_type ?
+                                         llvm_value :
+                                         b.CreateFPCast(llvm_value, f32_type);
+                          } else if (src_uint) {
+                              wide = b.CreateUIToFP(llvm_value, f32_type);
+                          } else if (src_int) {
+                              wide = b.CreateSIToFP(llvm_value, f32_type);
+                          } else {
+                              LUISA_ERROR_WITH_LOCATION("Invalid static cast.");
+                          }
+                          return narrow(wide);
+                      }
+                      // source is bfloat16, destination is numeric (non-bool).
+                      auto *wide = widen(llvm_value);
+                      if (dst_float) {
+                          return wide->getType() == llvm_dst_type ?
+                                     wide :
+                                     b.CreateFPCast(wide, llvm_dst_type);
+                      }
+                      if (dst_int) { return b.CreateFPToSI(wide, llvm_dst_type); }
+                      if (dst_uint) { return b.CreateFPToUI(wide, llvm_dst_type); }
+                      LUISA_ERROR_WITH_LOCATION("Invalid static cast.");
+                  }
+                  if (dst_float) {
                     if (src_float) { return b.CreateFPCast(llvm_value, llvm_dst_type); }
                     if (src_int) { return b.CreateSIToFP(llvm_value, llvm_dst_type); }
                     if (src_uint) { return b.CreateUIToFP(llvm_value, llvm_dst_type); }
@@ -4572,10 +4727,13 @@ private:
                 "Thread-group operation '{}' is CUDA-only and is not supported by the fallback backend.",
                 xir::to_string(inst->op()));
         }
-        // SER translates to no-op
-        if (inst->op() == xir::ThreadGroupOp::SHADER_EXECUTION_REORDER) {
-            return nullptr;
-        }
+          // SER translates to no-op
+          if (inst->op() == xir::ThreadGroupOp::SHADER_EXECUTION_REORDER ||
+              inst->op() == xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP) {
+              // Fallback exposes a single-lane subgroup, so a subgroup barrier
+              // is an exact no-op (it never synchronizes across block threads).
+              return nullptr;
+          }
         // sync block is only allowed in kernel
         if (inst->op() == xir::ThreadGroupOp::SYNCHRONIZE_BLOCK) {
             LUISA_ASSERT(inst->parent_function()->isa<xir::KernelFunction>(),
@@ -4614,53 +4772,204 @@ private:
         // exact, deterministic identity form; no cross-thread approximation is
         // involved. Keeping these operations in the JIT is important for
         // portable kernels whose block size is larger than the warp size.
-        auto operand = [&](size_t index) noexcept {
-            return _lookup_value(current, b, inst->operand(index));
-        };
-        auto result_type = _translate_type(inst->type(), true);
-        auto zero = llvm::Constant::getNullValue(result_type);
-        auto one = [&]() noexcept -> llvm::Value * {
-            if (result_type->isVectorTy()) {
-                auto scalar_type = result_type->getScalarType();
-                auto scalar_one = scalar_type->isFloatingPointTy() ?
-                                      llvm::ConstantFP::get(scalar_type, 1.0) :
-                                      llvm::ConstantInt::get(scalar_type, 1u);
-                return b.CreateVectorSplat(llvm::cast<llvm::VectorType>(result_type)->getElementCount(), scalar_one);
-            }
-            return result_type->isFloatingPointTy() ?
-                       llvm::ConstantFP::get(result_type, 1.0) :
-                       llvm::ConstantInt::get(result_type, 1u);
-        };
-        auto predicate = [&]() noexcept {
-            auto value = operand(0u);
-            return b.CreateICmpNE(value, llvm::Constant::getNullValue(value->getType()));
-        };
-        switch (inst->op()) {
-            case xir::ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE: return one();
-            case xir::ThreadGroupOp::WARP_FIRST_ACTIVE_LANE: return zero;
-            case xir::ThreadGroupOp::WARP_ACTIVE_ALL_EQUAL: return one();
-            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_AND:
-            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_OR:
-            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_XOR:
-            case xir::ThreadGroupOp::WARP_ACTIVE_MAX:
-            case xir::ThreadGroupOp::WARP_ACTIVE_MIN:
-            case xir::ThreadGroupOp::WARP_ACTIVE_PRODUCT:
-            case xir::ThreadGroupOp::WARP_ACTIVE_SUM:
-            case xir::ThreadGroupOp::WARP_ACTIVE_ALL:
-            case xir::ThreadGroupOp::WARP_ACTIVE_ANY:
-            case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
-            case xir::ThreadGroupOp::WARP_READ_LANE: return operand(0u);
-            case xir::ThreadGroupOp::WARP_ACTIVE_COUNT_BITS:
-                return b.CreateSelect(predicate(), one(), zero);
-            case xir::ThreadGroupOp::WARP_ACTIVE_BIT_MASK: {
-                auto bit = b.CreateSelect(predicate(), b.getInt32(1u), b.getInt32(0u));
-                return b.CreateInsertElement(zero, bit, static_cast<uint64_t>(0u));
-            }
-            case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS: return zero;
-            case xir::ThreadGroupOp::WARP_PREFIX_SUM: return zero;
-            case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT: return one();
-            default: break;
-        }
+          auto operand = [&](size_t index) noexcept {
+              return _lookup_value(current, b, inst->operand(index));
+          };
+          auto result_type = _translate_type(inst->type(), true);
+          auto zero = llvm::Constant::getNullValue(result_type);
+          enum struct ConstantKind { zero,
+                                     one,
+                                     all_ones };
+          auto make_constant = [&](auto &&self, const Type *t, ConstantKind kind) noexcept -> llvm::Constant * {
+              if (t == nullptr) { return nullptr; }
+              if (t->is_vector()) {
+                  llvm::SmallVector<llvm::Constant *, 4u> elements;
+                  elements.reserve(t->dimension());
+                  for (auto i = 0u; i < t->dimension(); i++) {
+                      elements.emplace_back(self(self, t->element(), kind));
+                  }
+                  return llvm::ConstantVector::get(elements);
+              }
+              if (t->is_matrix()) {
+                  auto llvm_type = llvm::cast<llvm::ArrayType>(_translate_type(t, true));
+                  auto col_llvm_type = llvm::cast<llvm::ArrayType>(llvm_type->getElementType());
+                  auto col_elem_type = _translate_type(t->element(), false);
+                  llvm::SmallVector<llvm::Constant *, 4u> columns;
+                  columns.reserve(t->dimension());
+                  for (auto c = 0u; c < t->dimension(); c++) {
+                      llvm::SmallVector<llvm::Constant *, 4u> values;
+                      values.reserve(col_llvm_type->getNumElements());
+                      for (auto k = 0u; k < col_llvm_type->getNumElements(); k++) {
+                          // Match the memory layout padding of 3-lane columns.
+                          values.emplace_back(k < t->dimension() ?
+                                                  self(self, t->element(), kind) :
+                                                  llvm::Constant::getNullValue(col_elem_type));
+                      }
+                      columns.emplace_back(llvm::ConstantArray::get(col_llvm_type, values));
+                  }
+                  return llvm::ConstantArray::get(llvm_type, columns);
+              }
+              LUISA_ASSERT(t->is_scalar(), "Invalid subgroup constant type: {}.", t->description());
+              auto llvm_type = _translate_type(t, true);
+              switch (t->tag()) {
+                  case Type::Tag::BOOL:
+                      return llvm::ConstantInt::get(llvm_type, kind == ConstantKind::zero ? 0u : 1u);
+                  case Type::Tag::INT8:
+                  case Type::Tag::UINT8:
+                  case Type::Tag::INT16:
+                  case Type::Tag::UINT16:
+                  case Type::Tag::INT32:
+                  case Type::Tag::UINT32:
+                  case Type::Tag::INT64:
+                  case Type::Tag::UINT64: {
+                      auto bits = kind == ConstantKind::zero ? uint64_t{0u} :
+                                  kind == ConstantKind::one  ? uint64_t{1u} :
+                                                               ~uint64_t{0u};
+                      return llvm::ConstantInt::get(llvm_type, bits);
+                  }
+                  case Type::Tag::FLOAT16:
+                  case Type::Tag::FLOAT32:
+                  case Type::Tag::FLOAT64:
+                      return kind == ConstantKind::one ?
+                                 llvm::ConstantFP::get(llvm_type, 1.0) :
+                                 llvm::ConstantFP::get(llvm_type, 0.0);
+                  case Type::Tag::BFLOAT16: {
+                      auto bits = kind == ConstantKind::one ? uint16_t{0x3f80u} :
+                                  kind == ConstantKind::all_ones ? uint16_t{0xffffu} :
+                                                                   uint16_t{0u};
+                      return llvm::ConstantInt::get(llvm_type, bits);
+                  }
+                  default: break;
+              }
+              LUISA_ERROR_WITH_LOCATION("Invalid subgroup constant type: {}.", t->description());
+          };
+          auto typed_identity = [&](ConstantKind kind) noexcept -> llvm::Value * {
+              return make_constant(make_constant, inst->type(), kind);
+          };
+          auto one = [&]() noexcept -> llvm::Value * {
+              return typed_identity(ConstantKind::one);
+          };
+          auto predicate = [&]() noexcept {
+              auto value = operand(0u);
+              return b.CreateICmpNE(value, llvm::Constant::getNullValue(value->getType()));
+          };
+          switch (inst->op()) {
+              case xir::ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE: return one();
+              case xir::ThreadGroupOp::WARP_FIRST_ACTIVE_LANE: return zero;
+              case xir::ThreadGroupOp::WARP_ACTIVE_ALL_EQUAL: return one();
+              case xir::ThreadGroupOp::WARP_ACTIVE_BIT_AND:
+              case xir::ThreadGroupOp::WARP_ACTIVE_BIT_OR:
+              case xir::ThreadGroupOp::WARP_ACTIVE_BIT_XOR:
+              case xir::ThreadGroupOp::WARP_ACTIVE_MAX:
+              case xir::ThreadGroupOp::WARP_ACTIVE_MIN:
+              case xir::ThreadGroupOp::WARP_ACTIVE_PRODUCT:
+              case xir::ThreadGroupOp::WARP_ACTIVE_SUM:
+              case xir::ThreadGroupOp::WARP_ACTIVE_ALL:
+              case xir::ThreadGroupOp::WARP_ACTIVE_ANY:
+              case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+              case xir::ThreadGroupOp::WARP_READ_LANE: return operand(0u);
+              case xir::ThreadGroupOp::WARP_ACTIVE_COUNT_BITS:
+                  return b.CreateSelect(predicate(), one(), zero);
+              case xir::ThreadGroupOp::WARP_ACTIVE_BIT_MASK: {
+                  auto bit = b.CreateSelect(predicate(), b.getInt32(1u), b.getInt32(0u));
+                  return b.CreateInsertElement(zero, bit, static_cast<uint64_t>(0u));
+              }
+              case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS: return zero;
+              case xir::ThreadGroupOp::WARP_PREFIX_SUM: return zero;
+              case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT: return one();
+              // Tier 1 / Tier 2 subgroup operations (single-lane exact forms).
+              case xir::ThreadGroupOp::WARP_BROADCAST:
+              case xir::ThreadGroupOp::WARP_SHUFFLE_XOR:
+              case xir::ThreadGroupOp::WARP_SHUFFLE_UP:
+              case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN:
+              case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+              case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_SUM:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_MIN:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_MAX:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+              case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+              case xir::ThreadGroupOp::QUAD_SWAP_X:
+              case xir::ThreadGroupOp::QUAD_SWAP_Y:
+              case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+              case xir::ThreadGroupOp::WARP_ROTATE: return operand(0u);
+              case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+                  return b.CreateSelect(predicate(), b.getInt32(1u), b.getInt32(0u));
+              case xir::ThreadGroupOp::WARP_LAST_ACTIVE_LANE: return b.getInt32(0u);
+              case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB: {
+                  // Exact MSB over the 128-bit mask (0 when the mask is empty),
+                  // matching the GPU ballot word semantics.
+                  auto mask = operand(0u);
+                  llvm::Value *result = b.getInt32(0u);
+                  for (auto word_index = 0u; word_index < 4u; word_index++) {
+                      auto word = b.CreateExtractElement(mask, static_cast<uint64_t>(word_index));
+                      auto non_zero = b.CreateICmpNE(word, b.getInt32(0u));
+                      auto leading_zeros = b.CreateBinaryIntrinsic(
+                          llvm::Intrinsic::ctlz, word, b.getInt1(false));
+                      auto candidate = b.CreateSub(
+                          b.getInt32(word_index * 32u + 31u), leading_zeros);
+                      result = b.CreateSelect(non_zero, candidate, result);
+                  }
+                  return result;
+              }
+              case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT: {
+                  auto mask = operand(0u);
+                  auto lane = operand(1u);
+                  auto word_index = b.CreateLShr(lane, b.getInt32(5u));
+                  auto bit_index = b.CreateAnd(lane, b.getInt32(31u));
+                  auto word = b.CreateExtractElement(mask, static_cast<uint64_t>(3u));
+                  auto is_word_2 = b.CreateICmpEQ(word_index, b.getInt32(2u));
+                  word = b.CreateSelect(
+                      is_word_2,
+                      b.CreateExtractElement(mask, static_cast<uint64_t>(2u)),
+                      word);
+                  auto is_word_1 = b.CreateICmpEQ(word_index, b.getInt32(1u));
+                  word = b.CreateSelect(
+                      is_word_1,
+                      b.CreateExtractElement(mask, static_cast<uint64_t>(1u)),
+                      word);
+                  auto is_word_0 = b.CreateICmpEQ(word_index, b.getInt32(0u));
+                  word = b.CreateSelect(
+                      is_word_0,
+                      b.CreateExtractElement(mask, static_cast<uint64_t>(0u)),
+                      word);
+                  auto bit = b.CreateICmpNE(
+                      b.CreateAnd(b.CreateLShr(word, bit_index), b.getInt32(1u)),
+                      b.getInt32(0u));
+                  auto in_bounds = b.CreateICmpULT(lane, b.getInt32(128u));
+                  return _zext_i1_to_i8(b, b.CreateAnd(bit, in_bounds));
+              }
+              case xir::ThreadGroupOp::WARP_INVERSE_BALLOT: {
+                  auto mask = operand(0u);
+                  auto word = b.CreateExtractElement(mask, static_cast<uint64_t>(0u));
+                  auto bit = b.CreateICmpNE(
+                      b.CreateAnd(word, b.getInt32(1u)), b.getInt32(0u));
+                  return _zext_i1_to_i8(b, bit);
+              }
+              case xir::ThreadGroupOp::WARP_MATCH_ANY: {
+                  auto one_word = b.getInt32(1u);
+                  auto zero_word = b.getInt32(0u);
+                  return llvm::ConstantVector::get(
+                      std::array<llvm::Constant *, 4u>{one_word, zero_word, zero_word, zero_word});
+              }
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+                  return typed_identity(ConstantKind::zero);
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+                  return typed_identity(ConstantKind::one);
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+                  return typed_identity(ConstantKind::all_ones);
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS: return b.getInt32(0u);
+              case xir::ThreadGroupOp::QUAD_ALL:
+              case xir::ThreadGroupOp::QUAD_ANY:
+                  return operand(0u);
+              case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP: return nullptr;
+              default: break;
+          }
         LUISA_ERROR_WITH_LOCATION("Unexpected fallback thread-group operation: {}.",
                                   xir::to_string(inst->op()));
     }

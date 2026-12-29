@@ -1093,6 +1093,16 @@ llvm::Value *MetalCodegenLLVMImpl::_special_register(const FunctionContext &func
             case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS: return function.raster_barycentrics;
             case xir::DerivedSpecialRegisterTag::RASTER_FRONT_FACING: return function.raster_front_facing;
             case xir::DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE: return function.raster_base_instance;
+            case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT:
+            case xir::DerivedSpecialRegisterTag::SUBGROUP_ID:
+            case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+            case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+            case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+            case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+            case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT:
+                LUISA_NOT_IMPLEMENTED(
+                    "Subgroup special register '{}' is not yet implemented on Metal AIR (no macOS verification host available for verification).",
+                    xir::to_string(tag));
             default:
                 LUISA_ERROR_WITH_LOCATION(
                     "Metal raster AIR codegen does not support compute special register '{}'.",
@@ -1108,6 +1118,18 @@ llvm::Value *MetalCodegenLLVMImpl::_special_register(const FunctionContext &func
         case xir::DerivedSpecialRegisterTag::BLOCK_SIZE: return function.block_size;
         case xir::DerivedSpecialRegisterTag::WARP_SIZE: return function.warp_size;
         case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: return function.dispatch_size;
+        // Appended subgroup special registers: fail closed until a macOS
+        // verification host is available.
+        case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT:
+        case xir::DerivedSpecialRegisterTag::SUBGROUP_ID:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT:
+            LUISA_NOT_IMPLEMENTED(
+                "Subgroup special register '{}' is not yet implemented on Metal AIR (no macOS verification host available for verification).",
+                xir::to_string(tag));
         case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID: [[fallthrough]];
         case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS: [[fallthrough]];
         case xir::DerivedSpecialRegisterTag::RASTER_FRONT_FACING: [[fallthrough]];

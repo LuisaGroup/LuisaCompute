@@ -22,12 +22,20 @@ class ComputeShader;
 // legacy bool argument must not silently become feature bit zero.
 struct SpirvArtifactFeatureRequirements {
     spirv::SpirvTargetFeatureMask mask{};
+    spirv::SpirvTargetFeatureMask2 mask2{};
 
     constexpr SpirvArtifactFeatureRequirements() noexcept = default;
     explicit constexpr SpirvArtifactFeatureRequirements(
-        spirv::SpirvTargetFeatureMask value) noexcept
-        : mask{value} {}
+        spirv::SpirvTargetFeatureMask value,
+        spirv::SpirvTargetFeatureMask2 value2 = 0ull) noexcept
+        : mask{value}, mask2{value2} {}
 };
+
+// Exact v2 target-feature bits (subgroup/policy requirements) enabled on the
+// logical device. Imported devices cannot attest enable-chain features, so the
+// result stays fail-closed for them exactly like enabled_spirv_artifact_features().
+[[nodiscard]] spirv::SpirvTargetFeatureMask2
+enabled_spirv_artifact_features2(const Device *device) noexcept;
 
 // Every cache consumer must state the artifact identity it relies on. An
 // empty field means that dimension is intentionally unconstrained (for
@@ -38,6 +46,7 @@ struct ComputeShaderArtifactLoadRequirements {
     luisa::optional<vstd::MD5> type_md5;
     luisa::optional<detail::ShaderCodegenDialect> codegen_dialect;
     luisa::optional<uint8_t> required_subgroup_size;
+    bool require_full_subgroups{false};
 };
 
 class ShaderSerializer {
@@ -82,7 +91,8 @@ public:
         SpirvArtifactFeatureRequirements required_spirv_features = {},
         detail::ShaderCodegenDialect codegen_dialect =
             detail::ShaderCodegenDialect::HLSL_SPIRV,
-        uint32_t push_constant_size = 32u);
+        uint32_t push_constant_size = 32u,
+        bool require_full_subgroups = false);
     static bool require_recompile(
         vstd::string_view file_name,
         ComputeShaderArtifactLoadRequirements requirements,
@@ -112,6 +122,7 @@ public:
         uint3 block_size{};
         uint32_t push_constant_size{32u};
         luisa::optional<uint8_t> required_subgroup_size;
+        bool require_full_subgroups{false};
         uint32_t validation_count{0u};
         vstd::MD5 type_md5{};
         detail::ShaderCodegenDialect codegen_dialect{detail::ShaderCodegenDialect::HLSL_SPIRV};
@@ -187,7 +198,8 @@ public:
         SpirvArtifactFeatureRequirements required_spirv_features,
         detail::ShaderCodegenDialect codegen_dialect,
         vstd::span<const uint> indirect_spv_code = {},
-        uint32_t push_constant_size = 32u) noexcept;
+        uint32_t push_constant_size = 32u,
+        bool require_full_subgroups = false) noexcept;
     // Writes one already-encoded artifact through the BinaryIO.
     static void write_bytecode_artifact(
         SerdeType serde_type, BinaryIO const *bin_io,

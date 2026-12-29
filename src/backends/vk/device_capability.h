@@ -100,9 +100,14 @@ core_limit_from_name(luisa::string_view name) noexcept {
 //                                nullptr when VK_EXT_subgroup_size_control / Vulkan
 //                                1.3 subgroup-size control is unavailable
 //
-// `subgroup_size_control_available` is set from the two non-zero subgroup-size
-// bounds of that structure, so a driver that ignores the pNext chain (leaving it
-// zeroed) is reported as "unknown" instead of "min = max = 0".
+  // `subgroup_size_control_available` is set from the two non-zero subgroup-size
+  // bounds of that structure, so a driver that ignores the pNext chain (leaving it
+  // zeroed) is reported as "unknown" instead of "min = max = 0". It describes the
+  // *physical* bounds query only; the logical-device enablement flags
+  // (`subgroup_size_control_enabled`, `subgroup_extended_types_enabled`,
+  // `subgroup_full_groups_enabled`, `subgroup_partitioned_active`) are filled by
+  // Device after feature negotiation / imported-device attestation and keep their
+  // documented default (false) here.
 [[nodiscard]] inline VulkanCapabilityStatus
 make_capability_limits(VkPhysicalDeviceLimits const &limits,
                        VkPhysicalDeviceSubgroupProperties const *subgroup_properties,

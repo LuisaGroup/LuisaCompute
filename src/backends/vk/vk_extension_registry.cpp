@@ -129,8 +129,36 @@ LC_VK_OPTIONAL_EXTENSION_SWITCH(descriptor_update_template, enable_descriptor_up
 LC_VK_OPTIONAL_EXTENSION_SWITCH(push_descriptor, enable_push_descriptor)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(shader_expect_assume, enable_shader_expect_assume)
 
-// Frame boundary is opt-in through the config extension or the environment
-// override used by command-line tools/tests (profiling plan A3).
+  // Subgroup policy extensions (plan M5 / Tier 3). The config extension ABI is
+  // frozen and has no dedicated switches for these two KHR extensions, so they
+  // follow the same default-on, fail-closed contract as the other shader
+  // capability extensions: requested by default, but enabled only when the
+  // physical device exposes the extension name *and* reports its feature bit
+  // VK_TRUE. An imported logical device never enables them because its enabled
+  // feature chain cannot be attested.
+  [[nodiscard]] inline bool requested_shader_subgroup_uniform_control_flow(
+      const luisa::compute::VulkanDeviceConfigExt &config) noexcept {
+      static_cast<void>(config);
+      return true;
+  }
+
+  [[nodiscard]] inline bool requested_shader_maximal_reconvergence(
+      const luisa::compute::VulkanDeviceConfigExt &config) noexcept {
+      static_cast<void>(config);
+      return true;
+  }
+
+  // Fallback when the compiled Vulkan headers predate a feature structure:
+  // never request an extension whose feature bit cannot be probed, so it stays
+  // fail-closed instead of being enabled by name alone.
+  [[nodiscard]] inline bool requested_unavailable_shader_policy_extension(
+      const luisa::compute::VulkanDeviceConfigExt &config) noexcept {
+      static_cast<void>(config);
+      return false;
+  }
+
+  // Frame boundary is opt-in through the config extension or the environment
+  // override used by command-line tools/tests (profiling plan A3).
 [[nodiscard]] inline bool requested_frame_boundary(
     const luisa::compute::VulkanDeviceConfigExt &config) noexcept {
     return config.enable_frame_boundary() ||
@@ -185,6 +213,12 @@ inline constexpr uint32_t kPost_1_4_321LayerVersion =
 [[nodiscard]] constexpr uint32_t required_validation_layer_version(
     const OptionalExtensionDescriptor &desc, bool alias_spelling) noexcept {
     if (!alias_spelling) { return desc.min_validation_layer_version; }
+    // A featureless alias (VK_NV_shader_subgroup_partitioned) carries no
+    // VkPhysicalDevice*Features* structure in the pNext chain, so the active
+    // validation layer does not need to know the primary spelling's newer sType.
+    if (desc.alias_has_no_feature_structure) {
+        return desc.alias_min_validation_layer_version;
+    }
     return desc.alias_feature_structure_type == VK_STRUCTURE_TYPE_MAX_ENUM ?
                desc.min_validation_layer_version :
                desc.alias_min_validation_layer_version;
@@ -417,7 +451,7 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      check_single_bit<VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT,
                       &VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT::shaderSubgroupPartitioned>,
      VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
-     kPost_1_4_321LayerVersion},
+     kPost_1_4_321LayerVersion, 0u, true},
     {OptionalExtension::SHADER_SPLIT_BARRIER,
      VK_EXT_SHADER_SPLIT_BARRIER_EXTENSION_NAME, nullptr, nullptr,
      requested_shader_split_barrier,
@@ -741,15 +775,51 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
     // A vendor-neutral frame delimiter for swapchain-less compute submissions.
     // No command entry points: the extension only lets VkFrameBoundaryEXT be
     // chained on a queue submission's pNext.
-    {OptionalExtension::FRAME_BOUNDARY,
-     VK_EXT_FRAME_BOUNDARY_EXTENSION_NAME, nullptr, nullptr,
-     requested_frame_boundary,
-     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT,
-     make_feature_of<VkPhysicalDeviceFrameBoundaryFeaturesEXT,
-                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT>,
-     check_single_bit<VkPhysicalDeviceFrameBoundaryFeaturesEXT,
-                      &VkPhysicalDeviceFrameBoundaryFeaturesEXT::frameBoundary>},
-};
+      {OptionalExtension::FRAME_BOUNDARY,
+       VK_EXT_FRAME_BOUNDARY_EXTENSION_NAME, nullptr, nullptr,
+       requested_frame_boundary,
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT,
+       make_feature_of<VkPhysicalDeviceFrameBoundaryFeaturesEXT,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT>,
+       check_single_bit<VkPhysicalDeviceFrameBoundaryFeaturesEXT,
+                        &VkPhysicalDeviceFrameBoundaryFeaturesEXT::frameBoundary>},
+      // ---- subgroup policy extensions (plan M5 / Tier 3) -------------------
+      // These two KHR retrofits are old enough that every validation layer this
+      // backend supports knows their sType values, so they carry no post-1.4.321
+      // layer gate. Guard the structure names against older Vulkan headers: an
+      // unknown structure must fail closed rather than enable the extension by
+      // name without its feature bit.
+  #if defined(VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME)
+        {OptionalExtension::SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW,
+       VK_KHR_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_EXTENSION_NAME, nullptr, nullptr,
+       requested_shader_subgroup_uniform_control_flow,
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR,
+       make_feature_of<VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR>,
+       check_single_bit<VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR,
+                        &VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::shaderSubgroupUniformControlFlow>},
+#else
+      {OptionalExtension::SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW,
+       "VK_KHR_shader_subgroup_uniform_control_flow", nullptr, nullptr,
+       requested_unavailable_shader_policy_extension,
+       VK_STRUCTURE_TYPE_MAX_ENUM, nullptr, nullptr},
+#endif
+  #if defined(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)
+        {OptionalExtension::SHADER_MAXIMAL_RECONVERGENCE,
+       VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME, nullptr, nullptr,
+       requested_shader_maximal_reconvergence,
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+       make_feature_of<VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR>,
+       check_single_bit<VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
+                        &VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::shaderMaximalReconvergence>},
+#else
+      {OptionalExtension::SHADER_MAXIMAL_RECONVERGENCE,
+       "VK_KHR_shader_maximal_reconvergence", nullptr, nullptr,
+       requested_unavailable_shader_policy_extension,
+       VK_STRUCTURE_TYPE_MAX_ENUM, nullptr, nullptr},
+#endif
+  };
 
 inline constexpr size_t descriptor_count =
     sizeof(optional_extensions) / sizeof(optional_extensions[0]);
@@ -892,9 +962,14 @@ void OptionalExtensionRegistry::select(
     void *head = nullptr;
     for (auto &entry : _entries) {
         auto const &desc = entry.desc;
-        if (!entry.requested || desc.make_feature == nullptr) { continue; }
         auto using_alias = desc.alias_name != nullptr && entry.name != nullptr &&
                            std::strcmp(entry.name, desc.alias_name) == 0;
+        auto featureless_alias =
+            using_alias && desc.alias_has_no_feature_structure;
+        if (!entry.requested || desc.make_feature == nullptr ||
+            featureless_alias) {
+            continue;
+        }
         if (validation_layer_version <
             optional_extension_detail::required_validation_layer_version(
                 desc, using_alias)) {
@@ -1039,8 +1114,15 @@ bool OptionalExtensionRegistry::force_enable(OptionalExtension ext) noexcept {
         // VkPhysicalDevice*Features* structure stays VK_FALSE - a logical device
         // that exposes the extension but not the feature it exists for. The
         // structure cannot be probed any more either (the single
-        // vkGetPhysicalDeviceFeatures2 call already ran), so fail closed.
-        if (entry.desc.make_feature != nullptr) {
+        // vkGetPhysicalDeviceFeatures2 call already ran), so fail closed. An
+        // alias with no feature structure (VK_NV_shader_subgroup_partitioned)
+        // needs no probe: extension presence is the entire contract.
+        auto using_alias = entry.desc.alias_name != nullptr &&
+                           entry.name != nullptr &&
+                           std::strcmp(entry.name, entry.desc.alias_name) == 0;
+        auto featureless_alias =
+            using_alias && entry.desc.alias_has_no_feature_structure;
+        if (entry.desc.make_feature != nullptr && !featureless_alias) {
             if (entry.feature == nullptr) { return false; }
             // The structure exists, so the probe answered: refuse when the
             // device did not report every bit the backend needs.

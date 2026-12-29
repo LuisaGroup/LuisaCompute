@@ -84,7 +84,9 @@ void FeatureCheck::check(Device const *device) {
         if (SUCCEEDED(hr)) {
             _wave_lane_count_min = options1.WaveLaneCountMin;
             _wave_lane_count_max = options1.WaveLaneCountMax;
-            _flags.wave_operation_supported = (options1.WaveLaneCountMax > 0);
+            _wave_total_lane_count = options1.TotalLaneCount;
+            _flags.wave_operation_supported =
+                (options1.WaveOps != FALSE && options1.WaveLaneCountMax > 0);
             // OPTIONS1 also reports whether 64-bit integer atomic operations are
             // available. The hardware bit alone is not enough: the DXIL 64-bit
             // atomic forms are Shader Model 6.6, so the capability is only
@@ -95,19 +97,22 @@ void FeatureCheck::check(Device const *device) {
         } else {
             _wave_lane_count_min = 0;
             _wave_lane_count_max = 0;
+            _wave_total_lane_count = 0;
             _flags.wave_operation_supported = false;
             _int64_shader_ops = false;
         }
     }
 
-    // Check 64-bit integer atomics on group-shared memory (D3D12_OPTIONS9)
+    // Check 64-bit integer atomics on group-shared memory and WaveMMA (D3D12_OPTIONS9)
     {
         D3D12_FEATURE_DATA_D3D12_OPTIONS9 options9 = {};
         HRESULT hr = d3d_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS9, &options9, sizeof(options9));
         if (SUCCEEDED(hr)) {
             _int64_group_shared_atomics = options9.AtomicInt64OnGroupSharedSupported != FALSE;
+            _wave_mma_tier = options9.WaveMMATier;
         } else {
             _int64_group_shared_atomics = false;
+            _wave_mma_tier = D3D12_WAVE_MMA_TIER_NOT_SUPPORTED;
         }
     }
 
@@ -148,10 +153,13 @@ void FeatureCheck::check(Device const *device) {
 
     // Check highest supported Shader Model (needed to decide whether SM 6.9
     // native 8-bit types can be submitted to CreateComputePipelineState or must
-    // be emulated in SM 6.5/6.6 HLSL).
+    // be emulated in SM 6.5/6.6 HLSL). Probe every released model with hex
+    // casts so the probe does not depend on optional SDK enum spellings.
     {
         _highest_shader_model = D3D_SHADER_MODEL_6_0;
-        constexpr uint32_t kCandidateShaderModels[] = {0x69u, 0x68u, 0x67u, 0x66u, 0x65u, 0x60u};
+        constexpr uint32_t kCandidateShaderModels[] = {
+            0x6bu, 0x6au, 0x69u, 0x68u, 0x67u, 0x66u,
+            0x65u, 0x64u, 0x63u, 0x62u, 0x61u, 0x60u};
         for (uint32_t candidate : kCandidateShaderModels) {
             D3D12_FEATURE_DATA_SHADER_MODEL sm{static_cast<D3D_SHADER_MODEL>(candidate)};
             if (SUCCEEDED(d3d_device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) {

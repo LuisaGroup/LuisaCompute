@@ -138,6 +138,72 @@ llvm::Value *HIPCodegenLLVMImpl::_static_cast_scalar_to_vector(IB &b, FunctionCo
 
 namespace detail {
 
+[[nodiscard]] inline llvm::Value *widen_bfloat16_scalar(HIPCodegenLLVMImpl::IB &b, llvm::Value *value) noexcept {
+    if (value->getType()->isBFloatTy()) {
+        value = b.CreateBitCast(value, b.getInt16Ty());
+    } else {
+        LUISA_DEBUG_ASSERT(value->getType()->isIntegerTy(16));
+    }
+    auto bits = b.CreateShl(b.CreateZExt(value, b.getInt32Ty()), b.getInt32(16u));
+    return b.CreateBitCast(bits, b.getFloatTy());
+}
+
+[[nodiscard]] inline llvm::Value *narrow_float_to_bfloat16_scalar(
+    HIPCodegenLLVMImpl::IB &b, llvm::Value *value, llvm::Type *dst_type) noexcept {
+    LUISA_DEBUG_ASSERT(value->getType()->isFloatTy());
+    auto bits = b.CreateBitCast(value, b.getInt32Ty());
+    auto lsb = b.CreateAnd(b.CreateLShr(bits, b.getInt32(16u)), b.getInt32(1u));
+    auto rounded = b.CreateAdd(bits, b.CreateAdd(b.getInt32(0x7fffu), lsb));
+    auto narrowed = b.CreateTrunc(b.CreateLShr(rounded, b.getInt32(16u)), b.getInt16Ty());
+    auto is_nan = b.CreateICmpUGT(
+        b.CreateAnd(bits, b.getInt32(0x7fffffffu)), b.getInt32(0x7f800000u));
+    auto nan_bits = b.CreateOr(
+        b.CreateTrunc(b.CreateLShr(bits, b.getInt32(16u)), b.getInt16Ty()),
+        b.getInt16(0x0040u));
+    auto raw = b.CreateSelect(is_nan, nan_bits, narrowed);
+    if (dst_type->isBFloatTy()) {
+        return b.CreateBitCast(raw, dst_type);
+    }
+    LUISA_DEBUG_ASSERT(dst_type->isIntegerTy(16));
+    return raw;
+}
+
+[[nodiscard]] inline llvm::Value *cast_bfloat16_scalar(
+    HIPCodegenLLVMImpl::IB &b, llvm::Type *llvm_dst_type, llvm::Value *llvm_src,
+    const Type *src_type, const Type *dst_type) noexcept {
+    auto llvm_f32_type = b.getFloatTy();
+    auto to_float = [&](llvm::Value *value, const Type *type) noexcept -> llvm::Value * {
+        if (type->is_bfloat16()) { return widen_bfloat16_scalar(b, value); }
+        if (type->is_float32()) { return value; }
+        if (type->is_float16() || type->is_float64()) {
+            return b.CreateFPCast(value, llvm_f32_type);
+        }
+        if (type->is_bool()) {
+            return b.CreateSelect(
+                value,
+                llvm::ConstantFP::get(llvm_f32_type, 1.0),
+                llvm::ConstantFP::get(llvm_f32_type, 0.0));
+        }
+        if (type->is_int()) { return b.CreateSIToFP(value, llvm_f32_type); }
+        if (type->is_uint()) { return b.CreateUIToFP(value, llvm_f32_type); }
+        LUISA_ERROR_WITH_LOCATION("Invalid bfloat16 cast input type: {}.", type->description());
+    };
+    auto float_value = to_float(llvm_src, src_type);
+    if (dst_type->is_bfloat16()) {
+        return narrow_float_to_bfloat16_scalar(b, float_value, llvm_dst_type);
+    }
+    if (dst_type->is_float32()) { return float_value; }
+    if (dst_type->is_float16() || dst_type->is_float64()) {
+        return b.CreateFPCast(float_value, llvm_dst_type);
+    }
+    if (dst_type->is_bool()) {
+        return b.CreateFCmpUNE(float_value, llvm::ConstantFP::get(llvm_f32_type, 0.0));
+    }
+    if (dst_type->is_int()) { return b.CreateFPToSI(float_value, llvm_dst_type); }
+    if (dst_type->is_uint()) { return b.CreateFPToUI(float_value, llvm_dst_type); }
+    LUISA_ERROR_WITH_LOCATION("Invalid bfloat16 cast output type: {}.", dst_type->description());
+}
+
 // For HIP backend we don't need special handling for OptiX; use standard LLVM FPCast.
 [[nodiscard]] inline llvm::Value *safe_fp_cast_impl(HIPCodegenLLVMImpl::IB &b,
                                                     llvm::Value *llvm_src, llvm::Type *dst_type,
@@ -208,6 +274,9 @@ namespace detail {
 llvm::Value *HIPCodegenLLVMImpl::_static_cast_scalar_to_scalar(IB &b, FunctionContext &func_ctx, llvm::Value *llvm_src, const Type *src_type, const Type *dst_type) noexcept {
     if (src_type == dst_type) { return llvm_src; }
     auto llvm_dst_type = _get_llvm_type(dst_type)->reg_type;
+    if (src_type->is_bfloat16() || dst_type->is_bfloat16()) {
+        return detail::cast_bfloat16_scalar(b, llvm_dst_type, llvm_src, src_type, dst_type);
+    }
     return detail::cast_llvm_value_based_on_elem_types(b, llvm_dst_type, llvm_src, src_type, dst_type);
 }
 
@@ -217,6 +286,16 @@ llvm::Value *HIPCodegenLLVMImpl::_static_cast_vector_to_vector(IB &b, FunctionCo
     auto src_elem_type = src_type->element();
     auto dst_elem_type = dst_type->element();
     auto llvm_dst_type = _get_llvm_type(dst_type)->reg_type;
+    if (src_elem_type->is_bfloat16() || dst_elem_type->is_bfloat16()) {
+        auto dim = src_type->dimension();
+        auto llvm_result = static_cast<llvm::Value *>(llvm::PoisonValue::get(llvm_dst_type));
+        for (auto i = 0u; i < dim; i++) {
+            auto llvm_src_elem = b.CreateExtractElement(llvm_src, i);
+            auto llvm_dst_elem = _static_cast_scalar_to_scalar(b, func_ctx, llvm_src_elem, src_elem_type, dst_elem_type);
+            llvm_result = b.CreateInsertElement(llvm_result, llvm_dst_elem, i);
+        }
+        return llvm_result;
+    }
     return detail::cast_llvm_value_based_on_elem_types(b, llvm_dst_type, llvm_src, src_elem_type, dst_elem_type);
 }
 

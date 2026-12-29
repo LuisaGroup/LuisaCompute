@@ -6,8 +6,150 @@
 #include "raster_shader.h"
 #include "sampler_anisotropy.h"
 #include "../common/backend_print_code.h"
+#include <luisa/ast/statement.h>
+#include <string_view>
+#include <utility>
 
 namespace lc::vk {
+namespace {
+
+// Subgroup / warp operations that are legal in vertex and fragment stages once
+// the device reports subgroup support for both stages. The compatibility HLSL
+// raster route must fail closed for them when the physical device does not
+// expose subgroup operations in both raster stages, and must reject the
+// compute-only SubgroupId / NumSubgroups builtins outright.
+[[nodiscard]] bool is_raster_subgroup_call_op(CallOp op) noexcept {
+    switch (op) {
+        case CallOp::WARP_IS_FIRST_ACTIVE_LANE:
+        case CallOp::WARP_FIRST_ACTIVE_LANE:
+        case CallOp::WARP_ACTIVE_ALL_EQUAL:
+        case CallOp::WARP_ACTIVE_BIT_AND:
+        case CallOp::WARP_ACTIVE_BIT_OR:
+        case CallOp::WARP_ACTIVE_BIT_XOR:
+        case CallOp::WARP_ACTIVE_COUNT_BITS:
+        case CallOp::WARP_ACTIVE_MAX:
+        case CallOp::WARP_ACTIVE_MIN:
+        case CallOp::WARP_ACTIVE_PRODUCT:
+        case CallOp::WARP_ACTIVE_SUM:
+        case CallOp::WARP_ACTIVE_ALL:
+        case CallOp::WARP_ACTIVE_ANY:
+        case CallOp::WARP_ACTIVE_BIT_MASK:
+        case CallOp::WARP_PREFIX_COUNT_BITS:
+        case CallOp::WARP_PREFIX_SUM:
+        case CallOp::WARP_PREFIX_PRODUCT:
+        case CallOp::WARP_READ_LANE:
+        case CallOp::WARP_READ_FIRST_ACTIVE_LANE:
+        case CallOp::WARP_BROADCAST:
+        case CallOp::WARP_SHUFFLE_XOR:
+        case CallOp::WARP_SHUFFLE_UP:
+        case CallOp::WARP_SHUFFLE_DOWN:
+        case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+        case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case CallOp::WARP_LAST_ACTIVE_LANE:
+        case CallOp::WARP_BALLOT_FIND_MSB:
+        case CallOp::WARP_BALLOT_BIT_EXTRACT:
+        case CallOp::WARP_INVERSE_BALLOT:
+        case CallOp::SYNCHRONIZE_SUBGROUP:
+        case CallOp::WARP_MATCH_ANY:
+        case CallOp::WARP_MULTI_PREFIX_SUM:
+        case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+        case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+        case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+        case CallOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case CallOp::WARP_MULTI_PREFIX_COUNT_BITS:
+        case CallOp::WARP_CLUSTERED_SUM:
+        case CallOp::WARP_CLUSTERED_PRODUCT:
+        case CallOp::WARP_CLUSTERED_MIN:
+        case CallOp::WARP_CLUSTERED_MAX:
+        case CallOp::WARP_CLUSTERED_BIT_AND:
+        case CallOp::WARP_CLUSTERED_BIT_OR:
+        case CallOp::WARP_CLUSTERED_BIT_XOR:
+        case CallOp::QUAD_READ_LANE_AT:
+        case CallOp::QUAD_SWAP_X:
+        case CallOp::QUAD_SWAP_Y:
+        case CallOp::QUAD_SWAP_DIAGONAL:
+        case CallOp::QUAD_ALL:
+        case CallOp::QUAD_ANY:
+        case CallOp::WARP_ROTATE: return true;
+        default: return false;
+    }
+}
+
+[[nodiscard]] bool is_raster_quad_call_op(CallOp op) noexcept {
+    switch (op) {
+        case CallOp::QUAD_READ_LANE_AT:
+        case CallOp::QUAD_SWAP_X:
+        case CallOp::QUAD_SWAP_Y:
+        case CallOp::QUAD_SWAP_DIAGONAL:
+        case CallOp::QUAD_ALL:
+        case CallOp::QUAD_ANY: return true;
+        default: return false;
+    }
+}
+
+struct RasterSubgroupUse {
+    bool subgroup_operations{false};
+    bool quad_operations{false};
+    const char *compute_only_register{nullptr};
+};
+
+[[nodiscard]] RasterSubgroupUse analyze_raster_subgroup_use(
+    Function stage) noexcept {
+    RasterSubgroupUse result{};
+    luisa::unordered_set<decltype(stage.builder())> visited;
+    auto inspect = [&](auto &&self, Function f) noexcept -> void {
+        if (result.compute_only_register != nullptr) { return; }
+        auto visit = [&](const Expression *expr) noexcept {
+            if (result.compute_only_register != nullptr) { return; }
+            switch (expr->tag()) {
+                case Expression::Tag::CALL: {
+                    auto call = static_cast<const CallExpr *>(expr);
+                    if (call->is_custom()) {
+                        auto callee = call->custom();
+                        if (visited.emplace(callee.builder()).second) {
+                            self(self, callee);
+                        }
+                    } else if (is_raster_subgroup_call_op(call->op())) {
+                        result.subgroup_operations = true;
+                        result.quad_operations |= is_raster_quad_call_op(call->op());
+                    }
+                    break;
+                }
+                case Expression::Tag::REF: {
+                    auto tag =
+                        static_cast<const RefExpr *>(expr)->variable().tag();
+                    switch (tag) {
+                        case Variable::Tag::SUBGROUP_COUNT:
+                            result.compute_only_register = "subgroup_count";
+                            break;
+                        case Variable::Tag::SUBGROUP_ID:
+                            result.compute_only_register = "subgroup_id";
+                            break;
+                        case Variable::Tag::WARP_LANE_COUNT:
+                        case Variable::Tag::WARP_LANE_ID:
+                        case Variable::Tag::WARP_LANE_MASK_EQ:
+                        case Variable::Tag::WARP_LANE_MASK_GE:
+                        case Variable::Tag::WARP_LANE_MASK_GT:
+                        case Variable::Tag::WARP_LANE_MASK_LE:
+                        case Variable::Tag::WARP_LANE_MASK_LT:
+                            result.subgroup_operations = true;
+                            break;
+                        default: break;
+                    }
+                    break;
+                }
+                default: break;
+            }
+        };
+        auto ignore = [](const Statement *) noexcept {};
+        traverse_expressions<true>(f.body(), visit, ignore, ignore);
+    };
+    inspect(inspect, stage);
+    return result;
+}
+
+}// namespace
 
 // Rasterisation extensions (see `raster_extension_plan.h` for the decisions and
 // `src/tests/unit/ext/test_vk_ext_raster.cpp` for the covered cases).
@@ -63,9 +205,56 @@ ResourceCreationInfo VkRasterExt::create_raster_shader(
     Function vert,
     Function pixel,
     const ShaderOption &option) noexcept {
-    LUISA_ASSERT(option.compile_only, "Raster only allow AOT.");
-    LUISA_ASSERT(!option.name.empty(), "Raster shader name must not be empty.");
-    auto vert_sampler_usage = detail::analyze_sampler_usage(vert);
+      LUISA_ASSERT(option.compile_only, "Raster only allow AOT.");
+      LUISA_ASSERT(!option.name.empty(), "Raster shader name must not be empty.");
+      // Subgroup / quad operations are only valid in raster stages when the
+      // physical device reports subgroup support for both vertex and fragment.
+      // Reject the compute-only subgroup builtins before codegen as well: their
+      // SPIR-V BuiltIns (SubgroupId / NumSubgroups) are compute/mesh/task only.
+      auto vert_subgroup = analyze_raster_subgroup_use(vert);
+      auto pixel_subgroup = analyze_raster_subgroup_use(pixel);
+      for (auto [stage_name, use] :
+           {std::pair{"vertex", vert_subgroup},
+            std::pair{"fragment", pixel_subgroup}}) {
+          if (use.compute_only_register != nullptr) {
+              LUISA_ERROR(
+                  "Vulkan raster {} shader '{}' uses special register '{}', "
+                  "which SPIR-V/Vulkan permits only in compute, mesh, and task "
+                  "execution models ({}); vertex and fragment shaders cannot "
+                  "use it.",
+                  stage_name, option.name, use.compute_only_register,
+                  std::string_view{use.compute_only_register} ==
+                          std::string_view{"subgroup_count"} ?
+                      "VUID-NumSubgroups-NumSubgroups-04293" :
+                      "VUID-SubgroupId-SubgroupId-04367");
+          }
+      }
+      if (vert_subgroup.subgroup_operations ||
+          pixel_subgroup.subgroup_operations) {
+          auto subgroup_caps = _device->query_subgroup_capabilities();
+          if (!has_subgroup_feature(subgroup_caps.features,
+                                    SubgroupFeatureFlags::RasterStages)) {
+              LUISA_ERROR(
+                  "Vulkan raster shader '{}' uses subgroup or quad operations, "
+                  "but this logical device does not report subgroup support in "
+                  "both the vertex and fragment stages "
+                  "(VkPhysicalDeviceSubgroupProperties::supportedStages must "
+                  "contain VK_SHADER_STAGE_VERTEX_BIT and "
+                  "VK_SHADER_STAGE_FRAGMENT_BIT).",
+                  option.name);
+          }
+          if (vert_subgroup.quad_operations &&
+              !_device->subgroup_quad_operations_in_all_stages()) {
+              LUISA_ERROR(
+                  "Vulkan raster vertex shader '{}' uses quad subgroup "
+                  "operations, but this device reports "
+                  "VkPhysicalDeviceSubgroupProperties::"
+                  "quadOperationsInAllStages == VK_FALSE; quad operations are "
+                  "then only available in fragment and compute shaders.",
+                  option.name);
+          }
+      }
+      auto vert_sampler_usage = detail::analyze_sampler_usage(vert);
     auto pixel_sampler_usage = detail::analyze_sampler_usage(pixel);
     if (vert_sampler_usage.has_invalid_filter ||
         pixel_sampler_usage.has_invalid_filter) [[unlikely]] {
@@ -180,21 +369,33 @@ ResourceCreationInfo VkRasterExt::create_raster_shader(
     }();
     auto &&vert_buffer = comp_result.vertex.get<0>();
     auto &&pixel_buffer = comp_result.pixel.get<0>();
-    auto required_spirv_features =
-        _device->enabled_spirv_artifact_features();
-    if (requires_sampler_anisotropy) {
-        required_spirv_features |=
-            spirv::target_feature::sampler_anisotropy;
-    }
-    auto feature_check = spirv::check_spirv_target_feature_requirements(
-        required_spirv_features,
-        _device->enabled_spirv_artifact_features());
-    LUISA_ASSERT(
-        static_cast<bool>(feature_check),
-        "Vulkan raster SPIR-V artifact requires unavailable features "
-        "0x{:016x} or unknown features 0x{:016x}.",
-        feature_check.missing_required_bits,
-        feature_check.unknown_required_bits);
+      auto required_spirv_features =
+          _device->enabled_spirv_artifact_features();
+      if (requires_sampler_anisotropy) {
+          required_spirv_features |=
+              spirv::target_feature::sampler_anisotropy;
+      }
+      auto feature_check = spirv::check_spirv_target_feature_requirements(
+          required_spirv_features,
+          _device->enabled_spirv_artifact_features());
+      LUISA_ASSERT(
+          static_cast<bool>(feature_check),
+          "Vulkan raster SPIR-V artifact requires unavailable features "
+          "0x{:016x} or unknown features 0x{:016x}.",
+          feature_check.missing_required_bits,
+          feature_check.unknown_required_bits);
+      auto required_spirv_features2 =
+          enabled_spirv_artifact_features2(_device);
+      auto feature_check2 =
+          spirv::check_spirv_target_feature_requirements2(
+              required_spirv_features2,
+              enabled_spirv_artifact_features2(_device));
+      LUISA_ASSERT(
+          static_cast<bool>(feature_check2),
+          "Vulkan raster SPIR-V artifact requires unavailable "
+          "target-feature2 bits 0x{:016x} or unknown bits 0x{:016x}.",
+          feature_check2.missing_required_bits,
+          feature_check2.unknown_required_bits);
     // Plan P5.1: the shader cache is one device-wide resource; its lock is the same
     // one the compute path uses, so a raster artifact write cannot interleave with a
     // worker's compute artifact read.
@@ -214,8 +415,9 @@ ResourceCreationInfo VkRasterExt::create_raster_shader(
         code.useBufferBindless,
         code.printers,
         code.validation_count,
-        SpirvArtifactFeatureRequirements{required_spirv_features},
-        detail::ShaderCodegenDialect::HLSL_SPIRV);
+          SpirvArtifactFeatureRequirements{required_spirv_features,
+                                           required_spirv_features2},
+          detail::ShaderCodegenDialect::HLSL_SPIRV);
     return ResourceCreationInfo::make_invalid();
 }
 

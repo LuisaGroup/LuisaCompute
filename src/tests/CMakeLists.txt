@@ -1675,6 +1675,8 @@ luisa_compute_add_test(test_cuda_135_ops unit/runtime/test_cuda_135_ops.cpp)
 luisa_compute_add_test(test_cuda_135_runtime unit/runtime/test_cuda_135_runtime.cpp)
 luisa_compute_add_test(test_warp_prefix_scan    unit/runtime/test_warp_prefix_scan.cpp)
 luisa_compute_add_test(test_warp_sparse_collectives unit/runtime/test_warp_sparse_collectives.cpp)
+luisa_compute_add_test(test_subgroup_tier12 unit/runtime/test_subgroup_tier12.cpp)
+luisa_compute_add_test(test_raster_subgroup unit/runtime/test_raster_subgroup.cpp)
 luisa_compute_add_test(test_hip_wave_size       unit/runtime/test_hip_wave_size.cpp)
 luisa_compute_add_test(test_mha_warp_reduction  unit/runtime/test_mha_warp_reduction.cpp)
 luisa_compute_add_test(test_ast_json_serde      unit/ast/test_ast_json_serde.cpp
@@ -2739,7 +2741,8 @@ if (TARGET luisa-compute-backend-simd)
             test_softmax
             test_warp
             test_warp_prefix_scan
-            test_warp_sparse_collectives)
+            test_warp_sparse_collectives
+            test_subgroup_tier12)
         add_dependencies(${_simd_runtime_test}
                 luisa-compute-backend-simd)
         add_test(NAME simd_${_simd_runtime_test}

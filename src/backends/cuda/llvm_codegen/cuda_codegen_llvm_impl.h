@@ -96,7 +96,8 @@ public:
 
     static constexpr auto nvvm_required_arch_exp2_f16 = 80;
     static constexpr auto nvvm_required_arch_tanh_f16 = 75;
-    static constexpr auto nvvm_required_arch_match_all = 75;
+    static constexpr auto nvvm_required_arch_match_all = 70;
+    static constexpr auto nvvm_required_arch_match_any = 70;
     static constexpr auto nvvm_required_arch_redux_i32 = 80;
     static constexpr auto nvvm_required_arch_redux_f32 = 101;
 
@@ -268,6 +269,7 @@ private:
 private:
     [[nodiscard]] static const llvm::Target *_get_nvptx_target() noexcept;
     void _initialize() noexcept;
+    [[nodiscard]] bool _target_supports_fp32_redux() const noexcept;
     using LLVMModulePassManagerCallback = llvm::function_ref<void(llvm::ModulePassManager &)>;
     void _run_optimization_passes(LLVMModulePassManagerCallback callback = {}) noexcept;
     void _unwrap_spill_barriers() noexcept;
@@ -333,6 +335,9 @@ private:
     [[nodiscard]] llvm::Value *_read_dispatch_id(IB &b, const FunctionContext &func_ctx) noexcept;
     [[nodiscard]] llvm::Value *_read_warp_size(IB &b, const FunctionContext &func_ctx) const noexcept;
     [[nodiscard]] llvm::Value *_read_warp_lane_id(IB &b, const FunctionContext &func_ctx) const noexcept;
+    [[nodiscard]] llvm::Value *_read_subgroup_count(IB &b, const FunctionContext &func_ctx) const noexcept;
+    [[nodiscard]] llvm::Value *_read_subgroup_id(IB &b, const FunctionContext &func_ctx) noexcept;
+    [[nodiscard]] llvm::Value *_read_warp_lane_mask(IB &b, llvm::Intrinsic::ID id) const noexcept;
     [[nodiscard]] static llvm::Value *_read_kernel_id(IB &b, const FunctionContext &func_ctx) noexcept;
     [[nodiscard]] llvm::Value *_read_warp_active_lane_mask(IB &b, FunctionContext &func_ctx) const noexcept;
     [[nodiscard]] llvm::Value *_read_warp_prefix_lane_mask(IB &b) const noexcept;

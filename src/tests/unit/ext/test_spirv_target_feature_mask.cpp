@@ -3,6 +3,7 @@
 // - stable, named bit values and diagnostic names
 // - exact and superset requirement checks
 // - fail-closed reporting of missing and unknown required bits
+// - the append-only second mask (SpirvTargetFeatureMask2)
 
 #include "ut/ut.hpp"
 
@@ -287,6 +288,160 @@ expect(eq(lc::spirv::target_feature::known_mask,
         expect(eq(unknown_and_missing.unknown_required_bits, unknown));
         expect(eq(unknown_and_missing.missing_required_bits,
                   target_feature::shader_int64));
+    };
+
+    "spirv_target_feature_mask2_has_stable_named_values"_test = [] {
+        constexpr std::array<uint64_t, 10u> expected_bits{
+            1ull << 0u,
+            1ull << 1u,
+            1ull << 2u,
+            1ull << 3u,
+            1ull << 4u,
+            1ull << 5u,
+            1ull << 6u,
+            1ull << 7u,
+            1ull << 8u,
+            1ull << 9u};
+        constexpr std::array<luisa::string_view, 10u> expected_names{
+            "subgroupShuffleRelative",
+            "subgroupClustered",
+            "subgroupQuad",
+            "subgroupRotate",
+            "subgroupRotateClustered",
+            "subgroupQuadControl",
+            "subgroupUniformControlFlow",
+            "maximalReconvergence",
+            "shaderSubgroupClock",
+            "shaderSubgroupPartitionedEXT"};
+
+        constexpr auto &features =
+            lc::spirv::spirv_target_feature2_descriptions;
+        static_assert(features.size() == expected_bits.size());
+        for (std::size_t i = 0u; i < features.size(); i++) {
+            expect(eq(features[i].bit, expected_bits[i]))
+                << "persistent SPIR-V feature2 bit changed at index " << i;
+            expect(features[i].name == expected_names[i])
+                << "SPIR-V feature2 diagnostic name changed at index " << i;
+            expect(lc::spirv::spirv_target_feature2_name(expected_bits[i]) ==
+                   expected_names[i]);
+        }
+        expect(eq(lc::spirv::kKnownSpirvTargetFeatureMask2,
+                  0x3ffull));
+        expect(eq(lc::spirv::target_feature_v2::known_mask,
+                  lc::spirv::kKnownSpirvTargetFeatureMask2));
+        expect(lc::spirv::spirv_target_feature2_name(0u).empty());
+        expect(lc::spirv::spirv_target_feature2_name(
+                   expected_bits[0] | expected_bits[1])
+                   .empty());
+        expect(lc::spirv::spirv_target_feature2_name(1ull << 63u).empty());
+    };
+
+    "spirv_target_feature_list2_reports_known_and_unknown_bits"_test = [] {
+        using namespace lc::spirv;
+        constexpr auto unknown = 1ull << 63u;
+        constexpr auto mask =
+            target_feature_v2::subgroup_quad |
+            target_feature_v2::subgroup_rotate |
+            target_feature_v2::subgroup_clock |
+            unknown;
+        static_assert(unknown_target_feature_bits2(mask) == unknown);
+        static_assert(unknown_target_feature_bits2(kKnownSpirvTargetFeatureMask2) == 0u);
+        expect(eq(unknown_target_feature_bits2(mask), unknown));
+        constexpr auto list = describe_target_feature_mask2(mask);
+        static_assert(list.count == 3u);
+        static_assert(list.unknown_bits == unknown);
+        expect(eq(list.count, 3u));
+        expect(eq(list.unknown_bits, unknown));
+        expect(list.features[0].name == "subgroupQuad");
+        expect(list.features[1].name == "subgroupRotate");
+        expect(list.features[2].name == "shaderSubgroupClock");
+        std::size_t iterated{};
+        for ([[maybe_unused]] auto feature : list) { iterated++; }
+        expect(eq(iterated, list.count));
+    };
+
+    "spirv_target_features_round_trip_every_persistent_mask2_bit"_test = [] {
+        using namespace lc::spirv;
+        constexpr auto all =
+            SpirvTargetFeatures::from_enabled_mask2(
+                kKnownSpirvTargetFeatureMask2);
+        static_assert(all.enabled_mask2() ==
+                      kKnownSpirvTargetFeatureMask2);
+        expect(eq(all.enabled_mask2(),
+                  kKnownSpirvTargetFeatureMask2));
+        // The v2 bits never leak into the untouched v1 mask.
+        static_assert(all.enabled_mask() == 0u);
+        expect(eq(SpirvTargetFeatures::from_enabled_mask(
+                      target_feature::known_mask)
+                      .enabled_mask2(),
+                  0u));
+
+        for (auto feature : spirv_target_feature2_descriptions) {
+            auto round_trip = SpirvTargetFeatures::from_enabled_mask2(
+                                  feature.bit)
+                                  .enabled_mask2();
+            expect(eq(round_trip, feature.bit))
+                << "target feature2 did not round-trip exactly: "
+                << feature.name;
+        }
+
+        constexpr auto combined = SpirvTargetFeatures::from_enabled_mask(
+            target_feature::ray_query | target_feature::shader_int64,
+            0u,
+            target_feature_v2::subgroup_rotate |
+                target_feature_v2::maximal_reconvergence);
+        static_assert(combined.enabled_mask() ==
+                      (target_feature::ray_query |
+                       target_feature::shader_int64));
+        static_assert(combined.enabled_mask2() ==
+                      (target_feature_v2::subgroup_rotate |
+                       target_feature_v2::maximal_reconvergence));
+        static_assert(combined.subgroup_rotate);
+        static_assert(combined.maximal_reconvergence);
+        static_assert(!combined.subgroup_clock);
+        expect(eq(combined.enabled_mask2(),
+                  target_feature_v2::subgroup_rotate |
+                      target_feature_v2::maximal_reconvergence));
+    };
+
+    "spirv_target_feature_requirements2_reject_unknown_and_report_missing"_test = [] {
+        using namespace lc::spirv;
+        constexpr auto zero =
+            check_spirv_target_feature_requirements2(0u, 0u);
+        static_assert(static_cast<bool>(zero));
+        expect(static_cast<bool>(zero));
+        expect(eq(zero.unknown_required_bits, 0u));
+        expect(eq(zero.missing_required_bits, 0u));
+
+        constexpr auto exact =
+            check_spirv_target_feature_requirements2(
+                kKnownSpirvTargetFeatureMask2,
+                kKnownSpirvTargetFeatureMask2);
+        static_assert(static_cast<bool>(exact));
+        expect(static_cast<bool>(exact));
+
+        constexpr auto unknown = 1ull << 63u;
+        constexpr auto unknown_check =
+            check_spirv_target_feature_requirements2(
+                target_feature_v2::subgroup_quad | unknown,
+                target_feature_v2::subgroup_quad | unknown);
+        static_assert(!static_cast<bool>(unknown_check));
+        static_assert(unknown_check.unknown_required_bits == unknown);
+        static_assert(unknown_check.missing_required_bits == 0u);
+        expect(!static_cast<bool>(unknown_check));
+        expect(eq(unknown_check.unknown_required_bits, unknown));
+
+        for (auto feature : spirv_target_feature2_descriptions) {
+            auto check = check_spirv_target_feature_requirements2(
+                kKnownSpirvTargetFeatureMask2,
+                kKnownSpirvTargetFeatureMask2 & ~feature.bit);
+            expect(!static_cast<bool>(check))
+                << "missing feature2 accepted: " << feature.name;
+            expect(eq(check.unknown_required_bits, 0u));
+            expect(eq(check.missing_required_bits, feature.bit))
+                << "missing feature2 was not reported exactly: "
+                << feature.name;
+        }
     };
 
     return 0;

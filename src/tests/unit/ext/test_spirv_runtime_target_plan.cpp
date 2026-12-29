@@ -4,11 +4,18 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <spirv-tools/libspirv.hpp>
 
 #include <luisa/dsl/sugar.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/module.h>
 
+#include "spirv_codegen/dialect.h"
+#include "spirv_codegen/entry.h"
 #include "spirv_codegen/runtime_target_plan.h"
 
 using namespace boost::ut;
@@ -28,6 +35,31 @@ namespace {
         luisa::span<const xir::Function *const>{
             functions.data(), functions.size()},
         xir_bindless, features);
+}
+
+struct CompiledPlanSpirvFixture {
+    std::vector<uint32_t> words;
+    std::string text;
+    lc::spirv::SpirvTargetFeatureMask required_features{};
+};
+
+template<typename Kernel>
+[[nodiscard]] CompiledPlanSpirvFixture compile_plan_spirv_fixture(
+    Kernel &&kernel,
+    const lc::spirv::SpirvTargetFeatures &features) {
+    auto result = lc::spirv::SpirvCodegenEntry::compile_spirv(
+        kernel.function()->function(),
+        ShaderOption{.enable_cache = false}, features);
+    spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+    expect(tools.Validate(result.spv_bin.data(), result.spv_bin.size()))
+        << "the plan fixture must emit valid SPIR-V";
+    std::string text;
+    expect(tools.Disassemble(result.spv_bin.data(), result.spv_bin.size(), &text))
+        << "the plan fixture must disassemble";
+    return {
+        .words = std::move(result.spv_bin),
+        .text = std::move(text),
+        .required_features = result.required_target_features};
 }
 
 }// namespace
@@ -466,5 +498,102 @@ int main(int argc, char *argv[]) {
             expect(nv_precedence.succeeded());
             expect(nv_precedence.diagnostics.empty());
         }
+    };
+    "spirv_runtime_plan_rejects_int4_and_fp4_subgroup_values"_test = [] {
+        expect(!lc::spirv::spirv_subgroup_type_requires_extended_types(
+            Type::of<uint32_t>()));
+        expect(!lc::spirv::spirv_subgroup_type_requires_extended_types(
+            Type::of<float>()));
+        expect(lc::spirv::spirv_subgroup_type_requires_extended_types(
+            Type::of<int16_t>()));
+
+        for (auto *quantized : {Type::from("int4"), Type::from("fp4e2m1")}) {
+            expect(quantized->is_int4() || quantized->is_fp4());
+            expect(lc::spirv::spirv_subgroup_type_requires_extended_types(
+                quantized))
+                << "INT4/FP4_E2M1 belong to the fail-closed extended-type "
+                   "predicate so they can never silently pass as plain 8-bit "
+                   "integer subgroup values";
+            Module module;
+            auto *kernel = module.create_kernel();
+            auto *value = kernel->create_value_argument(quantized);
+            XIRBuilder builder;
+            builder.set_insertion_point(kernel->create_body_block());
+            auto *sum = builder.call(
+                quantized, ThreadGroupOp::WARP_ACTIVE_SUM, {value});
+            builder.return_void();
+
+            auto missing = plan_one(kernel, {});
+            expect(!missing.succeeded())
+                << "INT4/FP4_E2M1 subgroup reductions must be rejected";
+            expect(eq(missing.plan.required_features, 0u));
+            expect(eq(missing.missing_features, 0u));
+            expect(eq(missing.diagnostics.size(), 1u));
+            if (!missing.diagnostics.empty()) {
+                expect(missing.diagnostics.front().function == kernel);
+                expect(missing.diagnostics.front().instruction == sum);
+                expect(missing.diagnostics.front().message.find(
+                           "INT4 and FP4_E2M1") != luisa::string::npos)
+                    << missing.diagnostics.front().message;
+            }
+
+            auto extended = plan_one(
+                kernel, {},
+                lc::spirv::SpirvTargetFeatures{
+                    .subgroup_extended_types = true});
+            expect(!extended.succeeded())
+                << "enabling subgroup_extended_types must not accept 4-bit "
+                   "packed values";
+            expect(eq(extended.missing_features, 0u));
+            expect(eq(extended.diagnostics.size(), 1u));
+
+            auto validation =
+                lc::spirv::validate_spirv_xir_codegen_dialect(&module);
+            expect(!validation.succeeded());
+            auto rejected_by_dialect = false;
+            for (auto &&diagnostic : validation.diagnostics) {
+                if (diagnostic.message.find("warp_active_sum") !=
+                    luisa::string::npos) {
+                    rejected_by_dialect = true;
+                }
+            }
+            expect(rejected_by_dialect)
+                << "the SPIR-V XIR dialect must explicitly reject the "
+                   "quantized subgroup operand";
+        }
+    };
+    "spirv_runtime_plan_warp_broadcast_requires_ballot_only"_test = [] {
+        constexpr auto expected =
+            lc::spirv::target_feature::subgroup_basic |
+            lc::spirv::target_feature::subgroup_ballot;
+        auto features = lc::spirv::SpirvTargetFeatures::from_enabled_mask(
+            expected);
+        Kernel1D scalar_kernel = [](BufferUInt out, UInt value,
+                                    UInt lane) noexcept {
+            out.write(0u, warp_broadcast(value, lane));
+        };
+        Kernel1D vector_kernel = [](BufferUInt4 out, UInt value,
+                                    UInt lane) noexcept {
+            out.write(0u, warp_broadcast(
+                              make_uint4(value, value + 1u,
+                                         value + 2u, value + 3u),
+                              lane));
+        };
+        auto check_broadcast = [&](auto &&kernel) {
+            auto fixture = compile_plan_spirv_fixture(kernel, features);
+            expect(eq(fixture.required_features, expected))
+                << "WARP_BROADCAST must require subgroup_ballot only, never "
+                   "subgroup_shuffle";
+            expect((fixture.required_features &
+                    lc::spirv::target_feature::subgroup_shuffle) == 0u);
+            expect(fixture.text.find("OpCapability GroupNonUniformBallot") !=
+                   std::string::npos);
+            expect(fixture.text.find("GroupNonUniformShuffle") ==
+                   std::string::npos);
+            expect(fixture.text.find("OpGroupNonUniformBroadcast") !=
+                   std::string::npos);
+        };
+        check_broadcast(scalar_kernel);
+        check_broadcast(vector_kernel);
     };
 }

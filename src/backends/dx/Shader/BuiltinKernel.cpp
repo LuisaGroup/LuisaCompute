@@ -18,7 +18,7 @@ namespace lc::dx {
 // Native XIR -> DXIL profile
 //
 // Every builtin in this module is produced by the native DXIL codegen
-// (`lc::dxil::build_native_builtin_*`), stored as a v8 `XIR_DXIL` internal
+// (`lc::dxil::build_native_builtin_*`), stored as a v9 `XIR_DXIL` internal
 // artifact and instantiated through the native container path: no HLSL source, no
 // HLSL-derived `.bytes` file and no external DXC compiler or validator is read,
 // linked or invoked (plan 08 §1/§6).
@@ -55,12 +55,23 @@ namespace {
 
 // Wraps a produced native builtin artifact into the compiler result the native
 // container path consumes.
-[[nodiscard]] lc::dxil::DxilResult to_dxil_result(lc::dxil::DxilBuiltinArtifact &&artifact) noexcept {
+[[nodiscard]] lc::dxil::DxilResult to_dxil_result(lc::dxil::DxilBuiltinArtifact &&artifact,
+                                                  const lc::dxil::DxilTarget &target) noexcept {
     lc::dxil::DxilResult result;
     result.codegen_abi_version = artifact.codegen_abi_version;
     result.shader_model = artifact.required_shader_model;
-    result.wave_size = luisa::nullopt;
+    // The builtin builder hands `target.default_wave_size` directly to
+    // `set_compute_props`, which turns it into `WaveSize` metadata on SM 6.6+.
+    // Persist the same requirement in the artifact so D-X4 load-time validation
+    // can reconcile it with the device.
+    result.wave_size = target.max_shader_model.at_least(6u, 6u) ?
+                           target.default_wave_size :
+                           luisa::nullopt;
     result.required_target_features = artifact.required_target_features;
+    if (result.wave_size.has_value() &&
+        target.max_shader_model.at_least(6u, 6u)) {
+        result.required_target_features |= lc::dxil::DxilTargetFeatureMask::WaveSizeControl;
+    }
     result.block_size = artifact.block_size;
     result.validation_count = 0u;
     result.type_md5 = lc::shader_abi::get_type_md5(vstd::span<Type const *const>{});
@@ -103,7 +114,7 @@ template<typename BuiltinFn>
         if (!errors.empty()) {
             LUISA_WARNING("Native DXIL builtin '{}' failed:\n{}", builtin_id, errors);
         }
-        return to_dxil_result(std::move(artifact));
+        return to_dxil_result(std::move(artifact), target);
     };
     // The compile-probe hit path, the artifact write and the root
     // signature/PSO creation are all owned by the native container path.

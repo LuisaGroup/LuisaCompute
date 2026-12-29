@@ -313,15 +313,48 @@ SIMDShader::SIMDShader(
     const ShaderOption &option, Function kernel,
     uint32_t warp_width, uint32_t dispatch_worker_count,
     const luisa::BinaryIO *binary_io) noexcept
-    : _block_size{kernel.block_size()} {
-    if (auto allowed = kernel.allowed_warp_size();
-        allowed && *allowed != warp_width) {
-        LUISA_ERROR_WITH_LOCATION(
-            "SIMD kernel requests warp width {}, but the device was created "
-            "with width {}.",
-            *allowed, warp_width);
-    }
-    auto block_threads = static_cast<uint64_t>(_block_size.x) *
+      : _block_size{kernel.block_size()} {
+      {
+          auto subgroup_config = kernel.subgroup_config();
+          auto requested_single_lanes = [&subgroup_config]() noexcept -> uint32_t {
+              if (auto single = subgroup_config.single_lane_count(); single != 0u) {
+                  return single;
+              }
+              if (subgroup_config.min_lanes != 0u) { return subgroup_config.min_lanes; }
+              if (subgroup_config.max_lanes != 0u) { return subgroup_config.max_lanes; }
+              return subgroup_config.preferred_lanes;
+          };
+          auto fits = [&]() noexcept {
+              if (subgroup_config.is_range()) {
+                  return warp_width >= subgroup_config.min_lanes &&
+                         warp_width <= subgroup_config.max_lanes;
+              }
+              return (subgroup_config.min_lanes == 0u || subgroup_config.min_lanes == warp_width) &&
+                     (subgroup_config.max_lanes == 0u || subgroup_config.max_lanes == warp_width) &&
+                     (subgroup_config.preferred_lanes == 0u || subgroup_config.preferred_lanes == warp_width);
+          }();
+          if (subgroup_config.mode == SubgroupSizeMode::Required) {
+              if (!fits) [[unlikely]] {
+                  LUISA_ERROR_WITH_LOCATION(
+                      "SIMD kernel requires a subgroup configuration (min={}, max={}, "
+                      "preferred={}), but the device was created with warp width {}.",
+                      static_cast<uint32_t>(subgroup_config.min_lanes),
+                      static_cast<uint32_t>(subgroup_config.max_lanes),
+                      static_cast<uint32_t>(subgroup_config.preferred_lanes),
+                      warp_width);
+              }
+          } else if (subgroup_config.mode == SubgroupSizeMode::Hint &&
+                     subgroup_config.has_size_request() && !fits) {
+              LUISA_WARNING_WITH_LOCATION(
+                  "SIMD kernel prefers warp width {} (range [{}, {}]), but the device "
+                  "was created with warp width {}; running at the device warp width.",
+                  requested_single_lanes(),
+                  static_cast<uint32_t>(subgroup_config.min_lanes),
+                  static_cast<uint32_t>(subgroup_config.max_lanes),
+                  warp_width);
+          }
+      }
+      auto block_threads = static_cast<uint64_t>(_block_size.x) *
                          _block_size.y * _block_size.z;
     LUISA_ASSERT(
         warp_width != 0u && block_threads % warp_width == 0u,

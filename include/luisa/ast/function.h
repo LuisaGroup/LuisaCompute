@@ -6,6 +6,7 @@
 #include <luisa/ast/variable.h>
 #include <luisa/ast/expression.h>
 #include <luisa/ast/constant_data.h>
+#include <luisa/ast/subgroup_config.h>
 #include <luisa/runtime/rhi/argument.h>
 
 namespace luisa::compute {
@@ -224,6 +225,8 @@ public:
     [[nodiscard]] CurveBasisSet required_curve_bases() const noexcept;
     // warp size
     [[nodiscard]] luisa::optional<uint8_t> allowed_warp_size() const noexcept;
+    // subgroup/warp size contract
+    [[nodiscard]] SubgroupConfig subgroup_config() const noexcept;
     // cooperative
     [[nodiscard]] bool use_cooperative_operations() const noexcept;
     /// Return function builder

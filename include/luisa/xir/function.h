@@ -1,6 +1,8 @@
 #pragma once
 
 #include <luisa/core/stl/memory.h>
+#include <luisa/core/stl/optional.h>
+#include <luisa/ast/subgroup_config.h>
 #include <luisa/xir/argument.h>
 #include <luisa/xir/basic_block.h>
 
@@ -225,12 +227,16 @@ public:
 
 private:
     std::array<uint32_t, 3> _block_size;
+    SubgroupConfig _subgroup_config{};
 
 public:
     explicit KernelFunction(Module *parent_module, luisa::uint3 block_size = default_block_size) noexcept;
     [[nodiscard]] static bool is_valid_block_size(luisa::uint3 size) noexcept;
     void set_block_size(luisa::uint3 size) noexcept;
     [[nodiscard]] luisa::uint3 block_size() const noexcept;
+    [[nodiscard]] SubgroupConfig subgroup_config() const noexcept { return _subgroup_config; }
+    void set_subgroup_config(SubgroupConfig config) noexcept;
+    [[nodiscard]] luisa::optional<uint8_t> allowed_warp_size() const noexcept;
 };
 
 class LUISA_XIR_API ExternalFunction final : public DerivedFunction<ExternalFunction, DerivedFunctionTag::EXTERNAL> {

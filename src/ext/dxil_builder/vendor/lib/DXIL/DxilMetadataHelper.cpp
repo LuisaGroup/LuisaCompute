@@ -1609,17 +1609,26 @@ MDTuple *DxilMDHelper::EmitDxilEntryProperties(uint64_t rawShaderFlag,
     MDVals.emplace_back(MDNode::get(m_Ctx, NumThreadVals));
 
     if (props.WaveSize.IsDefined()) {
-      if (props.WaveSize.IsRange())
-        DXASSERT(DXIL::CompareVersions(m_MinValMajor, m_MinValMinor, 1, 8) >= 0,
-                 "DXIL version must be > 1.8");
       const hlsl::ShaderModel *SM = GetShaderModel();
+      const bool sm68_plus = SM != nullptr && SM->IsSM68Plus();
+      const bool validator_1_8 =
+          DXIL::CompareVersions(m_ValMajor, m_ValMinor, 1, 8) >= 0 &&
+          DXIL::CompareVersions(m_MinValMajor, m_MinValMinor, 1, 8) >= 0;
+      const bool is_range = props.WaveSize.IsRange();
+      // Tag 23 (kDxilRangedWaveSizeTag) is the SM 6.8 / validator 1.8 form and
+      // carries (Min, Max, Preferred). Never silently drop Max/Preferred onto
+      // the legacy SM 6.6/6.7 tag 11, and never DXASSERT: an unsupported
+      // combination is an explicit metadata error.
+      IFTBOOL(sm68_plus ? validator_1_8
+                        : (!is_range && SM != nullptr && SM->IsSM66Plus()),
+              DXC_E_INCORRECT_DXIL_METADATA);
 
       MDVals.emplace_back(Uint32ToConstMD(
-          SM->IsSM68Plus() ? DxilMDHelper::kDxilRangedWaveSizeTag
-                           : DxilMDHelper::kDxilWaveSizeTag));
+          sm68_plus ? DxilMDHelper::kDxilRangedWaveSizeTag
+                    : DxilMDHelper::kDxilWaveSizeTag));
       SmallVector<Metadata *, 3> WaveSizeVal;
       WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Min));
-      if (SM->IsSM68Plus()) {
+      if (sm68_plus) {
         WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Max));
         WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Preferred));
       }
@@ -2734,21 +2743,29 @@ void DxilMDHelper::EmitDxilNodeState(std::vector<llvm::Metadata *> &MDVals,
 
   // Optional Fields
 
-  if (props.WaveSize.IsDefined()) {
+    if (props.WaveSize.IsDefined()) {
 
-    const hlsl::ShaderModel *SM = GetShaderModel();
+      const hlsl::ShaderModel *SM = GetShaderModel();
+      const bool sm68_plus = SM != nullptr && SM->IsSM68Plus();
+      const bool validator_1_8 =
+          DXIL::CompareVersions(m_ValMajor, m_ValMinor, 1, 8) >= 0 &&
+          DXIL::CompareVersions(m_MinValMajor, m_MinValMinor, 1, 8) >= 0;
+      const bool is_range = props.WaveSize.IsRange();
+      IFTBOOL(sm68_plus ? validator_1_8
+                        : (!is_range && SM != nullptr && SM->IsSM66Plus()),
+              DXC_E_INCORRECT_DXIL_METADATA);
 
-    MDVals.emplace_back(
-        Uint32ToConstMD(SM->IsSM68Plus() ? DxilMDHelper::kDxilRangedWaveSizeTag
-                                         : DxilMDHelper::kDxilWaveSizeTag));
-    SmallVector<Metadata *, 3> WaveSizeVal;
-    WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Min));
-    if (SM->IsSM68Plus()) {
-      WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Max));
-      WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Preferred));
+      MDVals.emplace_back(
+          Uint32ToConstMD(sm68_plus ? DxilMDHelper::kDxilRangedWaveSizeTag
+                                    : DxilMDHelper::kDxilWaveSizeTag));
+      SmallVector<Metadata *, 3> WaveSizeVal;
+      WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Min));
+      if (sm68_plus) {
+        WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Max));
+        WaveSizeVal.emplace_back(Uint32ToConstMD(props.WaveSize.Preferred));
+      }
+      MDVals.emplace_back(MDNode::get(m_Ctx, WaveSizeVal));
     }
-    MDVals.emplace_back(MDNode::get(m_Ctx, WaveSizeVal));
-  }
 
   if (Node.IsProgramEntry) {
     MDVals.emplace_back(

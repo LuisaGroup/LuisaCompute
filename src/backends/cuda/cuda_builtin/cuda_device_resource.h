@@ -3275,6 +3275,8 @@ __device__ void lc_byte_buffer_volatile_write(LCBuffer<lc_ubyte> buffer, lc_ulon
     LC_WARP_ALL_EQ_VECTOR4(T)
 
 LC_WARP_ALL_EQ(lc_bool)
+LC_WARP_ALL_EQ(lc_byte)
+LC_WARP_ALL_EQ(lc_ubyte)
 LC_WARP_ALL_EQ(lc_short)
 LC_WARP_ALL_EQ(lc_ushort)
 LC_WARP_ALL_EQ(lc_int)
@@ -3284,6 +3286,12 @@ LC_WARP_ALL_EQ(lc_ulong)
 LC_WARP_ALL_EQ(lc_float)
 LC_WARP_ALL_EQ(lc_half)
 LC_WARP_ALL_EQ(lc_double)// TODO
+[[nodiscard]] __device__ auto lc_warp_active_all_equal(lc_bfloat16 x) noexcept {
+    return lc_warp_active_all_equal(static_cast<lc_float>(x));
+}
+LC_WARP_ALL_EQ_VECTOR2(lc_bfloat16)
+LC_WARP_ALL_EQ_VECTOR3(lc_bfloat16)
+LC_WARP_ALL_EQ_VECTOR4(lc_bfloat16)
 
 #undef LC_WARP_ALL_EQ_SCALAR
 #undef LC_WARP_ALL_EQ_VECTOR2
@@ -3321,12 +3329,12 @@ template<typename T, typename F>
     for (auto d = 1u; d < 32u; d <<= 1u) {
         auto peer = lc_fns(mask, lane, static_cast<lc_int>(d + 1u));
         auto has_peer = peer < 32u;
-        auto peer_val = __shfl_sync(mask, val, has_peer ? peer : lane);
+        auto peer_val = static_cast<T>(__shfl_sync(mask, val, has_peer ? peer : lane));
         auto combined = static_cast<T>(f(val, peer_val));
         val = has_peer ? combined : val;
     }
     auto first_lane = static_cast<lc_uint>(__ffs(mask) - 1);
-    return __shfl_sync(mask, val, first_lane);
+    return static_cast<T>(__shfl_sync(mask, val, first_lane));
 }
 
 template<typename T>
@@ -3368,6 +3376,13 @@ LC_WARP_REDUCE_BIT_SCALAR(and, short)
 LC_WARP_REDUCE_BIT_SCALAR(or, short)
 LC_WARP_REDUCE_BIT_SCALAR(xor, short)
 
+LC_WARP_REDUCE_BIT_SCALAR(and, ubyte)
+LC_WARP_REDUCE_BIT_SCALAR(or, ubyte)
+LC_WARP_REDUCE_BIT_SCALAR(xor, ubyte)
+LC_WARP_REDUCE_BIT_SCALAR(and, byte)
+LC_WARP_REDUCE_BIT_SCALAR(or, byte)
+LC_WARP_REDUCE_BIT_SCALAR(xor, byte)
+
 LC_WARP_REDUCE_BIT_SCALAR_FALLBACK(and, ulong)
 LC_WARP_REDUCE_BIT_SCALAR_FALLBACK(or, ulong)
 LC_WARP_REDUCE_BIT_SCALAR_FALLBACK(xor, ulong)
@@ -3401,6 +3416,24 @@ LC_WARP_REDUCE_BIT_VECTOR(xor, uint)
 LC_WARP_REDUCE_BIT_VECTOR(and, int)
 LC_WARP_REDUCE_BIT_VECTOR(or, int)
 LC_WARP_REDUCE_BIT_VECTOR(xor, int)
+LC_WARP_REDUCE_BIT_VECTOR(and, short)
+LC_WARP_REDUCE_BIT_VECTOR(or, short)
+LC_WARP_REDUCE_BIT_VECTOR(xor, short)
+LC_WARP_REDUCE_BIT_VECTOR(and, ushort)
+LC_WARP_REDUCE_BIT_VECTOR(or, ushort)
+LC_WARP_REDUCE_BIT_VECTOR(xor, ushort)
+LC_WARP_REDUCE_BIT_VECTOR(and, long)
+LC_WARP_REDUCE_BIT_VECTOR(or, long)
+LC_WARP_REDUCE_BIT_VECTOR(xor, long)
+LC_WARP_REDUCE_BIT_VECTOR(and, ulong)
+LC_WARP_REDUCE_BIT_VECTOR(or, ulong)
+LC_WARP_REDUCE_BIT_VECTOR(xor, ulong)
+LC_WARP_REDUCE_BIT_VECTOR(and, byte)
+LC_WARP_REDUCE_BIT_VECTOR(or, byte)
+LC_WARP_REDUCE_BIT_VECTOR(xor, byte)
+LC_WARP_REDUCE_BIT_VECTOR(and, ubyte)
+LC_WARP_REDUCE_BIT_VECTOR(or, ubyte)
+LC_WARP_REDUCE_BIT_VECTOR(xor, ubyte)
 
 #undef LC_WARP_REDUCE_BIT_VECTOR
 
@@ -3426,6 +3459,22 @@ LC_WARP_REDUCE_BIT_VECTOR(xor, int)
         : "=r"(ret));
     return ret;
 }
+
+#define LC_WARP_LANE_MASK_HELPER(name, ptx_sreg)                         \
+    [[nodiscard]] __device__ auto lc_warp_lane_mask_##name() noexcept {  \
+        lc_uint mask;                                                    \
+        asm("mov.u32 %0, " ptx_sreg ";" : "=r"(mask));                   \
+        /* CUDA subgroups have at most 32 lanes; keep unused lanes zero. */ \
+        return lc_make_uint4(mask, 0u, 0u, 0u);                          \
+    }
+
+LC_WARP_LANE_MASK_HELPER(eq, "%lanemask_eq")
+LC_WARP_LANE_MASK_HELPER(ge, "%lanemask_ge")
+LC_WARP_LANE_MASK_HELPER(gt, "%lanemask_gt")
+LC_WARP_LANE_MASK_HELPER(le, "%lanemask_le")
+LC_WARP_LANE_MASK_HELPER(lt, "%lanemask_lt")
+
+#undef LC_WARP_LANE_MASK_HELPER
 
 [[nodiscard]] __device__ auto lc_warp_prefix_count_bits(bool pred) noexcept {
     return lc_popcount(__ballot_sync(LC_WARP_ACTIVE_MASK, pred) & lc_warp_prefix_mask());
@@ -3464,6 +3513,8 @@ LC_WARP_REDUCE_BIT_VECTOR(xor, int)
     LC_WARP_READ_LANE_VECTOR4(T)
 
 LC_WARP_READ_LANE(bool)
+LC_WARP_READ_LANE(byte)
+LC_WARP_READ_LANE(ubyte)
 LC_WARP_READ_LANE(short)
 LC_WARP_READ_LANE(ushort)
 LC_WARP_READ_LANE(int)
@@ -3496,6 +3547,28 @@ LC_WARP_READ_LANE(double)// TODO
                             lc_warp_read_lane(m[1], i),
                             lc_warp_read_lane(m[2], i),
                             lc_warp_read_lane(m[3], i));
+}
+
+[[nodiscard]] __device__ auto lc_warp_read_lane(lc_bfloat16 v, lc_uint i) noexcept {
+    return lc_bfloat16::from_bits(lc_warp_read_lane(v.bits, i));
+}
+
+[[nodiscard]] __device__ auto lc_warp_read_lane(lc_bfloat162 v, lc_uint i) noexcept {
+    return lc_make_bfloat162(lc_warp_read_lane(v.x, i),
+                             lc_warp_read_lane(v.y, i));
+}
+
+[[nodiscard]] __device__ auto lc_warp_read_lane(lc_bfloat163 v, lc_uint i) noexcept {
+    return lc_make_bfloat163(lc_warp_read_lane(v.x, i),
+                             lc_warp_read_lane(v.y, i),
+                             lc_warp_read_lane(v.z, i));
+}
+
+[[nodiscard]] __device__ auto lc_warp_read_lane(lc_bfloat164 v, lc_uint i) noexcept {
+    return lc_make_bfloat164(lc_warp_read_lane(v.x, i),
+                             lc_warp_read_lane(v.y, i),
+                             lc_warp_read_lane(v.z, i),
+                             lc_warp_read_lane(v.w, i));
 }
 
 template<typename T>
@@ -3562,6 +3635,24 @@ template<typename T>
 [[nodiscard]] __device__ auto lc_warp_active_sum(lc_short x) noexcept {
     return static_cast<lc_short>(__reduce_add_sync(LC_WARP_ACTIVE_MASK, static_cast<lc_int>(x)));
 }
+[[nodiscard]] __device__ auto lc_warp_active_min(lc_ubyte x) noexcept {
+    return static_cast<lc_ubyte>(__reduce_min_sync(LC_WARP_ACTIVE_MASK, static_cast<lc_uint>(x)));
+}
+[[nodiscard]] __device__ auto lc_warp_active_max(lc_ubyte x) noexcept {
+    return static_cast<lc_ubyte>(__reduce_max_sync(LC_WARP_ACTIVE_MASK, static_cast<lc_uint>(x)));
+}
+[[nodiscard]] __device__ auto lc_warp_active_sum(lc_ubyte x) noexcept {
+    return static_cast<lc_ubyte>(__reduce_add_sync(LC_WARP_ACTIVE_MASK, static_cast<lc_uint>(x)));
+}
+[[nodiscard]] __device__ auto lc_warp_active_min(lc_byte x) noexcept {
+    return static_cast<lc_byte>(__reduce_min_sync(LC_WARP_ACTIVE_MASK, static_cast<lc_int>(x)));
+}
+[[nodiscard]] __device__ auto lc_warp_active_max(lc_byte x) noexcept {
+    return static_cast<lc_byte>(__reduce_max_sync(LC_WARP_ACTIVE_MASK, static_cast<lc_int>(x)));
+}
+[[nodiscard]] __device__ auto lc_warp_active_sum(lc_byte x) noexcept {
+    return static_cast<lc_byte>(__reduce_add_sync(LC_WARP_ACTIVE_MASK, static_cast<lc_int>(x)));
+}
 #else
 LC_WARP_ACTIVE_REDUCE_SCALAR(min, uint)
 LC_WARP_ACTIVE_REDUCE_SCALAR(max, uint)
@@ -3575,12 +3666,20 @@ LC_WARP_ACTIVE_REDUCE_SCALAR(sum, ushort)
 LC_WARP_ACTIVE_REDUCE_SCALAR(min, short)
 LC_WARP_ACTIVE_REDUCE_SCALAR(max, short)
 LC_WARP_ACTIVE_REDUCE_SCALAR(sum, short)
+LC_WARP_ACTIVE_REDUCE_SCALAR(min, ubyte)
+LC_WARP_ACTIVE_REDUCE_SCALAR(max, ubyte)
+LC_WARP_ACTIVE_REDUCE_SCALAR(sum, ubyte)
+LC_WARP_ACTIVE_REDUCE_SCALAR(min, byte)
+LC_WARP_ACTIVE_REDUCE_SCALAR(max, byte)
+LC_WARP_ACTIVE_REDUCE_SCALAR(sum, byte)
 #endif
 
 LC_WARP_ACTIVE_REDUCE_SCALAR(product, uint)
 LC_WARP_ACTIVE_REDUCE_SCALAR(product, int)
 LC_WARP_ACTIVE_REDUCE_SCALAR(product, ushort)
 LC_WARP_ACTIVE_REDUCE_SCALAR(product, short)
+LC_WARP_ACTIVE_REDUCE_SCALAR(product, ubyte)
+LC_WARP_ACTIVE_REDUCE_SCALAR(product, byte)
 LC_WARP_ACTIVE_REDUCE_SCALAR(min, ulong)
 LC_WARP_ACTIVE_REDUCE_SCALAR(max, ulong)
 LC_WARP_ACTIVE_REDUCE_SCALAR(sum, ulong)
@@ -3604,6 +3703,19 @@ LC_WARP_ACTIVE_REDUCE_SCALAR(sum, double)
 LC_WARP_ACTIVE_REDUCE_SCALAR(product, double)
 
 #undef LC_WARP_ACTIVE_REDUCE_SCALAR
+
+[[nodiscard]] __device__ auto lc_warp_active_min(lc_bfloat16 x) noexcept {
+    return lc_bfloat16{lc_warp_active_min(static_cast<lc_float>(x))};
+}
+[[nodiscard]] __device__ auto lc_warp_active_max(lc_bfloat16 x) noexcept {
+    return lc_bfloat16{lc_warp_active_max(static_cast<lc_float>(x))};
+}
+[[nodiscard]] __device__ auto lc_warp_active_sum(lc_bfloat16 x) noexcept {
+    return lc_bfloat16{lc_warp_active_sum(static_cast<lc_float>(x))};
+}
+[[nodiscard]] __device__ auto lc_warp_active_product(lc_bfloat16 x) noexcept {
+    return lc_bfloat16{lc_warp_active_product(static_cast<lc_float>(x))};
+}
 
 #define LC_WARP_ACTIVE_REDUCE_VECTOR2(op, T)                                  \
     [[nodiscard]] __device__ auto lc_warp_active_##op(lc_##T##2 v) noexcept { \
@@ -3644,11 +3756,14 @@ LC_WARP_ACTIVE_REDUCE(uint)
 LC_WARP_ACTIVE_REDUCE(int)
 LC_WARP_ACTIVE_REDUCE(ushort)
 LC_WARP_ACTIVE_REDUCE(short)
+LC_WARP_ACTIVE_REDUCE(ubyte)
+LC_WARP_ACTIVE_REDUCE(byte)
 LC_WARP_ACTIVE_REDUCE(ulong)
 LC_WARP_ACTIVE_REDUCE(long)
 LC_WARP_ACTIVE_REDUCE(float)
 LC_WARP_ACTIVE_REDUCE(half)
 LC_WARP_ACTIVE_REDUCE(double)// TODO
+LC_WARP_ACTIVE_REDUCE(bfloat16)
 
 #undef LC_WARP_ACTIVE_REDUCE_VECTOR2
 #undef LC_WARP_ACTIVE_REDUCE_VECTOR3
@@ -3666,16 +3781,27 @@ template<typename T, typename F>
 [[nodiscard]] __device__ auto lc_warp_prefix_reduce_impl(T x, T unit, F f) noexcept {
     auto mask = LC_WARP_ACTIVE_MASK;
     auto lane = lc_warp_lane_id();
-    auto result = unit;
-    // Exclusive scan over the sparse physical mask. Every active lane executes
-    // every shuffle; only the accumulation is lane-dependent.
-    for (auto source = 0u; source < lc_warp_size(); ++source) {
-        auto value = __shfl_sync(mask, x, source);
-        if (source < lane && (mask & (1u << source)) != 0u) {
-            result = f(result, value);
-        }
+    // Exclusive shift: each active lane receives its immediate active
+    // predecessor's value (or the identity unit). Then run a compressed
+    // Hillis-Steele doubling over active-lane ranks via fns.b32, which
+    // connects arbitrary sparse masks (e.g. {0, 1, 6}) without skipping
+    // inactive lanes. Every active lane executes every shuffle with the full
+    // active mask, so the scan is deadlock-free.
+    auto prev_peer = lc_fns(mask, lane, -2);
+    auto has_prev = prev_peer < 32u;
+    auto prev_src = has_prev ? prev_peer : lane;
+    auto shuffled_prev = static_cast<T>(__shfl_sync(mask, x, static_cast<lc_int>(prev_src)));
+    auto value = has_prev ? shuffled_prev : unit;
+    #pragma unroll
+    for (auto d = 1u; d < 32u; d <<= 1u) {
+        auto peer = lc_fns(mask, lane, -static_cast<lc_int>(d + 1u));
+        auto has_peer = peer < 32u;
+        auto peer_src = has_peer ? peer : lane;
+        auto peer_val = static_cast<T>(__shfl_sync(mask, value, static_cast<lc_int>(peer_src)));
+        auto combined = static_cast<T>(f(peer_val, value));
+        value = has_peer ? combined : value;
     }
-    return result;
+    return value;
 }
 
 template<typename T>
@@ -3728,17 +3854,1064 @@ LC_WARP_PREFIX_REDUCE(uint)
 LC_WARP_PREFIX_REDUCE(int)
 LC_WARP_PREFIX_REDUCE(ushort)
 LC_WARP_PREFIX_REDUCE(short)
+LC_WARP_PREFIX_REDUCE(ubyte)
+LC_WARP_PREFIX_REDUCE(byte)
 LC_WARP_PREFIX_REDUCE(ulong)
 LC_WARP_PREFIX_REDUCE(long)
 LC_WARP_PREFIX_REDUCE(float)
 LC_WARP_PREFIX_REDUCE(half)
 LC_WARP_PREFIX_REDUCE(double)// TODO
+[[nodiscard]] __device__ auto lc_warp_prefix_sum(lc_bfloat16 x) noexcept {
+    return lc_bfloat16{lc_warp_prefix_sum(static_cast<lc_float>(x))};
+}
+[[nodiscard]] __device__ auto lc_warp_prefix_product(lc_bfloat16 x) noexcept {
+    return lc_bfloat16{lc_warp_prefix_product(static_cast<lc_float>(x))};
+}
+LC_WARP_PREFIX_REDUCE_VECTOR2(sum, bfloat16)
+LC_WARP_PREFIX_REDUCE_VECTOR2(product, bfloat16)
+LC_WARP_PREFIX_REDUCE_VECTOR3(sum, bfloat16)
+LC_WARP_PREFIX_REDUCE_VECTOR3(product, bfloat16)
+LC_WARP_PREFIX_REDUCE_VECTOR4(sum, bfloat16)
+LC_WARP_PREFIX_REDUCE_VECTOR4(product, bfloat16)
 
 #undef LC_WARP_PREFIX_REDUCE_SCALAR
 #undef LC_WARP_PREFIX_REDUCE_VECTOR2
 #undef LC_WARP_PREFIX_REDUCE_VECTOR3
 #undef LC_WARP_PREFIX_REDUCE_VECTOR4
 #undef LC_WARP_PREFIX_REDUCE
+
+// ---------------------------------------------------------------------------
+// Extended subgroup / warp operations (Tier 1 & Tier 2).
+// ---------------------------------------------------------------------------
+
+__device__ inline void lc_sync_subgroup() noexcept {
+    __syncwarp(LC_WARP_ACTIVE_MASK);
+}
+
+[[nodiscard]] __device__ auto lc_warp_last_active_lane() noexcept -> lc_uint {
+    auto mask = LC_WARP_ACTIVE_MASK;
+    return mask == 0u ? 0u : (31u - static_cast<lc_uint>(__clz(mask)));
+}
+
+[[nodiscard]] __device__ auto lc_warp_ballot_find_msb(lc_uint4 mask) noexcept -> lc_uint {
+    return mask.x == 0u ? 0u : (31u - static_cast<lc_uint>(__clz(mask.x)));
+}
+
+[[nodiscard]] __device__ auto lc_warp_ballot_bit_extract(lc_uint4 mask, lc_uint lane) noexcept -> lc_bool {
+    return lane < 32u ? (((mask.x >> lane) & 1u) != 0u) : false;
+}
+
+[[nodiscard]] __device__ auto lc_warp_inverse_ballot(lc_uint4 mask) noexcept -> lc_bool {
+    auto lane = lc_warp_lane_id();
+    return ((mask.x >> lane) & 1u) != 0u;
+}
+
+[[nodiscard]] __device__ auto lc_warp_prefix_count_bits_inclusive(bool pred) noexcept -> lc_uint {
+    return lc_popcount(__ballot_sync(LC_WARP_ACTIVE_MASK, pred) & lc_warp_lane_mask_le().x);
+}
+
+// Broadcast / shuffle helpers.
+#define LC_WARP_SHUFFLE_SCALAR(T)                                                                             \
+    [[nodiscard]] __device__ auto lc_warp_broadcast(lc_##T x, lc_uint lane) noexcept {                        \
+        return static_cast<lc_##T>(__shfl_sync(LC_WARP_ACTIVE_MASK, x, static_cast<lc_int>(lane)));            \
+    }                                                                                                         \
+    [[nodiscard]] __device__ auto lc_warp_shuffle_xor(lc_##T x, lc_uint lane_mask) noexcept {                 \
+        return static_cast<lc_##T>(__shfl_xor_sync(LC_WARP_ACTIVE_MASK, x, static_cast<lc_int>(lane_mask)));   \
+    }                                                                                                         \
+    [[nodiscard]] __device__ auto lc_warp_shuffle_up(lc_##T x, lc_uint delta) noexcept {                      \
+        return static_cast<lc_##T>(__shfl_up_sync(LC_WARP_ACTIVE_MASK, x, delta));                            \
+    }                                                                                                         \
+    [[nodiscard]] __device__ auto lc_warp_shuffle_down(lc_##T x, lc_uint delta) noexcept {                    \
+        return static_cast<lc_##T>(__shfl_down_sync(LC_WARP_ACTIVE_MASK, x, delta));                          \
+    }
+
+LC_WARP_SHUFFLE_SCALAR(bool)
+LC_WARP_SHUFFLE_SCALAR(byte)
+LC_WARP_SHUFFLE_SCALAR(ubyte)
+LC_WARP_SHUFFLE_SCALAR(short)
+LC_WARP_SHUFFLE_SCALAR(ushort)
+LC_WARP_SHUFFLE_SCALAR(int)
+LC_WARP_SHUFFLE_SCALAR(uint)
+LC_WARP_SHUFFLE_SCALAR(long)
+LC_WARP_SHUFFLE_SCALAR(ulong)
+LC_WARP_SHUFFLE_SCALAR(half)
+LC_WARP_SHUFFLE_SCALAR(float)
+LC_WARP_SHUFFLE_SCALAR(double)
+
+[[nodiscard]] __device__ auto lc_warp_broadcast(lc_bfloat16 x, lc_uint lane) noexcept {
+    return lc_bfloat16::from_bits(
+        static_cast<lc_ushort>(__shfl_sync(LC_WARP_ACTIVE_MASK, x.bits, static_cast<lc_int>(lane))));
+}
+[[nodiscard]] __device__ auto lc_warp_shuffle_xor(lc_bfloat16 x, lc_uint lane_mask) noexcept {
+    return lc_bfloat16::from_bits(
+        static_cast<lc_ushort>(__shfl_xor_sync(LC_WARP_ACTIVE_MASK, x.bits, static_cast<lc_int>(lane_mask))));
+}
+[[nodiscard]] __device__ auto lc_warp_shuffle_up(lc_bfloat16 x, lc_uint delta) noexcept {
+    return lc_bfloat16::from_bits(
+        static_cast<lc_ushort>(__shfl_up_sync(LC_WARP_ACTIVE_MASK, x.bits, delta)));
+}
+[[nodiscard]] __device__ auto lc_warp_shuffle_down(lc_bfloat16 x, lc_uint delta) noexcept {
+    return lc_bfloat16::from_bits(
+        static_cast<lc_ushort>(__shfl_down_sync(LC_WARP_ACTIVE_MASK, x.bits, delta)));
+}
+
+#undef LC_WARP_SHUFFLE_SCALAR
+
+#define LC_WARP_SHUFFLE_VECTOR2_OP(op, T)                                                    \
+    [[nodiscard]] __device__ auto lc_warp_##op(lc_##T##2 v, lc_uint arg) noexcept {          \
+        return lc_make_##T##2(lc_warp_##op(v.x, arg), lc_warp_##op(v.y, arg));               \
+    }
+#define LC_WARP_SHUFFLE_VECTOR3_OP(op, T)                                                    \
+    [[nodiscard]] __device__ auto lc_warp_##op(lc_##T##3 v, lc_uint arg) noexcept {          \
+        return lc_make_##T##3(lc_warp_##op(v.x, arg), lc_warp_##op(v.y, arg),                \
+                              lc_warp_##op(v.z, arg));                                       \
+    }
+#define LC_WARP_SHUFFLE_VECTOR4_OP(op, T)                                                    \
+    [[nodiscard]] __device__ auto lc_warp_##op(lc_##T##4 v, lc_uint arg) noexcept {          \
+        return lc_make_##T##4(lc_warp_##op(v.x, arg), lc_warp_##op(v.y, arg),                \
+                              lc_warp_##op(v.z, arg), lc_warp_##op(v.w, arg));               \
+    }
+#define LC_WARP_SHUFFLE_VECTOR(T)                                                            \
+    LC_WARP_SHUFFLE_VECTOR2_OP(broadcast, T)                                                 \
+    LC_WARP_SHUFFLE_VECTOR3_OP(broadcast, T)                                                 \
+    LC_WARP_SHUFFLE_VECTOR4_OP(broadcast, T)                                                 \
+    LC_WARP_SHUFFLE_VECTOR2_OP(shuffle_xor, T)                                               \
+    LC_WARP_SHUFFLE_VECTOR3_OP(shuffle_xor, T)                                               \
+    LC_WARP_SHUFFLE_VECTOR4_OP(shuffle_xor, T)                                               \
+    LC_WARP_SHUFFLE_VECTOR2_OP(shuffle_up, T)                                                \
+    LC_WARP_SHUFFLE_VECTOR3_OP(shuffle_up, T)                                                \
+    LC_WARP_SHUFFLE_VECTOR4_OP(shuffle_up, T)                                                \
+    LC_WARP_SHUFFLE_VECTOR2_OP(shuffle_down, T)                                              \
+    LC_WARP_SHUFFLE_VECTOR3_OP(shuffle_down, T)                                              \
+    LC_WARP_SHUFFLE_VECTOR4_OP(shuffle_down, T)
+
+LC_WARP_SHUFFLE_VECTOR(bool)
+LC_WARP_SHUFFLE_VECTOR(byte)
+LC_WARP_SHUFFLE_VECTOR(ubyte)
+LC_WARP_SHUFFLE_VECTOR(short)
+LC_WARP_SHUFFLE_VECTOR(ushort)
+LC_WARP_SHUFFLE_VECTOR(int)
+LC_WARP_SHUFFLE_VECTOR(uint)
+LC_WARP_SHUFFLE_VECTOR(long)
+LC_WARP_SHUFFLE_VECTOR(ulong)
+LC_WARP_SHUFFLE_VECTOR(half)
+LC_WARP_SHUFFLE_VECTOR(bfloat16)
+LC_WARP_SHUFFLE_VECTOR(float)
+LC_WARP_SHUFFLE_VECTOR(double)
+
+#undef LC_WARP_SHUFFLE_VECTOR
+#undef LC_WARP_SHUFFLE_VECTOR4_OP
+#undef LC_WARP_SHUFFLE_VECTOR3_OP
+#undef LC_WARP_SHUFFLE_VECTOR2_OP
+
+// Shuffle-like matrix helpers.
+#define LC_WARP_MATRIX_UINT_OP(fn)                                                           \
+    [[nodiscard]] __device__ auto fn(lc_float2x2 m, lc_uint arg) noexcept {                  \
+        return lc_make_float2x2(fn(m[0], arg), fn(m[1], arg));                               \
+    }                                                                                        \
+    [[nodiscard]] __device__ auto fn(lc_float3x3 m, lc_uint arg) noexcept {                  \
+        return lc_make_float3x3(fn(m[0], arg), fn(m[1], arg), fn(m[2], arg));                \
+    }                                                                                        \
+    [[nodiscard]] __device__ auto fn(lc_float4x4 m, lc_uint arg) noexcept {                  \
+        return lc_make_float4x4(fn(m[0], arg), fn(m[1], arg),                                \
+                                fn(m[2], arg), fn(m[3], arg));                               \
+    }
+#define LC_WARP_MATRIX_UNARY_OP(fn)                                                          \
+    [[nodiscard]] __device__ auto fn(lc_float2x2 m) noexcept {                               \
+        return lc_make_float2x2(fn(m[0]), fn(m[1]));                                         \
+    }                                                                                        \
+    [[nodiscard]] __device__ auto fn(lc_float3x3 m) noexcept {                               \
+        return lc_make_float3x3(fn(m[0]), fn(m[1]), fn(m[2]));                               \
+    }                                                                                        \
+    [[nodiscard]] __device__ auto fn(lc_float4x4 m) noexcept {                               \
+        return lc_make_float4x4(fn(m[0]), fn(m[1]), fn(m[2]), fn(m[3]));                     \
+    }
+
+LC_WARP_MATRIX_UINT_OP(lc_warp_broadcast)
+LC_WARP_MATRIX_UINT_OP(lc_warp_shuffle_xor)
+LC_WARP_MATRIX_UINT_OP(lc_warp_shuffle_up)
+LC_WARP_MATRIX_UINT_OP(lc_warp_shuffle_down)
+
+// Inclusive prefix scans.
+#define LC_WARP_PREFIX_INCLUSIVE_SCALAR(op, T, oper)                                        \
+    [[nodiscard]] __device__ auto lc_warp_prefix_##op##_inclusive(lc_##T x) noexcept {      \
+        return static_cast<lc_##T>(lc_warp_prefix_##op(x) oper x);                          \
+    }
+#define LC_WARP_PREFIX_INCLUSIVE(T)                                                         \
+    LC_WARP_PREFIX_INCLUSIVE_SCALAR(sum, T, +)                                              \
+    LC_WARP_PREFIX_INCLUSIVE_SCALAR(product, T, *)
+
+LC_WARP_PREFIX_INCLUSIVE(uint)
+LC_WARP_PREFIX_INCLUSIVE(int)
+LC_WARP_PREFIX_INCLUSIVE(ushort)
+LC_WARP_PREFIX_INCLUSIVE(short)
+LC_WARP_PREFIX_INCLUSIVE(ubyte)
+LC_WARP_PREFIX_INCLUSIVE(byte)
+LC_WARP_PREFIX_INCLUSIVE(ulong)
+LC_WARP_PREFIX_INCLUSIVE(long)
+LC_WARP_PREFIX_INCLUSIVE(float)
+LC_WARP_PREFIX_INCLUSIVE(half)
+LC_WARP_PREFIX_INCLUSIVE(double)
+
+#undef LC_WARP_PREFIX_INCLUSIVE
+#undef LC_WARP_PREFIX_INCLUSIVE_SCALAR
+
+[[nodiscard]] __device__ auto lc_warp_prefix_sum_inclusive(lc_bfloat16 x) noexcept {
+    return lc_bfloat16{lc_warp_prefix_sum_inclusive(static_cast<lc_float>(x))};
+}
+[[nodiscard]] __device__ auto lc_warp_prefix_product_inclusive(lc_bfloat16 x) noexcept {
+    return lc_bfloat16{lc_warp_prefix_product_inclusive(static_cast<lc_float>(x))};
+}
+
+#define LC_WARP_PREFIX_INCLUSIVE_VECTOR2(op, T)                                             \
+    [[nodiscard]] __device__ auto lc_warp_prefix_##op##_inclusive(lc_##T##2 v) noexcept {   \
+        return lc_make_##T##2(lc_warp_prefix_##op##_inclusive(v.x),                         \
+                              lc_warp_prefix_##op##_inclusive(v.y));                        \
+    }
+#define LC_WARP_PREFIX_INCLUSIVE_VECTOR3(op, T)                                             \
+    [[nodiscard]] __device__ auto lc_warp_prefix_##op##_inclusive(lc_##T##3 v) noexcept {   \
+        return lc_make_##T##3(lc_warp_prefix_##op##_inclusive(v.x),                         \
+                              lc_warp_prefix_##op##_inclusive(v.y),                         \
+                              lc_warp_prefix_##op##_inclusive(v.z));                        \
+    }
+#define LC_WARP_PREFIX_INCLUSIVE_VECTOR4(op, T)                                             \
+    [[nodiscard]] __device__ auto lc_warp_prefix_##op##_inclusive(lc_##T##4 v) noexcept {   \
+        return lc_make_##T##4(lc_warp_prefix_##op##_inclusive(v.x),                         \
+                              lc_warp_prefix_##op##_inclusive(v.y),                         \
+                              lc_warp_prefix_##op##_inclusive(v.z),                         \
+                              lc_warp_prefix_##op##_inclusive(v.w));                        \
+    }
+#define LC_WARP_PREFIX_INCLUSIVE_VECTOR(T)                                                  \
+    LC_WARP_PREFIX_INCLUSIVE_VECTOR2(sum, T)                                                \
+    LC_WARP_PREFIX_INCLUSIVE_VECTOR3(sum, T)                                                \
+    LC_WARP_PREFIX_INCLUSIVE_VECTOR4(sum, T)                                                \
+    LC_WARP_PREFIX_INCLUSIVE_VECTOR2(product, T)                                            \
+    LC_WARP_PREFIX_INCLUSIVE_VECTOR3(product, T)                                            \
+    LC_WARP_PREFIX_INCLUSIVE_VECTOR4(product, T)
+
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(uint)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(int)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(ushort)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(short)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(ubyte)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(byte)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(ulong)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(long)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(float)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(half)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(bfloat16)
+LC_WARP_PREFIX_INCLUSIVE_VECTOR(double)
+
+#undef LC_WARP_PREFIX_INCLUSIVE_VECTOR
+#undef LC_WARP_PREFIX_INCLUSIVE_VECTOR4
+#undef LC_WARP_PREFIX_INCLUSIVE_VECTOR3
+#undef LC_WARP_PREFIX_INCLUSIVE_VECTOR2
+
+// Partitioned / multi-prefix scans (exclusive prefix within the partition mask).
+template<typename T, typename F>
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_impl(T x, lc_uint4 partition, T unit, F f) noexcept {
+    auto active = LC_WARP_ACTIVE_MASK;
+    auto lane = lc_warp_lane_id();
+    auto self_in_seg = (partition.x & (1u << lane)) != 0u;
+    auto seg = active & partition.x;
+    auto base = self_in_seg ? lane : 0u;
+    auto prev_peer = lc_fns(seg, base, -2);
+    auto has_prev = self_in_seg && prev_peer < 32u;
+    auto src = has_prev ? prev_peer : lane;
+    auto prev_val = static_cast<T>(__shfl_sync(active, x, static_cast<lc_int>(src)));
+    auto value = has_prev ? prev_val : unit;
+    #pragma unroll
+    for (auto d = 1u; d < 32u; d <<= 1u) {
+        auto peer = lc_fns(seg, base, -static_cast<lc_int>(d + 1u));
+        auto has_peer = self_in_seg && peer < 32u;
+        auto peer_src = has_peer ? peer : lane;
+        auto peer_val = static_cast<T>(__shfl_sync(active, value, static_cast<lc_int>(peer_src)));
+        auto combined = static_cast<T>(f(peer_val, value));
+        value = has_peer ? combined : value;
+    }
+    return value;
+}
+
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_sum_impl(T x, lc_uint4 partition) noexcept {
+    return lc_warp_multi_prefix_impl<T>(
+        x, partition, static_cast<T>(0),
+        [](T a, T b) noexcept { return a + b; });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_product_impl(T x, lc_uint4 partition) noexcept {
+    return lc_warp_multi_prefix_impl<T>(
+        x, partition, static_cast<T>(1),
+        [](T a, T b) noexcept { return a * b; });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_bit_and_impl(T x, lc_uint4 partition) noexcept {
+    return lc_warp_multi_prefix_impl<T>(
+        x, partition, static_cast<T>(-1),
+        [](T a, T b) noexcept { return lc_bit_and(a, b); });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_bit_or_impl(T x, lc_uint4 partition) noexcept {
+    return lc_warp_multi_prefix_impl<T>(
+        x, partition, static_cast<T>(0),
+        [](T a, T b) noexcept { return lc_bit_or(a, b); });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_bit_xor_impl(T x, lc_uint4 partition) noexcept {
+    return lc_warp_multi_prefix_impl<T>(
+        x, partition, static_cast<T>(0),
+        [](T a, T b) noexcept { return lc_bit_xor(a, b); });
+}
+
+#define LC_WARP_MULTI_PREFIX_SCALAR(op, T)                                                  \
+    [[nodiscard]] __device__ auto lc_warp_multi_prefix_##op(lc_##T x, lc_uint4 partition) noexcept { \
+        return lc_warp_multi_prefix_##op##_impl<lc_##T>(x, partition);                      \
+    }
+
+LC_WARP_MULTI_PREFIX_SCALAR(sum, uint)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, int)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, ushort)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, short)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, ubyte)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, byte)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, ulong)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, long)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, float)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, half)
+LC_WARP_MULTI_PREFIX_SCALAR(sum, double)
+LC_WARP_MULTI_PREFIX_SCALAR(product, uint)
+LC_WARP_MULTI_PREFIX_SCALAR(product, int)
+LC_WARP_MULTI_PREFIX_SCALAR(product, ushort)
+LC_WARP_MULTI_PREFIX_SCALAR(product, short)
+LC_WARP_MULTI_PREFIX_SCALAR(product, ubyte)
+LC_WARP_MULTI_PREFIX_SCALAR(product, byte)
+LC_WARP_MULTI_PREFIX_SCALAR(product, ulong)
+LC_WARP_MULTI_PREFIX_SCALAR(product, long)
+LC_WARP_MULTI_PREFIX_SCALAR(product, float)
+LC_WARP_MULTI_PREFIX_SCALAR(product, half)
+LC_WARP_MULTI_PREFIX_SCALAR(product, double)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_and, uint)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_and, int)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_and, ushort)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_and, short)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_and, ubyte)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_and, byte)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_and, ulong)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_and, long)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_or, uint)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_or, int)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_or, ushort)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_or, short)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_or, ubyte)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_or, byte)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_or, ulong)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_or, long)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_xor, uint)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_xor, int)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_xor, ushort)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_xor, short)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_xor, ubyte)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_xor, byte)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_xor, ulong)
+LC_WARP_MULTI_PREFIX_SCALAR(bit_xor, long)
+
+#undef LC_WARP_MULTI_PREFIX_SCALAR
+
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_sum(lc_bfloat16 x, lc_uint4 partition) noexcept {
+    return lc_bfloat16{lc_warp_multi_prefix_sum(static_cast<lc_float>(x), partition)};
+}
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_product(lc_bfloat16 x, lc_uint4 partition) noexcept {
+    return lc_bfloat16{lc_warp_multi_prefix_product(static_cast<lc_float>(x), partition)};
+}
+
+#define LC_WARP_MULTI_PREFIX_VECTOR2(op, T)                                                 \
+    [[nodiscard]] __device__ auto lc_warp_multi_prefix_##op(lc_##T##2 v, lc_uint4 partition) noexcept { \
+        return lc_make_##T##2(lc_warp_multi_prefix_##op(v.x, partition),                    \
+                              lc_warp_multi_prefix_##op(v.y, partition));                   \
+    }
+#define LC_WARP_MULTI_PREFIX_VECTOR3(op, T)                                                 \
+    [[nodiscard]] __device__ auto lc_warp_multi_prefix_##op(lc_##T##3 v, lc_uint4 partition) noexcept { \
+        return lc_make_##T##3(lc_warp_multi_prefix_##op(v.x, partition),                    \
+                              lc_warp_multi_prefix_##op(v.y, partition),                    \
+                              lc_warp_multi_prefix_##op(v.z, partition));                   \
+    }
+#define LC_WARP_MULTI_PREFIX_VECTOR4(op, T)                                                 \
+    [[nodiscard]] __device__ auto lc_warp_multi_prefix_##op(lc_##T##4 v, lc_uint4 partition) noexcept { \
+        return lc_make_##T##4(lc_warp_multi_prefix_##op(v.x, partition),                    \
+                              lc_warp_multi_prefix_##op(v.y, partition),                    \
+                              lc_warp_multi_prefix_##op(v.z, partition),                    \
+                              lc_warp_multi_prefix_##op(v.w, partition));                   \
+    }
+#define LC_WARP_MULTI_PREFIX_VECTOR_TYPE(T)                                                 \
+    LC_WARP_MULTI_PREFIX_VECTOR2(sum, T)                                                    \
+    LC_WARP_MULTI_PREFIX_VECTOR3(sum, T)                                                    \
+    LC_WARP_MULTI_PREFIX_VECTOR4(sum, T)                                                    \
+    LC_WARP_MULTI_PREFIX_VECTOR2(product, T)                                                \
+    LC_WARP_MULTI_PREFIX_VECTOR3(product, T)                                                \
+    LC_WARP_MULTI_PREFIX_VECTOR4(product, T)
+
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(uint)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(int)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(ushort)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(short)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(ubyte)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(byte)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(ulong)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(long)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(float)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(half)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(bfloat16)
+LC_WARP_MULTI_PREFIX_VECTOR_TYPE(double)
+
+#undef LC_WARP_MULTI_PREFIX_VECTOR_TYPE
+
+#define LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(T)                                             \
+    LC_WARP_MULTI_PREFIX_VECTOR2(bit_and, T)                                                \
+    LC_WARP_MULTI_PREFIX_VECTOR3(bit_and, T)                                                \
+    LC_WARP_MULTI_PREFIX_VECTOR4(bit_and, T)                                                \
+    LC_WARP_MULTI_PREFIX_VECTOR2(bit_or, T)                                                 \
+    LC_WARP_MULTI_PREFIX_VECTOR3(bit_or, T)                                                 \
+    LC_WARP_MULTI_PREFIX_VECTOR4(bit_or, T)                                                 \
+    LC_WARP_MULTI_PREFIX_VECTOR2(bit_xor, T)                                                \
+    LC_WARP_MULTI_PREFIX_VECTOR3(bit_xor, T)                                                \
+    LC_WARP_MULTI_PREFIX_VECTOR4(bit_xor, T)
+
+LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(uint)
+LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(int)
+LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(ushort)
+LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(short)
+LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(ubyte)
+LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(byte)
+LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(ulong)
+LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE(long)
+
+#undef LC_WARP_MULTI_PREFIX_BIT_VECTOR_TYPE
+#undef LC_WARP_MULTI_PREFIX_VECTOR4
+#undef LC_WARP_MULTI_PREFIX_VECTOR3
+#undef LC_WARP_MULTI_PREFIX_VECTOR2
+
+[[nodiscard]] __device__ auto lc_warp_multi_prefix_count_bits(bool pred, lc_uint4 partition) noexcept -> lc_uint {
+    auto active = LC_WARP_ACTIVE_MASK;
+    return lc_popcount(__ballot_sync(active, pred) & partition.x & lc_warp_lane_mask_lt().x);
+}
+
+// Clustered reductions.
+template<typename T, typename F>
+[[nodiscard]] __device__ auto lc_warp_clustered_reduce_impl(T x, lc_uint cluster_size, F f) noexcept {
+    auto active = LC_WARP_ACTIVE_MASK;
+    auto lane = lc_warp_lane_id();
+    lc_uint cluster_mask;
+    if (cluster_size == 0u || cluster_size >= 32u) {
+        cluster_mask = active;
+    } else {
+        auto cluster_bits = (1u << cluster_size) - 1u;
+        auto cluster_base = lane & ~(cluster_size - 1u);
+        cluster_mask = active & (cluster_bits << cluster_base);
+    }
+    auto val = x;
+    #pragma unroll
+    for (auto d = 1u; d < 32u; d <<= 1u) {
+        auto peer = lc_fns(cluster_mask, lane, static_cast<lc_int>(d + 1u));
+        auto has_peer = peer < 32u;
+        auto peer_val = static_cast<T>(__shfl_sync(
+            active, val, static_cast<lc_int>(has_peer ? peer : lane)));
+        auto combined = static_cast<T>(f(val, peer_val));
+        val = has_peer ? combined : val;
+    }
+    auto first_lane = static_cast<lc_uint>(__ffs(cluster_mask) - 1u);
+    return static_cast<T>(__shfl_sync(active, val, static_cast<lc_int>(first_lane)));
+}
+
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_clustered_sum_impl(T x, lc_uint cluster_size) noexcept {
+    return lc_warp_clustered_reduce_impl(
+        x, cluster_size, [](T a, T b) noexcept { return a + b; });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_clustered_product_impl(T x, lc_uint cluster_size) noexcept {
+    return lc_warp_clustered_reduce_impl(
+        x, cluster_size, [](T a, T b) noexcept { return a * b; });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_clustered_min_impl(T x, lc_uint cluster_size) noexcept {
+    return lc_warp_clustered_reduce_impl(
+        x, cluster_size, [](T a, T b) noexcept { return lc_min(a, b); });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_clustered_max_impl(T x, lc_uint cluster_size) noexcept {
+    return lc_warp_clustered_reduce_impl(
+        x, cluster_size, [](T a, T b) noexcept { return lc_max(a, b); });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_clustered_bit_and_impl(T x, lc_uint cluster_size) noexcept {
+    return lc_warp_clustered_reduce_impl(
+        x, cluster_size, [](T a, T b) noexcept { return lc_bit_and(a, b); });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_clustered_bit_or_impl(T x, lc_uint cluster_size) noexcept {
+    return lc_warp_clustered_reduce_impl(
+        x, cluster_size, [](T a, T b) noexcept { return lc_bit_or(a, b); });
+}
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_clustered_bit_xor_impl(T x, lc_uint cluster_size) noexcept {
+    return lc_warp_clustered_reduce_impl(
+        x, cluster_size, [](T a, T b) noexcept { return lc_bit_xor(a, b); });
+}
+
+#define LC_WARP_CLUSTERED_SCALAR(op, T)                                                     \
+    [[nodiscard]] __device__ auto lc_warp_clustered_##op(lc_##T x, lc_uint cluster_size) noexcept { \
+        return lc_warp_clustered_##op##_impl<lc_##T>(x, cluster_size);                      \
+    }
+
+LC_WARP_CLUSTERED_SCALAR(sum, uint)
+LC_WARP_CLUSTERED_SCALAR(sum, int)
+LC_WARP_CLUSTERED_SCALAR(sum, ushort)
+LC_WARP_CLUSTERED_SCALAR(sum, short)
+LC_WARP_CLUSTERED_SCALAR(sum, ubyte)
+LC_WARP_CLUSTERED_SCALAR(sum, byte)
+LC_WARP_CLUSTERED_SCALAR(sum, ulong)
+LC_WARP_CLUSTERED_SCALAR(sum, long)
+LC_WARP_CLUSTERED_SCALAR(sum, float)
+LC_WARP_CLUSTERED_SCALAR(sum, half)
+LC_WARP_CLUSTERED_SCALAR(sum, double)
+LC_WARP_CLUSTERED_SCALAR(product, uint)
+LC_WARP_CLUSTERED_SCALAR(product, int)
+LC_WARP_CLUSTERED_SCALAR(product, ushort)
+LC_WARP_CLUSTERED_SCALAR(product, short)
+LC_WARP_CLUSTERED_SCALAR(product, ubyte)
+LC_WARP_CLUSTERED_SCALAR(product, byte)
+LC_WARP_CLUSTERED_SCALAR(product, ulong)
+LC_WARP_CLUSTERED_SCALAR(product, long)
+LC_WARP_CLUSTERED_SCALAR(product, float)
+LC_WARP_CLUSTERED_SCALAR(product, half)
+LC_WARP_CLUSTERED_SCALAR(product, double)
+LC_WARP_CLUSTERED_SCALAR(min, uint)
+LC_WARP_CLUSTERED_SCALAR(min, int)
+LC_WARP_CLUSTERED_SCALAR(min, ushort)
+LC_WARP_CLUSTERED_SCALAR(min, short)
+LC_WARP_CLUSTERED_SCALAR(min, ubyte)
+LC_WARP_CLUSTERED_SCALAR(min, byte)
+LC_WARP_CLUSTERED_SCALAR(min, ulong)
+LC_WARP_CLUSTERED_SCALAR(min, long)
+LC_WARP_CLUSTERED_SCALAR(min, float)
+LC_WARP_CLUSTERED_SCALAR(min, half)
+LC_WARP_CLUSTERED_SCALAR(min, double)
+LC_WARP_CLUSTERED_SCALAR(max, uint)
+LC_WARP_CLUSTERED_SCALAR(max, int)
+LC_WARP_CLUSTERED_SCALAR(max, ushort)
+LC_WARP_CLUSTERED_SCALAR(max, short)
+LC_WARP_CLUSTERED_SCALAR(max, ubyte)
+LC_WARP_CLUSTERED_SCALAR(max, byte)
+LC_WARP_CLUSTERED_SCALAR(max, ulong)
+LC_WARP_CLUSTERED_SCALAR(max, long)
+LC_WARP_CLUSTERED_SCALAR(max, float)
+LC_WARP_CLUSTERED_SCALAR(max, half)
+LC_WARP_CLUSTERED_SCALAR(max, double)
+LC_WARP_CLUSTERED_SCALAR(bit_and, uint)
+LC_WARP_CLUSTERED_SCALAR(bit_and, int)
+LC_WARP_CLUSTERED_SCALAR(bit_and, ushort)
+LC_WARP_CLUSTERED_SCALAR(bit_and, short)
+LC_WARP_CLUSTERED_SCALAR(bit_and, ubyte)
+LC_WARP_CLUSTERED_SCALAR(bit_and, byte)
+LC_WARP_CLUSTERED_SCALAR(bit_and, ulong)
+LC_WARP_CLUSTERED_SCALAR(bit_and, long)
+LC_WARP_CLUSTERED_SCALAR(bit_or, uint)
+LC_WARP_CLUSTERED_SCALAR(bit_or, int)
+LC_WARP_CLUSTERED_SCALAR(bit_or, ushort)
+LC_WARP_CLUSTERED_SCALAR(bit_or, short)
+LC_WARP_CLUSTERED_SCALAR(bit_or, ubyte)
+LC_WARP_CLUSTERED_SCALAR(bit_or, byte)
+LC_WARP_CLUSTERED_SCALAR(bit_or, ulong)
+LC_WARP_CLUSTERED_SCALAR(bit_or, long)
+LC_WARP_CLUSTERED_SCALAR(bit_xor, uint)
+LC_WARP_CLUSTERED_SCALAR(bit_xor, int)
+LC_WARP_CLUSTERED_SCALAR(bit_xor, ushort)
+LC_WARP_CLUSTERED_SCALAR(bit_xor, short)
+LC_WARP_CLUSTERED_SCALAR(bit_xor, ubyte)
+LC_WARP_CLUSTERED_SCALAR(bit_xor, byte)
+LC_WARP_CLUSTERED_SCALAR(bit_xor, ulong)
+LC_WARP_CLUSTERED_SCALAR(bit_xor, long)
+
+#undef LC_WARP_CLUSTERED_SCALAR
+
+[[nodiscard]] __device__ auto lc_warp_clustered_sum(lc_bfloat16 x, lc_uint cluster_size) noexcept {
+    return lc_bfloat16{lc_warp_clustered_sum(static_cast<lc_float>(x), cluster_size)};
+}
+[[nodiscard]] __device__ auto lc_warp_clustered_product(lc_bfloat16 x, lc_uint cluster_size) noexcept {
+    return lc_bfloat16{lc_warp_clustered_product(static_cast<lc_float>(x), cluster_size)};
+}
+[[nodiscard]] __device__ auto lc_warp_clustered_min(lc_bfloat16 x, lc_uint cluster_size) noexcept {
+    return lc_bfloat16{lc_warp_clustered_min(static_cast<lc_float>(x), cluster_size)};
+}
+[[nodiscard]] __device__ auto lc_warp_clustered_max(lc_bfloat16 x, lc_uint cluster_size) noexcept {
+    return lc_bfloat16{lc_warp_clustered_max(static_cast<lc_float>(x), cluster_size)};
+}
+
+#define LC_WARP_CLUSTERED_VECTOR2(op, T)                                                    \
+    [[nodiscard]] __device__ auto lc_warp_clustered_##op(lc_##T##2 v, lc_uint cluster_size) noexcept { \
+        return lc_make_##T##2(lc_warp_clustered_##op(v.x, cluster_size),                    \
+                              lc_warp_clustered_##op(v.y, cluster_size));                   \
+    }
+#define LC_WARP_CLUSTERED_VECTOR3(op, T)                                                    \
+    [[nodiscard]] __device__ auto lc_warp_clustered_##op(lc_##T##3 v, lc_uint cluster_size) noexcept { \
+        return lc_make_##T##3(lc_warp_clustered_##op(v.x, cluster_size),                    \
+                              lc_warp_clustered_##op(v.y, cluster_size),                    \
+                              lc_warp_clustered_##op(v.z, cluster_size));                   \
+    }
+#define LC_WARP_CLUSTERED_VECTOR4(op, T)                                                    \
+    [[nodiscard]] __device__ auto lc_warp_clustered_##op(lc_##T##4 v, lc_uint cluster_size) noexcept { \
+        return lc_make_##T##4(lc_warp_clustered_##op(v.x, cluster_size),                    \
+                              lc_warp_clustered_##op(v.y, cluster_size),                    \
+                              lc_warp_clustered_##op(v.z, cluster_size),                    \
+                              lc_warp_clustered_##op(v.w, cluster_size));                   \
+    }
+#define LC_WARP_CLUSTERED_VECTOR_TYPE(T)                                                    \
+    LC_WARP_CLUSTERED_VECTOR2(sum, T)                                                       \
+    LC_WARP_CLUSTERED_VECTOR3(sum, T)                                                       \
+    LC_WARP_CLUSTERED_VECTOR4(sum, T)                                                       \
+    LC_WARP_CLUSTERED_VECTOR2(product, T)                                                   \
+    LC_WARP_CLUSTERED_VECTOR3(product, T)                                                   \
+    LC_WARP_CLUSTERED_VECTOR4(product, T)                                                   \
+    LC_WARP_CLUSTERED_VECTOR2(min, T)                                                       \
+    LC_WARP_CLUSTERED_VECTOR3(min, T)                                                       \
+    LC_WARP_CLUSTERED_VECTOR4(min, T)                                                       \
+    LC_WARP_CLUSTERED_VECTOR2(max, T)                                                       \
+    LC_WARP_CLUSTERED_VECTOR3(max, T)                                                       \
+    LC_WARP_CLUSTERED_VECTOR4(max, T)
+
+LC_WARP_CLUSTERED_VECTOR_TYPE(uint)
+LC_WARP_CLUSTERED_VECTOR_TYPE(int)
+LC_WARP_CLUSTERED_VECTOR_TYPE(ushort)
+LC_WARP_CLUSTERED_VECTOR_TYPE(short)
+LC_WARP_CLUSTERED_VECTOR_TYPE(ubyte)
+LC_WARP_CLUSTERED_VECTOR_TYPE(byte)
+LC_WARP_CLUSTERED_VECTOR_TYPE(ulong)
+LC_WARP_CLUSTERED_VECTOR_TYPE(long)
+LC_WARP_CLUSTERED_VECTOR_TYPE(float)
+LC_WARP_CLUSTERED_VECTOR_TYPE(half)
+LC_WARP_CLUSTERED_VECTOR_TYPE(bfloat16)
+LC_WARP_CLUSTERED_VECTOR_TYPE(double)
+
+#undef LC_WARP_CLUSTERED_VECTOR_TYPE
+
+#define LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(T)                                                \
+    LC_WARP_CLUSTERED_VECTOR2(bit_and, T)                                                   \
+    LC_WARP_CLUSTERED_VECTOR3(bit_and, T)                                                   \
+    LC_WARP_CLUSTERED_VECTOR4(bit_and, T)                                                   \
+    LC_WARP_CLUSTERED_VECTOR2(bit_or, T)                                                    \
+    LC_WARP_CLUSTERED_VECTOR3(bit_or, T)                                                    \
+    LC_WARP_CLUSTERED_VECTOR4(bit_or, T)                                                    \
+    LC_WARP_CLUSTERED_VECTOR2(bit_xor, T)                                                   \
+    LC_WARP_CLUSTERED_VECTOR3(bit_xor, T)                                                   \
+    LC_WARP_CLUSTERED_VECTOR4(bit_xor, T)
+
+LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(uint)
+LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(int)
+LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(ushort)
+LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(short)
+LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(ubyte)
+LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(byte)
+LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(ulong)
+LC_WARP_CLUSTERED_BIT_VECTOR_TYPE(long)
+
+#undef LC_WARP_CLUSTERED_BIT_VECTOR_TYPE
+#undef LC_WARP_CLUSTERED_VECTOR4
+#undef LC_WARP_CLUSTERED_VECTOR3
+#undef LC_WARP_CLUSTERED_VECTOR2
+
+// Quad operations.
+[[nodiscard]] __device__ auto lc_quad_read_lane_source(lc_uint lane_in_quad) noexcept {
+    return (lc_warp_lane_id() & ~3u) | (lane_in_quad & 3u);
+}
+
+#define LC_QUAD_READ_LANE_SCALAR(T)                                                         \
+    [[nodiscard]] __device__ auto lc_quad_read_lane_at(lc_##T x, lc_uint lane_in_quad) noexcept { \
+        auto src = lc_quad_read_lane_source(lane_in_quad);                                  \
+        return static_cast<lc_##T>(__shfl_sync(LC_WARP_ACTIVE_MASK, x, static_cast<lc_int>(src))); \
+    }
+
+LC_QUAD_READ_LANE_SCALAR(bool)
+LC_QUAD_READ_LANE_SCALAR(byte)
+LC_QUAD_READ_LANE_SCALAR(ubyte)
+LC_QUAD_READ_LANE_SCALAR(short)
+LC_QUAD_READ_LANE_SCALAR(ushort)
+LC_QUAD_READ_LANE_SCALAR(int)
+LC_QUAD_READ_LANE_SCALAR(uint)
+LC_QUAD_READ_LANE_SCALAR(long)
+LC_QUAD_READ_LANE_SCALAR(ulong)
+LC_QUAD_READ_LANE_SCALAR(half)
+LC_QUAD_READ_LANE_SCALAR(float)
+LC_QUAD_READ_LANE_SCALAR(double)
+
+#undef LC_QUAD_READ_LANE_SCALAR
+
+[[nodiscard]] __device__ auto lc_quad_read_lane_at(lc_bfloat16 x, lc_uint lane_in_quad) noexcept {
+    auto src = lc_quad_read_lane_source(lane_in_quad);
+    return lc_bfloat16::from_bits(
+        static_cast<lc_ushort>(__shfl_sync(LC_WARP_ACTIVE_MASK, x.bits, static_cast<lc_int>(src))));
+}
+
+#define LC_QUAD_SWAP_SCALAR(T)                                                              \
+    [[nodiscard]] __device__ auto lc_quad_swap_x(lc_##T x) noexcept {                       \
+        return static_cast<lc_##T>(__shfl_xor_sync(LC_WARP_ACTIVE_MASK, x, 1));             \
+    }                                                                                       \
+    [[nodiscard]] __device__ auto lc_quad_swap_y(lc_##T x) noexcept {                       \
+        return static_cast<lc_##T>(__shfl_xor_sync(LC_WARP_ACTIVE_MASK, x, 2));             \
+    }                                                                                       \
+    [[nodiscard]] __device__ auto lc_quad_swap_diagonal(lc_##T x) noexcept {                \
+        return static_cast<lc_##T>(__shfl_xor_sync(LC_WARP_ACTIVE_MASK, x, 3));             \
+    }
+
+LC_QUAD_SWAP_SCALAR(bool)
+LC_QUAD_SWAP_SCALAR(byte)
+LC_QUAD_SWAP_SCALAR(ubyte)
+LC_QUAD_SWAP_SCALAR(short)
+LC_QUAD_SWAP_SCALAR(ushort)
+LC_QUAD_SWAP_SCALAR(int)
+LC_QUAD_SWAP_SCALAR(uint)
+LC_QUAD_SWAP_SCALAR(long)
+LC_QUAD_SWAP_SCALAR(ulong)
+LC_QUAD_SWAP_SCALAR(half)
+LC_QUAD_SWAP_SCALAR(float)
+LC_QUAD_SWAP_SCALAR(double)
+
+#undef LC_QUAD_SWAP_SCALAR
+
+[[nodiscard]] __device__ auto lc_quad_swap_x(lc_bfloat16 x) noexcept {
+    return lc_bfloat16::from_bits(static_cast<lc_ushort>(__shfl_xor_sync(LC_WARP_ACTIVE_MASK, x.bits, 1)));
+}
+[[nodiscard]] __device__ auto lc_quad_swap_y(lc_bfloat16 x) noexcept {
+    return lc_bfloat16::from_bits(static_cast<lc_ushort>(__shfl_xor_sync(LC_WARP_ACTIVE_MASK, x.bits, 2)));
+}
+[[nodiscard]] __device__ auto lc_quad_swap_diagonal(lc_bfloat16 x) noexcept {
+    return lc_bfloat16::from_bits(static_cast<lc_ushort>(__shfl_xor_sync(LC_WARP_ACTIVE_MASK, x.bits, 3)));
+}
+
+#define LC_QUAD_VECTOR2_READ(T)                                                             \
+    [[nodiscard]] __device__ auto lc_quad_read_lane_at(lc_##T##2 v, lc_uint lane_in_quad) noexcept { \
+        return lc_make_##T##2(lc_quad_read_lane_at(v.x, lane_in_quad),                      \
+                              lc_quad_read_lane_at(v.y, lane_in_quad));                      \
+    }
+#define LC_QUAD_VECTOR3_READ(T)                                                             \
+    [[nodiscard]] __device__ auto lc_quad_read_lane_at(lc_##T##3 v, lc_uint lane_in_quad) noexcept { \
+        return lc_make_##T##3(lc_quad_read_lane_at(v.x, lane_in_quad),                      \
+                              lc_quad_read_lane_at(v.y, lane_in_quad),                      \
+                              lc_quad_read_lane_at(v.z, lane_in_quad));                      \
+    }
+#define LC_QUAD_VECTOR4_READ(T)                                                             \
+    [[nodiscard]] __device__ auto lc_quad_read_lane_at(lc_##T##4 v, lc_uint lane_in_quad) noexcept { \
+        return lc_make_##T##4(lc_quad_read_lane_at(v.x, lane_in_quad),                      \
+                              lc_quad_read_lane_at(v.y, lane_in_quad),                      \
+                              lc_quad_read_lane_at(v.z, lane_in_quad),                      \
+                              lc_quad_read_lane_at(v.w, lane_in_quad));                      \
+    }
+#define LC_QUAD_VECTOR2_SWAP(name, T)                                                       \
+    [[nodiscard]] __device__ auto lc_quad_swap_##name(lc_##T##2 v) noexcept {               \
+        return lc_make_##T##2(lc_quad_swap_##name(v.x), lc_quad_swap_##name(v.y));          \
+    }
+#define LC_QUAD_VECTOR3_SWAP(name, T)                                                       \
+    [[nodiscard]] __device__ auto lc_quad_swap_##name(lc_##T##3 v) noexcept {               \
+        return lc_make_##T##3(lc_quad_swap_##name(v.x), lc_quad_swap_##name(v.y),           \
+                              lc_quad_swap_##name(v.z));                                    \
+    }
+#define LC_QUAD_VECTOR4_SWAP(name, T)                                                       \
+    [[nodiscard]] __device__ auto lc_quad_swap_##name(lc_##T##4 v) noexcept {               \
+        return lc_make_##T##4(lc_quad_swap_##name(v.x), lc_quad_swap_##name(v.y),           \
+                              lc_quad_swap_##name(v.z), lc_quad_swap_##name(v.w));          \
+    }
+#define LC_QUAD_VECTORS(T)                                                                  \
+    LC_QUAD_VECTOR2_READ(T)                                                                 \
+    LC_QUAD_VECTOR3_READ(T)                                                                 \
+    LC_QUAD_VECTOR4_READ(T)                                                                 \
+    LC_QUAD_VECTOR2_SWAP(x, T)                                                              \
+    LC_QUAD_VECTOR3_SWAP(x, T)                                                              \
+    LC_QUAD_VECTOR4_SWAP(x, T)                                                              \
+    LC_QUAD_VECTOR2_SWAP(y, T)                                                              \
+    LC_QUAD_VECTOR3_SWAP(y, T)                                                              \
+    LC_QUAD_VECTOR4_SWAP(y, T)                                                              \
+    LC_QUAD_VECTOR2_SWAP(diagonal, T)                                                       \
+    LC_QUAD_VECTOR3_SWAP(diagonal, T)                                                       \
+    LC_QUAD_VECTOR4_SWAP(diagonal, T)
+
+LC_QUAD_VECTORS(bool)
+LC_QUAD_VECTORS(byte)
+LC_QUAD_VECTORS(ubyte)
+LC_QUAD_VECTORS(short)
+LC_QUAD_VECTORS(ushort)
+LC_QUAD_VECTORS(int)
+LC_QUAD_VECTORS(uint)
+LC_QUAD_VECTORS(long)
+LC_QUAD_VECTORS(ulong)
+LC_QUAD_VECTORS(half)
+LC_QUAD_VECTORS(bfloat16)
+LC_QUAD_VECTORS(float)
+LC_QUAD_VECTORS(double)
+
+#undef LC_QUAD_VECTORS
+#undef LC_QUAD_VECTOR4_SWAP
+#undef LC_QUAD_VECTOR3_SWAP
+#undef LC_QUAD_VECTOR2_SWAP
+#undef LC_QUAD_VECTOR4_READ
+#undef LC_QUAD_VECTOR3_READ
+#undef LC_QUAD_VECTOR2_READ
+
+LC_WARP_MATRIX_UINT_OP(lc_quad_read_lane_at)
+LC_WARP_MATRIX_UNARY_OP(lc_quad_swap_x)
+LC_WARP_MATRIX_UNARY_OP(lc_quad_swap_y)
+LC_WARP_MATRIX_UNARY_OP(lc_quad_swap_diagonal)
+
+[[nodiscard]] __device__ auto lc_quad_all(bool pred) noexcept -> lc_bool {
+    auto mask = LC_WARP_ACTIVE_MASK;
+    auto lane = lc_warp_lane_id();
+    auto base = lane & ~3u;
+    auto quad_mask = (mask >> base) & 0xfu;
+    auto pred_mask = (__ballot_sync(mask, pred) >> base) & 0xfu;
+    return (pred_mask & quad_mask) == quad_mask;
+}
+
+[[nodiscard]] __device__ auto lc_quad_any(bool pred) noexcept -> lc_bool {
+    auto mask = LC_WARP_ACTIVE_MASK;
+    auto lane = lc_warp_lane_id();
+    auto base = lane & ~3u;
+    auto quad_mask = (mask >> base) & 0xfu;
+    auto pred_mask = (__ballot_sync(mask, pred) >> base) & 0xfu;
+    return (pred_mask & quad_mask) != 0u;
+}
+
+// Subgroup rotate.
+[[nodiscard]] __device__ auto lc_warp_rotate_source(lc_uint delta, lc_uint cluster_size) noexcept {
+    auto lane = lc_warp_lane_id();
+    if (cluster_size == 0u || cluster_size >= 32u) {
+        return (lane + delta) & 31u;
+    }
+    auto cluster_base = lane & ~(cluster_size - 1u);
+    return cluster_base | ((lane + delta) & (cluster_size - 1u));
+}
+
+#define LC_WARP_ROTATE_SCALAR(T)                                                            \
+    [[nodiscard]] __device__ auto lc_warp_rotate(lc_##T x, lc_uint delta) noexcept {        \
+        auto src = lc_warp_rotate_source(delta, 0u);                                        \
+        return static_cast<lc_##T>(__shfl_sync(LC_WARP_ACTIVE_MASK, x, static_cast<lc_int>(src))); \
+    }                                                                                       \
+    [[nodiscard]] __device__ auto lc_warp_rotate(lc_##T x, lc_uint delta, lc_uint cluster_size) noexcept { \
+        auto src = lc_warp_rotate_source(delta, cluster_size);                              \
+        return static_cast<lc_##T>(__shfl_sync(LC_WARP_ACTIVE_MASK, x, static_cast<lc_int>(src))); \
+    }
+
+LC_WARP_ROTATE_SCALAR(bool)
+LC_WARP_ROTATE_SCALAR(byte)
+LC_WARP_ROTATE_SCALAR(ubyte)
+LC_WARP_ROTATE_SCALAR(short)
+LC_WARP_ROTATE_SCALAR(ushort)
+LC_WARP_ROTATE_SCALAR(int)
+LC_WARP_ROTATE_SCALAR(uint)
+LC_WARP_ROTATE_SCALAR(long)
+LC_WARP_ROTATE_SCALAR(ulong)
+LC_WARP_ROTATE_SCALAR(half)
+LC_WARP_ROTATE_SCALAR(float)
+LC_WARP_ROTATE_SCALAR(double)
+
+#undef LC_WARP_ROTATE_SCALAR
+
+[[nodiscard]] __device__ auto lc_warp_rotate(lc_bfloat16 x, lc_uint delta) noexcept {
+    auto src = lc_warp_rotate_source(delta, 0u);
+    return lc_bfloat16::from_bits(
+        static_cast<lc_ushort>(__shfl_sync(LC_WARP_ACTIVE_MASK, x.bits, static_cast<lc_int>(src))));
+}
+[[nodiscard]] __device__ auto lc_warp_rotate(lc_bfloat16 x, lc_uint delta, lc_uint cluster_size) noexcept {
+    auto src = lc_warp_rotate_source(delta, cluster_size);
+    return lc_bfloat16::from_bits(
+        static_cast<lc_ushort>(__shfl_sync(LC_WARP_ACTIVE_MASK, x.bits, static_cast<lc_int>(src))));
+}
+
+#define LC_WARP_ROTATE_VECTOR2(T)                                                           \
+    [[nodiscard]] __device__ auto lc_warp_rotate(lc_##T##2 v, lc_uint delta) noexcept {     \
+        return lc_make_##T##2(lc_warp_rotate(v.x, delta), lc_warp_rotate(v.y, delta));      \
+    }                                                                                       \
+    [[nodiscard]] __device__ auto lc_warp_rotate(lc_##T##2 v, lc_uint delta, lc_uint cluster_size) noexcept { \
+        return lc_make_##T##2(lc_warp_rotate(v.x, delta, cluster_size),                      \
+                              lc_warp_rotate(v.y, delta, cluster_size));                     \
+    }
+#define LC_WARP_ROTATE_VECTOR3(T)                                                           \
+    [[nodiscard]] __device__ auto lc_warp_rotate(lc_##T##3 v, lc_uint delta) noexcept {     \
+        return lc_make_##T##3(lc_warp_rotate(v.x, delta), lc_warp_rotate(v.y, delta),       \
+                              lc_warp_rotate(v.z, delta));                                   \
+    }                                                                                       \
+    [[nodiscard]] __device__ auto lc_warp_rotate(lc_##T##3 v, lc_uint delta, lc_uint cluster_size) noexcept { \
+        return lc_make_##T##3(lc_warp_rotate(v.x, delta, cluster_size),                      \
+                              lc_warp_rotate(v.y, delta, cluster_size),                      \
+                              lc_warp_rotate(v.z, delta, cluster_size));                     \
+    }
+#define LC_WARP_ROTATE_VECTOR4(T)                                                           \
+    [[nodiscard]] __device__ auto lc_warp_rotate(lc_##T##4 v, lc_uint delta) noexcept {     \
+        return lc_make_##T##4(lc_warp_rotate(v.x, delta), lc_warp_rotate(v.y, delta),       \
+                              lc_warp_rotate(v.z, delta), lc_warp_rotate(v.w, delta));       \
+    }                                                                                       \
+    [[nodiscard]] __device__ auto lc_warp_rotate(lc_##T##4 v, lc_uint delta, lc_uint cluster_size) noexcept { \
+        return lc_make_##T##4(lc_warp_rotate(v.x, delta, cluster_size),                      \
+                              lc_warp_rotate(v.y, delta, cluster_size),                      \
+                              lc_warp_rotate(v.z, delta, cluster_size),                      \
+                              lc_warp_rotate(v.w, delta, cluster_size));                     \
+    }
+#define LC_WARP_ROTATE_VECTOR_TYPE(T)                                                       \
+    LC_WARP_ROTATE_VECTOR2(T)                                                               \
+    LC_WARP_ROTATE_VECTOR3(T)                                                               \
+    LC_WARP_ROTATE_VECTOR4(T)
+
+LC_WARP_ROTATE_VECTOR_TYPE(bool)
+LC_WARP_ROTATE_VECTOR_TYPE(byte)
+LC_WARP_ROTATE_VECTOR_TYPE(ubyte)
+LC_WARP_ROTATE_VECTOR_TYPE(short)
+LC_WARP_ROTATE_VECTOR_TYPE(ushort)
+LC_WARP_ROTATE_VECTOR_TYPE(int)
+LC_WARP_ROTATE_VECTOR_TYPE(uint)
+LC_WARP_ROTATE_VECTOR_TYPE(long)
+LC_WARP_ROTATE_VECTOR_TYPE(ulong)
+LC_WARP_ROTATE_VECTOR_TYPE(half)
+LC_WARP_ROTATE_VECTOR_TYPE(bfloat16)
+LC_WARP_ROTATE_VECTOR_TYPE(float)
+LC_WARP_ROTATE_VECTOR_TYPE(double)
+
+#undef LC_WARP_ROTATE_VECTOR_TYPE
+#undef LC_WARP_ROTATE_VECTOR4
+#undef LC_WARP_ROTATE_VECTOR3
+#undef LC_WARP_ROTATE_VECTOR2
+
+#define LC_WARP_MATRIX_UINT2_OP(fn)                                                          \
+    [[nodiscard]] __device__ auto fn(lc_float2x2 m, lc_uint a, lc_uint b) noexcept {        \
+        return lc_make_float2x2(fn(m[0], a, b), fn(m[1], a, b));                            \
+    }                                                                                       \
+    [[nodiscard]] __device__ auto fn(lc_float3x3 m, lc_uint a, lc_uint b) noexcept {        \
+        return lc_make_float3x3(fn(m[0], a, b), fn(m[1], a, b), fn(m[2], a, b));            \
+    }                                                                                       \
+    [[nodiscard]] __device__ auto fn(lc_float4x4 m, lc_uint a, lc_uint b) noexcept {        \
+        return lc_make_float4x4(fn(m[0], a, b), fn(m[1], a, b),                            \
+                                fn(m[2], a, b), fn(m[3], a, b));                           \
+    }
+
+LC_WARP_MATRIX_UINT_OP(lc_warp_rotate)
+LC_WARP_MATRIX_UINT2_OP(lc_warp_rotate)
+
+#undef LC_WARP_MATRIX_UINT2_OP
+#undef LC_WARP_MATRIX_UNARY_OP
+#undef LC_WARP_MATRIX_UINT_OP
+
+// Value matching.
+[[nodiscard]] __device__ auto lc_warp_match_any_bits32(lc_uint bits, lc_uint mask) noexcept -> lc_uint {
+#if __CUDA_ARCH__ >= 700
+    return static_cast<lc_uint>(__match_any_sync(mask, bits));
+#else
+    auto result = 0u;
+    #pragma unroll
+    for (auto source = 0u; source < 32u; source++) {
+        auto other = __shfl_sync(mask, bits, static_cast<lc_int>(source));
+        if ((mask & (1u << source)) != 0u && other == bits) {
+            result |= (1u << source);
+        }
+    }
+    return result;
+#endif
+}
+
+[[nodiscard]] __device__ auto lc_warp_match_any_bits64(lc_ulong bits, lc_uint mask) noexcept -> lc_uint {
+#if __CUDA_ARCH__ >= 700
+    return static_cast<lc_uint>(__match_any_sync(mask, bits));
+#else
+    auto result = 0u;
+    #pragma unroll
+    for (auto source = 0u; source < 32u; source++) {
+        auto other = __shfl_sync(mask, bits, static_cast<lc_int>(source));
+        if ((mask & (1u << source)) != 0u && other == bits) {
+            result |= (1u << source);
+        }
+    }
+    return result;
+#endif
+}
+
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_bool x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(static_cast<lc_uint>(x), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_byte x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(static_cast<lc_uint>(static_cast<lc_int>(x)), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_ubyte x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(static_cast<lc_uint>(x), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_short x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(static_cast<lc_uint>(static_cast<lc_int>(x)), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_ushort x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(static_cast<lc_uint>(x), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_int x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(static_cast<lc_uint>(x), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_uint x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(x, mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_long x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits64(static_cast<lc_ulong>(x), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_ulong x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits64(x, mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_half x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(static_cast<lc_uint>(lc_half_to_bits(x)), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_bfloat16 x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(static_cast<lc_uint>(x.bits), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_float x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits32(__float_as_uint(x), mask);
+}
+[[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_double x, lc_uint mask) noexcept -> lc_uint {
+    return lc_warp_match_any_bits64(static_cast<lc_ulong>(__double_as_longlong(x)), mask);
+}
+
+#define LC_WARP_MATCH_ANY_VECTOR2(T)                                                        \
+    [[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_##T##2 v, lc_uint mask) noexcept -> lc_uint { \
+        return lc_warp_match_any_mask(v.x, mask) & lc_warp_match_any_mask(v.y, mask);        \
+    }
+#define LC_WARP_MATCH_ANY_VECTOR3(T)                                                        \
+    [[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_##T##3 v, lc_uint mask) noexcept -> lc_uint { \
+        return lc_warp_match_any_mask(v.x, mask) & lc_warp_match_any_mask(v.y, mask) &      \
+               lc_warp_match_any_mask(v.z, mask);                                           \
+    }
+#define LC_WARP_MATCH_ANY_VECTOR4(T)                                                        \
+    [[nodiscard]] __device__ auto lc_warp_match_any_mask(lc_##T##4 v, lc_uint mask) noexcept -> lc_uint { \
+        return lc_warp_match_any_mask(v.x, mask) & lc_warp_match_any_mask(v.y, mask) &      \
+               lc_warp_match_any_mask(v.z, mask) & lc_warp_match_any_mask(v.w, mask);       \
+    }
+#define LC_WARP_MATCH_ANY_VECTOR(T)                                                         \
+    LC_WARP_MATCH_ANY_VECTOR2(T)                                                            \
+    LC_WARP_MATCH_ANY_VECTOR3(T)                                                            \
+    LC_WARP_MATCH_ANY_VECTOR4(T)
+
+LC_WARP_MATCH_ANY_VECTOR(bool)
+LC_WARP_MATCH_ANY_VECTOR(byte)
+LC_WARP_MATCH_ANY_VECTOR(ubyte)
+LC_WARP_MATCH_ANY_VECTOR(short)
+LC_WARP_MATCH_ANY_VECTOR(ushort)
+LC_WARP_MATCH_ANY_VECTOR(int)
+LC_WARP_MATCH_ANY_VECTOR(uint)
+LC_WARP_MATCH_ANY_VECTOR(long)
+LC_WARP_MATCH_ANY_VECTOR(ulong)
+LC_WARP_MATCH_ANY_VECTOR(half)
+LC_WARP_MATCH_ANY_VECTOR(bfloat16)
+LC_WARP_MATCH_ANY_VECTOR(float)
+LC_WARP_MATCH_ANY_VECTOR(double)
+
+#undef LC_WARP_MATCH_ANY_VECTOR
+#undef LC_WARP_MATCH_ANY_VECTOR4
+#undef LC_WARP_MATCH_ANY_VECTOR3
+#undef LC_WARP_MATCH_ANY_VECTOR2
+
+template<typename T>
+[[nodiscard]] __device__ auto lc_warp_match_any(T x) noexcept {
+    auto mask = LC_WARP_ACTIVE_MASK;
+    return lc_make_uint4(lc_warp_match_any_mask(x, mask), 0u, 0u, 0u);
+}
 
 struct LCPrintBufferContent {
     lc_ulong size;

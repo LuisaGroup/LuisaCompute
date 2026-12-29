@@ -18,6 +18,36 @@ namespace lc::dxil {
 using namespace luisa;
 using namespace luisa::compute;
 
+// ---------------------------------------------------------------------------
+// `SYNCHRONIZE_SUBGROUP` (`sync_subgroup()`) on DXIL: no-op reconvergence marker
+// ---------------------------------------------------------------------------
+// The wave/thread-group emitter (`wave.cpp`) lowers `SYNCHRONIZE_SUBGROUP` as an
+// explicit wave-reconvergence marker with NO emitted instruction and NO memory
+// fence guarantee. The rationale and the upgrade checklist are documented here
+// as well as at the lowering site:
+//   * `luisa::dxil::BarrierMode` (`src/ext/dxil_builder/include/dxil_builder/
+//     dxil_types.h`) has NO wave-only execution or memory barrier mode: it only
+//     exposes `SyncThreadGroup`, `UAVFenceGlobal`, `UAVFenceThreadGroup` and
+//     `TGSMFence`, so `dx.op.barrier` cannot synchronize a single subgroup.
+//   * Emitting `SyncThreadGroup` would deadlock whenever `sync_subgroup()` runs
+//     under divergent control flow (the normal reason to use a wave barrier).
+//   * `DxilFinalizeModule` strips LLVM `Attribute::Convergent` and DXIL relies on
+//     `hlsl::OP::IsDxilOpWave` to identify wave operations, so a plain no-op
+//     marker has no implicit execution/memory ordering contract.
+//   * Therefore this backend does not provide a subgroup memory fence; the
+//     operation is only a wave-reconvergence marker / no-op.
+// Upgrade checklist when DXC/DXIL gains a native wave-only barrier or
+// memory-ordering flag:
+//   [ ] extend `BarrierMode` in `dxil_types.h` (or add a `dx.op` opcode in
+//       `dxil_opcodes.h`),
+//   [ ] verify/update `hlsl::OP::IsDxilOpWave` and the required validator
+//       version / shader model in `select_required_shader_model`,
+//   [ ] add a `DxilTargetFeatureMask` bit and wire it through `FeatureCheck` /
+//       `ShaderSerializer`,
+//   [ ] update `wave.cpp` lowering and the `sync_subgroup` dialect/codegen/GPU
+//       tests to assert the new barrier/fence semantics under divergence.
+// ---------------------------------------------------------------------------
+
 namespace {
 
 [[nodiscard]] std::array<uint32_t, 1u> single_index(uint32_t index) noexcept {
@@ -53,6 +83,12 @@ DxilCodegenContext::DxilCodegenContext(luisa::compute::Function ast_kernel,
     auto validator_minor = target.validator_minor;
     if (!target.emulate_8bit && shader_model.at_least(6u, 9u) && validator_minor < 9u) {
         validator_minor = 9u;
+    }
+    // Shader Model 6.8 encodes every `WaveSize` record with tag 23
+    // (`kDxilRangedWaveSizeTag`, three values Min/Max/Preferred), which requires
+    // validator 1.8.
+    if (shader_model.at_least(6u, 8u) && validator_minor < 8u) {
+        validator_minor = 8u;
     }
     _builder.set_validator_version(target.validator_major, validator_minor);
     // The native profile never relies on min-precision float conversions.
@@ -95,18 +131,40 @@ DxilCodegenContext::DxilCodegenContext(luisa::compute::Function ast_kernel,
     // already carries the device default, so the remaining work is to let the
     // kernel win and to record that the emitted module depends on wave-size
     // control.
-    if (_raster) { return; }
-    _wave_size = target.default_wave_size;
-    if (auto allowed = ast_kernel.allowed_warp_size()) {
-        auto lanes = static_cast<uint32_t>(*allowed);
-if (luisa::dxil::WaveSize::is_valid_lane_count(lanes) &&
+      if (_raster) { return; }
+      _wave_size = shader_model.at_least(6u, 6u) ? target.default_wave_size : luisa::nullopt;
+      // A range request is carried by the target's ranged `WaveSize` record;
+      // `allowed_warp_size()` only reports a single-lane request. The backend
+      // has already downgraded an unsupported hint to the device default.
+      auto subgroup_config = ast_kernel.subgroup_config();
+      if (subgroup_config.mode == SubgroupSizeMode::Required &&
+          subgroup_config.is_range() &&
+          shader_model.at_least(6u, 8u)) {
+          _wave_size = luisa::dxil::WaveSize{
+              .min_lanes = static_cast<uint32_t>(subgroup_config.min_lanes),
+              .max_lanes = static_cast<uint32_t>(subgroup_config.max_lanes),
+              .preferred_lanes = static_cast<uint32_t>(subgroup_config.preferred_lanes)};
+      } else if (auto allowed = ast_kernel.allowed_warp_size();
+                 allowed.has_value() ||
+                 (subgroup_config.mode == SubgroupSizeMode::Required &&
+                  subgroup_config.min_lanes == 0u &&
+                  subgroup_config.max_lanes == 0u &&
+                  subgroup_config.preferred_lanes != 0u)) {
+          auto lanes = allowed.has_value() ?
+                           static_cast<uint32_t>(*allowed) :
+                           static_cast<uint32_t>(subgroup_config.preferred_lanes);
+          if (luisa::dxil::WaveSize::is_valid_lane_count(lanes) &&
               lanes >= target.wave_lane_count_min &&
               lanes <= target.wave_lane_count_max &&
-              shader_model.at_least(6u, 6u)
-          ) {
-            _wave_size = luisa::dxil::WaveSize{.lane_count = lanes};
-            _required_features |= DxilTargetFeatureMask::WaveSizeControl;
-        }
+              shader_model.at_least(6u, 6u)) {
+              _wave_size = luisa::dxil::WaveSize{.lane_count = lanes};
+          }
+      }
+    // Any emitted `WaveSize`/`WaveSizeRange` record is a real dependency on the
+    // device wave-size-control capability, whether it came from the kernel's
+    // `allowed_warp_size()` or from the target's device default.
+    if (_wave_size.has_value() && shader_model.at_least(6u, 6u)) {
+        _required_features |= DxilTargetFeatureMask::WaveSizeControl;
     }
 }
 
@@ -610,11 +668,34 @@ luisa::dxil::ValueId DxilCodegenContext::emit_special_register(
                                 xir::to_string(tag)));
         return {};
     }
-    auto key = static_cast<uint32_t>(tag);
-    if (auto it = _special_registers.find(key); it != _special_registers.end()) {
-        return it->second;
-    }
-    auto info = classify_special_register_tag(tag);
+      auto key = static_cast<uint32_t>(tag);
+      if (auto it = _special_registers.find(key); it != _special_registers.end()) {
+          return it->second;
+      }
+      if (_raster) {
+          // A raster (VS/PS) stage has no thread group / `numthreads` / dispatch
+          // grid, so the compute-only special registers have no legal DXIL
+          // lowering there. `SUBGROUP_ID`/`SUBGROUP_COUNT` are compute-only as
+          // well: `dx.op.getGroupWaveIndex/Count` (SM 6.10) is
+          // Compute|Mesh|Amplification|Node and the portable fallback uses
+          // `dx.op.flattenedThreadIdInGroup`.
+          switch (tag) {
+              case xir::DerivedSpecialRegisterTag::THREAD_ID:
+              case xir::DerivedSpecialRegisterTag::BLOCK_ID:
+              case xir::DerivedSpecialRegisterTag::DISPATCH_ID:
+              case xir::DerivedSpecialRegisterTag::BLOCK_SIZE:
+              case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE:
+              case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT:
+              case xir::DerivedSpecialRegisterTag::SUBGROUP_ID:
+                  add_error("codegen",
+                            luisa::format("special register '{}' is compute-only and has no "
+                                          "DXIL vertex/pixel stage equivalent",
+                                          xir::to_string(tag)));
+                  return {};
+              default: break;
+          }
+      }
+      auto info = classify_special_register_tag(tag);
     if (!info.accepted()) {
         add_error("codegen",
                   luisa::format("special register '{}' is not supported by the native "
@@ -623,6 +704,7 @@ luisa::dxil::ValueId DxilCodegenContext::emit_special_register(
         return {};
     }
     auto i32 = _builder.make_int_type(32u);
+    auto void_type = _builder.make_void_type();
     auto uint3_type = _builder.make_vector_type(i32, 3u);
     luisa::dxil::ValueId result{};
     switch (tag) {
@@ -670,12 +752,81 @@ luisa::dxil::ValueId DxilCodegenContext::emit_special_register(
         case xir::DerivedSpecialRegisterTag::WARP_SIZE: {
             // M3b: `dx.op.waveGetLaneIndex` / `dx.op.waveGetLaneCount`, both of
             // which are `void`-overloaded wave intrinsics that return one `i32`.
-            auto void_type = _builder.make_void_type();
             result = emit_wave_scalar_op(
                 tag == xir::DerivedSpecialRegisterTag::WARP_LANE_ID ?
                     luisa::dxil::DxilOpCode::WaveGetLaneIndex :
                     luisa::dxil::DxilOpCode::WaveGetLaneCount,
                 void_type, {});
+            break;
+        }
+        case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT:
+        case xir::DerivedSpecialRegisterTag::SUBGROUP_ID: {
+            // SM 6.10 has the native group-relative wave queries
+            // (`dx.op.getGroupWaveCount` / `dx.op.getGroupWaveIndex`). The
+            // `select_required_shader_model` pass lifts the module to SM 6.10
+            // whenever the target can provide it, so `_shader_model` is the
+            // authoritative gate. On SM 6.0-6.9 the portable arithmetic form is
+            // exact as well: `ceil(block_threads / lane_count)` for the count and
+            // `flattened_thread_id / lane_count` for the index (D3D12 forms waves
+            // from consecutive linear thread indices in a thread group).
+            if (_shader_model.at_least(6u, 10u)) {
+                record_required_feature(DxilTargetFeatureMask::GroupWaveId);
+                result = emit_wave_scalar_op(
+                    tag == xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT ?
+                        luisa::dxil::DxilOpCode::GetGroupWaveCount :
+                        luisa::dxil::DxilOpCode::GetGroupWaveIndex,
+                    void_type, {});
+                break;
+            }
+            auto lane_count = emit_wave_scalar_op(
+                luisa::dxil::DxilOpCode::WaveGetLaneCount, void_type, {});
+            if (!lane_count) {
+                add_error("codegen", "failed to read the wave lane count for the subgroup query");
+                break;
+            }
+            if (tag == xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT) {
+                auto threads = uint64_t{_block_size.x} * uint64_t{_block_size.y} *
+                               uint64_t{_block_size.z};
+                auto total = _builder.make_int_constant(32u, threads);
+                auto one = _builder.make_int_constant(32u, 1u);
+                auto lane_minus_one = _builder.create_bin_op(luisa::dxil::BinaryOp::Sub,
+                                                             lane_count, one);
+                auto numerator = _builder.create_bin_op(luisa::dxil::BinaryOp::Add,
+                                                        total, lane_minus_one);
+                if (!lane_minus_one || !numerator) {
+                    add_error("codegen", "failed to compute the subgroup count numerator");
+                    break;
+                }
+                result = _builder.create_bin_op(luisa::dxil::BinaryOp::UDiv,
+                                                numerator, lane_count);
+            } else {
+                auto flattened = _builder.create_flattened_thread_id_in_group();
+                if (!flattened) {
+                    add_error("codegen", "failed to read the flattened group thread index");
+                    break;
+                }
+                result = _builder.create_bin_op(luisa::dxil::BinaryOp::UDiv,
+                                                flattened, lane_count);
+            }
+            if (!result) {
+                add_error("codegen", "failed to compute the subgroup query");
+            }
+            break;
+        }
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT: {
+            auto lane_id = emit_wave_scalar_op(luisa::dxil::DxilOpCode::WaveGetLaneIndex,
+                                               void_type, {});
+            auto lane_count = emit_wave_scalar_op(luisa::dxil::DxilOpCode::WaveGetLaneCount,
+                                                  void_type, {});
+            if (!lane_id || !lane_count) {
+                add_error("codegen", "failed to read the wave lane index/count for the lane mask");
+                break;
+            }
+            result = emit_warp_lane_mask(tag, lane_id, lane_count);
             break;
         }
         case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID:

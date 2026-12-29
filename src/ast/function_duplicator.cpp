@@ -202,7 +202,7 @@ private:
         fb->_requires_cpu_custom_op = f.requires_cpu_custom_op();
         if (f.requires_noinline()) { fb->mark_noinline(); }
         fb->set_name(f.name());
-        if (auto ws = f.allowed_warp_size()) { fb->set_allowed_warp_size(*ws); }
+          fb->set_subgroup_config(f.subgroup_config());
         fb->_func_attributes = f._func_attributes;
         if (f.tag() == Function::Tag::KERNEL || f.tag() == Function::Tag::COROUTINE) {
             if (f.tag() == Function::Tag::KERNEL) {
@@ -217,6 +217,7 @@ private:
             _hoist_leaked_refs(collected);
         }
         auto create_dup_arg = [fb](Variable original) noexcept -> const RefExpr * {
+            if (original.is_builtin()) { return fb->_builtin(original.type(), original.tag()); }
             switch (original.tag()) {
                 case Variable::Tag::REFERENCE: return fb->reference(original.type());
                 case Variable::Tag::BUFFER: return fb->buffer(original.type());

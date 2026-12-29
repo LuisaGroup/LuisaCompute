@@ -52,10 +52,12 @@ private:
     FeatureFlags _flags{};
     uint _wave_lane_count_min{0};
     uint _wave_lane_count_max{0};
+    uint _wave_total_lane_count{0};
     D3D12_RAYTRACING_TIER _raytracing_tier{D3D12_RAYTRACING_TIER_NOT_SUPPORTED};
     D3D12_CONSERVATIVE_RASTERIZATION_TIER _conservative_raster_tier{D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED};
     D3D12_WORK_GRAPHS_TIER _work_graphs_tier{D3D12_WORK_GRAPHS_TIER_NOT_SUPPORTED};
-    D3D_SHADER_MODEL _highest_shader_model{D3D_SHADER_MODEL_6_5};
+    D3D12_WAVE_MMA_TIER _wave_mma_tier{D3D12_WAVE_MMA_TIER_NOT_SUPPORTED};
+    D3D_SHADER_MODEL _highest_shader_model{D3D_SHADER_MODEL_6_0};
     // Raw capability bits, resolved against the probed shader model at the end of
     // `check()`.
     bool _int64_shader_ops{false};
@@ -118,6 +120,10 @@ public:
     [[nodiscard]] bool shader_model_6_9_supported() const noexcept {
         return static_cast<uint>(_highest_shader_model) >= 0x69u;
     }
+    /// Whether Shader Model 6.8 (ranged WaveSize metadata tag 23) is supported
+    [[nodiscard]] bool shader_model_6_8_supported() const noexcept {
+        return static_cast<uint>(_highest_shader_model) >= 0x68u;
+    }
     /// Whether Shader Model 6.6 (64-bit integer atomics) is supported
     bool shader_model_6_6_supported() const noexcept {
         return static_cast<uint>(_highest_shader_model) >= 0x66u;
@@ -179,6 +185,16 @@ public:
     /// Get maximum wave lane count
     [[nodiscard]] uint wave_lane_count_max() const noexcept {
         return _wave_lane_count_max;
+    }
+
+    /// Total lane count reported by D3D12_FEATURE_DATA_D3D12_OPTIONS1
+    [[nodiscard]] uint wave_total_lane_count() const noexcept {
+        return _wave_total_lane_count;
+    }
+
+    /// Wave matrix multiply-accumulate tier (D3D12_OPTIONS9)
+    [[nodiscard]] D3D12_WAVE_MMA_TIER wave_mma_tier() const noexcept {
+        return _wave_mma_tier;
     }
 
     [[nodiscard]] bool conservative_raster_supported() const noexcept {

@@ -616,7 +616,11 @@ uint Device::wave_size() const {
     if (prefers_default_wave32()) {
         return 32u;
     }
-    return feature_check.wave_lane_count_max();
+    auto const max_lanes = feature_check.wave_lane_count_max();
+    // Keep the RHI warp-width query non-zero: a runtime that does not report
+    // wave-op capabilities (WaveLaneCountMax == 0) falls back to the D3D12
+    // baseline 32-lane warp instead of returning 0 to callers that divide by it.
+    return max_lanes != 0u ? max_lanes : 32u;
 }
 void process_dxgi_error(HRESULT hr) {
     // Should match all values from D3D12_AUTO_BREADCRUMB_OP

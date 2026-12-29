@@ -473,6 +473,9 @@ private:
     [[nodiscard]] llvm::Value *_read_warp_lane_id(IB &b, const FunctionContext &func_ctx) const noexcept;
     [[nodiscard]] llvm::Value *_read_warp_active_lane_mask(IB &b) const noexcept;
     [[nodiscard]] llvm::Value *_read_warp_prefix_lane_mask(IB &b, const FunctionContext &func_ctx) const noexcept;
+    [[nodiscard]] llvm::Value *_read_subgroup_count(IB &b, const FunctionContext &func_ctx) const noexcept;
+    [[nodiscard]] llvm::Value *_read_subgroup_id(IB &b, const FunctionContext &func_ctx) const noexcept;
+    [[nodiscard]] llvm::Value *_read_warp_lane_mask(IB &b, const FunctionContext &func_ctx, xir::DerivedSpecialRegisterTag tag) const noexcept;
     [[nodiscard]] static llvm::Value *_read_kernel_id(IB &b, const FunctionContext &func_ctx) noexcept;
 
     [[nodiscard]] llvm::Value *_convert_llvm_reg_value_to_mem(IB &b, llvm::Value *reg_v, const Type *type) noexcept;

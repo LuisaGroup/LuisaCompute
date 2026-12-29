@@ -483,6 +483,7 @@ collect_warp_leader_reconverge_merges(const xir::DomTree &dom_tree) noexcept {
             if (inst->isa<xir::ThreadGroupInst>()) {
                 auto op = static_cast<const xir::ThreadGroupInst *>(inst)->op();
                 if (op == xir::ThreadGroupOp::SYNCHRONIZE_BLOCK ||
+                    op == xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP ||
                     op == xir::ThreadGroupOp::SHADER_EXECUTION_REORDER) {
                     return true;
                 }

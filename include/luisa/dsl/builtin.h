@@ -12,6 +12,8 @@ namespace luisa::compute {
 namespace detail {
 LUISA_DSL_API void luisa_compute_validate_block_size(uint x, uint y, uint z) noexcept;
 LUISA_DSL_API void luisa_compute_validate_warp_size(uint8_t warp_size) noexcept;
+    LUISA_DSL_API void luisa_compute_validate_warp_size_range(uint8_t min_lanes, uint8_t max_lanes, uint8_t preferred_lanes) noexcept;
+    LUISA_DSL_API void luisa_compute_validate_cluster_size(uint cluster_size, bool allow_zero) noexcept;
 LUISA_DSL_API void luisa_compute_validate_local_array_backward_types(const Type *x, const Type *grad) noexcept;
 }// namespace detail
 
@@ -294,6 +296,35 @@ inline void raster_set_z_depth_less_equal(Expr<float> depth) noexcept {
 [[nodiscard]] inline auto warp_lane_id() noexcept {
     return def<uint>(detail::FunctionBuilder::current()->warp_lane_id());
 }
+/// Number of subgroups in the current workgroup (uniform across the group).
+[[nodiscard]] inline auto subgroup_count() noexcept {
+    return def<uint>(detail::FunctionBuilder::current()->subgroup_count());
+}
+/// Index of the current subgroup within the workgroup (subgroup-uniform).
+[[nodiscard]] inline auto subgroup_id() noexcept {
+    return def<uint>(detail::FunctionBuilder::current()->subgroup_id());
+}
+/// 128-bit mask of lanes whose lane index equals this lane's index.
+/// Lanes at or beyond warp_lane_count() are always zero.
+[[nodiscard]] inline auto warp_lane_mask_eq() noexcept {
+    return def<uint4>(detail::FunctionBuilder::current()->warp_lane_mask_eq());
+}
+/// 128-bit mask of lanes whose lane index is greater than or equal to this lane's index.
+[[nodiscard]] inline auto warp_lane_mask_ge() noexcept {
+    return def<uint4>(detail::FunctionBuilder::current()->warp_lane_mask_ge());
+}
+/// 128-bit mask of lanes whose lane index is greater than this lane's index.
+[[nodiscard]] inline auto warp_lane_mask_gt() noexcept {
+    return def<uint4>(detail::FunctionBuilder::current()->warp_lane_mask_gt());
+}
+/// 128-bit mask of lanes whose lane index is less than or equal to this lane's index.
+[[nodiscard]] inline auto warp_lane_mask_le() noexcept {
+    return def<uint4>(detail::FunctionBuilder::current()->warp_lane_mask_le());
+}
+/// 128-bit mask of lanes whose lane index is less than this lane's index.
+[[nodiscard]] inline auto warp_lane_mask_lt() noexcept {
+    return def<uint4>(detail::FunctionBuilder::current()->warp_lane_mask_lt());
+}
 /// Get dispatch_id.x
 [[nodiscard]] inline auto dispatch_x() noexcept {
     return dispatch_id().x;
@@ -392,6 +423,39 @@ inline void set_block_size(uint x, uint y = 1u, uint z = 1u) noexcept {
 inline void set_warp_size(uint8_t warp_size) noexcept {
     detail::luisa_compute_validate_warp_size(warp_size);
     detail::FunctionBuilder::current()->set_allowed_warp_size(warp_size);
+  }
+
+  // Strict version of set_warp_size(): shader creation fails if the device
+  // cannot honor the requested subgroup/warp size exactly.
+  inline void set_required_warp_size(uint8_t warp_size) noexcept {
+      detail::luisa_compute_validate_warp_size(warp_size);
+      auto builder = detail::FunctionBuilder::current();
+      auto config = builder->subgroup_config();
+      config.mode = SubgroupSizeMode::Required;
+      config.min_lanes = warp_size;
+      config.max_lanes = warp_size;
+      config.preferred_lanes = warp_size;
+      builder->set_subgroup_config(config);
+  }
+
+  // Request a subgroup/warp size range [min_lanes, max_lanes]. When required is
+  // false (the default), the range is a hint and the backend may run at its
+  // native subgroup size.
+  inline void set_warp_size_range(uint8_t min_lanes, uint8_t max_lanes,
+                                  uint8_t preferred_lanes = 0u,
+                                  bool required = false) noexcept {
+      detail::luisa_compute_validate_warp_size_range(min_lanes, max_lanes, preferred_lanes);
+      auto builder = detail::FunctionBuilder::current();
+      auto config = builder->subgroup_config();
+      config.mode = required ? SubgroupSizeMode::Required : SubgroupSizeMode::Hint;
+      config.min_lanes = min_lanes;
+      config.max_lanes = max_lanes;
+      config.preferred_lanes = preferred_lanes;
+      builder->set_subgroup_config(config);
+  }
+
+  inline void set_require_full_subgroups(bool required = true) noexcept {
+      detail::FunctionBuilder::current()->set_require_full_subgroups(required);
 }
 
 inline void set_block_size(uint3 size) noexcept {
@@ -2581,6 +2645,12 @@ inline void cluster_barrier_wait_acquire() noexcept {
             {}));
 }
 
+/// True (per element) if all active lanes hold the same value.
+/// Floating-point equality follows each platform's native contract: CUDA
+/// sm_70+ uses bitwise `__match_all_sync` (so -0.0 and +0.0, or different NaN
+/// encodings, compare unequal), whereas DXIL/HLSL/SPIR-V/HIP/Metal/SIMD use
+/// value equality (so -0.0 == +0.0 and NaN != NaN). Cross-backend parity tests
+/// should use finite non-negative-zero inputs.
 template<typename X>
     requires is_scalar_expr_v<X> || is_vector_expr_v<X>
 [[nodiscard]] inline auto warp_active_all_equal(X &&value) noexcept {
@@ -2730,15 +2800,20 @@ template<typename X>
             {LUISA_EXPR(value)}));
 }
 
+/// Read `value` from lane `index`.
+/// If `index` refers to an inactive or out-of-range lane, the result is
+/// undefined/unspecified on GPU backends; the SIMD backend deterministically
+/// returns 0 (while preserving its invalid-lane diagnostics).
 template<typename X, typename Y>
     requires(is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>) &&
             is_integral_expr_v<Y>
 [[nodiscard]] inline auto warp_read_lane(X &&value, Y &&index) {
     using T = expr_value_t<X>;
+    auto lane_index = cast<uint>(std::forward<Y>(index));
     return def<T>(
         detail::FunctionBuilder::current()->call(
             Type::of<T>(), CallOp::WARP_READ_LANE,
-            {LUISA_EXPR(value), LUISA_EXPR(index)}));
+            {LUISA_EXPR(value), LUISA_EXPR(lane_index)}));
 }
 
 template<typename X>
@@ -2749,6 +2824,383 @@ template<typename X>
         detail::FunctionBuilder::current()->call(
             Type::of<T>(), CallOp::WARP_READ_FIRST_ACTIVE_LANE,
             {LUISA_EXPR(value)}));
+}
+
+// Tier 1 subgroup / warp intrinsics.
+/// Broadcast `value` from `lane` to all active lanes of the subgroup.
+/// `lane` should be subgroup-uniform. Reading an inactive or out-of-range lane
+/// yields an undefined/unspecified value on GPU backends; SIMD returns 0.
+template<typename X, typename Y>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>) &&
+            is_integral_expr_v<Y>
+[[nodiscard]] inline auto warp_broadcast(X &&value, Y &&lane) {
+    using T = expr_value_t<X>;
+    auto lane_index = cast<uint>(std::forward<Y>(lane));
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_BROADCAST,
+            {LUISA_EXPR(value), LUISA_EXPR(lane_index)}));
+}
+
+/// Exchange `value` with the lane whose index is `warp_lane_id() ^ lane_mask`.
+/// Reading an inactive or out-of-range source lane is undefined/unspecified
+/// on GPU backends; SIMD returns 0 deterministically.
+template<typename X, typename Y>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>) &&
+            is_integral_expr_v<Y>
+[[nodiscard]] inline auto warp_shuffle_xor(X &&value, Y &&lane_mask) {
+    using T = expr_value_t<X>;
+    auto mask = cast<uint>(std::forward<Y>(lane_mask));
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_SHUFFLE_XOR,
+            {LUISA_EXPR(value), LUISA_EXPR(mask)}));
+}
+
+/// Read `value` from lane `warp_lane_id() - delta` (or the caller's own value
+/// when `warp_lane_id() < delta`). Reading an inactive or out-of-range source
+/// lane is undefined/unspecified on GPU backends; SIMD returns 0 deterministically.
+template<typename X, typename Y>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>) &&
+            is_integral_expr_v<Y>
+[[nodiscard]] inline auto warp_shuffle_up(X &&value, Y &&delta) {
+    using T = expr_value_t<X>;
+    auto offset = cast<uint>(std::forward<Y>(delta));
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_SHUFFLE_UP,
+            {LUISA_EXPR(value), LUISA_EXPR(offset)}));
+}
+
+/// Read `value` from lane `warp_lane_id() + delta` (or the caller's own value
+/// when `warp_lane_id() + delta >= warp_lane_count()`). Reading an inactive or
+/// out-of-range source lane is undefined/unspecified on GPU backends; SIMD
+/// returns 0 deterministically.
+template<typename X, typename Y>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>) &&
+            is_integral_expr_v<Y>
+[[nodiscard]] inline auto warp_shuffle_down(X &&value, Y &&delta) {
+    using T = expr_value_t<X>;
+    auto offset = cast<uint>(std::forward<Y>(delta));
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_SHUFFLE_DOWN,
+            {LUISA_EXPR(value), LUISA_EXPR(offset)}));
+}
+
+/// Inclusive prefix count of true predicates among active lanes up to and
+/// including the current lane.
+[[nodiscard]] inline auto warp_prefix_count_bits_inclusive(Expr<bool> value) noexcept {
+    return def<uint>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<uint>(), CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE,
+            {LUISA_EXPR(value)}));
+}
+
+/// Inclusive prefix sum among active lanes up to and including the current lane.
+template<typename X>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X>) &&
+            (!is_boolean_or_vector_expr_v<X>)
+[[nodiscard]] inline auto warp_prefix_sum_inclusive(X &&value) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_PREFIX_SUM_INCLUSIVE,
+            {LUISA_EXPR(value)}));
+}
+
+/// Inclusive prefix product among active lanes up to and including the current lane.
+template<typename X>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X>) &&
+            (!is_boolean_or_vector_expr_v<X>)
+[[nodiscard]] inline auto warp_prefix_product_inclusive(X &&value) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE,
+            {LUISA_EXPR(value)}));
+}
+
+/// Highest-numbered active lane of the subgroup (0 when none active).
+[[nodiscard]] inline auto warp_last_active_lane() noexcept {
+    return def<uint>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<uint>(), CallOp::WARP_LAST_ACTIVE_LANE, {}));
+}
+
+/// Highest set bit (0..127) in a 128-bit subgroup ballot mask.
+[[nodiscard]] inline auto warp_ballot_find_msb(Expr<uint4> mask) noexcept {
+    return def<uint>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<uint>(), CallOp::WARP_BALLOT_FIND_MSB,
+            {LUISA_EXPR(mask)}));
+}
+
+/// True if `lane`'s bit is set in the 128-bit subgroup ballot mask.
+template<typename Y>
+    requires is_integral_expr_v<Y>
+[[nodiscard]] inline auto warp_ballot_bit_extract(Expr<uint4> mask, Y &&lane) {
+    auto lane_index = cast<uint>(std::forward<Y>(lane));
+    return def<bool>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<bool>(), CallOp::WARP_BALLOT_BIT_EXTRACT,
+            {LUISA_EXPR(mask), LUISA_EXPR(lane_index)}));
+}
+
+/// True if this lane's bit is set in the 128-bit subgroup ballot mask.
+[[nodiscard]] inline auto warp_inverse_ballot(Expr<uint4> mask) noexcept {
+    return def<bool>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<bool>(), CallOp::WARP_INVERSE_BALLOT,
+            {LUISA_EXPR(mask)}));
+}
+
+/// Explicit subgroup barrier (synchronizes the active lanes of the subgroup).
+inline void sync_subgroup() noexcept {
+    detail::FunctionBuilder::current()->call(CallOp::SYNCHRONIZE_SUBGROUP, {});
+}
+
+// Tier 2 subgroup / warp intrinsics.
+/// 128-bit mask of active lanes whose value equals the caller's `value`.
+template<typename X>
+    requires is_scalar_expr_v<X> || is_vector_expr_v<X>
+[[nodiscard]] inline auto warp_match_any(X &&value) {
+    return def<uint4>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<uint4>(), CallOp::WARP_MATCH_ANY,
+            {LUISA_EXPR(value)}));
+}
+
+template<typename X>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X>) &&
+            (!is_boolean_or_vector_expr_v<X>)
+[[nodiscard]] inline auto warp_multi_prefix_sum(X &&value, Expr<uint4> mask) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_MULTI_PREFIX_SUM,
+            {LUISA_EXPR(value), LUISA_EXPR(mask)}));
+}
+
+template<typename X>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X>) &&
+            (!is_boolean_or_vector_expr_v<X>)
+[[nodiscard]] inline auto warp_multi_prefix_product(X &&value, Expr<uint4> mask) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_MULTI_PREFIX_PRODUCT,
+            {LUISA_EXPR(value), LUISA_EXPR(mask)}));
+}
+
+template<typename X>
+    requires is_integral_or_vector_expr_v<X>
+[[nodiscard]] inline auto warp_multi_prefix_bit_and(X &&value, Expr<uint4> mask) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_MULTI_PREFIX_BIT_AND,
+            {LUISA_EXPR(value), LUISA_EXPR(mask)}));
+}
+
+template<typename X>
+    requires is_integral_or_vector_expr_v<X>
+[[nodiscard]] inline auto warp_multi_prefix_bit_or(X &&value, Expr<uint4> mask) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_MULTI_PREFIX_BIT_OR,
+            {LUISA_EXPR(value), LUISA_EXPR(mask)}));
+}
+
+template<typename X>
+    requires is_integral_or_vector_expr_v<X>
+[[nodiscard]] inline auto warp_multi_prefix_bit_xor(X &&value, Expr<uint4> mask) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_MULTI_PREFIX_BIT_XOR,
+            {LUISA_EXPR(value), LUISA_EXPR(mask)}));
+}
+
+[[nodiscard]] inline auto warp_multi_prefix_count_bits(Expr<bool> value, Expr<uint4> mask) noexcept {
+    return def<uint>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<uint>(), CallOp::WARP_MULTI_PREFIX_COUNT_BITS,
+            {LUISA_EXPR(value), LUISA_EXPR(mask)}));
+}
+
+template<typename X>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X>) &&
+            (!is_boolean_or_vector_expr_v<X>)
+[[nodiscard]] inline auto warp_clustered_sum(X &&value, uint cluster_size) {
+    detail::luisa_compute_validate_cluster_size(cluster_size, false);
+    using T = expr_value_t<X>;
+    auto fb = detail::FunctionBuilder::current();
+    auto size = fb->literal(Type::of<uint>(), cluster_size);
+    return def<T>(
+        fb->call(Type::of<T>(), CallOp::WARP_CLUSTERED_SUM,
+                 {LUISA_EXPR(value), size}));
+}
+
+template<typename X>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X>) &&
+            (!is_boolean_or_vector_expr_v<X>)
+[[nodiscard]] inline auto warp_clustered_product(X &&value, uint cluster_size) {
+    detail::luisa_compute_validate_cluster_size(cluster_size, false);
+    using T = expr_value_t<X>;
+    auto fb = detail::FunctionBuilder::current();
+    auto size = fb->literal(Type::of<uint>(), cluster_size);
+    return def<T>(
+        fb->call(Type::of<T>(), CallOp::WARP_CLUSTERED_PRODUCT,
+                 {LUISA_EXPR(value), size}));
+}
+
+template<typename X>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X>) &&
+            (!is_boolean_or_vector_expr_v<X>)
+[[nodiscard]] inline auto warp_clustered_min(X &&value, uint cluster_size) {
+    detail::luisa_compute_validate_cluster_size(cluster_size, false);
+    using T = expr_value_t<X>;
+    auto fb = detail::FunctionBuilder::current();
+    auto size = fb->literal(Type::of<uint>(), cluster_size);
+    return def<T>(
+        fb->call(Type::of<T>(), CallOp::WARP_CLUSTERED_MIN,
+                 {LUISA_EXPR(value), size}));
+}
+
+template<typename X>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X>) &&
+            (!is_boolean_or_vector_expr_v<X>)
+[[nodiscard]] inline auto warp_clustered_max(X &&value, uint cluster_size) {
+    detail::luisa_compute_validate_cluster_size(cluster_size, false);
+    using T = expr_value_t<X>;
+    auto fb = detail::FunctionBuilder::current();
+    auto size = fb->literal(Type::of<uint>(), cluster_size);
+    return def<T>(
+        fb->call(Type::of<T>(), CallOp::WARP_CLUSTERED_MAX,
+                 {LUISA_EXPR(value), size}));
+}
+
+template<typename X>
+    requires is_integral_or_vector_expr_v<X>
+[[nodiscard]] inline auto warp_clustered_bit_and(X &&value, uint cluster_size) {
+    detail::luisa_compute_validate_cluster_size(cluster_size, false);
+    using T = expr_value_t<X>;
+    auto fb = detail::FunctionBuilder::current();
+    auto size = fb->literal(Type::of<uint>(), cluster_size);
+    return def<T>(
+        fb->call(Type::of<T>(), CallOp::WARP_CLUSTERED_BIT_AND,
+                 {LUISA_EXPR(value), size}));
+}
+
+template<typename X>
+    requires is_integral_or_vector_expr_v<X>
+[[nodiscard]] inline auto warp_clustered_bit_or(X &&value, uint cluster_size) {
+    detail::luisa_compute_validate_cluster_size(cluster_size, false);
+    using T = expr_value_t<X>;
+    auto fb = detail::FunctionBuilder::current();
+    auto size = fb->literal(Type::of<uint>(), cluster_size);
+    return def<T>(
+        fb->call(Type::of<T>(), CallOp::WARP_CLUSTERED_BIT_OR,
+                 {LUISA_EXPR(value), size}));
+}
+
+template<typename X>
+    requires is_integral_or_vector_expr_v<X>
+[[nodiscard]] inline auto warp_clustered_bit_xor(X &&value, uint cluster_size) {
+    detail::luisa_compute_validate_cluster_size(cluster_size, false);
+    using T = expr_value_t<X>;
+    auto fb = detail::FunctionBuilder::current();
+    auto size = fb->literal(Type::of<uint>(), cluster_size);
+    return def<T>(
+        fb->call(Type::of<T>(), CallOp::WARP_CLUSTERED_BIT_XOR,
+                 {LUISA_EXPR(value), size}));
+}
+
+template<typename X, typename Y>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>) &&
+            is_integral_expr_v<Y>
+[[nodiscard]] inline auto quad_read_lane_at(X &&value, Y &&lane_in_quad) {
+    using T = expr_value_t<X>;
+    auto lane = cast<uint>(std::forward<Y>(lane_in_quad));
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::QUAD_READ_LANE_AT,
+            {LUISA_EXPR(value), LUISA_EXPR(lane)}));
+}
+
+template<typename X>
+    requires is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>
+[[nodiscard]] inline auto quad_swap_x(X &&value) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::QUAD_SWAP_X,
+            {LUISA_EXPR(value)}));
+}
+
+template<typename X>
+    requires is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>
+[[nodiscard]] inline auto quad_swap_y(X &&value) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::QUAD_SWAP_Y,
+            {LUISA_EXPR(value)}));
+}
+
+template<typename X>
+    requires is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>
+[[nodiscard]] inline auto quad_swap_diagonal(X &&value) {
+    using T = expr_value_t<X>;
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::QUAD_SWAP_DIAGONAL,
+            {LUISA_EXPR(value)}));
+}
+
+[[nodiscard]] inline auto quad_all(Expr<bool> value) noexcept {
+    return def<bool>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<bool>(), CallOp::QUAD_ALL,
+            {LUISA_EXPR(value)}));
+}
+
+[[nodiscard]] inline auto quad_any(Expr<bool> value) noexcept {
+    return def<bool>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<bool>(), CallOp::QUAD_ANY,
+            {LUISA_EXPR(value)}));
+}
+
+/// Rotate `value` across the subgroup lanes by `delta` (full-subgroup rotate).
+template<typename X, typename Y>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>) &&
+            is_integral_expr_v<Y>
+[[nodiscard]] inline auto warp_rotate(X &&value, Y &&delta) {
+    using T = expr_value_t<X>;
+    auto offset = cast<uint>(std::forward<Y>(delta));
+    return def<T>(
+        detail::FunctionBuilder::current()->call(
+            Type::of<T>(), CallOp::WARP_ROTATE,
+            {LUISA_EXPR(value), LUISA_EXPR(offset)}));
+}
+
+/// Rotate `value` within clusters of `cluster_size` lanes (`cluster_size` must
+/// be 0 or a compile-time power of two in [1, 128]).
+template<typename X, typename Y>
+    requires(is_scalar_expr_v<X> || is_vector_expr_v<X> || is_matrix_expr_v<X>) &&
+            is_integral_expr_v<Y>
+[[nodiscard]] inline auto warp_rotate(X &&value, Y &&delta, uint cluster_size) {
+    detail::luisa_compute_validate_cluster_size(cluster_size, true);
+    using T = expr_value_t<X>;
+    auto offset = cast<uint>(std::forward<Y>(delta));
+    auto fb = detail::FunctionBuilder::current();
+    auto size = fb->literal(Type::of<uint>(), cluster_size);
+    return def<T>(
+        fb->call(Type::of<T>(), CallOp::WARP_ROTATE,
+                 {LUISA_EXPR(value), LUISA_EXPR(offset), size}));
 }
 
 // shader execution reordering

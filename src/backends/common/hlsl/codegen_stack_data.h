@@ -52,9 +52,19 @@ struct CodegenStackData : public vstd::IOperatorNewBase {
     bool useTex2DBindless : 1 = false;
     bool useTex3DBindless : 1 = false;
     bool useBufferBindless : 1 = false;
-    bool enable_debug_info : 1 = false;
-    bool enable_fast_math : 1 = false;
-    bool use_8bit : 1 = false;
+      bool enable_debug_info : 1 = false;
+      bool enable_fast_math : 1 = false;
+      bool use_8bit : 1 = false;
+        // `[WaveSize(N)]` is a Shader Model 6.6 attribute; the host enables this
+        // only when the compile profile is SM 6.6+.
+        bool wave_size_attribute_supported : 1 = true;
+        // When true, `default_warp_size` is the backend-resolved effective warp
+        // size and overrides the kernel's `allowed_warp_size()` hint (used by
+        // backends that already downgraded an unsupported Hint to the device
+        // default). Direct codegen callers keep the kernel declaration winning.
+        bool prefer_default_warp_size : 1 = false;
+      // Deduplicates generated HLSL wave scalarization helpers.
+      vstd::unordered_set<uint64_t> wave_helper_funcs;
     // A 64-bit atomic was emitted (int64/uint64, or float64, which lowers
     // through a 64-bit integer view). DXIL only has these from Shader
     // Model 6.6 on, so the DirectX backend selects its shader model

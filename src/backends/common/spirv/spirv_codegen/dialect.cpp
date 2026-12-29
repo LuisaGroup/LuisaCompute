@@ -257,8 +257,16 @@ template<typename Enum>
 
 [[nodiscard]] bool subgroup_value_type_supported(const Type *type) noexcept {
     auto scalar = subgroup_scalar_type(type);
-    return scalar != nullptr && !scalar->is_float8() &&
-           !scalar->is_bfloat16() && !scalar->is_float64();
+      // Vulkan subgroup value operations have no representation for the 4-bit
+      // quantized scalar types: INT4 and FP4_E2M1 share Type::is_scalar() with
+      // the ordinary scalar tags, but SPIR-V has no plain scalar value type or
+      // subgroup instruction for them. Reject them explicitly instead of
+      // letting them fall through to an 8-bit integer lowering. bfloat16 is
+      // accepted and lowered by codegen (f32 widening for arithmetic and i16
+      // bit shuffles for value movement). float8 and float64 remain rejected.
+      return scalar != nullptr &&
+             !scalar->is_int4() && !scalar->is_fp4() &&
+             !scalar->is_float8() && !scalar->is_float64();
 }
 
 [[nodiscard]] bool type_contains_float8(const Type *type) noexcept {
@@ -1166,26 +1174,57 @@ private:
         }
     }
 
-    void _validate_thread_group(
-        const xir::Function *function, const xir::BasicBlock *block,
-        const xir::ThreadGroupInst *inst) noexcept {
-        if (auto stage = _options.raster_stage; stage && !stage->vertex()) {
-            auto op = inst->op();
-            if (raster::depth_mode(op) != raster::Depth::none ||
-                op == xir::ThreadGroupOp::RASTER_QUAD_DDX || op == xir::ThreadGroupOp::RASTER_QUAD_DDY) {
-                // The paired ABI check has already validated type, arity,
-                // depth mode and dominance of all non-discard returns.
-                return;
-            }
-        }
-        if (_options.raster_stage) {
-            _error(function, block, inst, "Invalid thread-group operation in a raster stage.");
-            return;
-        }
-        if (!_require_supported(function, block, inst,
-                                "thread-group operation", inst->op())) {
-            return;
-        }
+      void _validate_thread_group(
+          const xir::Function *function, const xir::BasicBlock *block,
+          const xir::ThreadGroupInst *inst) noexcept {
+          auto op = inst->op();
+          if (auto stage = _options.raster_stage) {
+              auto depth = raster::depth_mode(op);
+              auto derivative = op == xir::ThreadGroupOp::RASTER_QUAD_DDX ||
+                                op == xir::ThreadGroupOp::RASTER_QUAD_DDY;
+              if (depth != raster::Depth::none || derivative) {
+                  if (stage->vertex()) {
+                      _error(function, block, inst,
+                             luisa::format(
+                                 "Raster thread-group operation '{}' is "
+                                 "fragment-only in the vertex stage.",
+                                 xir::to_string(op)));
+                      return;
+                  }
+                  // The paired ABI check has already validated type, arity,
+                  // depth mode and dominance of all non-discard returns.
+                  return;
+              }
+              if (op == xir::ThreadGroupOp::SYNCHRONIZE_BLOCK ||
+                  op == xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE ||
+                  op == xir::ThreadGroupOp::SPLIT_BARRIER_WAIT) {
+                  _error(function, block, inst,
+                         luisa::format(
+                             "Raster stage thread-group operation '{}' requires "
+                             "a workgroup barrier, which is unavailable in "
+                             "vertex and fragment shaders.",
+                             xir::to_string(op)));
+                  return;
+              }
+              if (!raster::is_raster_subgroup_operation(op) &&
+                  op != xir::ThreadGroupOp::SHADER_EXECUTION_REORDER) {
+                  _error(function, block, inst,
+                         luisa::format(
+                             "Invalid thread-group operation '{}' in a raster "
+                             "stage: only subgroup/quad collectives, fragment "
+                             "depth writes, and fragment derivatives are "
+                             "supported.",
+                             xir::to_string(op)));
+                  return;
+              }
+              // Subgroup and quad collectives share the exact compute shape,
+              // operand and result-type validation below; only their execution
+              // model and target capability gates differ.
+          }
+          if (!_require_supported(function, block, inst,
+                                  "thread-group operation", inst->op())) {
+              return;
+          }
         auto operand_type = [inst](size_t index) noexcept {
             if (index >= inst->operand_count()) {
                 return static_cast<const Type *>(nullptr);
@@ -1201,8 +1240,12 @@ private:
             [is_scalar_or_vector](const Type *type) noexcept {
                 if (!is_scalar_or_vector(type)) { return false; }
                 auto *scalar = type->is_vector() ? type->element() : type;
+                // Type::is_int() includes Tag::INT4, which has no SPIR-V
+                // subgroup value representation; reject the 4-bit quantized
+                // types here as well as in subgroup_value_type_supported().
                 return scalar != nullptr &&
-                       (scalar->is_int() || scalar->is_uint());
+                       (scalar->is_int() || scalar->is_uint()) &&
+                       !scalar->is_int4() && !scalar->is_fp4();
             };
         auto is_numeric_scalar_or_vector =
             [is_scalar_or_vector](const Type *type) noexcept {
@@ -1210,7 +1253,8 @@ private:
                 auto *scalar = type->is_vector() ? type->element() : type;
                 return scalar != nullptr &&
                        (scalar->is_int() || scalar->is_uint() ||
-                        scalar->is_float());
+                        scalar->is_float()) &&
+                       !scalar->is_int4() && !scalar->is_fp4();
             };
         auto is_shuffle_value = [](const Type *type) noexcept {
             return type != nullptr &&
@@ -1218,6 +1262,23 @@ private:
                     type->is_matrix()) &&
                    subgroup_value_type_supported(type);
         };
+        auto is_constant_pow2_cluster_size =
+            [&](size_t index, bool allow_zero) noexcept {
+                if (operand_type(index) != Type::of<uint32_t>() ||
+                    index >= inst->operand_count() ||
+                    inst->operand(index) == nullptr ||
+                    !inst->operand(index)->isa<xir::Constant>()) {
+                    return false;
+                }
+                uint64_t raw = 0u;
+                if (!xir::try_decode_constant_nonnegative_integer(
+                        inst->operand(index), raw)) {
+                    return false;
+                }
+                if (raw == 0u) { return allow_zero; }
+                return raw >= 1u && raw <= 128u &&
+                       (raw & (raw - 1u)) == 0u;
+            };
         auto result_type = inst->type();
         auto value_type = operand_type(0u);
         auto valid = false;
@@ -1317,6 +1378,141 @@ private:
                         is_shuffle_value(value_type) &&
                         result_type == value_type;
                 break;
+            case xir::ThreadGroupOp::WARP_BROADCAST:
+            case xir::ThreadGroupOp::WARP_SHUFFLE_XOR:
+            case xir::ThreadGroupOp::WARP_SHUFFLE_UP:
+            case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN:
+                expected = "a supported scalar/vector/matrix value, a uint32 lane operand, and the value's result type";
+                valid = inst->operand_count() == 2u &&
+                        is_shuffle_value(value_type) &&
+                        operand_type(1u) == Type::of<uint32_t>() &&
+                        result_type == value_type;
+                break;
+            case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+                expected = "one bool operand and a uint32 result";
+                valid = inst->operand_count() == 1u &&
+                        value_type == Type::of<bool>() &&
+                        result_type == Type::of<uint32_t>();
+                break;
+            case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+            case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+                expected = "one supported numeric scalar/vector operand and the same result type";
+                valid = inst->operand_count() == 1u &&
+                        is_numeric_scalar_or_vector(value_type) &&
+                        subgroup_value_type_supported(value_type) &&
+                        result_type == value_type;
+                break;
+            case xir::ThreadGroupOp::WARP_LAST_ACTIVE_LANE:
+                expected = "no operands and a uint32 result";
+                valid = inst->operand_count() == 0u &&
+                        result_type == Type::of<uint32_t>();
+                break;
+            case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+                expected = "one uint32x4 mask operand and a uint32 result";
+                valid = inst->operand_count() == 1u &&
+                        value_type == Type::of<uint4>() &&
+                        result_type == Type::of<uint32_t>();
+                break;
+            case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+                expected = "a uint32x4 mask, a uint32 lane operand, and a bool result";
+                valid = inst->operand_count() == 2u &&
+                        value_type == Type::of<uint4>() &&
+                        operand_type(1u) == Type::of<uint32_t>() &&
+                        result_type == Type::of<bool>();
+                break;
+            case xir::ThreadGroupOp::WARP_INVERSE_BALLOT:
+                expected = "one uint32x4 mask operand and a bool result";
+                valid = inst->operand_count() == 1u &&
+                        value_type == Type::of<uint4>() &&
+                        result_type == Type::of<bool>();
+                break;
+            case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP:
+                expected = "no operands and no result";
+                valid = inst->operand_count() == 0u && result_type == nullptr;
+                break;
+            case xir::ThreadGroupOp::WARP_MATCH_ANY:
+                expected = "one supported scalar/vector operand and a uint32x4 result";
+                valid = inst->operand_count() == 1u &&
+                        is_scalar_or_vector(value_type) &&
+                        subgroup_value_type_supported(value_type) &&
+                        result_type == Type::of<uint4>();
+                break;
+            case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+            case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+                expected = "one supported numeric scalar/vector value, a uint32x4 mask, and the value's result type";
+                valid = inst->operand_count() == 2u &&
+                        is_numeric_scalar_or_vector(value_type) &&
+                        subgroup_value_type_supported(value_type) &&
+                        operand_type(1u) == Type::of<uint4>() &&
+                        result_type == value_type;
+                break;
+            case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+            case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+            case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+                expected = "one integer scalar/vector value, a uint32x4 mask, and the value's result type";
+                valid = inst->operand_count() == 2u &&
+                        is_integer_scalar_or_vector(value_type) &&
+                        operand_type(1u) == Type::of<uint4>() &&
+                        result_type == value_type;
+                break;
+            case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+                expected = "one bool predicate, a uint32x4 mask, and a uint32 result";
+                valid = inst->operand_count() == 2u &&
+                        value_type == Type::of<bool>() &&
+                        operand_type(1u) == Type::of<uint4>() &&
+                        result_type == Type::of<uint32_t>();
+                break;
+            case xir::ThreadGroupOp::WARP_CLUSTERED_SUM:
+            case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+            case xir::ThreadGroupOp::WARP_CLUSTERED_MIN:
+            case xir::ThreadGroupOp::WARP_CLUSTERED_MAX:
+                expected = "one supported numeric scalar/vector value, a literal power-of-two uint32 cluster size, and the value's result type";
+                valid = inst->operand_count() == 2u &&
+                        is_numeric_scalar_or_vector(value_type) &&
+                        subgroup_value_type_supported(value_type) &&
+                        is_constant_pow2_cluster_size(1u, false) &&
+                        result_type == value_type;
+                break;
+            case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+            case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+            case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+                expected = "one integer scalar/vector value, a literal power-of-two uint32 cluster size, and the value's result type";
+                valid = inst->operand_count() == 2u &&
+                        is_integer_scalar_or_vector(value_type) &&
+                        is_constant_pow2_cluster_size(1u, false) &&
+                        result_type == value_type;
+                break;
+            case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+                expected = "a supported scalar/vector/matrix value, a uint32 lane-in-quad operand, and the value's result type";
+                valid = inst->operand_count() == 2u &&
+                        is_shuffle_value(value_type) &&
+                        operand_type(1u) == Type::of<uint32_t>() &&
+                        result_type == value_type;
+                break;
+            case xir::ThreadGroupOp::QUAD_SWAP_X:
+            case xir::ThreadGroupOp::QUAD_SWAP_Y:
+            case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+                expected = "one supported scalar/vector/matrix operand and the same result type";
+                valid = inst->operand_count() == 1u &&
+                        is_shuffle_value(value_type) &&
+                        result_type == value_type;
+                break;
+            case xir::ThreadGroupOp::QUAD_ALL:
+            case xir::ThreadGroupOp::QUAD_ANY:
+                expected = "one bool operand and a bool result";
+                valid = inst->operand_count() == 1u &&
+                        value_type == Type::of<bool>() &&
+                        result_type == Type::of<bool>();
+                break;
+            case xir::ThreadGroupOp::WARP_ROTATE:
+                expected = "a supported scalar/vector/matrix value, a uint32 delta, an optional literal power-of-two uint32 cluster size, and the value's result type";
+                valid = (inst->operand_count() == 2u ||
+                         (inst->operand_count() == 3u &&
+                          is_constant_pow2_cluster_size(2u, true))) &&
+                        is_shuffle_value(value_type) &&
+                        operand_type(1u) == Type::of<uint32_t>() &&
+                        result_type == value_type;
+                break;
         case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK:
             expected = "no operands and no result";
             valid = inst->operand_count() == 0u && result_type == nullptr;
@@ -1358,15 +1554,62 @@ private:
         const xir::Function *function, const xir::BasicBlock *block,
         const xir::Instruction *instruction,
         const xir::SpecialRegister *reg) noexcept {
-        if (auto stage = _options.raster_stage) {
-            using Tag = xir::DerivedSpecialRegisterTag;
-            auto tag = reg->derived_special_register_tag();
-            if (tag == Tag::RASTER_OBJECT_ID || (stage->vertex() && tag == Tag::RASTER_BASE_INSTANCE) ||
-                (!stage->vertex() && (tag == Tag::RASTER_FRONT_FACING || tag == Tag::RASTER_BARYCENTRICS))) { return; }
-            if (tag == Tag::KERNEL_ID) { return; }
-            _error(function, block, instruction, "Invalid special register in a raster stage.");
-            return;
-        }
+          if (auto stage = _options.raster_stage) {
+              using Tag = xir::DerivedSpecialRegisterTag;
+              auto tag = reg->derived_special_register_tag();
+              switch (tag) {
+                  case Tag::RASTER_OBJECT_ID: return;
+                  case Tag::RASTER_BASE_INSTANCE:
+                      if (!stage->vertex()) {
+                          _error(function, block, instruction,
+                                 "Raster base instance is vertex-only.");
+                      }
+                      return;
+                  case Tag::RASTER_FRONT_FACING:
+                  case Tag::RASTER_BARYCENTRICS:
+                      if (stage->vertex()) {
+                          _error(function, block, instruction,
+                                 luisa::format(
+                                     "Raster special register '{}' is "
+                                     "fragment-only.",
+                                     xir::to_string(tag)));
+                      }
+                      return;
+                  case Tag::KERNEL_ID: return;
+                  case Tag::WARP_LANE_ID:
+                  case Tag::WARP_SIZE:
+                  case Tag::WARP_LANE_MASK_EQ:
+                  case Tag::WARP_LANE_MASK_GE:
+                  case Tag::WARP_LANE_MASK_GT:
+                  case Tag::WARP_LANE_MASK_LE:
+                  case Tag::WARP_LANE_MASK_LT: return;
+                  case Tag::SUBGROUP_COUNT:
+                      _error(
+                          function, block, instruction,
+                          "Raster stage special register 'subgroup_count' is "
+                          "compute-only: BuiltIn NumSubgroups is permitted by "
+                          "SPIR-V/Vulkan only in compute, mesh, and task "
+                          "execution models "
+                          "(VUID-NumSubgroups-NumSubgroups-04293).");
+                      return;
+                  case Tag::SUBGROUP_ID:
+                      _error(
+                          function, block, instruction,
+                          "Raster stage special register 'subgroup_id' is "
+                          "compute-only: BuiltIn SubgroupId is permitted by "
+                          "SPIR-V/Vulkan only in compute, mesh, and task "
+                          "execution models "
+                          "(VUID-SubgroupId-SubgroupId-04367).");
+                      return;
+                  default:
+                      _error(function, block, instruction,
+                             luisa::format(
+                                 "Invalid special register '{}' in a raster "
+                                 "stage.",
+                                 xir::to_string(tag)));
+                      return;
+              }
+          }
         auto info = spirv_xir_dialect_support(
             reg->derived_special_register_tag());
         if (info.accepted()) { return; }
@@ -2911,6 +3154,39 @@ spirv_xir_dialect_support(xir::ThreadGroupOp op) noexcept {
         case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT:
         case xir::ThreadGroupOp::WARP_READ_LANE:
         case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+        case xir::ThreadGroupOp::WARP_BROADCAST:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_XOR:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_UP:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN:
+        case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+        case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case xir::ThreadGroupOp::WARP_LAST_ACTIVE_LANE:
+        case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+        case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+        case xir::ThreadGroupOp::WARP_INVERSE_BALLOT:
+        case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP:
+        case xir::ThreadGroupOp::WARP_MATCH_ANY:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_SUM:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_MIN:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_MAX:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+        case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+        case xir::ThreadGroupOp::QUAD_SWAP_X:
+        case xir::ThreadGroupOp::QUAD_SWAP_Y:
+        case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+        case xir::ThreadGroupOp::QUAD_ALL:
+        case xir::ThreadGroupOp::QUAD_ANY:
+        case xir::ThreadGroupOp::WARP_ROTATE:
         case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK: return supported();
         case xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
         case xir::ThreadGroupOp::SPLIT_BARRIER_WAIT:
@@ -2979,7 +3255,14 @@ spirv_xir_dialect_support(xir::DerivedSpecialRegisterTag tag) noexcept {
         case xir::DerivedSpecialRegisterTag::KERNEL_ID:
         case xir::DerivedSpecialRegisterTag::BLOCK_SIZE:
         case xir::DerivedSpecialRegisterTag::WARP_SIZE:
-        case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: return supported();
+        case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE:
+        case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT:
+        case xir::DerivedSpecialRegisterTag::SUBGROUP_ID:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT: return supported();
         case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID:
         case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS:
         case xir::DerivedSpecialRegisterTag::RASTER_FRONT_FACING:

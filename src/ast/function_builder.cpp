@@ -562,6 +562,13 @@ const RefExpr *FunctionBuilder::raster_base_instance() noexcept { return _builti
 const RefExpr *FunctionBuilder::raster_barycentrics() noexcept { return _builtin(Type::of<float3>(), Variable::Tag::RASTER_BARYCENTRICS); }
 const RefExpr *FunctionBuilder::warp_lane_count() noexcept { return _builtin(Type::of<uint>(), Variable::Tag::WARP_LANE_COUNT); }
 const RefExpr *FunctionBuilder::warp_lane_id() noexcept { return _builtin(Type::of<uint>(), Variable::Tag::WARP_LANE_ID); }
+const RefExpr *FunctionBuilder::subgroup_count() noexcept { return _builtin(Type::of<uint>(), Variable::Tag::SUBGROUP_COUNT); }
+const RefExpr *FunctionBuilder::subgroup_id() noexcept { return _builtin(Type::of<uint>(), Variable::Tag::SUBGROUP_ID); }
+const RefExpr *FunctionBuilder::warp_lane_mask_eq() noexcept { return _builtin(Type::of<uint4>(), Variable::Tag::WARP_LANE_MASK_EQ); }
+const RefExpr *FunctionBuilder::warp_lane_mask_ge() noexcept { return _builtin(Type::of<uint4>(), Variable::Tag::WARP_LANE_MASK_GE); }
+const RefExpr *FunctionBuilder::warp_lane_mask_gt() noexcept { return _builtin(Type::of<uint4>(), Variable::Tag::WARP_LANE_MASK_GT); }
+const RefExpr *FunctionBuilder::warp_lane_mask_le() noexcept { return _builtin(Type::of<uint4>(), Variable::Tag::WARP_LANE_MASK_LE); }
+const RefExpr *FunctionBuilder::warp_lane_mask_lt() noexcept { return _builtin(Type::of<uint4>(), Variable::Tag::WARP_LANE_MASK_LT); }
 
 const RefExpr *FunctionBuilder::coro_token() noexcept { return local(Type::of<uint>()); }
 
@@ -890,6 +897,7 @@ void FunctionBuilder::_compute_hash() noexcept {
         launch_config,
         semantic_flags,
         transformed_xir,
+          subgroup_config,
     };
     luisa::vector<uint64_t> hashes;
     hashes.reserve(32u +
@@ -974,6 +982,14 @@ void FunctionBuilder::_compute_hash() noexcept {
         begin_group(Field::transformed_xir, 1u);
         hashes.emplace_back(_xir_cache_hash);
     }
+
+      begin_group(Field::subgroup_config, 1u);
+      hashes.emplace_back(
+          static_cast<uint64_t>(to_underlying(_subgroup_config.mode)) |
+          (static_cast<uint64_t>(_subgroup_config.min_lanes) << 8u) |
+          (static_cast<uint64_t>(_subgroup_config.max_lanes) << 16u) |
+          (static_cast<uint64_t>(_subgroup_config.preferred_lanes) << 24u) |
+          (static_cast<uint64_t>(_subgroup_config.require_full_subgroups ? 1u : 0u) << 32u));
 
     _hash = hash64(hashes.data(), hashes.size() * sizeof(uint64_t), function_builder_seed);
     _hash_computed = true;
@@ -1818,7 +1834,14 @@ const Expression *FunctionBuilder::_internalize(const Expression *expr) noexcept
                     case Variable::Tag::RASTER_OBJECT_ID: [[fallthrough]];
                     case Variable::Tag::RASTER_BARYCENTRICS: [[fallthrough]];
                     case Variable::Tag::RASTER_FRONT_FACING: [[fallthrough]];
-                    case Variable::Tag::RASTER_BASE_INSTANCE: return _builtin(v.type(), v.tag());
+                    case Variable::Tag::RASTER_BASE_INSTANCE: [[fallthrough]];
+                    case Variable::Tag::SUBGROUP_COUNT: [[fallthrough]];
+                    case Variable::Tag::SUBGROUP_ID: [[fallthrough]];
+                    case Variable::Tag::WARP_LANE_MASK_EQ: [[fallthrough]];
+                    case Variable::Tag::WARP_LANE_MASK_GE: [[fallthrough]];
+                    case Variable::Tag::WARP_LANE_MASK_GT: [[fallthrough]];
+                    case Variable::Tag::WARP_LANE_MASK_LE: [[fallthrough]];
+                    case Variable::Tag::WARP_LANE_MASK_LT: return _builtin(v.type(), v.tag());
                     default: break;
                 }
                 LUISA_ERROR_WITH_LOCATION(
@@ -1893,10 +1916,33 @@ const Expression *FunctionBuilder::_internalize(const Expression *expr) noexcept
 }
 
 luisa::optional<uint8_t> FunctionBuilder::allowed_warp_size() const noexcept {
-    if (_allowed_warp_size != 255) {
-        return _allowed_warp_size;
+      if (auto size = _subgroup_config.single_lane_count(); size != 0u) {
+          return size;
     }
     return luisa::nullopt;
+  }
+
+  SubgroupConfig FunctionBuilder::subgroup_config() const noexcept {
+      return _subgroup_config;
+  }
+
+  void FunctionBuilder::set_subgroup_config(SubgroupConfig config) noexcept {
+      if (!is_valid_subgroup_config(config)) {
+          LUISA_ERROR_WITH_LOCATION(
+              "Invalid subgroup configuration: mode={}, min={}, max={}, "
+              "preferred={}, require_full_subgroups={}.",
+              static_cast<uint32_t>(config.mode), config.min_lanes,
+              config.max_lanes, config.preferred_lanes,
+              config.require_full_subgroups);
+      }
+      _subgroup_config = config;
+      _allowed_warp_size = config.single_lane_count() == 0u ?
+                               255u :
+                               config.single_lane_count();
+  }
+
+  void FunctionBuilder::set_require_full_subgroups(bool required) noexcept {
+      _subgroup_config.require_full_subgroups = required;
 }
 
 void FunctionBuilder::set_allowed_warp_size(uint8_t value) noexcept {
@@ -1910,6 +1956,12 @@ void FunctionBuilder::set_allowed_warp_size(uint8_t value) noexcept {
         case 64:
         case 128:
             _allowed_warp_size = value;
+              _subgroup_config = SubgroupConfig{
+                  .mode = SubgroupSizeMode::Hint,
+                  .min_lanes = value,
+                  .max_lanes = value,
+                  .preferred_lanes = value,
+                  .require_full_subgroups = _subgroup_config.require_full_subgroups};
             break;
         default:
             LUISA_ERROR("Illegal warp size, must be 1, 2, 4, 8, 16, 32, 64, or 128");
@@ -1917,7 +1969,13 @@ void FunctionBuilder::set_allowed_warp_size(uint8_t value) noexcept {
     }
 }
 void FunctionBuilder::clear_allowed_warp_size() noexcept {
-    _allowed_warp_size = 255;
+      _allowed_warp_size = 255u;
+      _subgroup_config = SubgroupConfig{
+          .mode = SubgroupSizeMode::Auto,
+          .min_lanes = 0u,
+          .max_lanes = 0u,
+          .preferred_lanes = 0u,
+          .require_full_subgroups = _subgroup_config.require_full_subgroups};
 }
 bool FuncBuilderEqual::operator()(const FunctionBuilder *a,
                                   const FunctionBuilder *b) const noexcept {

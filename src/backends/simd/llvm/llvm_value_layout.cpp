@@ -67,9 +67,10 @@ LLVMValueLayout::LLVMValueLayout(::llvm::LLVMContext &context,
         case Tag::UINT32: result = ::llvm::Type::getInt32Ty(_context); break;
         case Tag::INT64:
         case Tag::UINT64: result = ::llvm::Type::getInt64Ty(_context); break;
-        case Tag::FLOAT16: result = ::llvm::Type::getHalfTy(_context); break;
-        case Tag::FLOAT32: result = ::llvm::Type::getFloatTy(_context); break;
-        case Tag::FLOAT64: result = ::llvm::Type::getDoubleTy(_context); break;
+          case Tag::FLOAT16: result = ::llvm::Type::getHalfTy(_context); break;
+          case Tag::BFLOAT16: result = ::llvm::Type::getInt16Ty(_context); break;
+          case Tag::FLOAT32: result = ::llvm::Type::getFloatTy(_context); break;
+          case Tag::FLOAT64: result = ::llvm::Type::getDoubleTy(_context); break;
         case Tag::VECTOR: {
             auto *element = _uniform_type(type->element());
             if (element != nullptr && element->isSingleValueType()) {

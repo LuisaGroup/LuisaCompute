@@ -8,6 +8,7 @@
 #include <type_traits>
 
 #include <luisa/ast/type.h>
+#include <luisa/ast/subgroup_config.h>
 #include <luisa/ast/type_registry.h>
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/core/stl/format.h>
@@ -1461,7 +1462,42 @@ constexpr std::array thread_group_wire_ops{
     // Appended CUDA-only thread-group hardware hints; existing wire values
     // stay stable and the table stays index-identical to the enum.
     wire_op(ThreadGroupOp::PREFETCH_L2, "prefetch_l2"sv),
-    wire_op(ThreadGroupOp::SET_MAX_NREG, "set_max_nreg"sv)};
+    wire_op(ThreadGroupOp::SET_MAX_NREG, "set_max_nreg"sv),
+    // Appended subgroup / warp ops; existing wire values stay stable and the
+    // table stays index-identical to the enum.
+    wire_op(ThreadGroupOp::WARP_BROADCAST, "warp_broadcast"sv),
+    wire_op(ThreadGroupOp::WARP_SHUFFLE_XOR, "warp_shuffle_xor"sv),
+    wire_op(ThreadGroupOp::WARP_SHUFFLE_UP, "warp_shuffle_up"sv),
+    wire_op(ThreadGroupOp::WARP_SHUFFLE_DOWN, "warp_shuffle_down"sv),
+    wire_op(ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE, "warp_prefix_count_bits_inclusive"sv),
+    wire_op(ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE, "warp_prefix_sum_inclusive"sv),
+    wire_op(ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE, "warp_prefix_product_inclusive"sv),
+    wire_op(ThreadGroupOp::WARP_LAST_ACTIVE_LANE, "warp_last_active_lane"sv),
+    wire_op(ThreadGroupOp::WARP_BALLOT_FIND_MSB, "warp_ballot_find_msb"sv),
+    wire_op(ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT, "warp_ballot_bit_extract"sv),
+    wire_op(ThreadGroupOp::WARP_INVERSE_BALLOT, "warp_inverse_ballot"sv),
+    wire_op(ThreadGroupOp::SYNCHRONIZE_SUBGROUP, "synchronize_subgroup"sv),
+    wire_op(ThreadGroupOp::WARP_MATCH_ANY, "warp_match_any"sv),
+    wire_op(ThreadGroupOp::WARP_MULTI_PREFIX_SUM, "warp_multi_prefix_sum"sv),
+    wire_op(ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT, "warp_multi_prefix_product"sv),
+    wire_op(ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND, "warp_multi_prefix_bit_and"sv),
+    wire_op(ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR, "warp_multi_prefix_bit_or"sv),
+    wire_op(ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR, "warp_multi_prefix_bit_xor"sv),
+    wire_op(ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS, "warp_multi_prefix_count_bits"sv),
+    wire_op(ThreadGroupOp::WARP_CLUSTERED_SUM, "warp_clustered_sum"sv),
+    wire_op(ThreadGroupOp::WARP_CLUSTERED_PRODUCT, "warp_clustered_product"sv),
+    wire_op(ThreadGroupOp::WARP_CLUSTERED_MIN, "warp_clustered_min"sv),
+    wire_op(ThreadGroupOp::WARP_CLUSTERED_MAX, "warp_clustered_max"sv),
+    wire_op(ThreadGroupOp::WARP_CLUSTERED_BIT_AND, "warp_clustered_bit_and"sv),
+    wire_op(ThreadGroupOp::WARP_CLUSTERED_BIT_OR, "warp_clustered_bit_or"sv),
+    wire_op(ThreadGroupOp::WARP_CLUSTERED_BIT_XOR, "warp_clustered_bit_xor"sv),
+    wire_op(ThreadGroupOp::QUAD_READ_LANE_AT, "quad_read_lane_at"sv),
+    wire_op(ThreadGroupOp::QUAD_SWAP_X, "quad_swap_x"sv),
+    wire_op(ThreadGroupOp::QUAD_SWAP_Y, "quad_swap_y"sv),
+    wire_op(ThreadGroupOp::QUAD_SWAP_DIAGONAL, "quad_swap_diagonal"sv),
+    wire_op(ThreadGroupOp::QUAD_ALL, "quad_all"sv),
+    wire_op(ThreadGroupOp::QUAD_ANY, "quad_any"sv),
+    wire_op(ThreadGroupOp::WARP_ROTATE, "warp_rotate"sv)};
 
 template<typename Op, size_t N>
 [[nodiscard]] luisa::optional<int64_t>
@@ -1585,6 +1621,13 @@ parse_special_register_name(luisa::string_view name) noexcept {
     if (name == "dispatch_size") { return DerivedSpecialRegisterTag::DISPATCH_SIZE; }
     if (name == "front_facing") { return DerivedSpecialRegisterTag::RASTER_FRONT_FACING; }
     if (name == "base_instance") { return DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE; }
+    if (name == "subgroup_count") { return DerivedSpecialRegisterTag::SUBGROUP_COUNT; }
+    if (name == "subgroup_id") { return DerivedSpecialRegisterTag::SUBGROUP_ID; }
+    if (name == "warp_lane_mask_eq") { return DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ; }
+    if (name == "warp_lane_mask_ge") { return DerivedSpecialRegisterTag::WARP_LANE_MASK_GE; }
+    if (name == "warp_lane_mask_gt") { return DerivedSpecialRegisterTag::WARP_LANE_MASK_GT; }
+    if (name == "warp_lane_mask_le") { return DerivedSpecialRegisterTag::WARP_LANE_MASK_LE; }
+    if (name == "warp_lane_mask_lt") { return DerivedSpecialRegisterTag::WARP_LANE_MASK_LT; }
     return luisa::nullopt;
 }
 
@@ -1598,13 +1641,35 @@ struct MetadataRecord {
                        NO_INLINE,
                        STRIDED_MMA,
                        CONTIGUOUS_COPY,
-                       CORO_SPAWN } kind;
+                         CORO_SPAWN,
+                         SUBGROUP_CONFIG } kind;
     luisa::string text;
     int64_t number{0};
     StridedMmaDescriptor strided_mma;
     ContiguousCopyDescriptor contiguous_copy;
     CoroSpawnDescriptor coro_spawn;
+      SubgroupConfig subgroup_config;
 };
+
+  [[nodiscard]] constexpr luisa::optional<uint64_t>
+  encode_subgroup_size_mode(SubgroupSizeMode mode) noexcept {
+      switch (mode) {
+          case SubgroupSizeMode::Auto: return 0u;
+          case SubgroupSizeMode::Required: return 1u;
+          case SubgroupSizeMode::Hint: return 2u;
+      }
+      return luisa::nullopt;
+  }
+
+  [[nodiscard]] constexpr luisa::optional<SubgroupSizeMode>
+  decode_subgroup_size_mode(uint64_t value) noexcept {
+      switch (value) {
+          case 0u: return SubgroupSizeMode::Auto;
+          case 1u: return SubgroupSizeMode::Required;
+          case 2u: return SubgroupSizeMode::Hint;
+          default: return luisa::nullopt;
+      }
+  }
 
 constexpr uint64_t reg2mem_spill_phi_wire_kind = 0u;
 constexpr uint64_t reg2mem_spill_cross_block_wire_kind = 1u;
@@ -1748,6 +1813,39 @@ decode_strided_mma_vectorization(uint64_t value) noexcept {
             if (!is_valid_coro_spawn_descriptor(d)) {
                 return parser.fail("Invalid XIR coro-spawn descriptor.");
             }
+                  } else if (kind == "subgroup_config") {
+              record.kind = MetadataRecord::Kind::SUBGROUP_CONFIG;
+              luisa::string mode_word;
+              uint64_t min_lanes = 0u, max_lanes = 0u, preferred_lanes = 0u, require_full = 0u;
+              if (!parser.word(mode_word) ||
+                  !parser.unsigned_integer(min_lanes) ||
+                  !parser.unsigned_integer(max_lanes) ||
+                  !parser.unsigned_integer(preferred_lanes) ||
+                  !parser.unsigned_integer(require_full)) {
+                  return false;
+              }
+              SubgroupConfig config{};
+              if (mode_word == "auto") {
+                  config.mode = SubgroupSizeMode::Auto;
+              } else if (mode_word == "required") {
+                  config.mode = SubgroupSizeMode::Required;
+              } else if (mode_word == "hint") {
+                  config.mode = SubgroupSizeMode::Hint;
+              } else {
+                  return parser.fail("Unknown XIR subgroup size mode.");
+              }
+              if (min_lanes > 255u || max_lanes > 255u ||
+                  preferred_lanes > 255u || require_full > 1u) {
+                  return parser.fail("Invalid XIR subgroup configuration value.");
+              }
+              config.min_lanes = static_cast<uint8_t>(min_lanes);
+              config.max_lanes = static_cast<uint8_t>(max_lanes);
+              config.preferred_lanes = static_cast<uint8_t>(preferred_lanes);
+              config.require_full_subgroups = require_full != 0u;
+              if (!is_valid_subgroup_config(config)) {
+                  return parser.fail("Invalid XIR subgroup configuration.");
+              }
+              record.subgroup_config = config;
         } else if (kind == "strided_mma") {
             record.kind = MetadataRecord::Kind::STRIDED_MMA;
             auto &d = record.strided_mma;
@@ -1842,6 +1940,9 @@ void apply_metadata_records(
             case MetadataRecord::Kind::CORO_SPAWN:
                 metadata = luisa::make_managed<CoroSpawnMD>(iter->coro_spawn);
                 break;
+              case MetadataRecord::Kind::SUBGROUP_CONFIG:
+                  // Applied directly to the owning KernelFunction by the module builder.
+                  continue;
         }
         owner.metadata_list().push_front(std::move(metadata));
     }
@@ -1849,8 +1950,9 @@ void apply_metadata_records(
 
 [[nodiscard]] bool append_metadata_records(
     luisa::string &text, const MetadataListMixin &owner,
-    luisa::string_view indentation, luisa::string &error) noexcept {
-    auto count = owner.metadata_list().count_size();
+      luisa::string_view indentation, luisa::string &error,
+      const SubgroupConfig *subgroup_config = nullptr) noexcept {
+      auto count = owner.metadata_list().count_size() + (subgroup_config != nullptr ? 1u : 0u);
     if (count > max_record_count) {
         error = "XIR metadata count exceeds the supported limit.";
         return false;
@@ -1957,6 +2059,25 @@ void apply_metadata_records(
                 error = "XIR contains an unknown metadata kind.";
                 return false;
         }
+          text.push_back('\n');
+      }
+      if (subgroup_config != nullptr) {
+          if (!is_valid_subgroup_config(*subgroup_config)) {
+              error = "XIR subgroup configuration has an invalid descriptor.";
+              return false;
+          }
+          text.append(indentation);
+          text.append("md subgroup_config ");
+          switch (subgroup_config->mode) {
+              case SubgroupSizeMode::Auto: text.append("auto"); break;
+              case SubgroupSizeMode::Required: text.append("required"); break;
+              case SubgroupSizeMode::Hint: text.append("hint"); break;
+          }
+          luisa::format_to(std::back_inserter(text), " {} {} {} {}",
+                           subgroup_config->min_lanes,
+                           subgroup_config->max_lanes,
+                           subgroup_config->preferred_lanes,
+                           static_cast<uint32_t>(subgroup_config->require_full_subgroups));
         text.push_back('\n');
     }
     return true;
@@ -2549,6 +2670,7 @@ binary_instruction_tag(uint64_t id) noexcept {
                 case MetadataRecord::Kind::NO_INLINE:
                 case MetadataRecord::Kind::STRIDED_MMA:
                 case MetadataRecord::Kind::CONTIGUOUS_COPY:
+                  case MetadataRecord::Kind::SUBGROUP_CONFIG:
                     break;
             }
         }
@@ -2733,6 +2855,21 @@ public:
                         integer(d.job_index);
                         if (!string(d.name)) { return false; }
                     }
+                      break;
+                  }
+                  case MetadataRecord::Kind::SUBGROUP_CONFIG: {
+                      auto &&config = record.subgroup_config;
+                      auto mode = encode_subgroup_size_mode(config.mode);
+                      if (!mode || !is_valid_subgroup_config(config)) {
+                          _error = "XIR binary subgroup configuration is invalid.";
+                          return false;
+                      }
+                      integer(10u);
+                      integer(*mode);
+                      integer(config.min_lanes);
+                      integer(config.max_lanes);
+                      integer(config.preferred_lanes);
+                      integer(static_cast<uint64_t>(config.require_full_subgroups));
                     break;
                 }
             }
@@ -3051,6 +3188,31 @@ public:
                     if (!is_valid_coro_spawn_descriptor(d)) {
                         return _reader.fail("Invalid XIR binary coro-spawn descriptor.");
                     }
+                      break;
+                  }
+                  case 10u: {
+                      record.kind = MetadataRecord::Kind::SUBGROUP_CONFIG;
+                      uint64_t mode = 0u, min_lanes = 0u, max_lanes = 0u;
+                      uint64_t preferred_lanes = 0u, require_full = 0u;
+                      if (!integer(mode) || !integer(min_lanes) || !integer(max_lanes) ||
+                          !integer(preferred_lanes) || !integer(require_full)) {
+                          return false;
+                      }
+                      auto parsed_mode = decode_subgroup_size_mode(mode);
+                      if (!parsed_mode || min_lanes > 255u || max_lanes > 255u ||
+                          preferred_lanes > 255u || require_full > 1u) {
+                          return _reader.fail("Invalid XIR binary subgroup configuration.");
+                      }
+                      SubgroupConfig config{
+                          .mode = *parsed_mode,
+                          .min_lanes = static_cast<uint8_t>(min_lanes),
+                          .max_lanes = static_cast<uint8_t>(max_lanes),
+                          .preferred_lanes = static_cast<uint8_t>(preferred_lanes),
+                          .require_full_subgroups = require_full != 0u};
+                      if (!is_valid_subgroup_config(config)) {
+                          return _reader.fail("Invalid XIR binary subgroup configuration.");
+                      }
+                      record.subgroup_config = config;
                     break;
                 }
                 default: return _reader.fail("Unknown XIR binary metadata kind.");
@@ -3694,6 +3856,40 @@ public:
         // CUDA-only thread-group hardware hints (see ThreadGroupOp).
         case ThreadGroupOp::PREFETCH_L2: return count == 1u;
         case ThreadGroupOp::SET_MAX_NREG: return count == 2u;
+        // Appended subgroup / warp ops.
+        case ThreadGroupOp::SYNCHRONIZE_SUBGROUP:
+        case ThreadGroupOp::WARP_LAST_ACTIVE_LANE: return count == 0u;
+        case ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+        case ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+        case ThreadGroupOp::WARP_INVERSE_BALLOT:
+        case ThreadGroupOp::WARP_MATCH_ANY:
+        case ThreadGroupOp::QUAD_SWAP_X:
+        case ThreadGroupOp::QUAD_SWAP_Y:
+        case ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+        case ThreadGroupOp::QUAD_ALL:
+        case ThreadGroupOp::QUAD_ANY: return count == 1u;
+        case ThreadGroupOp::WARP_BROADCAST:
+        case ThreadGroupOp::WARP_SHUFFLE_XOR:
+        case ThreadGroupOp::WARP_SHUFFLE_UP:
+        case ThreadGroupOp::WARP_SHUFFLE_DOWN:
+        case ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+        case ThreadGroupOp::WARP_CLUSTERED_SUM:
+        case ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+        case ThreadGroupOp::WARP_CLUSTERED_MIN:
+        case ThreadGroupOp::WARP_CLUSTERED_MAX:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+        case ThreadGroupOp::QUAD_READ_LANE_AT: return count == 2u;
+        case ThreadGroupOp::WARP_ROTATE: return count == 2u || count == 3u;
     }
     return false;
 }
@@ -4888,6 +5084,16 @@ template<typename OperandSpan>
         case DerivedInstructionTag::THREAD_GROUP: {
             if (!data_operands_valid()) { return false; }
             auto thread_group = static_cast<ThreadGroupOp>(op);
+            auto constant_pow2_cluster_size = [&](const Value *value, bool allow_zero) noexcept {
+                if (value == nullptr || value->type() == nullptr || !value->type()->is_uint32() ||
+                    !value->isa<Constant>()) {
+                    return false;
+                }
+                auto cluster_size = static_cast<const Constant *>(value)->as<uint32_t>();
+                if (cluster_size == 0u) { return allow_zero; }
+                return cluster_size >= 1u && cluster_size <= 128u &&
+                       (cluster_size & (cluster_size - 1u)) == 0u;
+            };
             switch (thread_group) {
                 case ThreadGroupOp::SHADER_EXECUTION_REORDER:
                     if (type != nullptr) { return false; }
@@ -4980,6 +5186,86 @@ template<typename OperandSpan>
                     auto count = static_cast<const Constant *>(operands[0])->as<uint32_t>();
                     return count >= 24u && count <= 256u && count % 8u == 0u;
                 }
+                // Appended subgroup / warp ops.
+                case ThreadGroupOp::SYNCHRONIZE_SUBGROUP: return type == nullptr;
+                case ThreadGroupOp::WARP_BROADCAST:
+                case ThreadGroupOp::WARP_SHUFFLE_XOR:
+                case ThreadGroupOp::WARP_SHUFFLE_UP:
+                case ThreadGroupOp::WARP_SHUFFLE_DOWN:
+                    return type != nullptr && type == operands[0]->type() &&
+                           operands[1]->type() != nullptr && operands[1]->type()->is_uint32();
+                case ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+                    return operands[0]->type() != nullptr && operands[0]->type()->is_bool() &&
+                           type != nullptr && type->is_uint32();
+                case ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+                case ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+                    return type == operands[0]->type() && type != nullptr &&
+                           type->is_scalar_or_vector() && !type->is_bool_or_bool_vector();
+                case ThreadGroupOp::WARP_LAST_ACTIVE_LANE:
+                    return type != nullptr && type->is_uint32();
+                case ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+                    return operands[0]->type() != nullptr && uint_vector_type(operands[0]->type(), 4u) &&
+                           type != nullptr && type->is_uint32();
+                case ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+                    return operands[0]->type() != nullptr && uint_vector_type(operands[0]->type(), 4u) &&
+                           operands[1]->type() != nullptr && operands[1]->type()->is_uint32() &&
+                           type != nullptr && type->is_bool();
+                case ThreadGroupOp::WARP_INVERSE_BALLOT:
+                    return operands[0]->type() != nullptr && uint_vector_type(operands[0]->type(), 4u) &&
+                           type != nullptr && type->is_bool();
+                case ThreadGroupOp::WARP_MATCH_ANY:
+                    return operands[0]->type() != nullptr && operands[0]->type()->is_scalar_or_vector() &&
+                           uint_vector_type(type, 4u);
+                case ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+                case ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+                    return type == operands[0]->type() && type != nullptr &&
+                           type->is_scalar_or_vector() && !type->is_bool_or_bool_vector() &&
+                           operands[1]->type() != nullptr && uint_vector_type(operands[1]->type(), 4u);
+                case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+                case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+                case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+                    return type == operands[0]->type() && type != nullptr &&
+                           (type->is_int_or_int_vector() || type->is_uint_or_uint_vector()) &&
+                           operands[1]->type() != nullptr && uint_vector_type(operands[1]->type(), 4u);
+                case ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+                    return operands[0]->type() != nullptr && operands[0]->type()->is_bool() &&
+                           operands[1]->type() != nullptr && uint_vector_type(operands[1]->type(), 4u) &&
+                           type != nullptr && type->is_uint32();
+                case ThreadGroupOp::WARP_CLUSTERED_SUM:
+                case ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+                case ThreadGroupOp::WARP_CLUSTERED_MIN:
+                case ThreadGroupOp::WARP_CLUSTERED_MAX:
+                    return type == operands[0]->type() && type != nullptr &&
+                           type->is_scalar_or_vector() && !type->is_bool_or_bool_vector() &&
+                           operands[1]->type() != nullptr && operands[1]->type()->is_uint32() &&
+                           constant_pow2_cluster_size(operands[1], false);
+                case ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+                case ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+                case ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+                    return type == operands[0]->type() && type != nullptr &&
+                           (type->is_int_or_int_vector() || type->is_uint_or_uint_vector()) &&
+                           operands[1]->type() != nullptr && operands[1]->type()->is_uint32() &&
+                           constant_pow2_cluster_size(operands[1], false);
+                case ThreadGroupOp::QUAD_READ_LANE_AT:
+                    return type != nullptr && type == operands[0]->type() &&
+                           operands[1]->type() != nullptr && operands[1]->type()->is_uint32();
+                case ThreadGroupOp::QUAD_SWAP_X:
+                case ThreadGroupOp::QUAD_SWAP_Y:
+                case ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+                    return type != nullptr && type == operands[0]->type();
+                case ThreadGroupOp::QUAD_ALL:
+                case ThreadGroupOp::QUAD_ANY:
+                    return operands[0]->type() != nullptr && operands[0]->type()->is_bool() &&
+                           type != nullptr && type->is_bool();
+                case ThreadGroupOp::WARP_ROTATE:
+                    if ((operands.size() != 2u && operands.size() != 3u) ||
+                        type == nullptr || type != operands[0]->type() ||
+                        operands[1]->type() == nullptr || !operands[1]->type()->is_uint32()) {
+                        return false;
+                    }
+                    return operands.size() == 2u ||
+                           (operands[2]->type() != nullptr && operands[2]->type()->is_uint32() &&
+                            constant_pow2_cluster_size(operands[2], true));
             }
             return false;
         }
@@ -5365,7 +5651,20 @@ template<typename OperandSpan>
         result.diagnostics.emplace_back(XIRInterchangeDiagnostic{.message = std::move(message)});
         return false;
     };
+      auto has_subgroup_config_metadata = [](const luisa::vector<MetadataRecord> &metadata) noexcept {
+          return std::any_of(
+              metadata.begin(), metadata.end(),
+              [](const MetadataRecord &item) noexcept {
+                  return item.kind == MetadataRecord::Kind::SUBGROUP_CONFIG;
+              });
+      };
+      auto reject_subgroup_config_metadata = [&](const luisa::vector<MetadataRecord> &metadata,
+                                                 luisa::string_view context) noexcept {
+          if (!has_subgroup_config_metadata(metadata)) { return true; }
+          return fail(luisa::format("{} cannot carry subgroup configuration metadata.", context));
+      };
     auto module = luisa::make_unique<Module>();
+      if (!reject_subgroup_config_metadata(record.metadata, "module")) { return result; }
     apply_metadata_records(record.metadata, *module);
     luisa::unordered_map<uint64_t, Value *> values;
     luisa::unordered_set<Value *> unique_values;
@@ -5450,6 +5749,7 @@ template<typename OperandSpan>
             }
         }
         if (!register_value(global.id, value)) { return result; }
+          if (!reject_subgroup_config_metadata(global.metadata, "global")) { return result; }
         apply_metadata_records(global.metadata, *value);
     }
 
@@ -5462,6 +5762,21 @@ template<typename OperandSpan>
             return result;
         }
         Function *function = nullptr;
+          auto subgroup_config = SubgroupConfig{};
+          bool has_subgroup_config = false;
+          for (auto &&metadata_record : function_record.metadata) {
+              if (metadata_record.kind != MetadataRecord::Kind::SUBGROUP_CONFIG) { continue; }
+              if (has_subgroup_config) {
+                  fail("Duplicate XIR subgroup configuration.");
+                  return result;
+              }
+              subgroup_config = metadata_record.subgroup_config;
+              has_subgroup_config = true;
+          }
+          if (function_record.kind != "kernel" && has_subgroup_config) {
+              fail("Only kernel functions may carry subgroup configuration.");
+              return result;
+          }
         if (function_record.kind == "kernel") {
             auto [x, y, z] = function_record.block_size;
             auto block_size = luisa::make_uint3(x, y, z);
@@ -5472,6 +5787,9 @@ template<typename OperandSpan>
             }
             auto kernel = module->create_kernel();
             kernel->set_block_size(block_size);
+              if (has_subgroup_config) {
+                  kernel->set_subgroup_config(subgroup_config);
+              }
             function = kernel;
         } else if (function_record.kind == "callable") {
             if (function_record.block_size != std::array<uint32_t, 3u>{}) {
@@ -5528,11 +5846,13 @@ template<typename OperandSpan>
                 return result;
             }
             if (!register_value(argument_record.id, argument)) { return result; }
+              if (!reject_subgroup_config_metadata(argument_record.metadata, "argument")) { return result; }
             apply_metadata_records(argument_record.metadata, *argument);
         }
         for (auto &&block_record : function_record.blocks) {
             auto block = function->create_basic_block();
             if (!register_value(block_record.id, block) || blocks.contains(block_record.id)) { return result; }
+              if (!reject_subgroup_config_metadata(block_record.metadata, "basic block")) { return result; }
             apply_metadata_records(block_record.metadata, *block);
             blocks.emplace(block_record.id, block);
         }
@@ -5578,6 +5898,7 @@ template<typename OperandSpan>
             builder.set_insertion_point(block_iter->second);
             auto instruction = allocate_instruction(instruction_record, block_iter->second, type, builder);
             if (instruction == nullptr || !register_value(instruction_record.id, instruction)) { return result; }
+              if (!reject_subgroup_config_metadata(instruction_record.metadata, "instruction")) { return result; }
             apply_metadata_records(instruction_record.metadata, *instruction);
             instructions.emplace(&instruction_record, instruction);
         }
@@ -5856,8 +6177,10 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
     auto append_type = [&](const Type *type) noexcept {
         xir_interchange_detail::append_quoted(result.text, type == nullptr ? luisa::string_view{"void"} : type->description());
     };
-    auto append_metadata = [&](const MetadataListMixin &owner, luisa::string_view indentation) noexcept {
-        if (!consume_writer_records(owner.metadata_list().count_size())) { return false; }
+      auto append_metadata = [&](const MetadataListMixin &owner, luisa::string_view indentation,
+                                const SubgroupConfig *subgroup_config = nullptr) noexcept {
+          auto metadata_count = owner.metadata_list().count_size() + (subgroup_config != nullptr ? 1u : 0u);
+          if (!consume_writer_records(metadata_count)) { return false; }
         for (auto metadata : owner.metadata_list()) {
             if (metadata->isa<StridedMmaMD>()) {
                 auto mma = static_cast<const StridedMmaMD *>(metadata);
@@ -5865,7 +6188,7 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
             }
         }
         luisa::string error;
-        if (xir_interchange_detail::append_metadata_records(result.text, owner, indentation, error)) { return true; }
+          if (xir_interchange_detail::append_metadata_records(result.text, owner, indentation, error, subgroup_config)) { return true; }
         fail(std::move(error));
         return false;
     };
@@ -5943,7 +6266,14 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
         luisa::format_to(std::back_inserter(result.text), "  function {} {} ", *id(function), kind);
         append_type(function->type());
         luisa::format_to(std::back_inserter(result.text), " {} {} {} {{\n", block_size.x, block_size.y, block_size.z);
-        if (!append_metadata(*function, "    ")) { return result; }
+          SubgroupConfig subgroup_config{};
+          const SubgroupConfig *subgroup_config_ptr = nullptr;
+          if (auto *kernel = function->isa<KernelFunction>() ? static_cast<const KernelFunction *>(function) : nullptr;
+              kernel != nullptr && kernel->subgroup_config() != SubgroupConfig{}) {
+              subgroup_config = kernel->subgroup_config();
+              subgroup_config_ptr = &subgroup_config;
+          }
+          if (!append_metadata(*function, " ", subgroup_config_ptr)) { return result; }
         luisa::format_to(std::back_inserter(result.text), "    arguments {}\n", function->arguments().count_size());
         for (auto argument : function->arguments()) {
             if (argument->type() == nullptr ||

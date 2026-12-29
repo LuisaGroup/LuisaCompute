@@ -33,12 +33,14 @@ Function *AstXirCacheCloner::_import_function(const Function *source) noexcept {
 
     Function *target = nullptr;
     switch (source->derived_function_tag()) {
-        case DerivedFunctionTag::KERNEL: {
-            auto *kernel = _target.create_kernel();
-            kernel->set_block_size(static_cast<const KernelFunction *>(source)->block_size());
-            target = kernel;
-            break;
-        }
+          case DerivedFunctionTag::KERNEL: {
+              auto *kernel = _target.create_kernel();
+              auto *source_kernel = static_cast<const KernelFunction *>(source);
+              kernel->set_block_size(source_kernel->block_size());
+              kernel->set_subgroup_config(source_kernel->subgroup_config());
+              target = kernel;
+              break;
+          }
         case DerivedFunctionTag::CALLABLE:
             target = _target.create_callable(source->type());
             break;

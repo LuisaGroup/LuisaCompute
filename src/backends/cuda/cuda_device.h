@@ -213,9 +213,35 @@ public:
         ContextGuard guard{_handle.context()};
         return f();
     }
-    void *native_handle() const noexcept override { return _handle.context(); }
-    [[nodiscard]] uint compute_warp_size() const noexcept override { return 32u; }
-    [[nodiscard]] size_t compute_max_shared_memory_size() const noexcept override {
+      void *native_handle() const noexcept override { return _handle.context(); }
+      [[nodiscard]] uint compute_warp_size() const noexcept override { return 32u; }
+      [[nodiscard]] SubgroupCapabilities query_subgroup_capabilities() const noexcept override {
+          return {
+              .features = SubgroupFeatureFlags::Basic |
+                          SubgroupFeatureFlags::Vote |
+                          SubgroupFeatureFlags::Arithmetic |
+                          SubgroupFeatureFlags::Ballot |
+                          SubgroupFeatureFlags::Shuffle |
+                          SubgroupFeatureFlags::ShuffleRelative |
+                          SubgroupFeatureFlags::Clustered |
+                          SubgroupFeatureFlags::Quad |
+                          SubgroupFeatureFlags::QuadVote |
+                          SubgroupFeatureFlags::Partitioned |
+                          SubgroupFeatureFlags::MultiPrefix |
+                          SubgroupFeatureFlags::Rotate |
+                          SubgroupFeatureFlags::SubgroupBarrier |
+                          SubgroupFeatureFlags::ExtendedTypesInt8 |
+                          SubgroupFeatureFlags::ExtendedTypesInt16 |
+                          SubgroupFeatureFlags::ExtendedTypesInt64 |
+                          SubgroupFeatureFlags::ExtendedTypesFloat16 |
+                          SubgroupFeatureFlags::ExtendedTypesFloat64 |
+                          SubgroupFeatureFlags::ExtendedTypesBFloat16,
+              .default_size = 32u,
+              .min_size = 32u,
+              .max_size = 32u,
+              .supported = true};
+      }
+      [[nodiscard]] size_t compute_max_shared_memory_size() const noexcept override {
         return with_handle([this] {
             int bytes = 0;
             LUISA_CHECK_CUDA(cuDeviceGetAttribute(

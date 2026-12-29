@@ -571,6 +571,9 @@ private:
         // duplicate them without changing their semantics.
         reject(CallOp::CUDA_PREFETCH_L2, "CUDA-only L2 prefetch hint");
         reject(CallOp::CUDA_SET_MAX_NREG, "CUDA-only warpgroup register reallocation");
+        // Subgroup barrier: the transform may hoist guards and temporaries
+        // between statements, which could break the caller's barrier pairing.
+        reject(CallOp::SYNCHRONIZE_SUBGROUP, "subgroup barrier");
         if (f.use_cooperative_operations()) {
             LUISA_ERROR(
                 "The debug function generator does not support function "
@@ -587,13 +590,14 @@ private:
         fb->mark_required_curve_basis_set(f.required_curve_bases());
         if (f.requires_noinline()) { fb->mark_noinline(); }
         fb->set_name(f.name());
-        if (f.allowed_warp_size()) { fb->set_allowed_warp_size(*f.allowed_warp_size()); }
+          fb->set_subgroup_config(f.subgroup_config());
         if (f.tag() == Function::Tag::KERNEL) {
             fb->set_block_size(f.block_size());
         }
         ctx.ret_type = f.return_type();
         auto dup_arg = [&](Variable original) noexcept {
             auto dup = [&] {
+                if (original.is_builtin()) { return fb->_builtin(original.type(), original.tag()); }
                 switch (original.tag()) {
                     case Variable::Tag::REFERENCE:
                         return fb->reference(original.type());

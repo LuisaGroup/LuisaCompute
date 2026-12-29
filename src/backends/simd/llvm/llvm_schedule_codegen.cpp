@@ -97,10 +97,14 @@ void apply_packet_wrapper_abi_attributes(
         if (metadata == nullptr) { return false; }
         auto tag = static_cast<xir::DerivedSpecialRegisterTag>(
             metadata->tag);
-        if (tag == xir::DerivedSpecialRegisterTag::THREAD_ID ||
-            tag == xir::DerivedSpecialRegisterTag::BLOCK_ID) {
-            return false;
-        }
+          if (tag == xir::DerivedSpecialRegisterTag::THREAD_ID ||
+              tag == xir::DerivedSpecialRegisterTag::BLOCK_ID ||
+              // A coalesced packet range spans consecutive blocks; the block-local
+              // subgroup index/count cannot be derived from a flattened thread index.
+              tag == xir::DerivedSpecialRegisterTag::SUBGROUP_ID ||
+              tag == xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT) {
+              return false;
+          }
         if (tag == xir::DerivedSpecialRegisterTag::DISPATCH_ID) {
             dispatch_ids.emplace_back(value.id);
         }

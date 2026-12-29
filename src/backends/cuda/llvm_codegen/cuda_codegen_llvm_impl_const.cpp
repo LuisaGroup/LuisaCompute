@@ -34,6 +34,7 @@ llvm::Value *CUDACodegenLLVMImpl::_get_llvm_literal(IB &b, const Type *type, con
         case Type::Tag::INT64: [[fallthrough]];
         case Type::Tag::UINT64: return b.getInt64(decode_scalar(data, uint64_t{}));
         case Type::Tag::FLOAT16: return llvm::ConstantFP::get(b.getHalfTy(), decode_scalar(data, luisa::half{}));
+        case Type::Tag::BFLOAT16: return b.getInt16(decode_scalar(data, uint16_t{}));
         case Type::Tag::FLOAT32: return llvm::ConstantFP::get(b.getFloatTy(), decode_scalar(data, float{}));
         case Type::Tag::FLOAT64: return llvm::ConstantFP::get(b.getDoubleTy(), decode_scalar(data, double{}));
         case Type::Tag::VECTOR: {

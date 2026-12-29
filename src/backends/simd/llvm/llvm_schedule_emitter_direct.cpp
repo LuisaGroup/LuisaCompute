@@ -304,18 +304,30 @@ ScheduleEmitter::_find_interleaved_scalar_buffer_read_group(
         if (schedule::is_uniform(value->value_class)) {
             return int64_t{0};
         }
-        if (value->origin == schedule::ValueOrigin::special_register) {
-            auto *metadata =
-                std::get_if<schedule::SpecialRegisterValueMetadata>(
-                    &value->metadata);
-            if (metadata != nullptr &&
-                static_cast<xir::DerivedSpecialRegisterTag>(
-                    metadata->tag) ==
-                    xir::DerivedSpecialRegisterTag::WARP_LANE_ID) {
-                return int64_t{1};
-            }
-            return luisa::nullopt;
-        }
+          if (value->origin == schedule::ValueOrigin::special_register) {
+              auto *metadata =
+                  std::get_if<schedule::SpecialRegisterValueMetadata>(
+                      &value->metadata);
+              if (metadata != nullptr) {
+                  auto tag = static_cast<xir::DerivedSpecialRegisterTag>(
+                      metadata->tag);
+                  if (tag == xir::DerivedSpecialRegisterTag::WARP_LANE_ID) {
+                      return int64_t{1};
+                  }
+                  if (tag == xir::DerivedSpecialRegisterTag::SUBGROUP_ID) {
+                      // Packet-uniform subgroup index: constant across lanes.
+                      return int64_t{0};
+                  }
+                  if (tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ ||
+                      tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE ||
+                      tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT ||
+                      tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE ||
+                      tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT) {
+                      return luisa::nullopt;
+                  }
+              }
+              return luisa::nullopt;
+          }
         if (!visiting.emplace(id.value).second) {
             return luisa::nullopt;
         }

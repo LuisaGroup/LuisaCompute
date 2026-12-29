@@ -205,6 +205,10 @@ builtin_func_names = {
     'sync_block',
     'thread_id', 'block_id', 'dispatch_id', 'dispatch_size',
     'kernel_id', 'object_id', 'warp_lane_count', 'warp_lane_id',
+    'subgroup_count', 'subgroup_id',
+    'warp_lane_mask_eq', 'warp_lane_mask_ge', 'warp_lane_mask_gt',
+    'warp_lane_mask_le', 'warp_lane_mask_lt',
+    'sync_subgroup',
     'make_uint2', 'make_int2', 'make_float2', 'make_bool2',
     'make_uint3', 'make_int3', 'make_float3', 'make_bool3',
     'make_uint4', 'make_int4', 'make_float4', 'make_bool4',
@@ -377,6 +381,11 @@ def set_block_size(x, y, z):
 def sync_block():
     return None, lcapi.builder().call(lcapi.CallOp.SYNCHRONIZE_BLOCK, [])
 
+@BuiltinFuncBuilder
+@dtype_checked()
+def sync_subgroup():
+    return None, lcapi.builder().call(lcapi.CallOp.SYNCHRONIZE_SUBGROUP, [])
+
 
 _func_map = {}
 
@@ -406,8 +415,19 @@ def _custom_xx_id(name, *args):
     return dtype, expr
 
 
-for _func in 'kernel_id', 'object_id', 'warp_lane_count', 'warp_lane_id':
+for _func in 'kernel_id', 'object_id', 'warp_lane_count', 'warp_lane_id', 'subgroup_count', 'subgroup_id':
     _func_map[_func] = _custom_xx_id
+
+
+def _custom_xx_id_u4(name, *args):
+    assert len(args) == 0
+    expr = getattr(lcapi.builder(), name)()
+    return uint4, expr
+
+
+for _func in 'warp_lane_mask_eq', 'warp_lane_mask_ge', 'warp_lane_mask_gt', \
+        'warp_lane_mask_le', 'warp_lane_mask_lt':
+    _func_map[_func] = _custom_xx_id_u4
 
 
 # e.g. make_float4(...)
@@ -797,7 +817,7 @@ _func_map["len"] = _len
 
 # return dtype, expr
 def builtin_func(name, *args, **kwargs):
-    for f in [set_block_size, sync_block]:
+    for f in [set_block_size, sync_block, sync_subgroup]:
         if name == f.__name__:
             return f.builder(*args, **kwargs)
     func = _func_map.get(name)
@@ -936,3 +956,212 @@ def warp_read_first_lane(value):
     assert value.dtype in basic_dtypes
     op = lcapi.CallOp.WARP_READ_FIRST_ACTIVE_LANE
     return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr])
+
+def _warp_uint_expr(arg):
+    assert arg.dtype in {int, uint, short, ushort, long, ulong}
+    if arg.dtype == uint:
+        return arg.expr
+    _, expr = builtin_type_cast(uint, arg)
+    return expr
+
+def _warp_mask_expr(arg):
+    assert arg.dtype == uint4
+    return arg.expr
+
+def _warp_cluster_size_expr(arg, allow_zero):
+    from .astbuilder import host_eval, _HOST_UNSET
+    value = host_eval(arg)
+    if value is _HOST_UNSET or isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("cluster_size must be an int constant")
+    if value == 0:
+        if not allow_zero:
+            raise ValueError("cluster_size must be a power of two in [1, 128]")
+    elif value < 1 or value > 128 or (value & (value - 1)) != 0:
+        raise ValueError("cluster_size must be a power of two in [1, 128]")
+    return lcapi.builder().literal(to_lctype(uint), value)
+
+@BuiltinFuncBuilder
+def warp_broadcast(value, lane):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_BROADCAST
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_uint_expr(lane)])
+
+@BuiltinFuncBuilder
+def warp_shuffle_xor(value, lane_mask):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_SHUFFLE_XOR
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_uint_expr(lane_mask)])
+
+@BuiltinFuncBuilder
+def warp_shuffle_up(value, delta):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_SHUFFLE_UP
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_uint_expr(delta)])
+
+@BuiltinFuncBuilder
+def warp_shuffle_down(value, delta):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_SHUFFLE_DOWN
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_uint_expr(delta)])
+
+@BuiltinFuncBuilder
+def warp_prefix_count_bits_inclusive(value):
+    assert value.dtype == bool
+    op = lcapi.CallOp.WARP_PREFIX_COUNT_BITS_INCLUSIVE
+    return uint, lcapi.builder().call(to_lctype(uint), op, [value.expr])
+
+@BuiltinFuncBuilder
+def warp_prefix_sum_inclusive(value):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_PREFIX_SUM_INCLUSIVE
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr])
+
+@BuiltinFuncBuilder
+def warp_prefix_product_inclusive(value):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_PREFIX_PRODUCT_INCLUSIVE
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr])
+
+@BuiltinFuncBuilder
+def warp_last_active_lane():
+    op = lcapi.CallOp.WARP_LAST_ACTIVE_LANE
+    return uint, lcapi.builder().call(to_lctype(uint), op, [])
+
+@BuiltinFuncBuilder
+def warp_ballot_find_msb(mask):
+    op = lcapi.CallOp.WARP_BALLOT_FIND_MSB
+    return uint, lcapi.builder().call(to_lctype(uint), op, [_warp_mask_expr(mask)])
+
+@BuiltinFuncBuilder
+def warp_ballot_bit_extract(mask, lane):
+    op = lcapi.CallOp.WARP_BALLOT_BIT_EXTRACT
+    return bool, lcapi.builder().call(to_lctype(bool), op, [_warp_mask_expr(mask), _warp_uint_expr(lane)])
+
+@BuiltinFuncBuilder
+def warp_inverse_ballot(mask):
+    op = lcapi.CallOp.WARP_INVERSE_BALLOT
+    return bool, lcapi.builder().call(to_lctype(bool), op, [_warp_mask_expr(mask)])
+
+@BuiltinFuncBuilder
+def warp_match_any(value):
+    assert value.dtype in scalar_and_vector_dtypes
+    op = lcapi.CallOp.WARP_MATCH_ANY
+    return uint4, lcapi.builder().call(to_lctype(uint4), op, [value.expr])
+
+@BuiltinFuncBuilder
+def warp_multi_prefix_sum(value, mask):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_MULTI_PREFIX_SUM
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_mask_expr(mask)])
+
+@BuiltinFuncBuilder
+def warp_multi_prefix_product(value, mask):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_MULTI_PREFIX_PRODUCT
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_mask_expr(mask)])
+
+@BuiltinFuncBuilder
+def warp_multi_prefix_bit_and(value, mask):
+    assert value.dtype in integer_scalar_vector_dtypes
+    op = lcapi.CallOp.WARP_MULTI_PREFIX_BIT_AND
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_mask_expr(mask)])
+
+@BuiltinFuncBuilder
+def warp_multi_prefix_bit_or(value, mask):
+    assert value.dtype in integer_scalar_vector_dtypes
+    op = lcapi.CallOp.WARP_MULTI_PREFIX_BIT_OR
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_mask_expr(mask)])
+
+@BuiltinFuncBuilder
+def warp_multi_prefix_bit_xor(value, mask):
+    assert value.dtype in integer_scalar_vector_dtypes
+    op = lcapi.CallOp.WARP_MULTI_PREFIX_BIT_XOR
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_mask_expr(mask)])
+
+@BuiltinFuncBuilder
+def warp_multi_prefix_count_bits(value, mask):
+    assert value.dtype == bool
+    op = lcapi.CallOp.WARP_MULTI_PREFIX_COUNT_BITS
+    return uint, lcapi.builder().call(to_lctype(uint), op, [value.expr, _warp_mask_expr(mask)])
+
+def _warp_clustered(op_name, value, cluster_size):
+    assert value.dtype in basic_dtypes
+    op = getattr(lcapi.CallOp, op_name)
+    size_expr = _warp_cluster_size_expr(cluster_size, False)
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, size_expr])
+
+@BuiltinFuncBuilder
+def warp_clustered_sum(value, cluster_size):
+    return _warp_clustered('WARP_CLUSTERED_SUM', value, cluster_size)
+
+@BuiltinFuncBuilder
+def warp_clustered_product(value, cluster_size):
+    return _warp_clustered('WARP_CLUSTERED_PRODUCT', value, cluster_size)
+
+@BuiltinFuncBuilder
+def warp_clustered_min(value, cluster_size):
+    return _warp_clustered('WARP_CLUSTERED_MIN', value, cluster_size)
+
+@BuiltinFuncBuilder
+def warp_clustered_max(value, cluster_size):
+    return _warp_clustered('WARP_CLUSTERED_MAX', value, cluster_size)
+
+@BuiltinFuncBuilder
+def warp_clustered_bit_and(value, cluster_size):
+    assert value.dtype in integer_scalar_vector_dtypes
+    return _warp_clustered('WARP_CLUSTERED_BIT_AND', value, cluster_size)
+
+@BuiltinFuncBuilder
+def warp_clustered_bit_or(value, cluster_size):
+    assert value.dtype in integer_scalar_vector_dtypes
+    return _warp_clustered('WARP_CLUSTERED_BIT_OR', value, cluster_size)
+
+@BuiltinFuncBuilder
+def warp_clustered_bit_xor(value, cluster_size):
+    assert value.dtype in integer_scalar_vector_dtypes
+    return _warp_clustered('WARP_CLUSTERED_BIT_XOR', value, cluster_size)
+
+@BuiltinFuncBuilder
+def quad_read_lane_at(value, lane_in_quad):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.QUAD_READ_LANE_AT
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr, _warp_uint_expr(lane_in_quad)])
+
+@BuiltinFuncBuilder
+def quad_swap_x(value):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.QUAD_SWAP_X
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr])
+
+@BuiltinFuncBuilder
+def quad_swap_y(value):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.QUAD_SWAP_Y
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr])
+
+@BuiltinFuncBuilder
+def quad_swap_diagonal(value):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.QUAD_SWAP_DIAGONAL
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, [value.expr])
+
+@BuiltinFuncBuilder
+def quad_all(value):
+    assert value.dtype == bool
+    op = lcapi.CallOp.QUAD_ALL
+    return bool, lcapi.builder().call(to_lctype(bool), op, [value.expr])
+
+@BuiltinFuncBuilder
+def quad_any(value):
+    assert value.dtype == bool
+    op = lcapi.CallOp.QUAD_ANY
+    return bool, lcapi.builder().call(to_lctype(bool), op, [value.expr])
+
+@BuiltinFuncBuilder
+def warp_rotate(value, delta, cluster_size=None):
+    assert value.dtype in basic_dtypes
+    op = lcapi.CallOp.WARP_ROTATE
+    operands = [value.expr, _warp_uint_expr(delta)]
+    if cluster_size is not None:
+        operands.append(_warp_cluster_size_expr(cluster_size, True))
+    return value.dtype, lcapi.builder().call(to_lctype(value.dtype), op, operands)

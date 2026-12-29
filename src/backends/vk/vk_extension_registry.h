@@ -98,12 +98,22 @@ enum class OptionalExtension : uint32_t {
     // dispatch-bounds predicate. Appended so every existing enumerator keeps its
     // numeric identity.
     SHADER_EXPECT_ASSUME,
-    // ---- frame boundary (profiling plan A3) -------------------------------
-    // VK_EXT_frame_boundary: a vendor-neutral frame delimiter for swapchain-less
-    // compute workloads (Nsight Graphics / RenderDoc / RGP headless capture).
-    FRAME_BOUNDARY,
-    COUNT
-};
+      // ---- frame boundary (profiling plan A3) -------------------------------
+      // VK_EXT_frame_boundary: a vendor-neutral frame delimiter for swapchain-less
+      // compute workloads (Nsight Graphics / RenderDoc / RGP headless capture).
+      FRAME_BOUNDARY,
+      // ---- subgroup policy extensions (plan M5 / Tier 3) --------------------
+      // VK_KHR_shader_subgroup_uniform_control_flow: the module may declare
+      // OpExecutionMode SubgroupUniformControlFlowKHR.
+      // VK_KHR_shader_maximal_reconvergence: the module may declare
+      // OpExecutionMode MaximallyReconvergesKHR.
+      // Both are appended so every existing enumerator keeps its numeric
+      // identity; OptionalExtensionRegistry::_states is indexed by identifier,
+      // so the descriptor table below must keep the same order.
+      SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW,
+      SHADER_MAXIMAL_RECONVERGENCE,
+      COUNT
+  };
 
 inline constexpr size_t optional_extension_count =
     static_cast<size_t>(OptionalExtension::COUNT);
@@ -198,6 +208,14 @@ struct OptionalExtensionDescriptor {
     // sType (see alias_feature_structure_type). Entries whose alias reuses
     // `feature_structure_type` are governed by the field above.
     uint32_t alias_min_validation_layer_version{0u};
+    // True when `alias_name` has no VkPhysicalDevice*Features* structure at all:
+    // the alias spelling's presence alone implies support and must neither probe
+    // nor chain the primary spelling's feature structure, and is not gated by
+    // that structure's validation-layer version.
+    // VK_NV_shader_subgroup_partitioned is such a legacy spelling: it predates
+    // VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT and has no feature
+    // bit of its own.
+    bool alias_has_no_feature_structure{false};
 };
 
 // Negotiates the optional device extensions of the Vulkan backend.

@@ -305,6 +305,142 @@ ThreadGroupInst *XIRBuilder::raster_quad_ddy(const Type *type, Value *value) noe
     return this->call(type, ThreadGroupOp::RASTER_QUAD_DDY, std::array{value});
 }
 
+ThreadGroupInst *XIRBuilder::synchronize_subgroup() noexcept {
+    return this->call(nullptr, ThreadGroupOp::SYNCHRONIZE_SUBGROUP, {});
+}
+
+ThreadGroupInst *XIRBuilder::warp_broadcast(Value *value, Value *lane) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_BROADCAST, std::array{value, lane});
+}
+
+ThreadGroupInst *XIRBuilder::warp_shuffle_xor(Value *value, Value *lane_mask) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_SHUFFLE_XOR, std::array{value, lane_mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_shuffle_up(Value *value, Value *delta) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_SHUFFLE_UP, std::array{value, delta});
+}
+
+ThreadGroupInst *XIRBuilder::warp_shuffle_down(Value *value, Value *delta) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_SHUFFLE_DOWN, std::array{value, delta});
+}
+
+ThreadGroupInst *XIRBuilder::warp_prefix_count_bits_inclusive(Value *pred) noexcept {
+    return this->call(Type::of<uint32_t>(), ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE, std::array{pred});
+}
+
+ThreadGroupInst *XIRBuilder::warp_prefix_sum_inclusive(Value *value) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE, std::array{value});
+}
+
+ThreadGroupInst *XIRBuilder::warp_prefix_product_inclusive(Value *value) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE, std::array{value});
+}
+
+ThreadGroupInst *XIRBuilder::warp_last_active_lane() noexcept {
+    return this->call(Type::of<uint32_t>(), ThreadGroupOp::WARP_LAST_ACTIVE_LANE, {});
+}
+
+ThreadGroupInst *XIRBuilder::warp_ballot_find_msb(Value *mask) noexcept {
+    return this->call(Type::of<uint32_t>(), ThreadGroupOp::WARP_BALLOT_FIND_MSB, std::array{mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_ballot_bit_extract(Value *mask, Value *lane) noexcept {
+    return this->call(Type::of<bool>(), ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT, std::array{mask, lane});
+}
+
+ThreadGroupInst *XIRBuilder::warp_inverse_ballot(Value *mask) noexcept {
+    return this->call(Type::of<bool>(), ThreadGroupOp::WARP_INVERSE_BALLOT, std::array{mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_match_any(Value *value) noexcept {
+    return this->call(Type::of<uint4>(), ThreadGroupOp::WARP_MATCH_ANY, std::array{value});
+}
+
+ThreadGroupInst *XIRBuilder::warp_multi_prefix_sum(Value *value, Value *mask) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_MULTI_PREFIX_SUM, std::array{value, mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_multi_prefix_product(Value *value, Value *mask) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT, std::array{value, mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_multi_prefix_bit_and(Value *value, Value *mask) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND, std::array{value, mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_multi_prefix_bit_or(Value *value, Value *mask) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR, std::array{value, mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_multi_prefix_bit_xor(Value *value, Value *mask) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR, std::array{value, mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_multi_prefix_count_bits(Value *pred, Value *mask) noexcept {
+    return this->call(Type::of<uint32_t>(), ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS, std::array{pred, mask});
+}
+
+ThreadGroupInst *XIRBuilder::warp_clustered_sum(Value *value, Value *cluster_size) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_CLUSTERED_SUM, std::array{value, cluster_size});
+}
+
+ThreadGroupInst *XIRBuilder::warp_clustered_product(Value *value, Value *cluster_size) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_CLUSTERED_PRODUCT, std::array{value, cluster_size});
+}
+
+ThreadGroupInst *XIRBuilder::warp_clustered_min(Value *value, Value *cluster_size) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_CLUSTERED_MIN, std::array{value, cluster_size});
+}
+
+ThreadGroupInst *XIRBuilder::warp_clustered_max(Value *value, Value *cluster_size) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_CLUSTERED_MAX, std::array{value, cluster_size});
+}
+
+ThreadGroupInst *XIRBuilder::warp_clustered_bit_and(Value *value, Value *cluster_size) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_CLUSTERED_BIT_AND, std::array{value, cluster_size});
+}
+
+ThreadGroupInst *XIRBuilder::warp_clustered_bit_or(Value *value, Value *cluster_size) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_CLUSTERED_BIT_OR, std::array{value, cluster_size});
+}
+
+ThreadGroupInst *XIRBuilder::warp_clustered_bit_xor(Value *value, Value *cluster_size) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_CLUSTERED_BIT_XOR, std::array{value, cluster_size});
+}
+
+ThreadGroupInst *XIRBuilder::quad_read_lane_at(Value *value, Value *lane_in_quad) noexcept {
+    return this->call(value->type(), ThreadGroupOp::QUAD_READ_LANE_AT, std::array{value, lane_in_quad});
+}
+
+ThreadGroupInst *XIRBuilder::quad_swap_x(Value *value) noexcept {
+    return this->call(value->type(), ThreadGroupOp::QUAD_SWAP_X, std::array{value});
+}
+
+ThreadGroupInst *XIRBuilder::quad_swap_y(Value *value) noexcept {
+    return this->call(value->type(), ThreadGroupOp::QUAD_SWAP_Y, std::array{value});
+}
+
+ThreadGroupInst *XIRBuilder::quad_swap_diagonal(Value *value) noexcept {
+    return this->call(value->type(), ThreadGroupOp::QUAD_SWAP_DIAGONAL, std::array{value});
+}
+
+ThreadGroupInst *XIRBuilder::quad_all(Value *pred) noexcept {
+    return this->call(Type::of<bool>(), ThreadGroupOp::QUAD_ALL, std::array{pred});
+}
+
+ThreadGroupInst *XIRBuilder::quad_any(Value *pred) noexcept {
+    return this->call(Type::of<bool>(), ThreadGroupOp::QUAD_ANY, std::array{pred});
+}
+
+ThreadGroupInst *XIRBuilder::warp_rotate(Value *value, Value *delta) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_ROTATE, std::array{value, delta});
+}
+
+ThreadGroupInst *XIRBuilder::warp_rotate(Value *value, Value *delta, Value *cluster_size) noexcept {
+    return this->call(value->type(), ThreadGroupOp::WARP_ROTATE, std::array{value, delta, cluster_size});
+}
+
 AtomicInst *XIRBuilder::call(const Type *type, AtomicOp op, Value *base, luisa::span<Value *const> indices, luisa::span<Value *const> values) noexcept {
     return _create_and_append_instruction<AtomicInst>(_insertion_point->parent_block(), type, op, base, indices, values);
 }

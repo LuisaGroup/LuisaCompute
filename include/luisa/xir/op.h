@@ -594,6 +594,43 @@ enum class ThreadGroupOp {
     //                  and the bool selects inc (true) or dec (false).
     PREFETCH_L2,  // (uint64 addr): void
     SET_MAX_NREG, // (uint count, bool increase): void
+
+    // Appended subgroup / warp operations (Tier 1 / Tier 2). Keep these
+    // appended so existing serialized ThreadGroupOp values remain stable.
+    // Tuple order matches luisa::compute::CallOp.
+    WARP_BROADCAST, // (T value, uint lane): T
+    WARP_SHUFFLE_XOR, // (T value, uint lane_mask): T
+    WARP_SHUFFLE_UP, // (T value, uint delta): T
+    WARP_SHUFFLE_DOWN, // (T value, uint delta): T
+    WARP_PREFIX_COUNT_BITS_INCLUSIVE, // (bool pred): uint
+    WARP_PREFIX_SUM_INCLUSIVE, // (T value): T
+    WARP_PREFIX_PRODUCT_INCLUSIVE, // (T value): T
+    WARP_LAST_ACTIVE_LANE, // (): uint
+    WARP_BALLOT_FIND_MSB, // (uint4 mask): uint
+    WARP_BALLOT_BIT_EXTRACT, // (uint4 mask, uint lane): bool
+    WARP_INVERSE_BALLOT, // (uint4 mask): bool
+    SYNCHRONIZE_SUBGROUP, // (): void
+    WARP_MATCH_ANY, // (T value): uint4
+    WARP_MULTI_PREFIX_SUM, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_PRODUCT, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_BIT_AND, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_BIT_OR, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_BIT_XOR, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_COUNT_BITS, // (bool pred, uint4 mask): uint
+    WARP_CLUSTERED_SUM, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_PRODUCT, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_MIN, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_MAX, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_BIT_AND, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_BIT_OR, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_BIT_XOR, // (T value, literal uint cluster_size): T
+    QUAD_READ_LANE_AT, // (T value, uint lane_in_quad): T
+    QUAD_SWAP_X, // (T value): T
+    QUAD_SWAP_Y, // (T value): T
+    QUAD_SWAP_DIAGONAL, // (T value): T
+    QUAD_ALL, // (bool pred): bool
+    QUAD_ANY, // (bool pred): bool
+    WARP_ROTATE, // (T value, uint delta[, literal uint cluster_size]): T
 };
 
 #include <luisa/xir/op_to_string.inl.h>

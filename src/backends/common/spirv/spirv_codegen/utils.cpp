@@ -797,11 +797,19 @@ void add_promote_readonly_ref_args(xir::PassPipeline &pipeline) noexcept {
                  });
 }
 
-void add_inline_spirv_pointer_args(xir::PassPipeline &pipeline, bool raster,
-                                   TranslationDiagnostic diagnostic) noexcept {
-    pipeline.add("inline-spirv-pointer-args",
-                 [raster, diagnostic](xir::Module *m, xir::PassReport &r) {
-                     auto i = lc::spirv::legalize_spirv_pointer_arguments(m, raster);
+  void add_inline_spirv_pointer_args(xir::PassPipeline &pipeline,
+                                     TranslationDiagnostic diagnostic) noexcept {
+      pipeline.add("inline-spirv-pointer-args",
+                   [diagnostic](xir::Module *m, xir::PassReport &r) {
+                       // The call site of a multi-block early-exit pointer
+                       // callee is a reconvergence point: inlining it into a
+                       // caller containing subgroup collectives, barriers or
+                       // quad derivatives would break invocation convergence.
+                       // This holds for compute and raster stages alike, so the
+                       // pointer legalization retry always preserves
+                       // convergence (and fails closed with a diagnostic when
+                       // it cannot inline).
+                       auto i = lc::spirv::legalize_spirv_pointer_arguments(m, true);
                      r.set("planned_pointer_call",
                            i.planned_pointer_call_count);
                      r.set("blocking_function",
@@ -1183,7 +1191,7 @@ void add_fix_self_referential(xir::PassPipeline &pipeline, TranslationDiagnostic
         });
         if (!context.checkpoint(pipeline)) { return false; }
     }
-    add_inline_spirv_pointer_args(pipeline, raster, context.diagnostic);
+          add_inline_spirv_pointer_args(pipeline, context.diagnostic);
     if (!context.checkpoint(pipeline)) { return false; }
 
     if (optimize) {

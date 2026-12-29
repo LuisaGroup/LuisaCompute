@@ -297,12 +297,28 @@ struct CFGEdgeHash {
     return copy_count == 1u ? validate_contiguous_copy_call(call) : validate_strided_mma_call(call);
 }
 
-[[nodiscard]] bool is_collective(xir::ThreadGroupOp op) noexcept {
-    return op != xir::ThreadGroupOp::SHADER_EXECUTION_REORDER &&
-           op != xir::ThreadGroupOp::SYNCHRONIZE_BLOCK &&
-           op != xir::ThreadGroupOp::PREFETCH_L2 &&
-           op != xir::ThreadGroupOp::SET_MAX_NREG;
-}
+  [[nodiscard]] bool is_collective(xir::ThreadGroupOp op) noexcept {
+      return op != xir::ThreadGroupOp::SHADER_EXECUTION_REORDER &&
+             op != xir::ThreadGroupOp::SYNCHRONIZE_BLOCK &&
+             op != xir::ThreadGroupOp::PREFETCH_L2 &&
+             op != xir::ThreadGroupOp::SET_MAX_NREG;
+  }
+
+  [[nodiscard]] bool has_lane_index_operand(xir::ThreadGroupOp op) noexcept {
+      using Op = xir::ThreadGroupOp;
+      switch (op) {
+          case Op::WARP_READ_LANE:
+          case Op::WARP_BROADCAST:
+          case Op::WARP_SHUFFLE_XOR:
+          case Op::WARP_SHUFFLE_UP:
+          case Op::WARP_SHUFFLE_DOWN:
+          case Op::WARP_BALLOT_BIT_EXTRACT:
+          case Op::QUAD_READ_LANE_AT:
+          case Op::WARP_ROTATE:
+              return true;
+          default: return false;
+      }
+  }
 
 [[nodiscard]] bool is_block_barrier(
     const xir::Instruction *instruction) noexcept {
@@ -1775,15 +1791,17 @@ private:
                 } else if ((direct_read || direct_write) && step == LaneIndexStep::consecutive) {
                     instruction.lane_consecutive_operand_index = 1u;
                 }
-            } else if (instruction.opcode == Opcode::warp_collective &&
-                       instruction.source_op == static_cast<uint32_t>(xir::ThreadGroupOp::WARP_READ_LANE) &&
-                       source_instruction->operand_count() == 2u &&
-                       _lane_index_step(source_instruction->operand(1u), source_instruction->parent_block()) == LaneIndexStep::equal) {
-                // Equality belongs to this collective's current participant
-                // cohort. In particular, a loop induction may be equal here
-                // but different after lanes reconverge at distinct exits.
-                instruction.cohort_uniform_operand_index = 1u;
-            } else if (_options.enable_cohort_private_access &&
+              } else if (instruction.opcode == Opcode::warp_collective &&
+                         instruction.source_op &&
+                         has_lane_index_operand(static_cast<xir::ThreadGroupOp>(
+                             *instruction.source_op)) &&
+                         source_instruction->operand_count() == 2u &&
+                         _lane_index_step(source_instruction->operand(1u), source_instruction->parent_block()) == LaneIndexStep::equal) {
+                  // Equality belongs to this collective's current participant
+                  // cohort. In particular, a loop induction may be equal here
+                  // but different after lanes reconverge at distinct exits.
+                  instruction.cohort_uniform_operand_index = 1u;
+              } else if (_options.enable_cohort_private_access &&
                        instruction.opcode == Opcode::gep &&
                        source_instruction->operand_count() == 2u &&
                        _lane_index_step(source_instruction->operand(1u),

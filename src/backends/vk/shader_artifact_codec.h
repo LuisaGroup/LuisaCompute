@@ -87,6 +87,10 @@ struct ComputeShaderArtifactEncodeInfo {
     bool use_tex3d_bindless{};
     ShaderCodegenDialect codegen_dialect{ShaderCodegenDialect::HLSL_SPIRV};
     spirv::SpirvTargetFeatureMask required_spirv_features{};
+    // Second persistent SPIR-V target-feature mask (v2 subgroup/policy bits).
+    spirv::SpirvTargetFeatureMask2 required_spirv_features2{};
+    // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT request.
+    uint8_t require_full_subgroups{0u};
 };
 
 struct RasterShaderArtifactEncodeInfo {
@@ -105,6 +109,8 @@ struct RasterShaderArtifactEncodeInfo {
     spirv::SpirvTargetFeatureMask required_spirv_features{};
     RasterStageABI raster_abi{};
     luisa::span<const std::byte> constant_ubo_data{};
+    // Second persistent SPIR-V target-feature mask (v2 subgroup/policy bits).
+    spirv::SpirvTargetFeatureMask2 required_spirv_features2{};
 };
 
 struct ComputeShaderArtifact {

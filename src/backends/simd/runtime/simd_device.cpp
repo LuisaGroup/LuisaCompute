@@ -241,7 +241,34 @@ luisa::string SIMDDevice::query(luisa::string_view property) noexcept {
     return DeviceInterface::query(property);
 }
 
-uint SIMDDevice::compute_warp_size() const noexcept { return _warp_width; }
+  uint SIMDDevice::compute_warp_size() const noexcept { return _warp_width; }
+
+    SubgroupCapabilities SIMDDevice::query_subgroup_capabilities() const noexcept {
+        return {
+            .features = SubgroupFeatureFlags::Basic |
+                        SubgroupFeatureFlags::Vote |
+                        SubgroupFeatureFlags::Arithmetic |
+                        SubgroupFeatureFlags::Ballot |
+                        SubgroupFeatureFlags::Shuffle |
+                        SubgroupFeatureFlags::ShuffleRelative |
+                        SubgroupFeatureFlags::Clustered |
+                        SubgroupFeatureFlags::Quad |
+                        SubgroupFeatureFlags::QuadVote |
+                        SubgroupFeatureFlags::Partitioned |
+                        SubgroupFeatureFlags::MultiPrefix |
+                        SubgroupFeatureFlags::Rotate |
+                        SubgroupFeatureFlags::SubgroupBarrier |
+                        SubgroupFeatureFlags::ExtendedTypesInt8 |
+                        SubgroupFeatureFlags::ExtendedTypesInt16 |
+                        SubgroupFeatureFlags::ExtendedTypesInt64 |
+                        SubgroupFeatureFlags::ExtendedTypesFloat16 |
+                        SubgroupFeatureFlags::ExtendedTypesFloat64 |
+                        SubgroupFeatureFlags::ExtendedTypesBFloat16,
+            .default_size = _warp_width,
+            .min_size = _warp_width,
+            .max_size = _warp_width,
+            .supported = _warp_width > 0u};
+    }
 
 size_t SIMDDevice::compute_max_shared_memory_size() const noexcept {
     return simd_max_shared_memory_bytes;

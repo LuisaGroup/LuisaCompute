@@ -1042,11 +1042,17 @@ int main(int argc, char *argv[]) {
         // The AST builder only accepts a power-of-two lane count, so the illegal
         // values that reach the DXIL layer are the small powers (1 and 2), which are
         // below the DXIL minimum wave size of four lanes.
-        auto make_kernel_with_warp_size = [](uint32_t warp_size) noexcept {
-            auto builder = FuncBuilder::define_kernel([warp_size] {
+        auto make_kernel_with_warp_size = [](uint32_t warp_size, bool required = true) noexcept {
+            auto builder = FuncBuilder::define_kernel([warp_size, required] {
                 auto &cur = *FuncBuilder::current();
                 cur.set_block_size(k_block_size);
-                cur.set_allowed_warp_size(static_cast<uint8_t>(warp_size));
+                auto lanes = static_cast<uint8_t>(warp_size);
+                cur.set_subgroup_config(SubgroupConfig{
+                    .mode = required ? SubgroupSizeMode::Required : SubgroupSizeMode::Hint,
+                    .min_lanes = lanes,
+                    .max_lanes = lanes,
+                    .preferred_lanes = lanes,
+                });
                 cur.return_();
             });
             auto kernel = Function{builder.get()};
@@ -1101,6 +1107,60 @@ int main(int argc, char *argv[]) {
         expect(fixed.succeeded()) << fixed.format_diagnostics();
         expect(!fixed.wave_size.has_value())
             << "an SM 6.5 compile must not claim WaveSize metadata";
+        // Hint mode (set_warp_size default) gracefully falls back when the
+        // device cannot honor the requested width.
+        auto hint_pair = make_kernel_with_warp_size(64u, false);
+        auto hint_narrow = run(hint_pair.second, TargetOptions{.sm_minor = 5u});
+        expect(hint_narrow.succeeded()) << hint_narrow.format_diagnostics();
+        expect(!hint_narrow.wave_size.has_value());
+        auto hint_outside = run(hint_pair.second, TargetOptions{.sm_minor = 6u});
+        expect(hint_outside.succeeded()) << hint_outside.format_diagnostics();
+        expect(!hint_outside.wave_size.has_value());
+        // Required ranged SubgroupConfig lifts direct compile_dxil_xir to SM 6.8
+        // and emits ranged WaveSize metadata even without target.default_wave_size.
+        {
+            auto range_builder = FuncBuilder::define_kernel([] {
+                auto &cur = *FuncBuilder::current();
+                cur.set_block_size(k_block_size);
+                cur.set_subgroup_config(SubgroupConfig{
+                    .mode = SubgroupSizeMode::Required,
+                    .min_lanes = 32u,
+                    .max_lanes = 64u,
+                    .preferred_lanes = 32u,
+                });
+                cur.return_();
+            });
+            Function range_kernel{range_builder.get()};
+            auto ranged = run(range_kernel, TargetOptions{.sm_minor = 8u,
+                                                          .wave_lane_count_min = 32u,
+                                                          .wave_lane_count_max = 64u});
+            expect(ranged.succeeded()) << ranged.format_diagnostics();
+            expect(ranged.shader_model.at_least(6u, 8u));
+            expect(ranged.wave_size.has_value() &&
+                   ranged.wave_size->lane_count == 0u &&
+                   ranged.wave_size->min_lanes == 32u &&
+                   ranged.wave_size->max_lanes == 64u);
+        }
+        // Required preferred-only SubgroupConfig is validated and emitted on SM 6.6+.
+        {
+            auto pref_builder = FuncBuilder::define_kernel([] {
+                auto &cur = *FuncBuilder::current();
+                cur.set_block_size(k_block_size);
+                cur.set_subgroup_config(SubgroupConfig{
+                    .mode = SubgroupSizeMode::Required,
+                    .min_lanes = 0u,
+                    .max_lanes = 0u,
+                    .preferred_lanes = 32u,
+                });
+                cur.return_();
+            });
+            Function pref_kernel{pref_builder.get()};
+            auto pref = run(pref_kernel, TargetOptions{.sm_minor = 6u,
+                                                       .wave_lane_count_min = 32u,
+                                                       .wave_lane_count_max = 64u});
+            expect(pref.succeeded()) << pref.format_diagnostics();
+            expect(pref.wave_size.has_value() && pref.wave_size->lane_count == 32u);
+        }
     };
 
     // =======================================================================

@@ -553,5 +553,39 @@ public:
     // automatic demote enablement. VkPhysicalDeviceVulkan13Features remains
     // reserved because the backend chains individual Vulkan 1.3 features.
     virtual void *device_feature_settings() noexcept { return nullptr; }
+    // ---- optional subgroup policy opt-ins -----------------------------------
+    // VK_KHR_shader_clock: request VkPhysicalDeviceShaderClockFeaturesKHR::
+    // shaderSubgroupClock when the physical device supports it. Off by default;
+    // a true return opts the logical device into the feature bit.
+    [[nodiscard]] virtual bool enable_shader_subgroup_clock() const noexcept {
+        return false;
+    }
+    // VkPhysicalDeviceSubgroupSizeControlFeatures::computeFullSubgroups. Off by
+    // default; a true return enables the feature bit when the physical device
+    // supports it, so a later pipeline request can set
+    // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT.
+    [[nodiscard]] virtual bool enable_compute_full_subgroups() const noexcept {
+        return false;
+    }
+    // ---- imported logical device subgroup attestations ----------------------
+    // Vulkan cannot report which optional feature bits an imported VkDevice was
+    // created with. These getters let the importer attest the optional subgroup
+    // features; they are ignored for backend-created devices (which probe the
+    // physical device normally). Each returns false by default so an unattested
+    // import keeps the conservative fail-closed behavior. The backend still
+    // requires the corresponding physical-device support before honoring an
+    // attestation.
+    [[nodiscard]] virtual bool attest_external_device_subgroup_size_control() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool attest_external_device_subgroup_extended_types() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool attest_external_device_compute_full_subgroups() const noexcept {
+        return false;
+    }
+    [[nodiscard]] virtual bool attest_external_device_shader_subgroup_clock() const noexcept {
+        return false;
+    }
 };
 }// namespace luisa::compute

@@ -10,6 +10,53 @@ namespace lc::dx {
 using namespace luisa;
 using namespace luisa::compute;
 
+namespace dx_subgroup_detail {
+
+/// Rounds `raw` to a valid DXIL wave lane count (a power of two in `[4, 128]`).
+/// A lower bound is rounded UP so the accepted interval never includes a wave
+/// size below what the device reported; an upper bound is rounded DOWN.
+/// Returns 0 for a zero/missing report instead of inventing a 32-lane wave, so
+/// a device without wave operations stays visibly empty to its caller.
+[[nodiscard]] inline uint32_t normalize_wave_lane_count(uint32_t raw, bool round_up) noexcept {
+    if (raw == 0u) { return 0u; }
+    if (raw <= 4u) { return 4u; }
+    if (raw >= 128u) { return 128u; }
+    if ((raw & (raw - 1u)) == 0u) { return raw; }
+    auto lanes = 4u;
+    if (round_up) {
+        while (lanes < raw && lanes < 128u) { lanes <<= 1u; }
+        return lanes;
+    }
+    while ((lanes << 1u) <= raw && lanes < 128u) { lanes <<= 1u; }
+    return lanes;
+}
+
+struct NormalizedWaveBounds {
+    uint32_t min_lanes{0u};
+    uint32_t max_lanes{0u};
+    bool supported{false};
+};
+
+/// Normalizes the D3D12 wave-operation capability and lane-count interval.
+[[nodiscard]] inline NormalizedWaveBounds query_wave_bounds(FeatureCheck const &feature_check) noexcept {
+    if (!feature_check.wave_operation_supported()) { return {}; }
+    auto min_lanes = normalize_wave_lane_count(feature_check.wave_lane_count_min(), true);
+    auto max_lanes = normalize_wave_lane_count(feature_check.wave_lane_count_max(), false);
+    // Some drivers leave WaveLaneCountMin at 0 while setting WaveOps and
+    // WaveLaneCountMax; derive the missing bound from the present one.
+    if (min_lanes == 0u) { min_lanes = max_lanes; }
+    if (max_lanes == 0u) { max_lanes = min_lanes; }
+    if (min_lanes == 0u || max_lanes == 0u) { return {}; }
+    if (min_lanes > max_lanes) { max_lanes = min_lanes; }
+    return {.min_lanes = min_lanes, .max_lanes = max_lanes, .supported = true};
+}
+
+[[nodiscard]] inline bool is_valid_dxil_wave_lane_count(uint32_t lanes) noexcept {
+    return lanes >= 4u && lanes <= 128u && (lanes & (lanes - 1u)) == 0u;
+}
+
+}// namespace dx_subgroup_detail
+
 class DxDStorageState;
 
 class LCDevice : public DeviceInterface, public vstd::IOperatorNewBase {
@@ -227,6 +274,7 @@ public:
         uint64_t stream_handle,
         luisa::vector<SparseUpdateTile> &&update_cmds) noexcept override;
     uint compute_warp_size() const noexcept override;
+    [[nodiscard]] SubgroupCapabilities query_subgroup_capabilities() const noexcept override;
     uint64_t memory_granularity() const noexcept override;
     luisa::string query(luisa::string_view property) noexcept override;
 };

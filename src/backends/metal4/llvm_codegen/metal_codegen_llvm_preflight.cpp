@@ -459,6 +459,42 @@ namespace detail {
         case xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE: [[fallthrough]];
         case xir::ThreadGroupOp::SPLIT_BARRIER_WAIT:
             return reject("split workgroup barriers are a Vulkan-only shader feature; AIR provides no arrive/wait emulation");
+        // Appended subgroup/warp operations: fail closed until a macOS
+        // verification host is available.
+        case xir::ThreadGroupOp::WARP_BROADCAST: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_SHUFFLE_XOR: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_SHUFFLE_UP: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_LAST_ACTIVE_LANE: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_INVERSE_BALLOT: [[fallthrough]];
+        case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MATCH_ANY: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_SUM: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_MIN: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_MAX: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_READ_LANE_AT: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_SWAP_X: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_SWAP_Y: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_ALL: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_ANY: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_ROTATE:
+            return reject("subgroup operation is not yet implemented on Metal AIR (no macOS verification host available for verification)");
         // CUDA-only thread-group hardware hints (inline PTX on the CUDA
         // backend): fail closed with a named CUDA-only rejection.
         case xir::ThreadGroupOp::PREFETCH_L2: [[fallthrough]];
@@ -492,6 +528,20 @@ enum class AIRPipelineHandlerRole : uint8_t {
             operand->derived_value_tag() == xir::DerivedValueTag::SPECIAL_REGISTER) {
             auto special = static_cast<const xir::SpecialRegister *>(operand);
             auto tag = special->derived_special_register_tag();
+            auto subgroup_special =
+                tag == xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT ||
+                tag == xir::DerivedSpecialRegisterTag::SUBGROUP_ID ||
+                tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ ||
+                tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE ||
+                tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT ||
+                tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE ||
+                tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT;
+            if (subgroup_special) {
+                reason = "subgroup special register '" +
+                         luisa::string{xir::to_string(tag)} +
+                         "' is not yet implemented on Metal AIR (no macOS verification host available for verification)";
+                return false;
+            }
             if (program == MetalAIRProgram::COMPUTE &&
                 (tag == xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID ||
                  tag == xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS ||

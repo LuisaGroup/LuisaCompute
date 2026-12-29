@@ -277,7 +277,31 @@ bool dxil_is_bfloat16(const Type *type) noexcept {
 bool dxil_has_bfloat16_element(const Type *type) noexcept {
     if (type == nullptr) { return false; }
     if (dxil_is_bfloat16(type)) { return true; }
-    return type->is_vector() && dxil_is_bfloat16(type->element());
+    if (type->is_vector() || type->is_matrix() ||
+        type->is_array() || type->is_cooperative_vector()) {
+        return dxil_has_bfloat16_element(type->element());
+    }
+    if (type->is_structure()) {
+        for (auto *member : type->members()) {
+            if (dxil_has_bfloat16_element(member)) { return true; }
+        }
+    }
+    return false;
+}
+
+bool dxil_contains_float8_scalar(const Type *type) noexcept {
+    if (type == nullptr) { return false; }
+    if (type->is_scalar()) { return type->is_float8(); }
+    if (type->is_vector() || type->is_matrix() ||
+        type->is_array() || type->is_cooperative_vector()) {
+        return dxil_contains_float8_scalar(type->element());
+    }
+    if (type->is_structure()) {
+        for (auto *member : type->members()) {
+            if (dxil_contains_float8_scalar(member)) { return true; }
+        }
+    }
+    return false;
 }
 
 bool dxil_has_float_register(const Type *type) noexcept {

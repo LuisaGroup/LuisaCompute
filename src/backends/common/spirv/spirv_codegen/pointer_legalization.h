@@ -64,8 +64,12 @@ struct SpirvPointerLegalizationInfo {
 validate_spirv_callable_reference_actual(
     const luisa::compute::xir::Value *actual) noexcept;
 
-[[nodiscard]] SpirvPointerLegalizationInfo
-legalize_spirv_pointer_arguments(
-    luisa::compute::xir::Module *module, bool preserve_invocation_convergence = false) noexcept;
+  // `preserve_invocation_convergence` defaults to true: inlining a multi-block
+  // callee that can exit early into a caller containing subgroup collectives,
+  // barriers or quad derivatives would break invocation convergence, so the
+  // retry fails closed with a diagnostic unless the caller is convergence-free.
+  [[nodiscard]] SpirvPointerLegalizationInfo
+  legalize_spirv_pointer_arguments(
+      luisa::compute::xir::Module *module, bool preserve_invocation_convergence = true) noexcept;
 
 }// namespace lc::spirv

@@ -9,6 +9,7 @@
 #include <luisa/core/stl/algorithm.h>
 #include <luisa/core/stl/hash.h>
 #include <luisa/ast/callable_library.h>
+#include <luisa/ast/subgroup_config.h>
 
 namespace luisa::compute {
 
@@ -1195,7 +1196,7 @@ namespace callable_graph_codec_detail {
 constexpr std::array<std::byte, 8u> kGraphMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'A'}, std::byte{'S'},
     std::byte{'T'}, std::byte{'G'}, std::byte{0u}, std::byte{1u}};
-constexpr uint32_t kGraphVersion = 3u;
+  constexpr uint32_t kGraphVersion = 4u;
 constexpr uint32_t kMaxTableCount = 1u << 24u;
 constexpr size_t kMaxAstDepth = 4096u;
 
@@ -1325,6 +1326,13 @@ public:
         case Variable::Tag::RASTER_BARYCENTRICS:
         case Variable::Tag::RASTER_FRONT_FACING:
         case Variable::Tag::RASTER_BASE_INSTANCE:
+        case Variable::Tag::SUBGROUP_COUNT:
+        case Variable::Tag::SUBGROUP_ID:
+        case Variable::Tag::WARP_LANE_MASK_EQ:
+        case Variable::Tag::WARP_LANE_MASK_GE:
+        case Variable::Tag::WARP_LANE_MASK_GT:
+        case Variable::Tag::WARP_LANE_MASK_LE:
+        case Variable::Tag::WARP_LANE_MASK_LT:
             return true;
     }
     return false;
@@ -1425,6 +1433,7 @@ struct CallableLibrary::GraphReadCtx {
     luisa::vector<const Type *> types;// 1-based indexed (types[0] == nullptr)
     luisa::vector<ConstantData> constants;
     luisa::vector<luisa::shared_ptr<detail::FunctionBuilder>> functions;
+      uint32_t version{0u};
     size_t depth{0u};
 
     explicit GraphReadCtx(luisa::span<const std::byte> data) noexcept : reader{data} {}
@@ -2087,6 +2096,11 @@ bool CallableLibrary::_fg_write_func(detail::FunctionBuilder const &fb, GraphWri
     w.write<uint64_t>(fb._required_curve_bases.to_u64());
     w.write(fb._block_size);
     w.write<uint8_t>(fb._allowed_warp_size);
+      w.write<uint8_t>(to_underlying(fb._subgroup_config.mode));
+      w.write<uint8_t>(fb._subgroup_config.min_lanes);
+      w.write<uint8_t>(fb._subgroup_config.max_lanes);
+      w.write<uint8_t>(fb._subgroup_config.preferred_lanes);
+      w.write<uint8_t>(fb._subgroup_config.require_full_subgroups ? 1u : 0u);
     uint8_t flags = static_cast<uint8_t>(fb._requires_atomic_float ? 1u : 0u) |
                     static_cast<uint8_t>(fb._requires_printing ? 2u : 0u) |
                     static_cast<uint8_t>(fb._use_cooperative_operations ? 4u : 0u) |
@@ -2684,16 +2698,48 @@ bool CallableLibrary::_fg_read_func(detail::FunctionBuilder &fb, GraphReadCtx &c
         !r.read(raw_tag) || !r.read_string(fb._name) ||
         !r.read(has_return_type) || !r.read(return_type_id) ||
         !r.read(curve_bits) || !r.read(fb._block_size) ||
-        !r.read(fb._allowed_warp_size) || !r.read(flags)) {
+          !r.read(fb._allowed_warp_size)) {
         return false;
     }
+      if (ctx.version >= 4u) {
+          uint8_t mode = 0u, min_lanes = 0u, max_lanes = 0u;
+          uint8_t preferred_lanes = 0u, require_full_subgroups = 0u;
+          if (!r.read(mode) || !r.read(min_lanes) || !r.read(max_lanes) ||
+              !r.read(preferred_lanes) || !r.read(require_full_subgroups) ||
+              require_full_subgroups > 1u) {
+              return false;
+          }
+          fb._subgroup_config = SubgroupConfig{
+              .mode = static_cast<SubgroupSizeMode>(mode),
+              .min_lanes = min_lanes,
+              .max_lanes = max_lanes,
+              .preferred_lanes = preferred_lanes,
+              .require_full_subgroups = require_full_subgroups != 0u};
+      } else {
+          fb._subgroup_config = SubgroupConfig{};
+          if (fb._allowed_warp_size != 255u) {
+              fb._subgroup_config = SubgroupConfig{
+                  .mode = SubgroupSizeMode::Hint,
+                  .min_lanes = fb._allowed_warp_size,
+                  .max_lanes = fb._allowed_warp_size,
+                  .preferred_lanes = fb._allowed_warp_size,
+                  .require_full_subgroups = false};
+          }
+      }
+      if (!r.read(flags)) { return false; }
     fb._hash_computed = true;
     fb._tag = static_cast<Function::Tag>(raw_tag);
     if (fb._tag != Function::Tag::KERNEL && fb._tag != Function::Tag::CALLABLE &&
         fb._tag != Function::Tag::RASTER_STAGE && fb._tag != Function::Tag::COROUTINE) {
         return false;
     }
-    if (!callable_graph_codec_detail::is_valid_allowed_warp_size(fb._allowed_warp_size)) {
+      if (!callable_graph_codec_detail::is_valid_allowed_warp_size(fb._allowed_warp_size) ||
+          !is_valid_subgroup_config(fb._subgroup_config)) {
+          return false;
+      }
+      if (auto single = fb._subgroup_config.single_lane_count(); single != 0u) {
+          if (fb._allowed_warp_size != single) { return false; }
+      } else if (fb._allowed_warp_size != 255u) {
         return false;
     }
     if (has_return_type != 0u) {
@@ -3078,10 +3124,11 @@ bool CallableLibrary::deserialize_function_graph(
     if (!r.read_bytes(magic.data(), magic.size()) ||
         magic != callable_graph_codec_detail::kGraphMagic ||
         !r.read(version) ||
-        (version != 2u && version != callable_graph_codec_detail::kGraphVersion) ||
+          (version < 2u || version > callable_graph_codec_detail::kGraphVersion) ||
         !r.read(sizeof_size_t) || sizeof_size_t != sizeof(size_t)) {
         return false;
     }
+      ctx.version = version;
 
     uint32_t type_count = 0u;
     if (!r.read(type_count) || type_count > callable_graph_codec_detail::kMaxTableCount) {

@@ -380,6 +380,13 @@ private:
                 case Variable::Tag::KERNEL_ID: return m->create_kernel_id();
                 case Variable::Tag::WARP_LANE_COUNT: return m->create_warp_size();
                 case Variable::Tag::WARP_LANE_ID: return m->create_warp_lane_id();
+                case Variable::Tag::SUBGROUP_COUNT: return m->create_subgroup_count();
+                case Variable::Tag::SUBGROUP_ID: return m->create_subgroup_id();
+                case Variable::Tag::WARP_LANE_MASK_EQ: return m->create_warp_lane_mask_eq();
+                case Variable::Tag::WARP_LANE_MASK_GE: return m->create_warp_lane_mask_ge();
+                case Variable::Tag::WARP_LANE_MASK_GT: return m->create_warp_lane_mask_gt();
+                case Variable::Tag::WARP_LANE_MASK_LE: return m->create_warp_lane_mask_le();
+                case Variable::Tag::WARP_LANE_MASK_LT: return m->create_warp_lane_mask_lt();
                 case Variable::Tag::RASTER_BARYCENTRICS: return m->create_bary_centrics();
                 case Variable::Tag::RASTER_OBJECT_ID: return m->create_object_id();
                 case Variable::Tag::RASTER_FRONT_FACING: return m->create_front_facing();
@@ -585,6 +592,23 @@ private:
             args.reserve(expr->arguments().size());
             for (auto ast_arg : expr->arguments()) {
                 auto arg = _translate_expression(b, ast_arg, true);
+                args.emplace_back(arg);
+            }
+            return b.call(expr->type(), target_op, args);
+        };
+        // Warp lane indices are uint32 in XIR. The DSL casts them already,
+        // but manually built ASTs may carry another scalar integral type, so
+        // normalize defensively at the AST-to-XIR boundary.
+        auto cta_call_uint32_lane_at = [&](ThreadGroupOp target_op, size_t lane_index) noexcept {
+            luisa::fixed_vector<Value *, 16u> args;
+            args.reserve(expr->arguments().size());
+            for (auto i = 0u; i < expr->arguments().size(); i++) {
+                auto arg = _translate_expression(b, expr->arguments()[i], true);
+                if (i == lane_index && arg->type() != nullptr &&
+                    arg->type()->is_scalar() &&
+                    arg->type() != Type::of<uint32_t>()) {
+                    arg = b.static_cast_(Type::of<uint32_t>(), arg);
+                }
                 args.emplace_back(arg);
             }
             return b.call(expr->type(), target_op, args);
@@ -1248,8 +1272,52 @@ private:
             case CallOp::WARP_PREFIX_COUNT_BITS: return cta_call(ThreadGroupOp::WARP_PREFIX_COUNT_BITS);
             case CallOp::WARP_PREFIX_SUM: return cta_call(ThreadGroupOp::WARP_PREFIX_SUM);
             case CallOp::WARP_PREFIX_PRODUCT: return cta_call(ThreadGroupOp::WARP_PREFIX_PRODUCT);
-            case CallOp::WARP_READ_LANE: return cta_call(ThreadGroupOp::WARP_READ_LANE);
+            case CallOp::WARP_READ_LANE: {
+                LUISA_ASSERT(expr->arguments().size() == 2u,
+                             "Warp lane read requires a value and a lane index.");
+                auto value = _translate_expression(b, expr->arguments()[0], true);
+                auto index = _translate_expression(b, expr->arguments()[1], true);
+                if (index->type() != nullptr && index->type()->is_scalar() &&
+                    index->type() != Type::of<uint32_t>()) {
+                    index = b.static_cast_(Type::of<uint32_t>(), index);
+                }
+                return b.call(expr->type(), ThreadGroupOp::WARP_READ_LANE,
+                              {value, index});
+            }
             case CallOp::WARP_READ_FIRST_ACTIVE_LANE: return cta_call(ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE);
+            case CallOp::WARP_BROADCAST: return cta_call_uint32_lane_at(ThreadGroupOp::WARP_BROADCAST, 1u);
+            case CallOp::WARP_SHUFFLE_XOR: return cta_call_uint32_lane_at(ThreadGroupOp::WARP_SHUFFLE_XOR, 1u);
+            case CallOp::WARP_SHUFFLE_UP: return cta_call_uint32_lane_at(ThreadGroupOp::WARP_SHUFFLE_UP, 1u);
+            case CallOp::WARP_SHUFFLE_DOWN: return cta_call_uint32_lane_at(ThreadGroupOp::WARP_SHUFFLE_DOWN, 1u);
+            case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE: return cta_call(ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE);
+            case CallOp::WARP_PREFIX_SUM_INCLUSIVE: return cta_call(ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE);
+            case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE: return cta_call(ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE);
+            case CallOp::WARP_LAST_ACTIVE_LANE: return cta_call(ThreadGroupOp::WARP_LAST_ACTIVE_LANE);
+            case CallOp::WARP_BALLOT_FIND_MSB: return cta_call(ThreadGroupOp::WARP_BALLOT_FIND_MSB);
+            case CallOp::WARP_BALLOT_BIT_EXTRACT: return cta_call_uint32_lane_at(ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT, 1u);
+            case CallOp::WARP_INVERSE_BALLOT: return cta_call(ThreadGroupOp::WARP_INVERSE_BALLOT);
+            case CallOp::SYNCHRONIZE_SUBGROUP: return cta_call(ThreadGroupOp::SYNCHRONIZE_SUBGROUP);
+            case CallOp::WARP_MATCH_ANY: return cta_call(ThreadGroupOp::WARP_MATCH_ANY);
+            case CallOp::WARP_MULTI_PREFIX_SUM: return cta_call(ThreadGroupOp::WARP_MULTI_PREFIX_SUM);
+            case CallOp::WARP_MULTI_PREFIX_PRODUCT: return cta_call(ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT);
+            case CallOp::WARP_MULTI_PREFIX_BIT_AND: return cta_call(ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND);
+            case CallOp::WARP_MULTI_PREFIX_BIT_OR: return cta_call(ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR);
+            case CallOp::WARP_MULTI_PREFIX_BIT_XOR: return cta_call(ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR);
+            case CallOp::WARP_MULTI_PREFIX_COUNT_BITS: return cta_call(ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS);
+            case CallOp::WARP_CLUSTERED_SUM: return cta_call(ThreadGroupOp::WARP_CLUSTERED_SUM);
+            case CallOp::WARP_CLUSTERED_PRODUCT: return cta_call(ThreadGroupOp::WARP_CLUSTERED_PRODUCT);
+            case CallOp::WARP_CLUSTERED_MIN: return cta_call(ThreadGroupOp::WARP_CLUSTERED_MIN);
+            case CallOp::WARP_CLUSTERED_MAX: return cta_call(ThreadGroupOp::WARP_CLUSTERED_MAX);
+            case CallOp::WARP_CLUSTERED_BIT_AND: return cta_call(ThreadGroupOp::WARP_CLUSTERED_BIT_AND);
+            case CallOp::WARP_CLUSTERED_BIT_OR: return cta_call(ThreadGroupOp::WARP_CLUSTERED_BIT_OR);
+            case CallOp::WARP_CLUSTERED_BIT_XOR: return cta_call(ThreadGroupOp::WARP_CLUSTERED_BIT_XOR);
+            case CallOp::QUAD_READ_LANE_AT: return cta_call_uint32_lane_at(ThreadGroupOp::QUAD_READ_LANE_AT, 1u);
+            case CallOp::QUAD_SWAP_X: return cta_call(ThreadGroupOp::QUAD_SWAP_X);
+            case CallOp::QUAD_SWAP_Y: return cta_call(ThreadGroupOp::QUAD_SWAP_Y);
+            case CallOp::QUAD_SWAP_DIAGONAL: return cta_call(ThreadGroupOp::QUAD_SWAP_DIAGONAL);
+            case CallOp::QUAD_ALL: return cta_call(ThreadGroupOp::QUAD_ALL);
+            case CallOp::QUAD_ANY: return cta_call(ThreadGroupOp::QUAD_ANY);
+            case CallOp::WARP_ROTATE: return cta_call_uint32_lane_at(ThreadGroupOp::WARP_ROTATE, 1u);
             case CallOp::INDIRECT_SET_DISPATCH_KERNEL: return resource_call(ResourceWriteOp::INDIRECT_DISPATCH_SET_KERNEL);
             case CallOp::INDIRECT_SET_DISPATCH_COUNT: return resource_call(ResourceWriteOp::INDIRECT_DISPATCH_SET_COUNT);
             case CallOp::TEXTURE2D_SAMPLE: return resource_call(ResourceQueryOp::TEXTURE2D_SAMPLE);
@@ -2670,6 +2738,7 @@ public:
                 case ASTFunction::Tag::KERNEL: {
                     auto kernel = _module->create_kernel();
                     kernel->set_block_size(f.block_size());
+                    kernel->set_subgroup_config(f.subgroup_config());
                     return kernel;
                 }
                 case ASTFunction::Tag::CALLABLE: {

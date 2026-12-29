@@ -265,6 +265,13 @@ SpirvCodegenEntry::BindingPlan SpirvCodegenEntry::_plan_bindings(
             case Variable::Tag::KERNEL_ID:
             case Variable::Tag::WARP_LANE_COUNT:
             case Variable::Tag::WARP_LANE_ID:
+            case Variable::Tag::SUBGROUP_COUNT:
+            case Variable::Tag::SUBGROUP_ID:
+            case Variable::Tag::WARP_LANE_MASK_EQ:
+            case Variable::Tag::WARP_LANE_MASK_GE:
+            case Variable::Tag::WARP_LANE_MASK_GT:
+            case Variable::Tag::WARP_LANE_MASK_LE:
+            case Variable::Tag::WARP_LANE_MASK_LT:
             case Variable::Tag::RASTER_OBJECT_ID:
             case Variable::Tag::RASTER_BARYCENTRICS:
             case Variable::Tag::RASTER_FRONT_FACING:

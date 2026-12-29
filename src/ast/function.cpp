@@ -171,9 +171,13 @@ CurveBasisSet Function::required_curve_bases() const noexcept {
     return _builder->required_curve_bases();
 }
 
-luisa::optional<uint8_t> Function::allowed_warp_size() const noexcept {
-    return _builder->allowed_warp_size();
-}
+    luisa::optional<uint8_t> Function::allowed_warp_size() const noexcept {
+        return _builder->allowed_warp_size();
+    }
+
+    SubgroupConfig Function::subgroup_config() const noexcept {
+        return _builder->subgroup_config();
+    }
 
 bool Function::use_cooperative_operations() const noexcept {
     return _builder->use_cooperative_operations();

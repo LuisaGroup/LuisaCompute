@@ -53,7 +53,10 @@ void CodegenStackData::Clear() {
     use_8bit = false;
     use_atomic64 = false;
     emulate_8bit = false;
-    default_warp_size.reset();
+      default_warp_size.reset();
+      wave_size_attribute_supported = true;
+      prefer_default_warp_size = false;
+    wave_helper_funcs.clear();
     pixelUseBarycentric = false;
     pixelUseFrontFacing = false;
     internalStruct.clear();

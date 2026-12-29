@@ -84,14 +84,25 @@ namespace uniformity_analysis_detail {
 }
 
 [[nodiscard]] static bool is_uniform_special_register(
-    DerivedSpecialRegisterTag tag, bool kernel_id_uniform) noexcept {
+    DerivedSpecialRegisterTag tag, bool kernel_id_uniform,
+    bool subgroup_scope) noexcept {
     using T = DerivedSpecialRegisterTag;
     switch (tag) {
         case T::BLOCK_ID:
         case T::BLOCK_SIZE:
         case T::DISPATCH_SIZE:
-        case T::WARP_SIZE: return true;
+        case T::WARP_SIZE:
+        case T::SUBGROUP_COUNT: return true;
         case T::KERNEL_ID: return kernel_id_uniform;
+        // SUBGROUP_ID is invariant across all lanes of one subgroup, so it is
+        // uniform in the subgroup scope but not across the whole workgroup.
+        case T::SUBGROUP_ID: return subgroup_scope;
+        // Lane masks vary per lane.
+        case T::WARP_LANE_MASK_EQ:
+        case T::WARP_LANE_MASK_GE:
+        case T::WARP_LANE_MASK_GT:
+        case T::WARP_LANE_MASK_LE:
+        case T::WARP_LANE_MASK_LT: return false;
         default: return false;
     }
 }
@@ -176,6 +187,15 @@ namespace uniformity_analysis_detail {
     }
 }
 
+[[nodiscard]] static bool is_operand_uniform_thread_group_op(
+    ThreadGroupOp op) noexcept {
+    return op == ThreadGroupOp::WARP_READ_LANE ||
+           op == ThreadGroupOp::WARP_BROADCAST ||
+           op == ThreadGroupOp::WARP_BALLOT_FIND_MSB ||
+           op == ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT ||
+           op == ThreadGroupOp::WARP_MATCH_ANY;
+}
+
 [[nodiscard]] static bool is_subgroup_uniform_thread_group_op(
     ThreadGroupOp op) noexcept {
     switch (op) {
@@ -193,11 +213,14 @@ namespace uniformity_analysis_detail {
         case ThreadGroupOp::WARP_ACTIVE_BIT_MASK:
         case ThreadGroupOp::WARP_FIRST_ACTIVE_LANE:
         case ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+        case ThreadGroupOp::WARP_LAST_ACTIVE_LANE:
             return true;
-        // WARP_READ_LANE is handled separately because it requires a uniform
-        // source-lane index. Prefix ops, WARP_IS_FIRST_ACTIVE_LANE, raster
-        // quad derivatives, reordering and barriers are always per-lane or
-        // non-value results.
+        // WARP_READ_LANE, WARP_BROADCAST, WARP_BALLOT_FIND_MSB,
+        // WARP_BALLOT_BIT_EXTRACT and WARP_MATCH_ANY are handled separately
+        // because they additionally require uniform operands. Prefix/clustered/multi-prefix ops,
+        // shuffles, quad ops, WARP_ROTATE, WARP_IS_FIRST_ACTIVE_LANE,
+        // WARP_INVERSE_BALLOT, raster quad derivatives, reordering and
+        // barriers are always per-lane or non-value results.
         default: return false;
     }
 }
@@ -401,6 +424,14 @@ struct FunctionUniformityCache {
                         case DerivedInstructionTag::RESOURCE_READ:
                             needs_post_dom = true;
                             break;
+                        case DerivedInstructionTag::THREAD_GROUP: {
+                            auto op = static_cast<const ThreadGroupInst *>(inst)->op();
+                            if (op != ThreadGroupOp::WARP_BALLOT_FIND_MSB &&
+                                op != ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT) {
+                                needs_post_dom = true;
+                            }
+                            break;
+                        }
                         case DerivedInstructionTag::RESOURCE_QUERY:
                             if (is_texture_sample_query_op(
                                     static_cast<const ResourceQueryInst *>(inst)->op())) {
@@ -741,6 +772,15 @@ struct FunctionUniformityCache {
                     case DerivedInstructionTag::CALL:
                         add_control_dep(block, inst);
                         break;
+                    case DerivedInstructionTag::THREAD_GROUP: {
+                        auto *group = static_cast<const ThreadGroupInst *>(inst);
+                        auto op = group->op();
+                        if (op != ThreadGroupOp::WARP_BALLOT_FIND_MSB &&
+                            op != ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT) {
+                            add_control_dep(block, inst);
+                        }
+                        break;
+                    }
                     default: break;
                 }
             }
@@ -934,7 +974,8 @@ public:
             case DerivedValueTag::SPECIAL_REGISTER: {
                 auto *reg = static_cast<const SpecialRegister *>(value);
                 return is_uniform_special_register(
-                    reg->derived_special_register_tag(), _kernel_id_uniform);
+                    reg->derived_special_register_tag(), _kernel_id_uniform,
+                    _scope == UniformityScope::SUBGROUP);
             }
             case DerivedValueTag::ARGUMENT: {
                 auto *arg = static_cast<const Argument *>(value);
@@ -1008,7 +1049,7 @@ private:
             case DerivedInstructionTag::THREAD_GROUP: {
                 if (_scope != UniformityScope::SUBGROUP) { return false; }
                 auto *group = static_cast<const ThreadGroupInst *>(inst);
-                return group->op() == ThreadGroupOp::WARP_READ_LANE ||
+                return is_operand_uniform_thread_group_op(group->op()) ||
                        is_subgroup_uniform_thread_group_op(group->op());
             }
             case DerivedInstructionTag::CALL: {
@@ -1220,12 +1261,33 @@ private:
             case DerivedInstructionTag::THREAD_GROUP: {
                 if (_scope != UniformityScope::SUBGROUP) { return false; }
                 auto *group = static_cast<const ThreadGroupInst *>(inst);
-                if (group->op() == ThreadGroupOp::WARP_READ_LANE) {
+                auto op = group->op();
+                // Pure ballot-mask helpers depend solely on their explicit operands
+                // (not the active mask), so control divergence does not affect them.
+                if (op == ThreadGroupOp::WARP_BALLOT_FIND_MSB) {
+                    return group->operand_count() == 1u &&
+                           all_operands_uniform(inst);
+                }
+                if (op == ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT) {
+                    return group->operand_count() == 2u &&
+                           all_operands_uniform(inst);
+                }
+                // Active-mask-dependent subgroup ops can produce different results
+                // across divergent control-flow cohorts (or read an inactive lane).
+                if (is_block_control_divergent(inst->parent_block())) {
+                    return false;
+                }
+                if (op == ThreadGroupOp::WARP_READ_LANE ||
+                    op == ThreadGroupOp::WARP_BROADCAST) {
                     if (group->operand_count() != 2u) { return false; }
                     auto *lane = group->operand(1u);
                     return lane != nullptr && is_uniform_value(lane);
                 }
-                return is_subgroup_uniform_thread_group_op(group->op());
+                if (op == ThreadGroupOp::WARP_MATCH_ANY) {
+                    return group->operand_count() == 1u &&
+                           all_operands_uniform(inst);
+                }
+                return is_subgroup_uniform_thread_group_op(op);
             }
             case DerivedInstructionTag::CALL: {
                 if (!_module_mode) { return false; }
@@ -1755,7 +1817,9 @@ bool UniformityAnalysis::is_uniform_in(const Function *function, const Value *va
                 auto it = _kernel_id_by_function.find(function);
                 uniform = it != _kernel_id_by_function.end() && it->second;
             }
-            return uniformity_analysis_detail::is_uniform_special_register(reg->derived_special_register_tag(), uniform);
+            return uniformity_analysis_detail::is_uniform_special_register(
+                reg->derived_special_register_tag(), uniform,
+                scope == UniformityScope::SUBGROUP);
         }
         case DerivedValueTag::ARGUMENT: {
             auto &map = scope == UniformityScope::WORKGROUP ?

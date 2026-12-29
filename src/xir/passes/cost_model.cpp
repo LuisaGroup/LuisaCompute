@@ -161,6 +161,63 @@ static bool is_int16_scalar(const Type *t) noexcept {
     return s != nullptr && (s->is_int8() || s->is_uint8() || s->is_int16() || s->is_uint16());
 }
 
+static bool is_subgroup_op(ThreadGroupOp op) noexcept {
+    switch (op) {
+        case ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE:
+        case ThreadGroupOp::WARP_FIRST_ACTIVE_LANE:
+        case ThreadGroupOp::WARP_ACTIVE_ALL_EQUAL:
+        case ThreadGroupOp::WARP_ACTIVE_BIT_AND:
+        case ThreadGroupOp::WARP_ACTIVE_BIT_OR:
+        case ThreadGroupOp::WARP_ACTIVE_BIT_XOR:
+        case ThreadGroupOp::WARP_ACTIVE_COUNT_BITS:
+        case ThreadGroupOp::WARP_ACTIVE_MAX:
+        case ThreadGroupOp::WARP_ACTIVE_MIN:
+        case ThreadGroupOp::WARP_ACTIVE_PRODUCT:
+        case ThreadGroupOp::WARP_ACTIVE_SUM:
+        case ThreadGroupOp::WARP_ACTIVE_ALL:
+        case ThreadGroupOp::WARP_ACTIVE_ANY:
+        case ThreadGroupOp::WARP_ACTIVE_BIT_MASK:
+        case ThreadGroupOp::WARP_PREFIX_COUNT_BITS:
+        case ThreadGroupOp::WARP_PREFIX_SUM:
+        case ThreadGroupOp::WARP_PREFIX_PRODUCT:
+        case ThreadGroupOp::WARP_READ_LANE:
+        case ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+        case ThreadGroupOp::WARP_BROADCAST:
+        case ThreadGroupOp::WARP_SHUFFLE_XOR:
+        case ThreadGroupOp::WARP_SHUFFLE_UP:
+        case ThreadGroupOp::WARP_SHUFFLE_DOWN:
+        case ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+        case ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case ThreadGroupOp::WARP_LAST_ACTIVE_LANE:
+        case ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+        case ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+        case ThreadGroupOp::WARP_INVERSE_BALLOT:
+        case ThreadGroupOp::WARP_MATCH_ANY:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+        case ThreadGroupOp::WARP_CLUSTERED_SUM:
+        case ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+        case ThreadGroupOp::WARP_CLUSTERED_MIN:
+        case ThreadGroupOp::WARP_CLUSTERED_MAX:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+        case ThreadGroupOp::QUAD_READ_LANE_AT:
+        case ThreadGroupOp::QUAD_SWAP_X:
+        case ThreadGroupOp::QUAD_SWAP_Y:
+        case ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+        case ThreadGroupOp::QUAD_ALL:
+        case ThreadGroupOp::QUAD_ANY:
+        case ThreadGroupOp::WARP_ROTATE: return true;
+        default: return false;
+    }
+}
+
 template<typename Emit>
 static void classify_arithmetic(const ArithmeticInst *inst, bool fast_math, Emit &&emit) noexcept {
     auto op = inst->op();
@@ -1766,12 +1823,12 @@ static void analyze_function(FunctionDefinition *def,
                     auto *tg = static_cast<ThreadGroupInst *>(inst);
                     auto op = tg->op();
                     if (op == ThreadGroupOp::SYNCHRONIZE_BLOCK ||
+                        op == ThreadGroupOp::SYNCHRONIZE_SUBGROUP ||
                         op == ThreadGroupOp::SPLIT_BARRIER_ARRIVE ||
                         op == ThreadGroupOp::SPLIT_BARRIER_WAIT) {
                         metrics.barriers += 1u;
                         metrics.dynamic_barriers += weight;
-                    } else if (static_cast<int>(op) >= static_cast<int>(ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE) &&
-                               static_cast<int>(op) <= static_cast<int>(ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE)) {
+                    } else if (is_subgroup_op(op)) {
                         metrics.wave_ops += 1u;
                         metrics.dynamic_wave_ops += weight;
                     }

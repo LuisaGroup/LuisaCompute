@@ -69,22 +69,58 @@ void CodegenUtility::GetVariableName(Function f, Variable::Tag type, uint id, vs
             break;
         case Variable::Tag::RASTER_BASE_INSTANCE:
             LUISA_NOT_IMPLEMENTED("Raster base-instance input requires Shader Model 6.8, but the HLSL raster backend targets Shader Model 6.5.");
-        case Variable::Tag::WARP_LANE_COUNT:
-            LUISA_ASSERT(!opt->isRaster, "warp ops only allowed in compute shader");
-            if (opt->funcType == CodegenStackData::FuncType::Callable) {
-                str << "_wrpct"sv;
-            } else {
-                str << "WaveGetLaneCount()"sv;
-            }
-            break;
-        case Variable::Tag::WARP_LANE_ID:
-            LUISA_ASSERT(!opt->isRaster, "warp ops only allowed in compute shader");
-            if (opt->funcType == CodegenStackData::FuncType::Callable) {
-                str << "_wrpid"sv;
-            } else {
+          case Variable::Tag::WARP_LANE_COUNT:
+              // HLSL wave intrinsics are SM 6.0+ and stage-legal in vertex, pixel
+              // and compute shaders (`WaveGetLaneCount` -> dx.op.waveGetLaneCount).
+              // Wave intrinsics are legal inside helper functions/callables as
+              // well; there are no predeclared `_wrpct`/`_wrpid` locals, so emit
+              // the HLSL wave query directly in every function context.
+              str << "WaveGetLaneCount()"sv;
+              break;
+            case Variable::Tag::WARP_LANE_ID:
+                // Legal in vertex/pixel/compute stages (dx.op.waveGetLaneIndex).
                 str << "WaveGetLaneIndex()"sv;
-            }
-            break;
+                break;
+          case Variable::Tag::SUBGROUP_COUNT: {
+              LUISA_ASSERT(!opt->isRaster, "subgroup ops only allowed in compute shader");
+              auto block_size = opt->kernel.block_size();
+              auto threads = uint64_t{block_size.x} * uint64_t{block_size.y} *
+                             uint64_t{block_size.z};
+              str << "_subgroup_count("sv;
+              vstd::to_string(threads, str);
+              str << "u)"sv;
+              break;
+          }
+          case Variable::Tag::SUBGROUP_ID: {
+              LUISA_ASSERT(!opt->isRaster, "subgroup ops only allowed in compute shader");
+              auto block_size = opt->kernel.block_size();
+              // Flattened thread index inside the thread group built from
+              // `SV_GroupThreadId` (`thdId`); x varies fastest, matching D3D's
+              // `SV_GroupIndex` ordering.
+              auto by = uint64_t{block_size.x} * uint64_t{block_size.y};
+              str << "_subgroup_id((((thdId.z*"sv;
+              vstd::to_string(by, str);
+              str << "u)+thdId.y*"sv;
+              vstd::to_string(uint64_t{block_size.x}, str);
+              str << "u)+thdId.x))"sv;
+              break;
+          }
+            case Variable::Tag::WARP_LANE_MASK_EQ:
+                // Derived from WaveGetLaneIndex/Count: legal in VS/PS/CS.
+                str << "_warp_lane_mask_eq()"sv;
+                break;
+            case Variable::Tag::WARP_LANE_MASK_GE:
+                str << "_warp_lane_mask_ge()"sv;
+                break;
+            case Variable::Tag::WARP_LANE_MASK_GT:
+                str << "_warp_lane_mask_gt()"sv;
+                break;
+            case Variable::Tag::WARP_LANE_MASK_LE:
+                str << "_warp_lane_mask_le()"sv;
+                break;
+            case Variable::Tag::WARP_LANE_MASK_LT:
+                str << "_warp_lane_mask_lt()"sv;
+                break;
         case Variable::Tag::LOCAL:
             switch (opt->funcType) {
                 case CodegenStackData::FuncType::Kernel:

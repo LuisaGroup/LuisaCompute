@@ -14,6 +14,36 @@ LUISA_DSL_API void luisa_compute_validate_warp_size(uint8_t warp_size) noexcept 
              luisa::next_pow2<uint>(warp_size) == warp_size),
         "Invalid warp size {}. Expected 1, 2, 4, 8, 16, 32, 64, or 128.",
         warp_size);
+  }
+  LUISA_DSL_API void luisa_compute_validate_warp_size_range(uint8_t min_lanes, uint8_t max_lanes, uint8_t preferred_lanes) noexcept {
+      auto valid_warp_size = [](uint8_t warp_size) noexcept {
+          return warp_size == 1u || warp_size == 2u ||
+                 (warp_size >= 4u && warp_size <= 128u &&
+                  luisa::next_pow2<uint>(warp_size) == warp_size);
+      };
+      LUISA_ASSERT(
+          valid_warp_size(min_lanes) && valid_warp_size(max_lanes),
+          "Invalid warp size range [{}, {}]. Expected powers of two in [1, 128].",
+          min_lanes, max_lanes);
+      LUISA_ASSERT(
+          min_lanes < max_lanes,
+          "Invalid warp size range [{}, {}]. Minimum must be strictly less than maximum.",
+          min_lanes, max_lanes);
+      LUISA_ASSERT(
+          preferred_lanes == 0u ||
+              (valid_warp_size(preferred_lanes) &&
+               preferred_lanes >= min_lanes && preferred_lanes <= max_lanes),
+          "Invalid preferred warp size {} for range [{}, {}].",
+          preferred_lanes, min_lanes, max_lanes);
+  }
+LUISA_DSL_API void luisa_compute_validate_cluster_size(uint cluster_size, bool allow_zero) noexcept {
+    LUISA_ASSERT(
+        cluster_size == 0u ?
+            allow_zero :
+            (cluster_size >= 1u && cluster_size <= 128u &&
+             luisa::next_pow2<uint>(cluster_size) == cluster_size),
+        "Invalid cluster size {}. Expected {}a power of two in [1, 128].",
+        cluster_size, allow_zero ? "0 or " : "");
 }
 LUISA_DSL_API void luisa_compute_validate_block_size(uint x, uint y, uint z) noexcept {
     auto size = make_uint3(x, y, z);

@@ -17,6 +17,13 @@ enum struct DerivedSpecialRegisterTag {
     DISPATCH_SIZE,
     RASTER_FRONT_FACING,
     RASTER_BASE_INSTANCE,
+    SUBGROUP_COUNT,
+    SUBGROUP_ID,
+    WARP_LANE_MASK_EQ,
+    WARP_LANE_MASK_GE,
+    WARP_LANE_MASK_GT,
+    WARP_LANE_MASK_LE,
+    WARP_LANE_MASK_LT,
 };
 
 [[nodiscard]] constexpr luisa::string_view to_string(DerivedSpecialRegisterTag tag) noexcept {
@@ -34,6 +41,13 @@ enum struct DerivedSpecialRegisterTag {
         case DerivedSpecialRegisterTag::DISPATCH_SIZE: return "dispatch_size"sv;
         case DerivedSpecialRegisterTag::RASTER_FRONT_FACING: return "front_facing"sv;
         case DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE: return "base_instance"sv;
+        case DerivedSpecialRegisterTag::SUBGROUP_COUNT: return "subgroup_count"sv;
+        case DerivedSpecialRegisterTag::SUBGROUP_ID: return "subgroup_id"sv;
+        case DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ: return "warp_lane_mask_eq"sv;
+        case DerivedSpecialRegisterTag::WARP_LANE_MASK_GE: return "warp_lane_mask_ge"sv;
+        case DerivedSpecialRegisterTag::WARP_LANE_MASK_GT: return "warp_lane_mask_gt"sv;
+        case DerivedSpecialRegisterTag::WARP_LANE_MASK_LE: return "warp_lane_mask_le"sv;
+        case DerivedSpecialRegisterTag::WARP_LANE_MASK_LT: return "warp_lane_mask_lt"sv;
     }
     return "unknown"sv;
 }
@@ -57,6 +71,7 @@ namespace detail {
 
 [[nodiscard]] LUISA_XIR_API const Type *special_register_type_uint() noexcept;
 [[nodiscard]] LUISA_XIR_API const Type *special_register_type_uint3() noexcept;
+[[nodiscard]] LUISA_XIR_API const Type *special_register_type_uint4() noexcept;
 [[nodiscard]] LUISA_XIR_API const Type *special_register_type_float3() noexcept;
 [[nodiscard]] LUISA_XIR_API const Type *special_register_type_bool() noexcept;
 
@@ -66,6 +81,8 @@ template<typename T>
         return special_register_type_uint();
     } else if constexpr (std::is_same_v<T, uint3>) {
         return special_register_type_uint3();
+    } else if constexpr (std::is_same_v<T, uint4>) {
+        return special_register_type_uint4();
     } else if constexpr (std::is_same_v<T, float3>) {
         return special_register_type_float3();
     } else if constexpr (std::is_same_v<T, bool>) {
@@ -108,5 +125,12 @@ using SPR_WarpSize = DerivedSpecialRegister<uint32_t, DerivedSpecialRegisterTag:
 using SPR_DispatchSize = DerivedSpecialRegister<uint3, DerivedSpecialRegisterTag::DISPATCH_SIZE>;
 using SPR_FrontFacing = DerivedSpecialRegister<bool, DerivedSpecialRegisterTag::RASTER_FRONT_FACING>;
 using SPR_BaseInstance = DerivedSpecialRegister<uint32_t, DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE>;
+using SPR_SubgroupCount = DerivedSpecialRegister<uint32_t, DerivedSpecialRegisterTag::SUBGROUP_COUNT>;
+using SPR_SubgroupId = DerivedSpecialRegister<uint32_t, DerivedSpecialRegisterTag::SUBGROUP_ID>;
+using SPR_WarpLaneMaskEq = DerivedSpecialRegister<uint4, DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ>;
+using SPR_WarpLaneMaskGe = DerivedSpecialRegister<uint4, DerivedSpecialRegisterTag::WARP_LANE_MASK_GE>;
+using SPR_WarpLaneMaskGt = DerivedSpecialRegister<uint4, DerivedSpecialRegisterTag::WARP_LANE_MASK_GT>;
+using SPR_WarpLaneMaskLe = DerivedSpecialRegister<uint4, DerivedSpecialRegisterTag::WARP_LANE_MASK_LE>;
+using SPR_WarpLaneMaskLt = DerivedSpecialRegister<uint4, DerivedSpecialRegisterTag::WARP_LANE_MASK_LT>;
 
 }// namespace luisa::compute::xir

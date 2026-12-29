@@ -51,19 +51,29 @@ WarpUniformityAnalysis::State WarpUniformityAnalysis::_state(
             using S = xir::DerivedSpecialRegisterTag;
             switch (static_cast<const xir::SpecialRegister *>(value)
                         ->derived_special_register_tag()) {
-                case S::BLOCK_ID:
-                case S::KERNEL_ID:
-                case S::BLOCK_SIZE:
-                case S::WARP_SIZE:
-                case S::DISPATCH_SIZE:
-                case S::RASTER_BASE_INSTANCE: return State::warp_uniform;
-                case S::THREAD_ID:
-                case S::WARP_LANE_ID:
-                case S::DISPATCH_ID:
-                case S::RASTER_OBJECT_ID:
-                case S::RASTER_BARYCENTRICS:
-                case S::RASTER_FRONT_FACING: return State::varying;
-            }
+                  case S::BLOCK_ID:
+                  case S::KERNEL_ID:
+                  case S::BLOCK_SIZE:
+                  case S::WARP_SIZE:
+                  case S::DISPATCH_SIZE:
+                  case S::RASTER_BASE_INSTANCE:
+                  case S::SUBGROUP_COUNT:
+                  // A SIMD logical warp is one subgroup, so the packet index is
+                  // identical for every physical lane and every dynamic cohort.
+                  case S::SUBGROUP_ID: return State::warp_uniform;
+                  case S::THREAD_ID:
+                  case S::WARP_LANE_ID:
+                  case S::DISPATCH_ID:
+                  case S::RASTER_OBJECT_ID:
+                  case S::RASTER_BARYCENTRICS:
+                  case S::RASTER_FRONT_FACING:
+                  // Per-lane 128-bit ballot masks vary by physical lane.
+                  case S::WARP_LANE_MASK_EQ:
+                  case S::WARP_LANE_MASK_GE:
+                  case S::WARP_LANE_MASK_GT:
+                  case S::WARP_LANE_MASK_LE:
+                  case S::WARP_LANE_MASK_LT: return State::varying;
+              }
             return State::varying;
         }
         // Every reachable instruction is seeded before dependency
@@ -403,49 +413,108 @@ void WarpUniformityAnalysis::_analyze(
                     static_cast<const xir::ThreadGroupInst *>(instruction);
                 using Op = xir::ThreadGroupOp;
                 switch (thread_group->op()) {
-                    case Op::WARP_FIRST_ACTIVE_LANE:
-                    case Op::WARP_ACTIVE_ALL_EQUAL:
-                    case Op::WARP_ACTIVE_BIT_AND:
-                    case Op::WARP_ACTIVE_BIT_OR:
-                    case Op::WARP_ACTIVE_BIT_XOR:
-                    case Op::WARP_ACTIVE_COUNT_BITS:
-                    case Op::WARP_ACTIVE_MAX:
-                    case Op::WARP_ACTIVE_MIN:
-                    case Op::WARP_ACTIVE_PRODUCT:
-                    case Op::WARP_ACTIVE_SUM:
-                    case Op::WARP_ACTIVE_ALL:
-                    case Op::WARP_ACTIVE_ANY:
-                    case Op::WARP_ACTIVE_BIT_MASK:
-                    case Op::WARP_READ_FIRST_ACTIVE_LANE:
-                    case Op::SHADER_EXECUTION_REORDER:
-                    case Op::SYNCHRONIZE_BLOCK:
-                        // The result is scalar inside this dynamic cohort, but
-                        // a sibling path or another loop epoch may observe a
-                        // different active set and therefore a different value.
-                        set_immediate(State::cohort_uniform);
-                        break;
-                    case Op::WARP_READ_LANE:
-                        if (thread_group->operand_count() < 2u) {
-                            set_immediate(State::varying);
-                        } else {
-                            // A non-varying source-lane index produces one
-                            // broadcast value for the current cohort. It is
-                            // not warp-global because the participating set
-                            // and source value can differ by dynamic instance.
-                            rule.floor = State::cohort_uniform;
-                            rule.dependencies.emplace_back(
-                                thread_group->operand(1u));
-                        }
-                        break;
-                    case Op::WARP_IS_FIRST_ACTIVE_LANE:
-                    case Op::WARP_PREFIX_COUNT_BITS:
-                    case Op::WARP_PREFIX_SUM:
-                    case Op::WARP_PREFIX_PRODUCT:
-                    case Op::RASTER_QUAD_DDX:
-                    case Op::RASTER_QUAD_DDY:
-                        set_immediate(State::varying);
-                        break;
-                }
+                      case Op::WARP_FIRST_ACTIVE_LANE:
+                      case Op::WARP_LAST_ACTIVE_LANE:
+                      case Op::WARP_ACTIVE_ALL_EQUAL:
+                      case Op::WARP_ACTIVE_BIT_AND:
+                      case Op::WARP_ACTIVE_BIT_OR:
+                      case Op::WARP_ACTIVE_BIT_XOR:
+                      case Op::WARP_ACTIVE_COUNT_BITS:
+                      case Op::WARP_ACTIVE_MAX:
+                      case Op::WARP_ACTIVE_MIN:
+                      case Op::WARP_ACTIVE_PRODUCT:
+                      case Op::WARP_ACTIVE_SUM:
+                      case Op::WARP_ACTIVE_ALL:
+                      case Op::WARP_ACTIVE_ANY:
+                      case Op::WARP_ACTIVE_BIT_MASK:
+                      case Op::WARP_READ_FIRST_ACTIVE_LANE:
+                      case Op::SHADER_EXECUTION_REORDER:
+                      case Op::SYNCHRONIZE_BLOCK:
+                      case Op::SYNCHRONIZE_SUBGROUP:
+                          // The result is scalar inside this dynamic cohort, but
+                          // a sibling path or another loop epoch may observe a
+                          // different active set and therefore a different value.
+                          set_immediate(State::cohort_uniform);
+                          break;
+                      case Op::WARP_READ_LANE:
+                      case Op::WARP_BROADCAST:
+                          if (thread_group->operand_count() < 2u) {
+                              set_immediate(State::varying);
+                          } else {
+                              // A non-varying source-lane index produces one
+                              // broadcast value for the current cohort. It is
+                              // not warp-global because the participating set
+                              // and source value can differ by dynamic instance.
+                              rule.floor = State::cohort_uniform;
+                              rule.dependencies.emplace_back(
+                                  thread_group->operand(1u));
+                          }
+                          break;
+                      case Op::WARP_BALLOT_FIND_MSB:
+                          // Pure lane-wise function of the 128-bit mask value.
+                          if (thread_group->operand_count() < 1u) {
+                              set_immediate(State::varying);
+                          } else {
+                              rule.floor = State::warp_uniform;
+                              rule.dependencies.emplace_back(
+                                  thread_group->operand(0u));
+                          }
+                          break;
+                      case Op::WARP_BALLOT_BIT_EXTRACT:
+                          // Pure lane-wise bit extraction of (mask, lane).
+                          if (thread_group->operand_count() < 2u) {
+                              set_immediate(State::varying);
+                          } else {
+                              rule.floor = State::warp_uniform;
+                              rule.dependencies.emplace_back(
+                                  thread_group->operand(0u));
+                              rule.dependencies.emplace_back(
+                                  thread_group->operand(1u));
+                          }
+                          break;
+                      case Op::WARP_IS_FIRST_ACTIVE_LANE:
+                      case Op::WARP_INVERSE_BALLOT:
+                      case Op::WARP_MATCH_ANY:
+                      case Op::WARP_SHUFFLE_XOR:
+                      case Op::WARP_SHUFFLE_UP:
+                      case Op::WARP_SHUFFLE_DOWN:
+                      case Op::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+                      case Op::WARP_PREFIX_SUM_INCLUSIVE:
+                      case Op::WARP_PREFIX_PRODUCT_INCLUSIVE:
+                      case Op::WARP_MULTI_PREFIX_SUM:
+                      case Op::WARP_MULTI_PREFIX_PRODUCT:
+                      case Op::WARP_MULTI_PREFIX_BIT_AND:
+                      case Op::WARP_MULTI_PREFIX_BIT_OR:
+                      case Op::WARP_MULTI_PREFIX_BIT_XOR:
+                      case Op::WARP_MULTI_PREFIX_COUNT_BITS:
+                      case Op::WARP_CLUSTERED_SUM:
+                      case Op::WARP_CLUSTERED_PRODUCT:
+                      case Op::WARP_CLUSTERED_MIN:
+                      case Op::WARP_CLUSTERED_MAX:
+                      case Op::WARP_CLUSTERED_BIT_AND:
+                      case Op::WARP_CLUSTERED_BIT_OR:
+                      case Op::WARP_CLUSTERED_BIT_XOR:
+                      case Op::QUAD_READ_LANE_AT:
+                      case Op::QUAD_SWAP_X:
+                      case Op::QUAD_SWAP_Y:
+                      case Op::QUAD_SWAP_DIAGONAL:
+                      case Op::QUAD_ALL:
+                      case Op::QUAD_ANY:
+                      case Op::WARP_ROTATE:
+                      case Op::WARP_PREFIX_COUNT_BITS:
+                      case Op::WARP_PREFIX_SUM:
+                      case Op::WARP_PREFIX_PRODUCT:
+                      case Op::RASTER_QUAD_DDX:
+                      case Op::RASTER_QUAD_DDY:
+                          set_immediate(State::varying);
+                          break;
+                      case Op::PREFETCH_L2:
+                      case Op::SET_MAX_NREG:
+                      case Op::SPLIT_BARRIER_ARRIVE:
+                      case Op::SPLIT_BARRIER_WAIT:
+                          set_immediate(State::warp_uniform);
+                          break;
+                  }
                 break;
             }
 

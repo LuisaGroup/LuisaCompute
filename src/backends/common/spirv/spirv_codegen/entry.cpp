@@ -109,8 +109,29 @@ void SpirvCodegenEntry::_require_target_feature(
             "extension is not enabled here. Use sync_block() for a full "
             "workgroup barrier instead.");
     }
-    _required_target_features |= feature;
-}
+      _required_target_features |= feature;
+  }
+
+  void SpirvCodegenEntry::_require_target_feature2(
+      SpirvTargetFeatureMask2 feature, bool supported) noexcept {
+      LUISA_ASSERT(
+          feature != 0u &&
+              (feature & (feature - 1u)) == 0u &&
+              (feature & kKnownSpirvTargetFeatureMask2) != 0u,
+          "SPIR-V codegen tried to require an invalid v2 target-feature bit 0x{:016x}.",
+          feature);
+      // The v2 mask describes subgroup/execution-mode policy capabilities that
+      // are selected explicitly by the code generator; availability is checked
+      // against the logical device before any native form is emitted, and the
+      // requirement is still persisted for cache/artifact validation.
+      if (!supported) [[unlikely]] {
+          _reject_stage("target", luisa::format(
+              "Vulkan XIR-to-SPIR-V codegen requires target feature2 '{}', "
+              "but it is not enabled for this logical device.",
+              spirv_target_feature2_name(feature)));
+      }
+      _required_target_features2 |= feature;
+  }
 
 void SpirvCodegenEntry::_emit_opacity_micromap_execution_mode(
     spv::Function *function) noexcept {
@@ -197,6 +218,14 @@ void SpirvCodegenEntry::_require_subgroup_type(
     LUISA_ASSERT(type->is_scalar(),
                  "SPIR-V subgroup operation '{}' does not support XIR type {}.",
                  operation, type->description());
+    if (type->is_int4() || type->is_fp4()) [[unlikely]] {
+        LUISA_ERROR(
+            "Vulkan subgroup operation '{}' does not support {} values. "
+            "The 4-bit quantized types INT4 and FP4_E2M1 have no plain "
+            "SPIR-V scalar value type and no subgroup instruction; widen to "
+            "a supported integer or float type before computing.",
+            operation, type->description());
+    }
     if (type->is_float8() || type->is_float64()) [[unlikely]] {
         LUISA_ERROR(
             "Vulkan subgroup operation '{}' does not support {} values. "
@@ -805,6 +834,8 @@ void SpirvCodegenEntry::_build_stage(
     codegen._required_target_features = reconcile_spirv_target_features(
         words.data(), words.size(), codegen._required_target_features,
         _raster ? &_raster->required_features : nullptr);
+    codegen._required_target_features2 = reconcile_spirv_target_features2(
+        words.data(), words.size(), codegen._required_target_features2);
     auto feature_check = check_spirv_target_feature_requirements(
         codegen._required_target_features,
         target_features.enabled_mask());
@@ -812,16 +843,34 @@ void SpirvCodegenEntry::_build_stage(
         return _reject_stage("target", luisa::format(
             "SPIR-V codegen produced unknown target-feature requirements 0x{:016x}.", feature_check.unknown_required_bits));
     }
-    if (feature_check.missing_required_bits != 0u) [[unlikely]] {
-        auto missing = list_spirv_target_features(
-            feature_check.missing_required_bits);
-        LUISA_ASSERT(missing.count != 0u,
-                     "SPIR-V target-feature check reported no named missing feature.");
-        return _reject_stage("target", luisa::format(
-            "Vulkan XIR-to-SPIR-V final optimized artifact requires target "
-            "feature '{}', but it is not enabled for this logical device.",
-            missing.features.front().name));
-    }
+      if (feature_check.missing_required_bits != 0u) [[unlikely]] {
+          auto missing = list_spirv_target_features(
+              feature_check.missing_required_bits);
+          LUISA_ASSERT(missing.count != 0u,
+                       "SPIR-V target-feature check reported no named missing feature.");
+          return _reject_stage("target", luisa::format(
+              "Vulkan XIR-to-SPIR-V final optimized artifact requires target "
+              "feature '{}', but it is not enabled for this logical device.",
+              missing.features.front().name));
+      }
+      auto feature2_check = check_spirv_target_feature_requirements2(
+          codegen._required_target_features2,
+          target_features.enabled_mask2());
+      if (feature2_check.unknown_required_bits != 0u) {
+          return _reject_stage("target", luisa::format(
+              "SPIR-V codegen produced unknown v2 target-feature requirements 0x{:016x}.",
+              feature2_check.unknown_required_bits));
+      }
+      if (feature2_check.missing_required_bits != 0u) [[unlikely]] {
+          auto missing = describe_target_feature_mask2(
+              feature2_check.missing_required_bits);
+          LUISA_ASSERT(missing.count != 0u,
+                       "SPIR-V v2 target-feature check reported no named missing feature.");
+          return _reject_stage("target", luisa::format(
+              "Vulkan XIR-to-SPIR-V final optimized artifact requires target "
+              "feature2 '{}', but it is not enabled for this logical device.",
+              missing.features.front().name));
+      }
     report_phase("target-feature reconciliation");
     if (profile) {
         LUISA_INFO("Vulkan native SPIR-V compile complete for kernel '{}'",
@@ -838,7 +887,8 @@ void SpirvCodegenEntry::_build_stage(
     result.properties = std::move(_properties);
     result.printers = std::move(*this).move_print_formats();
     result.constant_ubo_data = std::move(_constant_ubo_data);
-    result.required_target_features = _required_target_features;
+          result.required_target_features = _required_target_features;
+      result.required_target_features2 = _required_target_features2;
     result.useTex2DBindless = _use_tex2d_bindless;
     result.useTex3DBindless = _use_tex3d_bindless;
     result.useBufferBindless = _use_buffer_bindless;

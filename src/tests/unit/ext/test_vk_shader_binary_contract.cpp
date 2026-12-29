@@ -162,9 +162,17 @@ public:
         "OpReturn\n"
         "OpFunctionEnd\n");
     spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+    std::string asm_error;
+    tools.SetMessageConsumer([&](spv_message_level_t, const char *,
+                                 const spv_position_t &pos, const char *msg) {
+        if (!asm_error.empty()) { asm_error.append("; "); }
+        asm_error.append("line ").append(std::to_string(pos.line + 1u))
+            .append(": ").append(msg ? msg : "");
+    });
     std::vector<uint32_t> words;
     LUISA_ASSERT(tools.Assemble(assembly, &words),
-                 "Failed to assemble the Vulkan shader-artifact fixture.");
+                 "Failed to assemble the Vulkan shader-artifact fixture: {}",
+                 asm_error);
     return words;
 #else
     static_cast<void>(stage);
@@ -255,12 +263,16 @@ make_compute_semantic_header() {
         .use_bindless_tex3d = 1u,
         .codegen_dialect = static_cast<uint8_t>(
             ShaderCodegenDialect::XIR_SPIRV),
-        .required_spirv_features =
-            lc::spirv::target_feature::sampler_anisotropy |
-            lc::spirv::target_feature::shader_int64};
-    header.semantic_header_md5 = shader_semantic_header_md5(header);
-    return header;
-}
+          .required_spirv_features =
+              lc::spirv::target_feature::sampler_anisotropy |
+              lc::spirv::target_feature::shader_int64,
+          .required_spirv_features2 =
+              lc::spirv::target_feature_v2::subgroup_rotate |
+              lc::spirv::target_feature_v2::maximal_reconvergence,
+          .require_full_subgroups = 1u};
+      header.semantic_header_md5 = shader_semantic_header_md5(header);
+      return header;
+  }
 
 [[nodiscard]] lc::vk::detail::RasterSerHeader
 make_raster_semantic_header() {
@@ -287,12 +299,15 @@ make_raster_semantic_header() {
         .use_bindless_tex3d = 1u,
         .codegen_dialect = static_cast<uint8_t>(
             ShaderCodegenDialect::HLSL_SPIRV),
-        .required_spirv_features =
-            lc::spirv::target_feature::sampler_anisotropy |
-            lc::spirv::target_feature::shader_int64};
-    header.semantic_header_md5 = raster_semantic_header_md5(header);
-    return header;
-}
+          .required_spirv_features =
+              lc::spirv::target_feature::sampler_anisotropy |
+              lc::spirv::target_feature::shader_int64,
+          .required_spirv_features2 =
+              lc::spirv::target_feature_v2::subgroup_rotate |
+              lc::spirv::target_feature_v2::maximal_reconvergence};
+      header.semantic_header_md5 = raster_semantic_header_md5(header);
+      return header;
+  }
 
 }// namespace
 
@@ -562,11 +577,11 @@ int main(int argc, char *argv[]) {
         using namespace lc::vk::detail;
         auto header = make_compute_semantic_header();
         expect(valid_shader_semantic_header(header));
-        expect(header.semantic_header_md5.to_string(false) ==
-               "6b5de2299fbcbf4929c2f93d6acbc69b"sv)
-            << "the compute semantic header must retain its canonical "
-               "little-endian field order";
-        expect(eq(shader_semantic_header_byte_size, 228u));
+          expect(header.semantic_header_md5.to_string(false) ==
+                 "0d276020b4e1ecafc5f737ff3a1a6bc5"sv)
+              << "the compute semantic header must retain its canonical "
+                 "little-endian field order";
+          expect(eq(shader_semantic_header_byte_size, 237u));
 
         auto rejects = [&](luisa::string_view field, auto mutate) {
             auto tampered = header;
@@ -609,21 +624,28 @@ int main(int argc, char *argv[]) {
         rejects("indirect_spv_md5", [](auto &h) {
             h.indirect_spv_md5 = test_md5("tampered");
         });
-        rejects("push_constant_size", [](auto &h) { h.push_constant_size++; });
-        rejects("semantic_header_md5", [](auto &h) {
-            h.semantic_header_md5 = vstd::MD5{};
-        });
-    };
+          rejects("push_constant_size", [](auto &h) { h.push_constant_size++; });
+          rejects("required_spirv_features2", [](auto &h) {
+              h.required_spirv_features2 ^=
+                  lc::spirv::target_feature_v2::subgroup_quad;
+          });
+          rejects("require_full_subgroups", [](auto &h) {
+              h.require_full_subgroups ^= 1u;
+          });
+          rejects("semantic_header_md5", [](auto &h) {
+              h.semantic_header_md5 = vstd::MD5{};
+          });
+      };
 
     "vk_raster_semantic_header_is_canonical_and_covers_every_field"_test = [] {
         using namespace lc::vk::detail;
         auto header = make_raster_semantic_header();
         expect(valid_raster_semantic_header(header));
-        expect(header.semantic_header_md5.to_string(false) ==
-               "dc78606ff10f030f1170ee099c32c06f"sv)
-            << "the raster semantic header must retain its canonical "
-               "little-endian field order";
-        expect(eq(raster_semantic_header_byte_size, 184u));
+          expect(header.semantic_header_md5.to_string(false) ==
+                 "98904da6782bb5cd2cf22f4fa2c738f8"sv)
+              << "the raster semantic header must retain its canonical "
+                 "little-endian field order";
+          expect(eq(raster_semantic_header_byte_size, 192u));
 
         auto rejects = [&](luisa::string_view field, auto mutate) {
             auto tampered = header;
@@ -654,16 +676,20 @@ int main(int argc, char *argv[]) {
             h.codegen_dialect = static_cast<uint8_t>(
                 ShaderCodegenDialect::LLVM_SPIRV);
         });
-        rejects("required_spirv_features", [](auto &h) {
-            h.required_spirv_features ^=
-                lc::spirv::target_feature::ray_query;
-        });
-        rejects("semantic_header_md5", [](auto &h) {
-            h.semantic_header_md5 = vstd::MD5{};
-        });
-    };
+          rejects("required_spirv_features", [](auto &h) {
+              h.required_spirv_features ^=
+                  lc::spirv::target_feature::ray_query;
+          });
+          rejects("required_spirv_features2", [](auto &h) {
+              h.required_spirv_features2 ^=
+                  lc::spirv::target_feature_v2::subgroup_quad;
+          });
+          rejects("semantic_header_md5", [](auto &h) {
+              h.semantic_header_md5 = vstd::MD5{};
+          });
+      };
 
-    "vk_shader_binary_has_at_most_one_native_indirect_descriptor"_test = [] {
+      "vk_shader_binary_has_at_most_one_native_indirect_descriptor"_test = [] {
         using lc::shader_abi::Property;
         using lc::shader_abi::ShaderVariableType;
         constexpr Property ordinary{
@@ -747,13 +773,17 @@ int main(int argc, char *argv[]) {
              .constant_ubo_data = constant_data,
              .required_subgroup_size = 32u,
              .codegen_dialect = ShaderCodegenDialect::HLSL_SPIRV,
-             .required_spirv_features =
-             // Includes the two newest append-only bits, so the writer and
-             // reader are pinned for shaderReplicatedComposites and
-             // shaderExpectAssume as well.
-                 lc::spirv::target_feature::sampler_anisotropy |
-                 lc::spirv::target_feature::shader_replicated_composites |
-                 lc::spirv::target_feature::shader_expect_assume});
+               .required_spirv_features =
+               // Includes the two newest append-only bits, so the writer and
+               // reader are pinned for shaderReplicatedComposites and
+               // shaderExpectAssume as well.
+                   lc::spirv::target_feature::sampler_anisotropy |
+                   lc::spirv::target_feature::shader_replicated_composites |
+                   lc::spirv::target_feature::shader_expect_assume,
+               .required_spirv_features2 =
+                   lc::spirv::target_feature_v2::subgroup_rotate |
+                   lc::spirv::target_feature_v2::subgroup_quad_control,
+               .require_full_subgroups = 1u});
 
         MemoryBinaryIO io;
         static_cast<void>(io.write_shader_bytecode(
@@ -794,15 +824,105 @@ int main(int argc, char *argv[]) {
                    constant_data.begin(), constant_data.end()});
         expect(eq(decoded.artifact.header.block_size[0], 8u));
         expect(eq(decoded.artifact.header.block_size[1], 4u));
-        expect(eq(decoded.artifact.header.required_subgroup_size, 32u));
-        expect(eq(
-            decoded.artifact.header.required_spirv_features,
-            lc::spirv::target_feature::sampler_anisotropy |
-            lc::spirv::target_feature::shader_replicated_composites |
-            lc::spirv::target_feature::shader_expect_assume));
-    };
+          expect(eq(decoded.artifact.header.required_subgroup_size, 32u));
+          expect(eq(decoded.artifact.header.require_full_subgroups, uint8_t{1u}));
+          expect(eq(
+              decoded.artifact.header.required_spirv_features,
+              lc::spirv::target_feature::sampler_anisotropy |
+              lc::spirv::target_feature::shader_replicated_composites |
+              lc::spirv::target_feature::shader_expect_assume));
+            expect(eq(
+                decoded.artifact.header.required_spirv_features2,
+                lc::spirv::target_feature_v2::subgroup_rotate |
+                lc::spirv::target_feature_v2::subgroup_quad_control));
+        };
 
-    "vk_compute_shader_artifact_dual_dispatch_variants_round_trip"_test = [] {
+      "vk_compute_shader_artifact_rejects_unknown_mask2_and_noncanonical_full_subgroups"_test = [] {
+          using namespace lc::vk::detail;
+          auto spirv = assemble_shader_module(
+              ShaderArtifactSpirvStage::COMPUTE);
+          auto properties = compute_round_trip_properties();
+          std::array arguments{uniform_int_argument()};
+          auto printer_argument_pack = luisa::compute::Type::structure(
+              {luisa::compute::Type::from("uint")});
+          std::array printers{
+              std::pair{luisa::string{"value={}"},
+                        printer_argument_pack}};
+          constexpr std::array constant_data{
+              std::byte{0x11u}, std::byte{0x22u},
+              std::byte{0x33u}, std::byte{0x44u}};
+          auto shader_md5 = test_md5("codec-mask2-reject-shader");
+          auto type_md5 = test_md5("codec-mask2-reject-types");
+          auto bytes = encode_compute_shader_artifact(
+              {.properties = properties,
+               .arguments = arguments,
+               .shader_md5 = shader_md5,
+               .type_md5 = type_md5,
+               .block_size = {8u, 4u, 1u},
+               .spirv = spirv,
+               .printers = printers,
+               .constant_ubo_data = constant_data,
+               .codegen_dialect = ShaderCodegenDialect::HLSL_SPIRV,
+               .required_spirv_features2 =
+                   lc::spirv::target_feature_v2::subgroup_rotate});
+          auto header = compute_header(bytes);
+          expect(eq(header.required_spirv_features2,
+                    lc::spirv::target_feature_v2::subgroup_rotate));
+          expect(eq(header.require_full_subgroups, uint8_t{0u}));
+
+          // Mutating either new semantic-header field without recomputing the
+          // canonical digest must fail closed.
+          {
+              auto tampered = bytes;
+              auto tampered_header = header;
+              tampered_header.required_spirv_features2 ^=
+                  lc::spirv::target_feature_v2::subgroup_quad;
+              replace_compute_header(tampered, tampered_header);
+              MemoryBinaryStream stream{tampered};
+              auto decoded = decode_compute_shader_artifact(stream);
+              expect(decoded.error ==
+                     ShaderArtifactCodecError::INVALID_HEADER);
+          }
+          {
+              auto tampered = bytes;
+              auto tampered_header = header;
+              tampered_header.require_full_subgroups = 1u;
+              replace_compute_header(tampered, tampered_header);
+              MemoryBinaryStream stream{tampered};
+              auto decoded = decode_compute_shader_artifact(stream);
+              expect(decoded.error ==
+                     ShaderArtifactCodecError::INVALID_HEADER);
+          }
+
+          // Even with a recomputed digest, unknown mask2 bits and non-canonical
+          // binary flags are rejected by the header validator.
+          {
+              auto tampered = bytes;
+              auto tampered_header = header;
+              tampered_header.required_spirv_features2 |= 1ull << 63u;
+              tampered_header.semantic_header_md5 =
+                  shader_semantic_header_md5(tampered_header);
+              replace_compute_header(tampered, tampered_header);
+              MemoryBinaryStream stream{tampered};
+              auto decoded = decode_compute_shader_artifact(stream);
+              expect(decoded.error ==
+                     ShaderArtifactCodecError::INVALID_HEADER);
+          }
+          {
+              auto tampered = bytes;
+              auto tampered_header = header;
+              tampered_header.require_full_subgroups = 2u;
+              tampered_header.semantic_header_md5 =
+                  shader_semantic_header_md5(tampered_header);
+              replace_compute_header(tampered, tampered_header);
+              MemoryBinaryStream stream{tampered};
+              auto decoded = decode_compute_shader_artifact(stream);
+              expect(decoded.error ==
+                     ShaderArtifactCodecError::INVALID_HEADER);
+          }
+      };
+
+      "vk_compute_shader_artifact_dual_dispatch_variants_round_trip"_test = [] {
         using namespace lc::vk::detail;
         auto direct_spirv = assemble_shader_module(
             ShaderArtifactSpirvStage::COMPUTE);
@@ -1267,13 +1387,16 @@ int main(int argc, char *argv[]) {
         std::array properties{sampler_property()};
         auto shader_md5 = test_md5("codec-raster-shader");
         auto type_md5 = test_md5("codec-raster-types");
-        auto bytes = encode_raster_shader_artifact(
-            {.properties = properties,
-             .shader_md5 = shader_md5,
-             .type_md5 = type_md5,
-             .vertex_spirv = vertex,
-             .pixel_spirv = fragment,
-             .codegen_dialect = ShaderCodegenDialect::HLSL_SPIRV});
+          auto bytes = encode_raster_shader_artifact(
+              {.properties = properties,
+               .shader_md5 = shader_md5,
+               .type_md5 = type_md5,
+               .vertex_spirv = vertex,
+               .pixel_spirv = fragment,
+               .codegen_dialect = ShaderCodegenDialect::HLSL_SPIRV,
+               .required_spirv_features2 =
+                   lc::spirv::target_feature_v2::subgroup_clock |
+                   lc::spirv::target_feature_v2::subgroup_partitioned_ext});
 
         MemoryBinaryIO io;
         static_cast<void>(io.write_shader_cache("raster.vk", bytes));
@@ -1289,10 +1412,14 @@ int main(int argc, char *argv[]) {
                luisa::vector<uint32_t>{vertex.begin(), vertex.end()});
         expect(decoded.artifact.pixel_spirv ==
                luisa::vector<uint32_t>{fragment.begin(), fragment.end()});
-        expect(decoded.artifact.arguments.empty());
-        expect(decoded.artifact.printers.empty());
+          expect(decoded.artifact.arguments.empty());
+          expect(decoded.artifact.printers.empty());
+          expect(eq(
+              decoded.artifact.header.required_spirv_features2,
+              lc::spirv::target_feature_v2::subgroup_clock |
+              lc::spirv::target_feature_v2::subgroup_partitioned_ext));
 
-        MemoryBinaryStream wrong_dialect_stream{bytes};
+          MemoryBinaryStream wrong_dialect_stream{bytes};
         auto wrong_dialect = decode_raster_shader_artifact(
             wrong_dialect_stream, shader_md5, type_md5,
             ShaderCodegenDialect::XIR_SPIRV);

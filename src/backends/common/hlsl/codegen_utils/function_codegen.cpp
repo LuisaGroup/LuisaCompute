@@ -94,11 +94,113 @@ namespace {
     }
 }
 
-void print_validation_bound_name(
-    vstd::StringBuilder &str, Variable variable) noexcept {
-    str << "_validation_bound_"sv;
-    vstd::to_string(variable.uid(), str);
-}
+  void print_validation_bound_name(
+      vstd::StringBuilder &str, Variable variable) noexcept {
+      str << "_validation_bound_"sv;
+      vstd::to_string(variable.uid(), str);
+  }
+
+  // HLSL wave intrinsics are scalar in DXIL; vector/matrix operands must be
+  // scalarized per component (and matrices per row, preserving the padded 3x4
+  // layout). These helpers drive generated one-off HLSL wrapper functions so
+  // the argument expression is evaluated exactly once.
+    // DXIL/HLSL quad-stage intrinsics (pixel/compute-only, not vertex).
+  [[nodiscard]] bool is_quad_wave_call_op(CallOp op) noexcept {
+      switch (op) {
+          case CallOp::QUAD_READ_LANE_AT:
+          case CallOp::QUAD_SWAP_X:
+          case CallOp::QUAD_SWAP_Y:
+          case CallOp::QUAD_SWAP_DIAGONAL:
+          case CallOp::QUAD_ALL:
+          case CallOp::QUAD_ANY: return true;
+          default: return false;
+      }
+  }
+
+  [[nodiscard]] bool is_scalarizable_wave_call_op(CallOp op) noexcept {
+        switch (op) {
+            case CallOp::WARP_ACTIVE_ALL_EQUAL:
+            case CallOp::WARP_ACTIVE_BIT_AND:
+            case CallOp::WARP_ACTIVE_BIT_OR:
+            case CallOp::WARP_ACTIVE_BIT_XOR:
+            case CallOp::WARP_ACTIVE_MAX:
+            case CallOp::WARP_ACTIVE_MIN:
+            case CallOp::WARP_ACTIVE_PRODUCT:
+            case CallOp::WARP_ACTIVE_SUM:
+            case CallOp::WARP_PREFIX_PRODUCT:
+            case CallOp::WARP_PREFIX_SUM:
+            case CallOp::WARP_READ_LANE:
+            case CallOp::WARP_READ_FIRST_ACTIVE_LANE:
+            // Tier 1/2 subgroup/warp operations whose HLSL helpers are scalar.
+            case CallOp::WARP_BROADCAST:
+            case CallOp::WARP_SHUFFLE_XOR:
+            case CallOp::WARP_SHUFFLE_UP:
+            case CallOp::WARP_SHUFFLE_DOWN:
+            case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+            case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+            case CallOp::WARP_MATCH_ANY:
+            case CallOp::WARP_MULTI_PREFIX_SUM:
+            case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+            case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+            case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+            case CallOp::WARP_MULTI_PREFIX_BIT_XOR:
+            case CallOp::WARP_CLUSTERED_SUM:
+            case CallOp::WARP_CLUSTERED_PRODUCT:
+            case CallOp::WARP_CLUSTERED_MIN:
+            case CallOp::WARP_CLUSTERED_MAX:
+            case CallOp::WARP_CLUSTERED_BIT_AND:
+            case CallOp::WARP_CLUSTERED_BIT_OR:
+            case CallOp::WARP_CLUSTERED_BIT_XOR:
+            case CallOp::QUAD_READ_LANE_AT:
+            case CallOp::QUAD_SWAP_X:
+            case CallOp::QUAD_SWAP_Y:
+            case CallOp::QUAD_SWAP_DIAGONAL:
+            case CallOp::WARP_ROTATE: return true;
+            default: return false;
+        }
+    }
+
+    [[nodiscard]] vstd::string_view wave_scalar_intrinsic_name(CallOp op) noexcept {
+        switch (op) {
+            case CallOp::WARP_ACTIVE_ALL_EQUAL: return "WaveActiveAllEqual"sv;
+            case CallOp::WARP_ACTIVE_BIT_AND: return "WaveActiveBitAnd"sv;
+            case CallOp::WARP_ACTIVE_BIT_OR: return "WaveActiveBitOr"sv;
+            case CallOp::WARP_ACTIVE_BIT_XOR: return "WaveActiveBitXor"sv;
+            case CallOp::WARP_ACTIVE_MAX: return "WaveActiveMax"sv;
+            case CallOp::WARP_ACTIVE_MIN: return "WaveActiveMin"sv;
+            case CallOp::WARP_ACTIVE_PRODUCT: return "WaveActiveProduct"sv;
+            case CallOp::WARP_ACTIVE_SUM: return "WaveActiveSum"sv;
+            case CallOp::WARP_PREFIX_PRODUCT: return "WavePrefixProduct"sv;
+            case CallOp::WARP_PREFIX_SUM: return "WavePrefixSum"sv;
+            case CallOp::WARP_READ_LANE: return "WaveReadLaneAt"sv;
+            case CallOp::WARP_READ_FIRST_ACTIVE_LANE: return "WaveReadLaneFirst"sv;
+            case CallOp::WARP_BROADCAST: return "_warp_broadcast"sv;
+            case CallOp::WARP_SHUFFLE_XOR: return "_warp_shuffle_xor"sv;
+            case CallOp::WARP_SHUFFLE_UP: return "_warp_shuffle_up"sv;
+            case CallOp::WARP_SHUFFLE_DOWN: return "_warp_shuffle_down"sv;
+            case CallOp::WARP_PREFIX_SUM_INCLUSIVE: return "_warp_prefix_sum_inclusive"sv;
+            case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE: return "_warp_prefix_product_inclusive"sv;
+            case CallOp::WARP_MATCH_ANY: return "_warp_match_any"sv;
+            case CallOp::WARP_MULTI_PREFIX_SUM: return "_warp_multi_prefix_sum"sv;
+            case CallOp::WARP_MULTI_PREFIX_PRODUCT: return "_warp_multi_prefix_product"sv;
+            case CallOp::WARP_MULTI_PREFIX_BIT_AND: return "_warp_multi_prefix_bit_and"sv;
+            case CallOp::WARP_MULTI_PREFIX_BIT_OR: return "_warp_multi_prefix_bit_or"sv;
+            case CallOp::WARP_MULTI_PREFIX_BIT_XOR: return "_warp_multi_prefix_bit_xor"sv;
+            case CallOp::WARP_CLUSTERED_SUM: return "_warp_clustered_sum"sv;
+            case CallOp::WARP_CLUSTERED_PRODUCT: return "_warp_clustered_product"sv;
+            case CallOp::WARP_CLUSTERED_MIN: return "_warp_clustered_min"sv;
+            case CallOp::WARP_CLUSTERED_MAX: return "_warp_clustered_max"sv;
+            case CallOp::WARP_CLUSTERED_BIT_AND: return "_warp_clustered_bit_and"sv;
+            case CallOp::WARP_CLUSTERED_BIT_OR: return "_warp_clustered_bit_or"sv;
+            case CallOp::WARP_CLUSTERED_BIT_XOR: return "_warp_clustered_bit_xor"sv;
+            case CallOp::QUAD_READ_LANE_AT: return "_quad_read_lane_at"sv;
+            case CallOp::QUAD_SWAP_X: return "_quad_swap_x"sv;
+            case CallOp::QUAD_SWAP_Y: return "_quad_swap_y"sv;
+            case CallOp::QUAD_SWAP_DIAGONAL: return "_quad_swap_diagonal"sv;
+            case CallOp::WARP_ROTATE: return "_warp_rotate"sv;
+            default: return {};
+        }
+    }
 
 }// namespace
 
@@ -333,9 +435,17 @@ void CodegenUtility::GetFunctionName(CallExpr const *expr, vstd::StringBuilder &
         if (writable && IsSplitTextureView(resource)) {
             str << "_rw"sv;
         }
-    };
-    auto TypeToCoop = [](CoopRefVecType type, vstd::StringBuilder &sb) {
-        switch (type) {
+      };
+      // DXIL/HLSL quad operations (`QuadReadLaneAt`, `QuadReadAcrossX/Y/Diagonal`,
+      // `QuadAll`/`QuadAny`) are Pixel/Compute-stage intrinsics: a raster vertex
+      // shader may not issue them (compute kernels keep the full surface).
+      auto CheckQuadStage = [&]() noexcept {
+          if (opt->isRaster) [[unlikely]] {
+              LUISA_ASSERT(opt->isPixelShader, "quad ops can only be used in pixel shader");
+          }
+      };
+      auto TypeToCoop = [](CoopRefVecType type, vstd::StringBuilder &sb) {
+          switch (type) {
             case CoopRefVecType::UINT8:
                 sb << "dx::linalg::DATA_TYPE_UINT8";
                 break;
@@ -402,8 +512,149 @@ void CodegenUtility::GetFunctionName(CallExpr const *expr, vstd::StringBuilder &
             }
         }
     }
-    switch (expr->op()) {
-        case CallOp::CUSTOM:
+      if (!args.empty() && args[0] != nullptr && args[0]->type() != nullptr &&
+          expr->type() != nullptr && opt->incrementalFunc != nullptr &&
+          is_scalarizable_wave_call_op(expr->op())) {
+            auto op = expr->op();
+            if (is_quad_wave_call_op(op)) { CheckQuadStage(); }
+            auto intrinsic = wave_scalar_intrinsic_name(op);
+          auto *arg_type = args[0]->type();
+          auto *ret_type = expr->type();
+          auto is_match_any = op == CallOp::WARP_MATCH_ANY;
+          auto vector_scalarizable =
+              arg_type->is_vector() &&
+              ((ret_type->is_vector() &&
+                ret_type->dimension() == arg_type->dimension()) ||
+               is_match_any);
+          auto matrix_scalarizable =
+              !is_match_any && arg_type->is_matrix() && ret_type->is_matrix() &&
+              ret_type->dimension() == arg_type->dimension();
+          if (!intrinsic.empty() && (vector_scalarizable || matrix_scalarizable)) {
+              auto extra_hash = uint64_t{0u};
+              for (auto i = size_t{1u}; i < args.size(); ++i) {
+                  auto *extra_type = args[i] != nullptr ? args[i]->type() : nullptr;
+                  extra_hash = luisa::hash_combine(
+                      {extra_hash,
+                       extra_type != nullptr ? extra_type->hash() : uint64_t{0u}});
+              }
+              auto key = luisa::hash_combine({static_cast<uint64_t>(op),
+                                              arg_type->hash(),
+                                              ret_type->hash()});
+              key = luisa::hash_combine({key, extra_hash});
+              auto helper_name = luisa::format("_lc_wave_{}_{:016x}",
+                                               static_cast<uint32_t>(op), key);
+              auto extra_arg_count = args.size() > 1u ? args.size() - 1u : size_t{0u};
+              if (opt->wave_helper_funcs.emplace(key).second) {
+                  auto &fn = *opt->incrementalFunc;
+                  auto append_type = [&](const Type *t) {
+                      GetTypeName(*t, fn, Usage::READ, true);
+                  };
+                  auto append_extra_call_args = [&]() noexcept {
+                      for (auto i = size_t{0u}; i < extra_arg_count; ++i) {
+                          fn << ",a" << (i + 1u);
+                      }
+                  };
+                  fn << '\n';
+                  append_type(ret_type);
+                  fn << ' ' << helper_name << '(';
+                  append_type(arg_type);
+                  fn << " v";
+                  for (auto i = size_t{0u}; i < extra_arg_count; ++i) {
+                      fn << ',';
+                      append_type(args[i + 1u]->type());
+                      fn << " a" << (i + 1u);
+                  }
+                  fn << "){";
+                  if (is_match_any) {
+                      // A multi-component match mask is the component-wise AND
+                      // of the scalar `_warp_match_any` masks.
+                      static constexpr char components[] = "xyzw";
+                      auto lanes = arg_type->dimension();
+                      fn << "uint4 r=" << intrinsic << "(v." << components[0];
+                      append_extra_call_args();
+                      fn << ");";
+                      for (uint32_t i = 1u; i < lanes; ++i) {
+                          fn << "r=r&" << intrinsic << "(v." << components[i];
+                          append_extra_call_args();
+                          fn << ");";
+                      }
+                      fn << "return r;";
+                  } else if (arg_type->is_vector()) {
+                      static constexpr char components[] = "xyzw";
+                      auto lanes = arg_type->dimension();
+                      fn << "return ";
+                      append_type(ret_type);
+                      fn << '(';
+                      for (uint32_t i = 0u; i < lanes; ++i) {
+                          if (i != 0u) { fn << ','; }
+                          fn << intrinsic << "(v." << components[i];
+                          append_extra_call_args();
+                          fn << ')';
+                      }
+                      fn << ");";
+                  } else {
+                      static constexpr char components[] = "xyzw";
+                      auto dimension = arg_type->dimension();
+                      auto emit_scalar = [&](char component, uint32_t row) {
+                          fn << intrinsic << "(v[" << row << "]." << component;
+                          append_extra_call_args();
+                          fn << ')';
+                      };
+                      if (dimension == 2u) {
+                          fn << "return _float2x2(";
+                          for (uint32_t r = 0u; r < 2u; ++r) {
+                              if (r != 0u) { fn << ','; }
+                              fn << "float2(";
+                              emit_scalar(components[0], r);
+                              fn << ',';
+                              emit_scalar(components[1], r);
+                              fn << ')';
+                          }
+                          fn << ");";
+                      } else if (dimension == 3u) {
+                          fn << "return _float3x3(";
+                          for (uint32_t r = 0u; r < 3u; ++r) {
+                              if (r != 0u) { fn << ','; }
+                              fn << "float3(";
+                              emit_scalar(components[0], r);
+                              fn << ',';
+                              emit_scalar(components[1], r);
+                              fn << ',';
+                              emit_scalar(components[2], r);
+                              fn << ')';
+                          }
+                          fn << ");";
+                      } else {
+                          fn << "return _float4x4(";
+                          for (uint32_t r = 0u; r < 4u; ++r) {
+                              if (r != 0u) { fn << ','; }
+                              fn << "float4(";
+                              emit_scalar(components[0], r);
+                              fn << ',';
+                              emit_scalar(components[1], r);
+                              fn << ',';
+                              emit_scalar(components[2], r);
+                              fn << ',';
+                              emit_scalar(components[3], r);
+                              fn << ')';
+                          }
+                          fn << ");";
+                      }
+                  }
+                  fn << "}\n";
+              }
+              str << helper_name << '(';
+              args[0]->accept(vis);
+              for (auto i = size_t{1u}; i < args.size(); ++i) {
+                  str << ',';
+                  args[i]->accept(vis);
+              }
+              str << ')';
+              return;
+          }
+      }
+      switch (expr->op()) {
+          case CallOp::CUSTOM:
             GetFunctionName(expr->custom(), str);
             str << '(';
             {
@@ -2531,9 +2782,116 @@ void CodegenUtility::GetFunctionName(CallExpr const *expr, vstd::StringBuilder &
         case CallOp::WARP_READ_LANE:
             str << "WaveReadLaneAt"sv;
             break;
-        case CallOp::WARP_READ_FIRST_ACTIVE_LANE:
-            str << "WaveReadLaneFirst"sv;
-            break;
+          case CallOp::WARP_READ_FIRST_ACTIVE_LANE:
+              str << "WaveReadLaneFirst"sv;
+              break;
+          // Tier 1 subgroup / warp helpers (SM 6.0 compatible header helpers).
+          case CallOp::WARP_BROADCAST:
+              str << "_warp_broadcast"sv;
+              break;
+          case CallOp::WARP_SHUFFLE_XOR:
+              str << "_warp_shuffle_xor"sv;
+              break;
+          case CallOp::WARP_SHUFFLE_UP:
+              str << "_warp_shuffle_up"sv;
+              break;
+          case CallOp::WARP_SHUFFLE_DOWN:
+              str << "_warp_shuffle_down"sv;
+              break;
+          case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+              str << "_warp_prefix_count_bits_inclusive"sv;
+              break;
+          case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+              str << "_warp_prefix_sum_inclusive"sv;
+              break;
+          case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+              str << "_warp_prefix_product_inclusive"sv;
+              break;
+          case CallOp::WARP_LAST_ACTIVE_LANE:
+              str << "_warp_last_active_lane"sv;
+              break;
+          case CallOp::WARP_BALLOT_FIND_MSB:
+              str << "_warp_ballot_find_msb"sv;
+              break;
+          case CallOp::WARP_BALLOT_BIT_EXTRACT:
+              str << "_warp_ballot_bit_extract"sv;
+              break;
+          case CallOp::WARP_INVERSE_BALLOT:
+              str << "_warp_inverse_ballot"sv;
+              break;
+          case CallOp::SYNCHRONIZE_SUBGROUP:
+              str << "_sync_subgroup"sv;
+              break;
+          // Tier 2 subgroup / warp helpers.
+          case CallOp::WARP_MATCH_ANY:
+              str << "_warp_match_any"sv;
+              break;
+          case CallOp::WARP_MULTI_PREFIX_SUM:
+              str << "_warp_multi_prefix_sum"sv;
+              break;
+          case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+              str << "_warp_multi_prefix_product"sv;
+              break;
+          case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+              str << "_warp_multi_prefix_bit_and"sv;
+              break;
+          case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+              str << "_warp_multi_prefix_bit_or"sv;
+              break;
+          case CallOp::WARP_MULTI_PREFIX_BIT_XOR:
+              str << "_warp_multi_prefix_bit_xor"sv;
+              break;
+          case CallOp::WARP_MULTI_PREFIX_COUNT_BITS:
+              str << "_warp_multi_prefix_count_bits"sv;
+              break;
+          case CallOp::WARP_CLUSTERED_SUM:
+              str << "_warp_clustered_sum"sv;
+              break;
+          case CallOp::WARP_CLUSTERED_PRODUCT:
+              str << "_warp_clustered_product"sv;
+              break;
+          case CallOp::WARP_CLUSTERED_MIN:
+              str << "_warp_clustered_min"sv;
+              break;
+          case CallOp::WARP_CLUSTERED_MAX:
+              str << "_warp_clustered_max"sv;
+              break;
+          case CallOp::WARP_CLUSTERED_BIT_AND:
+              str << "_warp_clustered_bit_and"sv;
+              break;
+          case CallOp::WARP_CLUSTERED_BIT_OR:
+              str << "_warp_clustered_bit_or"sv;
+              break;
+          case CallOp::WARP_CLUSTERED_BIT_XOR:
+              str << "_warp_clustered_bit_xor"sv;
+              break;
+            case CallOp::QUAD_READ_LANE_AT:
+                CheckQuadStage();
+                str << "_quad_read_lane_at"sv;
+                break;
+            case CallOp::QUAD_SWAP_X:
+                CheckQuadStage();
+                str << "_quad_swap_x"sv;
+                break;
+            case CallOp::QUAD_SWAP_Y:
+                CheckQuadStage();
+                str << "_quad_swap_y"sv;
+                break;
+            case CallOp::QUAD_SWAP_DIAGONAL:
+                CheckQuadStage();
+                str << "_quad_swap_diagonal"sv;
+                break;
+            case CallOp::QUAD_ALL:
+                CheckQuadStage();
+                str << "_quad_all"sv;
+                break;
+            case CallOp::QUAD_ANY:
+                CheckQuadStage();
+                str << "_quad_any"sv;
+                break;
+          case CallOp::WARP_ROTATE:
+              str << "_warp_rotate"sv;
+              break;
         case CallOp::BACKWARD:
             LUISA_ERROR_WITH_LOCATION("`backward()` should not be called directly.");
             break;
@@ -2542,7 +2900,9 @@ void CodegenUtility::GetFunctionName(CallExpr const *expr, vstd::StringBuilder &
         case CallOp::UNPACK: LUISA_NOT_IMPLEMENTED();
         case CallOp::BINDLESS_BUFFER_WRITE: LUISA_NOT_IMPLEMENTED();
         case CallOp::TYPED_BINDLESS_BUFFER_WRITE: LUISA_NOT_IMPLEMENTED();
-        case CallOp::WARP_FIRST_ACTIVE_LANE: LUISA_NOT_IMPLEMENTED();
+        case CallOp::WARP_FIRST_ACTIVE_LANE:
+            str << "_wave_first_active_lane"sv;
+            break;
         case CallOp::TEXTURE2D_SAMPLE:
         case CallOp::TEXTURE3D_SAMPLE:
             if (opt->isPixelShader) {

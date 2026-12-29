@@ -182,12 +182,19 @@ luisa::optional<uint64_t> AstXirCacheFingerprint::_function(const Function *f) n
     FingerprintRecord record;
     if (!record.value(f)) { return luisa::nullopt; }
     record.add(f->derived_function_tag());
-    if (f->isa<KernelFunction>()) {
-        auto size = static_cast<const KernelFunction *>(f)->block_size();
-        record.add(size.x);
-        record.add(size.y);
-        record.add(size.z);
-    } else if (f->isa<RasterStageFunction>()) {
+      if (f->isa<KernelFunction>()) {
+          auto *kernel = static_cast<const KernelFunction *>(f);
+          auto size = kernel->block_size();
+          record.add(size.x);
+          record.add(size.y);
+          record.add(size.z);
+          auto subgroup_config = kernel->subgroup_config();
+          record.add(static_cast<uint32_t>(subgroup_config.mode));
+          record.add(subgroup_config.min_lanes);
+          record.add(subgroup_config.max_lanes);
+          record.add(subgroup_config.preferred_lanes);
+          record.add(subgroup_config.require_full_subgroups);
+      } else if (f->isa<RasterStageFunction>()) {
         record.add(static_cast<const RasterStageFunction *>(f)->stage());
     }
     // Number locals by definition order, including forward references. Zero

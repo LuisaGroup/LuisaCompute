@@ -187,6 +187,51 @@ inline constexpr SpirvTargetFeatureMask known_mask =
   cooperative_vector_ext;
 }// namespace target_feature
 
+// Second 64-bit persistent VM policy/subgroup requirement bitset. The v1
+// SpirvTargetFeatureMask above is kept completely untouched; new subgroup and
+// execution-policy requirements are appended here so old artifacts and their
+// canonical mask values never change meaning.
+using SpirvTargetFeatureMask2 = uint64_t;
+
+namespace target_feature_v2 {
+
+// Core Vulkan subgroup operations (VkSubgroupFeatureFlagBits).
+inline constexpr SpirvTargetFeatureMask2 subgroup_shuffle_relative = 1ull << 0;
+inline constexpr SpirvTargetFeatureMask2 subgroup_clustered = 1ull << 1;
+inline constexpr SpirvTargetFeatureMask2 subgroup_quad = 1ull << 2;
+// SPV_KHR_subgroup_rotate.
+inline constexpr SpirvTargetFeatureMask2 subgroup_rotate = 1ull << 3;
+inline constexpr SpirvTargetFeatureMask2 subgroup_rotate_clustered = 1ull << 4;
+// SPV_KHR_quad_control.
+inline constexpr SpirvTargetFeatureMask2 subgroup_quad_control = 1ull << 5;
+// SPV_KHR_subgroup_uniform_control_flow.
+inline constexpr SpirvTargetFeatureMask2 subgroup_uniform_control_flow = 1ull << 6;
+// SPV_KHR_maximal_reconvergence.
+inline constexpr SpirvTargetFeatureMask2 maximal_reconvergence = 1ull << 7;
+// VK_KHR_shader_clock: shaderSubgroupClock.
+inline constexpr SpirvTargetFeatureMask2 subgroup_clock = 1ull << 8;
+// VK_EXT_shader_subgroup_partitioned spelling (distinct from the legacy
+// VK_NV_shader_subgroup_partitioned alias).
+inline constexpr SpirvTargetFeatureMask2 subgroup_partitioned_ext = 1ull << 9;
+}// namespace target_feature_v2
+
+inline constexpr SpirvTargetFeatureMask2 kKnownSpirvTargetFeatureMask2 =
+    target_feature_v2::subgroup_shuffle_relative |
+    target_feature_v2::subgroup_clustered |
+    target_feature_v2::subgroup_quad |
+    target_feature_v2::subgroup_rotate |
+    target_feature_v2::subgroup_rotate_clustered |
+    target_feature_v2::subgroup_quad_control |
+    target_feature_v2::subgroup_uniform_control_flow |
+    target_feature_v2::maximal_reconvergence |
+    target_feature_v2::subgroup_clock |
+    target_feature_v2::subgroup_partitioned_ext;
+
+namespace target_feature_v2 {
+inline constexpr SpirvTargetFeatureMask2 known_mask =
+    kKnownSpirvTargetFeatureMask2;
+}// namespace target_feature_v2
+
 struct SpirvTargetFeatureDescription {
     SpirvTargetFeatureMask bit{};
     luisa::string_view name{};
@@ -331,5 +376,102 @@ namespace detail {
 }// namespace detail
 
 static_assert(detail::valid_spirv_target_feature_descriptions());
+
+struct SpirvTargetFeature2Description {
+    SpirvTargetFeatureMask2 bit{};
+    luisa::string_view name{};
+};
+
+inline constexpr std::array spirv_target_feature2_descriptions{
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_shuffle_relative, "subgroupShuffleRelative"},
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_clustered, "subgroupClustered"},
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_quad, "subgroupQuad"},
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_rotate, "subgroupRotate"},
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_rotate_clustered, "subgroupRotateClustered"},
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_quad_control, "subgroupQuadControl"},
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_uniform_control_flow, "subgroupUniformControlFlow"},
+    SpirvTargetFeature2Description{target_feature_v2::maximal_reconvergence, "maximalReconvergence"},
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_clock, "shaderSubgroupClock"},
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_partitioned_ext, "shaderSubgroupPartitionedEXT"},};
+
+[[nodiscard]] constexpr luisa::string_view spirv_target_feature2_name(
+    SpirvTargetFeatureMask2 bit) noexcept {
+    for (auto feature : spirv_target_feature2_descriptions) {
+        if (feature.bit == bit) { return feature.name; }
+    }
+    return {};
+}
+
+[[nodiscard]] constexpr SpirvTargetFeatureMask2 unknown_target_feature_bits2(
+    SpirvTargetFeatureMask2 mask) noexcept {
+    return mask & ~kKnownSpirvTargetFeatureMask2;
+}
+
+struct SpirvTargetFeature2List {
+    std::array<SpirvTargetFeature2Description,
+               spirv_target_feature2_descriptions.size()>
+        features{};
+    std::size_t count{};
+    SpirvTargetFeatureMask2 unknown_bits{};
+
+    [[nodiscard]] constexpr auto begin() const noexcept {
+        return features.begin();
+    }
+    [[nodiscard]] constexpr auto end() const noexcept {
+        return features.begin() + count;
+    }
+};
+
+[[nodiscard]] constexpr SpirvTargetFeature2List describe_target_feature_mask2(
+    SpirvTargetFeatureMask2 mask) noexcept {
+    SpirvTargetFeature2List result{
+        .unknown_bits = unknown_target_feature_bits2(mask)};
+    for (auto feature : spirv_target_feature2_descriptions) {
+        if ((mask & feature.bit) != 0u) {
+            result.features[result.count++] = feature;
+        }
+    }
+    return result;
+}
+
+struct SpirvTargetFeatureRequirementCheck2 {
+    SpirvTargetFeatureMask2 unknown_required_bits{};
+    SpirvTargetFeatureMask2 missing_required_bits{};
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept {
+        return unknown_required_bits == 0u &&
+               missing_required_bits == 0u;
+    }
+};
+
+[[nodiscard]] constexpr SpirvTargetFeatureRequirementCheck2
+check_spirv_target_feature_requirements2(
+    SpirvTargetFeatureMask2 required,
+    SpirvTargetFeatureMask2 enabled) noexcept {
+    auto known_required = required & kKnownSpirvTargetFeatureMask2;
+    return {
+        .unknown_required_bits = unknown_target_feature_bits2(required),
+        .missing_required_bits = known_required & ~enabled};
+}
+
+namespace detail {
+
+[[nodiscard]] constexpr bool valid_spirv_target_feature2_descriptions() noexcept {
+    SpirvTargetFeatureMask2 described{};
+    for (auto feature : spirv_target_feature2_descriptions) {
+        if (feature.bit == 0u ||
+            (feature.bit & (feature.bit - 1u)) != 0u ||
+            feature.name.empty() ||
+            (described & feature.bit) != 0u) {
+            return false;
+        }
+        described |= feature.bit;
+    }
+    return described == kKnownSpirvTargetFeatureMask2;
+}
+
+}// namespace detail
+
+static_assert(detail::valid_spirv_target_feature2_descriptions());
 
 }// namespace lc::spirv

@@ -65,6 +65,7 @@ struct SpirvResult {
     vstd::vector<std::pair<vstd::string, luisa::compute::Type const *>> printers;
     luisa::vector<std::byte> constant_ubo_data;
     SpirvTargetFeatureMask required_target_features{};
+    SpirvTargetFeatureMask2 required_target_features2{};
     bool useTex2DBindless{false};
     bool useTex3DBindless{false};
     // Global unbounded buffer heap only. Per-array metadata is represented by
@@ -218,6 +219,7 @@ private:
     SpirvRuntimeTargetPlan _runtime_target_plan{};
     bool _runtime_target_plan_installed{false};
     SpirvTargetFeatureMask _required_target_features{};
+    SpirvTargetFeatureMask2 _required_target_features2{};
     bool _uses_float8{false};
     bool _uses_cooperative_vector{false};
     // VK_NV_cooperative_vector and VK_EXT_cooperative_vector have different
@@ -442,6 +444,12 @@ private:
     void _register_entry_point_interface(spv::Id id) noexcept;
     void _require_target_feature(SpirvTargetFeatureMask feature,
                                  bool supported) noexcept;
+    void _require_target_feature2(SpirvTargetFeatureMask2 feature,
+                                  bool supported) noexcept;
+    // Lazily declares and loads a SPIR-V Input builtin variable of `type`.
+    // The variable identity is cached in `_builtin_var_map`; each call emits a
+    // fresh load at the current build point so dominance is never violated.
+    [[nodiscard]] spv::Id _load_builtin(spv::BuiltIn builtin, spv::Id type) noexcept;
     // Mirrors the shader builder's replicated-composite policy. `false` forces
     // ordinary Op*Composite/Op*CompositeConstruct emission, which is required
     // for any composite shape that SPV_EXT_replicated_composites does not admit

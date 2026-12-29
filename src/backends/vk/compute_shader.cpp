@@ -73,12 +73,14 @@ ComputeShader::ComputeShader(
     bool allow_push_descriptors,
     bool capture_pipeline_stats,
     vstd::string_view label,
-    vstd::span<uint const> indirect_spv_code)
+    vstd::span<uint const> indirect_spv_code,
+    bool require_full_subgroups)
     : Shader{device, ShaderTag::kComputeShader, std::move(captured), std::move(saved_args), binds, use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless, std::move(printers), constant_ubo_data, validation_count, push_constant_size, codegen_dialect, allow_push_descriptors, label},
       _block_size(block_size),
       _pipeline_create_flags{
           pipeline_create_flags(enable_driver_optimization)},
-      _required_subgroup_size{required_subgroup_size} {
+      _required_subgroup_size{required_subgroup_size},
+      _require_full_subgroups{require_full_subgroups} {
     if (!indirect_spv_code.empty()) {
         _indirect_variant = std::make_unique<IndirectVariant>(
             indirect_spv_code, _label, capture_pipeline_stats);
@@ -133,24 +135,70 @@ PipelineRef *ComputeShader::_create_pipeline(
             VK_OBJECT_TYPE_SHADER_MODULE,
             reinterpret_cast<uint64_t>(shader_module), label);
     }
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
-    void *stage_next = nullptr;
-    if (_required_subgroup_size) {
-        if (!device->subgroup_size_control_enabled) {
-            LUISA_ERROR("Shader requested subgroup size {}, but Vulkan subgroup size control is not enabled.", *_required_subgroup_size);
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+        void *stage_next = nullptr;
+        if (_require_full_subgroups) {
+            if (!device->compute_full_subgroups_enabled) [[unlikely]] {
+                LUISA_ERROR(
+                    "Vulkan compute shader requests full subgroups, but "
+                    "computeFullSubgroups is not enabled on this device.");
+            }
+            auto block_invocations =
+                static_cast<uint64_t>(_block_size.x) *
+                static_cast<uint64_t>(_block_size.y) *
+                static_cast<uint64_t>(_block_size.z);
+            if (_required_subgroup_size) {
+                auto size = static_cast<uint32_t>(*_required_subgroup_size);
+                if (size == 0u || (block_invocations % size) != 0u) [[unlikely]] {
+                    LUISA_ERROR(
+                        "Vulkan compute shader requests full subgroups with a "
+                        "required subgroup size of {}, but the block size "
+                        "({}, {}, {}) is not a multiple of that size.",
+                        size, _block_size.x, _block_size.y, _block_size.z);
+                }
+            } else {
+                auto default_size = static_cast<uint64_t>(device->compute_warp_size());
+                if (default_size != 0u && (block_invocations % default_size) != 0u) [[unlikely]] {
+                    LUISA_ERROR(
+                        "Vulkan compute shader requests full subgroups with the native "
+                        "subgroup size {}, but the block size ({}, {}, {}) is not a "
+                        "multiple of that size.",
+                        default_size, _block_size.x, _block_size.y, _block_size.z);
+                }
+            }
         }
-        auto &props = device->subgroup_size_control_properties();
-        auto size = static_cast<uint32_t>(*_required_subgroup_size);
-        if ((props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0u ||
-            size < props.minSubgroupSize ||
-            size > props.maxSubgroupSize) {
-            LUISA_ERROR("Shader requested subgroup size {}, but supported compute subgroup sizes are [{}..{}] with stages 0x{:x}.",
-                        size, props.minSubgroupSize, props.maxSubgroupSize, props.requiredSubgroupSizeStages);
+        if (_required_subgroup_size) {
+            auto size = static_cast<uint32_t>(*_required_subgroup_size);
+            // `set_warp_size()` is hint-by-default; shader creation resolves the
+            // mode (Auto/Hint/Required) in `effective_required_subgroup_size()`
+            // before any persisted artifact or pipeline is built. Loading a
+            // persisted artifact or compiling through the LLVM route can still
+            // deliver an explicit requested size here, so keep the defensive
+            // downgrade to the native subgroup size.
+            if (device->supports_required_subgroup_size(size)) {
+                required_subgroup_size_info.requiredSubgroupSize = size;
+                stage_next = &required_subgroup_size_info;
+            } else if (!device->subgroup_size_control_enabled) {
+                LUISA_WARNING(
+                    "Shader requested subgroup size {}, but Vulkan subgroup size "
+                    "control is not enabled on this device; using the native "
+                    "subgroup size.",
+                    size);
+            } else {
+                auto &props = device->subgroup_size_control_properties();
+                LUISA_WARNING(
+                    "Shader requested subgroup size {}, but supported compute "
+                    "subgroup sizes are [{}..{}] with stages 0x{:x}; using the "
+                    "native subgroup size.",
+                    size, props.minSubgroupSize, props.maxSubgroupSize,
+                    props.requiredSubgroupSizeStages);
+            }
         }
-        required_subgroup_size_info.requiredSubgroupSize = size;
-        stage_next = &required_subgroup_size_info;
-    }
+      VkPipelineShaderStageCreateFlags stage_flags = 0u;
+      if (_require_full_subgroups) {
+          stage_flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+      }
     auto pipe_create_flags = _pipeline_create_flags;
     if (capture_pipeline_stats &&
         device->pipeline_executable_properties_enabled) {
@@ -163,7 +211,7 @@ PipelineRef *ComputeShader::_create_pipeline(
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .pNext = stage_next,
-            .flags = 0,
+            .flags = stage_flags,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = shader_module,
             .pName = "main"},
@@ -235,11 +283,14 @@ ComputeShader *ComputeShader::compile(
     vstd::string_view dump_name_override,
     bool bypass_cache_read,
     lc::cost::KernelStatsReport *stats_out,
-    vstd::function<void(vstd::span<const uint32_t>, double)> spirv_observer) {
+    vstd::function<void(vstd::span<const uint32_t>, double)> spirv_observer,
+    bool require_full_subgroups) {
     auto _hp = host_profiler::zone("luisa.vk.compute_shader_compile");
 
     auto required_spirv_features =
         device->enabled_spirv_artifact_features();
+    auto required_spirv_features2 =
+        enabled_spirv_artifact_features2(device);
     if (requires_sampler_anisotropy) {
         required_spirv_features |=
             spirv::target_feature::sampler_anisotropy;
@@ -253,6 +304,14 @@ ComputeShader *ComputeShader::compile(
         "features 0x{:016x} or unknown features 0x{:016x}.",
         feature_check.missing_required_bits,
         feature_check.unknown_required_bits);
+    auto feature_check2 = spirv::check_spirv_target_feature_requirements2(
+        required_spirv_features2, enabled_spirv_artifact_features2(device));
+    LUISA_ASSERT(
+        static_cast<bool>(feature_check2),
+        "Vulkan HLSL-to-SPIR-V compute artifact requires unavailable "
+        "target-feature2 bits 0x{:016x} or unknown bits 0x{:016x}.",
+        feature_check2.missing_required_bits,
+        feature_check2.unknown_required_bits);
     if (stats_out != nullptr &&
         stats_out->profile == lc::cost::TargetArchProfile::GenericGPU) {
         auto const &props = device->properties();
@@ -260,7 +319,8 @@ ComputeShader *ComputeShader::compile(
             props.vendorID, props.deviceID, props.deviceName);
     }
     auto artifact_requirements =
-        SpirvArtifactFeatureRequirements{required_spirv_features};
+        SpirvArtifactFeatureRequirements{required_spirv_features,
+                                         required_spirv_features2};
     luisa::optional<vstd::MD5> expected_shader_md5;
     if (code_md5) { expected_shader_md5.emplace(*code_md5); }
 
@@ -271,7 +331,8 @@ ComputeShader *ComputeShader::compile(
               {.shader_md5 = expected_shader_md5,
                .type_md5 = expected_type_md5,
                .codegen_dialect = codegen_dialect,
-               .required_subgroup_size = required_subgroup_size},
+               .required_subgroup_size = required_subgroup_size,
+               .require_full_subgroups = require_full_subgroups},
               std::move(bindings), file_name, serde_type, bin_io,
               push_constant_size,
               enable_driver_optimization,
@@ -417,7 +478,9 @@ ComputeShader *ComputeShader::compile(
                       /*allow_push_descriptors=*/true,
                       /*capture_pipeline_stats=*/stats_out != nullptr,
                       dump_name_override.empty() ? vstd::string_view{file_name} :
-                                                   dump_name_override);
+                                                   dump_name_override,
+                      {},
+                      require_full_subgroups);
                   if (write_cache) {
                       std::lock_guard cache_lock{device->shader_cache_mutex()};
                       ShaderSerializer::serialize_bytecode(
@@ -439,7 +502,8 @@ ComputeShader *ComputeShader::compile(
                           required_subgroup_size,
                           artifact_requirements,
                           codegen_dialect,
-                          push_constant_size);
+                          push_constant_size,
+                          require_full_subgroups);
                       // No per-shader PSO artifact (plan P1.3): the pipeline was
                       // created into the one device cache, which is persisted once
                       // at device teardown. Writing a per-shader blob here would

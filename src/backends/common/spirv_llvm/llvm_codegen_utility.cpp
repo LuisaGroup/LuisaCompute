@@ -81,9 +81,13 @@ llvm::Type *LLVMCodegenUtility::ToLLVMType(Type const &type) {
             return _builder->getInt64Ty();
         case Type::Tag::UINT64:
             return _builder->getInt64Ty();
-        case Type::Tag::FLOAT16:
-            // NOTE: LLVM half is supported; fallback to i16 if issues arise
-            return _builder->getHalfTy();
+  case Type::Tag::FLOAT16:
+      // NOTE: LLVM half is supported; fallback to i16 if issues arise
+      return _builder->getHalfTy();
+  case Type::Tag::BFLOAT16:
+      // LLVM has no bfloat type; subgroup lowering widens or uses the raw
+      // 16-bit payload.
+      return _builder->getInt16Ty();
         case Type::Tag::FLOAT32:
             return _builder->getFloatTy();
         case Type::Tag::FLOAT64:
@@ -191,8 +195,9 @@ void LLVMCodegenUtility::GetTypeName(Type const &type, vstd::StringBuilder &str)
         case Type::Tag::UINT32: str << "uint"; break;
         case Type::Tag::INT64: str << "int64_t"; break;
         case Type::Tag::UINT64: str << "uint64_t"; break;
-        case Type::Tag::FLOAT16: str << "half"; break;
-        case Type::Tag::FLOAT32: str << "float"; break;
+          case Type::Tag::FLOAT16: str << "half"; break;
+          case Type::Tag::BFLOAT16: str << "bfloat16_t"; break;
+          case Type::Tag::FLOAT32: str << "float"; break;
         case Type::Tag::FLOAT64: str << "double"; break;
         case Type::Tag::VECTOR: {
             GetTypeName(*type.element(), str);
@@ -278,12 +283,33 @@ void LLVMCodegenUtility::GetVariableName(Function func, Variable::Tag tag, uint3
         case Variable::Tag::KERNEL_ID:
             str << "_kernel_id";
             break;
-        case Variable::Tag::WARP_LANE_COUNT:
-            str << "_warp_lane_count";
-            break;
-        case Variable::Tag::WARP_LANE_ID:
-            str << "_warp_lane_id";
-            break;
+          case Variable::Tag::WARP_LANE_COUNT:
+              str << "_warp_lane_count";
+              break;
+          case Variable::Tag::WARP_LANE_ID:
+              str << "_warp_lane_id";
+              break;
+          case Variable::Tag::SUBGROUP_COUNT:
+              str << "_subgroup_count";
+              break;
+          case Variable::Tag::SUBGROUP_ID:
+              str << "_subgroup_id";
+              break;
+          case Variable::Tag::WARP_LANE_MASK_EQ:
+              str << "_warp_lane_mask_eq";
+              break;
+          case Variable::Tag::WARP_LANE_MASK_GE:
+              str << "_warp_lane_mask_ge";
+              break;
+          case Variable::Tag::WARP_LANE_MASK_GT:
+              str << "_warp_lane_mask_gt";
+              break;
+          case Variable::Tag::WARP_LANE_MASK_LE:
+              str << "_warp_lane_mask_le";
+              break;
+          case Variable::Tag::WARP_LANE_MASK_LT:
+              str << "_warp_lane_mask_lt";
+              break;
         default:
             str << "_var_" << vstd::to_string(id);
             break;
@@ -371,9 +397,13 @@ static llvm::Constant *CreateConstantImpl(ConstantData const &data, llvm::Type *
             } else if (elem_type->isIntegerTy()) {
                 uint64_t v = 0;
                 auto bw = elem_type->getIntegerBitWidth();
-                if (bw == 32)
+                if (bw <= 8)
+                    v = *reinterpret_cast<uint8_t const *>(sub_data);
+                else if (bw <= 16)
+                    v = *reinterpret_cast<uint16_t const *>(sub_data);
+                else if (bw <= 32)
                     v = *reinterpret_cast<uint32_t const *>(sub_data);
-                else if (bw == 64)
+                else if (bw <= 64)
                     v = *reinterpret_cast<uint64_t const *>(sub_data);
                 elems.push_back(llvm::ConstantInt::get(elem_type, v));
             } else {
@@ -591,6 +621,113 @@ llvm::Function *LLVMCodegenUtility::CodegenFunction(Function func) {
         // @llvm.spv.thread.id.in.group → LocalInvocationId (SV_GroupThreadId)
         // @llvm.spv.group.id          → WorkgroupId (SV_GroupId)
         for (auto &bv : func.builtin_variables()) {
+            auto store_undef = [&] {
+                auto *alloca = _builder->CreateAlloca(
+                    ToLLVMType(*bv.type()), nullptr);
+                _builder->CreateStore(
+                    llvm::UndefValue::get(ToLLVMType(*bv.type())), alloca);
+                opt->variables[bv.uid()] = alloca;
+            };
+            auto store_value = [&](llvm::Value *value) {
+                auto *alloca = _builder->CreateAlloca(
+                    ToLLVMType(*bv.type()), nullptr);
+                _builder->CreateStore(value, alloca);
+                opt->variables[bv.uid()] = alloca;
+            };
+            // Subgroup scalar special registers map to LLVM SPIR-V subgroup
+            // intrinsics (no operands, i32 result).
+            if (bv.tag() == Variable::Tag::WARP_LANE_COUNT ||
+                bv.tag() == Variable::Tag::WARP_LANE_ID ||
+                bv.tag() == Variable::Tag::SUBGROUP_COUNT ||
+                bv.tag() == Variable::Tag::SUBGROUP_ID) {
+                auto intrinsic_id =
+                    bv.tag() == Variable::Tag::WARP_LANE_COUNT ?
+                        llvm::Intrinsic::spv_subgroup_size :
+                    bv.tag() == Variable::Tag::WARP_LANE_ID ?
+                        llvm::Intrinsic::spv_subgroup_local_invocation_id :
+                    bv.tag() == Variable::Tag::SUBGROUP_COUNT ?
+                        llvm::Intrinsic::spv_num_subgroups :
+                        llvm::Intrinsic::spv_subgroup_id;
+                auto *intr = llvm::Intrinsic::getDeclarationIfExists(
+                    _module.get(), intrinsic_id);
+                if (intr) {
+                    store_value(_builder->CreateCall(intr));
+                } else {
+                    store_undef();
+                }
+                continue;
+            }
+            // Subgroup lane masks lower through the standard SPIR-V
+            // builtin-function declarations (`get_sub_group_*_mask`),
+            // matching the OpenCL/SPIR-V builtin calling convention.
+            if (bv.tag() == Variable::Tag::WARP_LANE_MASK_EQ ||
+                bv.tag() == Variable::Tag::WARP_LANE_MASK_GE ||
+                bv.tag() == Variable::Tag::WARP_LANE_MASK_GT ||
+                bv.tag() == Variable::Tag::WARP_LANE_MASK_LE ||
+                bv.tag() == Variable::Tag::WARP_LANE_MASK_LT) {
+                const char *name =
+                    bv.tag() == Variable::Tag::WARP_LANE_MASK_EQ ?
+                        "get_sub_group_eq_mask" :
+                    bv.tag() == Variable::Tag::WARP_LANE_MASK_GE ?
+                        "get_sub_group_ge_mask" :
+                    bv.tag() == Variable::Tag::WARP_LANE_MASK_GT ?
+                        "get_sub_group_gt_mask" :
+                    bv.tag() == Variable::Tag::WARP_LANE_MASK_LE ?
+                        "get_sub_group_le_mask" :
+                        "get_sub_group_lt_mask";
+                auto *llvm_type = ToLLVMType(*bv.type());
+                auto *fty = llvm::FunctionType::get(llvm_type, false);
+                auto *fn = _module->getFunction(name);
+                if (!fn) {
+                    fn = llvm::Function::Create(
+                        fty, llvm::Function::ExternalLinkage, name,
+                        _module.get());
+                    fn->setConvergent();
+                }
+                llvm::Value *mask = _builder->CreateCall(fn);
+                // The SPIR-V lane-mask builtins leave bits at or above
+                // SubgroupSize unspecified; clear them so unused lanes always
+                // read as zero, matching the native SPIR-V code generator.
+                if (auto *size_intr = llvm::Intrinsic::getDeclarationIfExists(
+                        _module.get(), llvm::Intrinsic::spv_subgroup_size);
+                    size_intr != nullptr) {
+                    auto *size = _builder->CreateCall(size_intr);
+                    auto *all_ones = _builder->getInt32(0xFFFFFFFFu);
+                    auto *zero = _builder->getInt32(0u);
+                    auto *one = _builder->getInt32(1u);
+                    llvm::Value *mask_vector =
+                        llvm::UndefValue::get(llvm_type);
+                    for (auto i = 0u; i < 4u; ++i) {
+                        auto *low = _builder->getInt32(32u * i);
+                        auto *high = _builder->getInt32(32u * (i + 1u));
+                        auto *full = _builder->CreateICmpUGE(size, high);
+                        auto *remainder = _builder->CreateSub(size, low);
+                        auto *less_than_32 = _builder->CreateICmpULT(
+                            remainder, _builder->getInt32(32u));
+                        auto *shift_bits = _builder->CreateSelect(
+                            less_than_32, remainder,
+                            _builder->getInt32(31u));
+                        auto *shifted = _builder->CreateShl(one, shift_bits);
+                        auto *partial = _builder->CreateSub(shifted, one);
+                        llvm::Value *word_mask = nullptr;
+                        if (i == 0u) {
+                            word_mask = _builder->CreateSelect(
+                                full, all_ones, partial);
+                        } else {
+                            auto *ge = _builder->CreateICmpUGE(size, low);
+                            auto *partial_or_zero = _builder->CreateSelect(
+                                ge, partial, zero);
+                            word_mask = _builder->CreateSelect(
+                                full, all_ones, partial_or_zero);
+                        }
+                        mask_vector = _builder->CreateInsertElement(
+                            mask_vector, word_mask, _builder->getInt32(i));
+                    }
+                    mask = _builder->CreateAnd(mask, mask_vector);
+                }
+                store_value(mask);
+                continue;
+            }
             llvm::Intrinsic::ID intrinsic_id;
             switch (bv.tag()) {
                 case Variable::Tag::DISPATCH_ID:
@@ -605,33 +742,18 @@ llvm::Function *LLVMCodegenUtility::CodegenFunction(Function func) {
                 default:
                     // Other builtins (DISPATCH_SIZE, KERNEL_ID, etc.)
                     // fall back to an alloca with undef
-                    {
-                        auto *alloca = _builder->CreateAlloca(
-                            ToLLVMType(*bv.type()), nullptr);
-                        _builder->CreateStore(
-                            llvm::UndefValue::get(ToLLVMType(*bv.type())), alloca);
-                        opt->variables[bv.uid()] = alloca;
-                    }
+                    store_undef();
                     continue;
             }
             // Declare and call the intrinsic
-            auto *intr_type = llvm::FunctionType::get(
-                ToLLVMType(*bv.type()), {_builder->getInt32Ty()}, false);
             auto *intr = llvm::Intrinsic::getDeclarationIfExists(
                 _module.get(), intrinsic_id, {ToLLVMType(*bv.type())});
             if (intr) {
-                auto *call = _builder->CreateCall(intr, {_builder->getInt32(0)});
-                auto *alloca = _builder->CreateAlloca(
-                    ToLLVMType(*bv.type()), nullptr);
-                _builder->CreateStore(call, alloca);
-                opt->variables[bv.uid()] = alloca;
+                store_value(
+                    _builder->CreateCall(intr, {_builder->getInt32(0)}));
             } else {
                 // Intrinsic not available, use undef
-                auto *alloca = _builder->CreateAlloca(
-                    ToLLVMType(*bv.type()), nullptr);
-                _builder->CreateStore(
-                    llvm::UndefValue::get(ToLLVMType(*bv.type())), alloca);
-                opt->variables[bv.uid()] = alloca;
+                store_undef();
             }
         }
     }

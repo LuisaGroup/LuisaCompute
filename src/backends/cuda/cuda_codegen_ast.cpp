@@ -2194,6 +2194,39 @@ void CUDACodegenAST::visit(const CallExpr *expr) {
         case CallOp::WARP_PREFIX_PRODUCT: _scratch << "lc_warp_prefix_product"; break;
         case CallOp::WARP_READ_LANE: _scratch << "lc_warp_read_lane"; break;
         case CallOp::WARP_READ_FIRST_ACTIVE_LANE: _scratch << "lc_warp_read_first_active_lane"; break;
+        case CallOp::WARP_BROADCAST: _scratch << "lc_warp_broadcast"; break;
+        case CallOp::WARP_SHUFFLE_XOR: _scratch << "lc_warp_shuffle_xor"; break;
+        case CallOp::WARP_SHUFFLE_UP: _scratch << "lc_warp_shuffle_up"; break;
+        case CallOp::WARP_SHUFFLE_DOWN: _scratch << "lc_warp_shuffle_down"; break;
+        case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE: _scratch << "lc_warp_prefix_count_bits_inclusive"; break;
+        case CallOp::WARP_PREFIX_SUM_INCLUSIVE: _scratch << "lc_warp_prefix_sum_inclusive"; break;
+        case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE: _scratch << "lc_warp_prefix_product_inclusive"; break;
+        case CallOp::WARP_LAST_ACTIVE_LANE: _scratch << "lc_warp_last_active_lane"; break;
+        case CallOp::WARP_BALLOT_FIND_MSB: _scratch << "lc_warp_ballot_find_msb"; break;
+        case CallOp::WARP_BALLOT_BIT_EXTRACT: _scratch << "lc_warp_ballot_bit_extract"; break;
+        case CallOp::WARP_INVERSE_BALLOT: _scratch << "lc_warp_inverse_ballot"; break;
+        case CallOp::SYNCHRONIZE_SUBGROUP: _scratch << "lc_sync_subgroup"; break;
+        case CallOp::WARP_MATCH_ANY: _scratch << "lc_warp_match_any"; break;
+        case CallOp::WARP_MULTI_PREFIX_SUM: _scratch << "lc_warp_multi_prefix_sum"; break;
+        case CallOp::WARP_MULTI_PREFIX_PRODUCT: _scratch << "lc_warp_multi_prefix_product"; break;
+        case CallOp::WARP_MULTI_PREFIX_BIT_AND: _scratch << "lc_warp_multi_prefix_bit_and"; break;
+        case CallOp::WARP_MULTI_PREFIX_BIT_OR: _scratch << "lc_warp_multi_prefix_bit_or"; break;
+        case CallOp::WARP_MULTI_PREFIX_BIT_XOR: _scratch << "lc_warp_multi_prefix_bit_xor"; break;
+        case CallOp::WARP_MULTI_PREFIX_COUNT_BITS: _scratch << "lc_warp_multi_prefix_count_bits"; break;
+        case CallOp::WARP_CLUSTERED_SUM: _scratch << "lc_warp_clustered_sum"; break;
+        case CallOp::WARP_CLUSTERED_PRODUCT: _scratch << "lc_warp_clustered_product"; break;
+        case CallOp::WARP_CLUSTERED_MIN: _scratch << "lc_warp_clustered_min"; break;
+        case CallOp::WARP_CLUSTERED_MAX: _scratch << "lc_warp_clustered_max"; break;
+        case CallOp::WARP_CLUSTERED_BIT_AND: _scratch << "lc_warp_clustered_bit_and"; break;
+        case CallOp::WARP_CLUSTERED_BIT_OR: _scratch << "lc_warp_clustered_bit_or"; break;
+        case CallOp::WARP_CLUSTERED_BIT_XOR: _scratch << "lc_warp_clustered_bit_xor"; break;
+        case CallOp::QUAD_READ_LANE_AT: _scratch << "lc_quad_read_lane_at"; break;
+        case CallOp::QUAD_SWAP_X: _scratch << "lc_quad_swap_x"; break;
+        case CallOp::QUAD_SWAP_Y: _scratch << "lc_quad_swap_y"; break;
+        case CallOp::QUAD_SWAP_DIAGONAL: _scratch << "lc_quad_swap_diagonal"; break;
+        case CallOp::QUAD_ALL: _scratch << "lc_quad_all"; break;
+        case CallOp::QUAD_ANY: _scratch << "lc_quad_any"; break;
+        case CallOp::WARP_ROTATE: _scratch << "lc_warp_rotate"; break;
         case CallOp::SHADER_EXECUTION_REORDER: _scratch << "lc_shader_execution_reorder"; break;
         case CallOp::RAY_TRACING_INSTANCE_MOTION_MATRIX: _scratch << "lc_accel_instance_motion_matrix"; break;
         case CallOp::RAY_TRACING_INSTANCE_MOTION_SRT: _scratch << "lc_accel_instance_motion_srt"; break;
@@ -2973,7 +3006,17 @@ void CUDACodegenAST::_emit_builtin_variables() noexcept {
         // warp size
         << "\n  const auto ws = lc_warp_size();"
         // warp lane id
-        << "\n  const auto lid = lc_warp_lane_id();";
+        << "\n  const auto lid = lc_warp_lane_id();"
+        // subgroup count
+        << "\n  const auto sgc = (lc_block_size().x * lc_block_size().y * lc_block_size().z + 31u) / 32u;"
+        // subgroup id
+        << "\n  const auto sgi = ((lc_thread_id().z * lc_block_size().y + lc_thread_id().y) * lc_block_size().x + lc_thread_id().x) / 32u;"
+        // lane masks
+        << "\n  const auto lme = lc_warp_lane_mask_eq();"
+        << "\n  const auto lmge = lc_warp_lane_mask_ge();"
+        << "\n  const auto lmgt = lc_warp_lane_mask_gt();"
+        << "\n  const auto lmle = lc_warp_lane_mask_le();"
+        << "\n  const auto lmlt = lc_warp_lane_mask_lt();";
 }
 
 void CUDACodegenAST::_emit_variable_name(Variable v) noexcept {
@@ -2992,6 +3035,13 @@ void CUDACodegenAST::_emit_variable_name(Variable v) noexcept {
         case Variable::Tag::KERNEL_ID: _scratch << "kid"; break;
         case Variable::Tag::WARP_LANE_COUNT: _scratch << "ws"; break;
         case Variable::Tag::WARP_LANE_ID: _scratch << "lid"; break;
+        case Variable::Tag::SUBGROUP_COUNT: _scratch << "sgc"; break;
+        case Variable::Tag::SUBGROUP_ID: _scratch << "sgi"; break;
+        case Variable::Tag::WARP_LANE_MASK_EQ: _scratch << "lme"; break;
+        case Variable::Tag::WARP_LANE_MASK_GE: _scratch << "lmge"; break;
+        case Variable::Tag::WARP_LANE_MASK_GT: _scratch << "lmgt"; break;
+        case Variable::Tag::WARP_LANE_MASK_LE: _scratch << "lmle"; break;
+        case Variable::Tag::WARP_LANE_MASK_LT: _scratch << "lmlt"; break;
         default: LUISA_ERROR_WITH_LOCATION("Not implemented.");
     }
 }

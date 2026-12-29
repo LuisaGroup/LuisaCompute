@@ -318,6 +318,39 @@ requires_invocation_convergence(ThreadGroupOp op) noexcept {
         case ThreadGroupOp::WARP_PREFIX_PRODUCT:
         case ThreadGroupOp::WARP_READ_LANE:
         case ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+        case ThreadGroupOp::WARP_BROADCAST:
+        case ThreadGroupOp::WARP_SHUFFLE_XOR:
+        case ThreadGroupOp::WARP_SHUFFLE_UP:
+        case ThreadGroupOp::WARP_SHUFFLE_DOWN:
+        case ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+        case ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case ThreadGroupOp::WARP_LAST_ACTIVE_LANE:
+        case ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+        case ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+        case ThreadGroupOp::WARP_INVERSE_BALLOT:
+        case ThreadGroupOp::SYNCHRONIZE_SUBGROUP:
+        case ThreadGroupOp::WARP_MATCH_ANY:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+        case ThreadGroupOp::WARP_CLUSTERED_SUM:
+        case ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+        case ThreadGroupOp::WARP_CLUSTERED_MIN:
+        case ThreadGroupOp::WARP_CLUSTERED_MAX:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+        case ThreadGroupOp::QUAD_READ_LANE_AT:
+        case ThreadGroupOp::QUAD_SWAP_X:
+        case ThreadGroupOp::QUAD_SWAP_Y:
+        case ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+        case ThreadGroupOp::QUAD_ALL:
+        case ThreadGroupOp::QUAD_ANY:
+        case ThreadGroupOp::WARP_ROTATE:
         case ThreadGroupOp::SYNCHRONIZE_BLOCK:
         case ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
         case ThreadGroupOp::SPLIT_BARRIER_WAIT:

@@ -214,8 +214,32 @@ spirv_codegen_canonicalized_structure_index_operands(
                     type;
             return element != nullptr && element->is_float();
         }
-        case xir::DerivedInstructionTag::THREAD_GROUP:
-            return raster::depth_mode(static_cast<const xir::ThreadGroupInst *>(instruction)->op()) != raster::Depth::none;
+        case xir::DerivedInstructionTag::THREAD_GROUP: {
+            auto *thread_group =
+                static_cast<const xir::ThreadGroupInst *>(instruction);
+            switch (thread_group->op()) {
+                case xir::ThreadGroupOp::WARP_MATCH_ANY:
+                case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+                case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+                case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+                case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+                case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+                case xir::ThreadGroupOp::WARP_CLUSTERED_SUM:
+                case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+                case xir::ThreadGroupOp::WARP_CLUSTERED_MIN:
+                case xir::ThreadGroupOp::WARP_CLUSTERED_MAX:
+                case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+                case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+                case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+                    // The portable fallbacks for these operations emit a
+                    // structured subgroup scan loop with its own header, body,
+                    // continue, and merge blocks.
+                    return true;
+                default:
+                    return raster::depth_mode(thread_group->op()) !=
+                           raster::Depth::none;
+            }
+        }
         case xir::DerivedInstructionTag::RESOURCE_READ:
             return static_cast<const xir::ResourceReadInst *>(instruction)->op() ==
                    xir::ResourceReadOp::BINDLESS_BUFFER_READ;
@@ -673,6 +697,28 @@ spv::Block *SpirvCodegenEntry::_emit_dispatch_metadata_prologue(
     return merge_block;
 }
 
+spv::Id SpirvCodegenEntry::_load_builtin(spv::BuiltIn builtin, spv::Id type) noexcept {
+    spv::Id var;
+    if (auto it = _builtin_var_map.find(builtin); it != _builtin_var_map.end()) {
+        var = it->second;
+    } else {
+        var = _builder.createVariable(spv::NoPrecision, spv::StorageClass::Input, type, "sr");
+        _builder.addDecoration(var, spv::Decoration::BuiltIn, static_cast<int32_t>(builtin));
+        if (_raster && !_raster->info.vertex()) {
+            // VUID-StandaloneSpirv-Flat-04744: fragment Input builtins with
+            // integer scalar/vector type (SubgroupSize, SubgroupLocalInvocationId,
+            // Subgroup{Eq,Ge,Gt,Le,Lt}Mask) must carry Flat decoration.
+            auto scalar_type = _builder.isVectorType(type) ? _builder.getContainedTypeId(type) : type;
+            if (_builder.isIntType(scalar_type) || _builder.isUintType(scalar_type)) {
+                _builder.addDecoration(var, spv::Decoration::Flat);
+            }
+        }
+        _register_entry_point_interface(var);
+        _builtin_var_map.emplace(builtin, var);
+    }
+    return _builder.createLoad(var, spv::NoPrecision);
+}
+
 spv::Id SpirvCodegenEntry::_emit_value(const xir::Value *value) noexcept {
     if (auto it = _value_map.find(value); it != _value_map.end()) { return it->second; }
     spv::Id id = spv::NoResult;
@@ -739,15 +785,38 @@ spv::Id SpirvCodegenEntry::_emit_value(const xir::Value *value) noexcept {
                 case xir::DerivedSpecialRegisterTag::DISPATCH_ID: builtin = spv::BuiltIn::GlobalInvocationId; break;
                 case xir::DerivedSpecialRegisterTag::WARP_SIZE: builtin = spv::BuiltIn::SubgroupSize; break;
                 case xir::DerivedSpecialRegisterTag::WARP_LANE_ID: builtin = spv::BuiltIn::SubgroupLocalInvocationId; break;
+                case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT: builtin = spv::BuiltIn::NumSubgroups; break;
+                case xir::DerivedSpecialRegisterTag::SUBGROUP_ID: builtin = spv::BuiltIn::SubgroupId; break;
+                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ: builtin = spv::BuiltIn::SubgroupEqMask; break;
+                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE: builtin = spv::BuiltIn::SubgroupGeMask; break;
+                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT: builtin = spv::BuiltIn::SubgroupGtMask; break;
+                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE: builtin = spv::BuiltIn::SubgroupLeMask; break;
+                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT: builtin = spv::BuiltIn::SubgroupLtMask; break;
                 default:
                     LUISA_NOT_IMPLEMENTED("SPIR-V special register {}.", xir::to_string(reg->derived_special_register_tag()));
             }
-            if (builtin == spv::BuiltIn::SubgroupSize ||
-                builtin == spv::BuiltIn::SubgroupLocalInvocationId) {
+            auto is_basic_builtin =
+                builtin == spv::BuiltIn::SubgroupSize ||
+                builtin == spv::BuiltIn::SubgroupLocalInvocationId ||
+                builtin == spv::BuiltIn::NumSubgroups ||
+                builtin == spv::BuiltIn::SubgroupId;
+            auto is_lane_mask_builtin =
+                builtin == spv::BuiltIn::SubgroupEqMask ||
+                builtin == spv::BuiltIn::SubgroupGeMask ||
+                builtin == spv::BuiltIn::SubgroupGtMask ||
+                builtin == spv::BuiltIn::SubgroupLeMask ||
+                builtin == spv::BuiltIn::SubgroupLtMask;
+            if (is_basic_builtin || is_lane_mask_builtin) {
                 _require_target_feature(
                     target_feature::subgroup_basic,
                     _target_features.subgroup_basic);
                 _builder.addCapability(spv::Capability::GroupNonUniform);
+            }
+            if (is_lane_mask_builtin) {
+                _require_target_feature(
+                    target_feature::subgroup_ballot,
+                    _target_features.subgroup_ballot);
+                _builder.addCapability(spv::Capability::GroupNonUniformBallot);
             }
             if (builtin == spv::BuiltIn::GlobalInvocationId &&
                 _dispatch_metadata.dispatch_id != spv::NoResult) {
@@ -770,6 +839,57 @@ spv::Id SpirvCodegenEntry::_emit_value(const xir::Value *value) noexcept {
                 _builtin_var_map.emplace(builtin, var);
             }
             id = _builder.createLoad(var, spv::NoPrecision);
+            if (is_lane_mask_builtin) {
+                // SPIR-V leaves bits at or above SubgroupSize unspecified for
+                // the lane-mask builtins. Clear them so unused lanes
+                // >= warp_lane_count() are always 0 as required by the
+                // cross-backend mask contract.
+                auto uint_type = _builder.makeUintType(32u);
+                auto bool_type = _builder.makeBoolType();
+                auto size = _load_builtin(spv::BuiltIn::SubgroupSize, uint_type);
+                auto all_ones = _builder.makeUintConstant(0xFFFFFFFFu);
+                auto zero = _builder.makeUintConstant(0u);
+                auto one = _builder.makeUintConstant(1u);
+                std::vector<spv::Id> word_masks;
+                word_masks.reserve(4u);
+                for (auto i = 0u; i < 4u; ++i) {
+                    auto low = _builder.makeUintConstant(32u * i);
+                    auto high = _builder.makeUintConstant(32u * (i + 1u));
+                    auto full = _builder.createBinOp(
+                        spv::Op::OpUGreaterThanEqual, bool_type, size, high);
+                    auto remainder = _builder.createBinOp(
+                        spv::Op::OpISub, uint_type, size, low);
+                    auto less_than_32 = _builder.createBinOp(
+                        spv::Op::OpULessThan, bool_type, remainder,
+                        _builder.makeUintConstant(32u));
+                    auto shift_bits = _builder.createTriOp(
+                        spv::Op::OpSelect, uint_type, less_than_32,
+                        remainder, _builder.makeUintConstant(31u));
+                    auto shifted = _builder.createBinOp(
+                        spv::Op::OpShiftLeftLogical, uint_type, one, shift_bits);
+                    auto partial = _builder.createBinOp(
+                        spv::Op::OpISub, uint_type, shifted, one);
+                    spv::Id word_mask;
+                    if (i == 0u) {
+                        word_mask = _builder.createTriOp(
+                            spv::Op::OpSelect, uint_type, full, all_ones, partial);
+                    } else {
+                        auto ge = _builder.createBinOp(
+                            spv::Op::OpUGreaterThanEqual, bool_type, size, low);
+                        auto partial_or_zero = _builder.createTriOp(
+                            spv::Op::OpSelect, uint_type, ge, partial, zero);
+                        word_mask = _builder.createTriOp(
+                            spv::Op::OpSelect, uint_type, full, all_ones,
+                            partial_or_zero);
+                    }
+                    word_masks.emplace_back(word_mask);
+                }
+                auto mask_type = _builder.makeVectorType(uint_type, 4u);
+                auto word_mask_vector =
+                    _builder.createCompositeConstruct(mask_type, word_masks);
+                id = _builder.createBinOp(
+                    spv::Op::OpBitwiseAnd, mask_type, id, word_mask_vector);
+            }
             break;
         }
         case xir::DerivedValueTag::ARGUMENT: {

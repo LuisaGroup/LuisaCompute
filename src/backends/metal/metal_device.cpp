@@ -608,11 +608,52 @@ void MetalDevice::present_display_in_stream(uint64_t stream_handle, uint64_t swa
     });
 }
 
-ShaderCreationInfo MetalDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
-    if (kernel.allowed_warp_size().value_or(32) != 32) [[unlikely]] {
-        LUISA_ERROR("Metal backend only support warp size 32.");
-    }
-    if (kernel.requires_autodiff()) {
+  ShaderCreationInfo MetalDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
+      {
+          auto config = kernel.subgroup_config();
+          auto warp_size = compute_warp_size();
+          if (warp_size == 0u) { warp_size = 32u; }
+          auto fits = [&]() noexcept {
+              if (config.is_range()) {
+                  return warp_size >= config.min_lanes && warp_size <= config.max_lanes;
+              }
+              return (config.min_lanes == 0u || config.min_lanes == warp_size) &&
+                     (config.max_lanes == 0u || config.max_lanes == warp_size) &&
+                     (config.preferred_lanes == 0u || config.preferred_lanes == warp_size);
+          }();
+          if (config.mode == SubgroupSizeMode::Required) {
+              if (!fits) [[unlikely]] {
+                  LUISA_ERROR(
+                      "Metal backend only supports SIMD width {}, but the kernel "
+                      "requires a subgroup configuration (min={}, max={}, preferred={}).",
+                      warp_size, static_cast<uint32_t>(config.min_lanes),
+                      static_cast<uint32_t>(config.max_lanes),
+                      static_cast<uint32_t>(config.preferred_lanes));
+              }
+          } else if (config.mode == SubgroupSizeMode::Hint &&
+                     config.has_size_request() && !fits) {
+              LUISA_WARNING(
+                  "Metal backend only supports SIMD width {}; the kernel's requested "
+                  "subgroup configuration (min={}, max={}, preferred={}) is treated "
+                  "as a hint and runs at {}.",
+                  warp_size, static_cast<uint32_t>(config.min_lanes),
+                  static_cast<uint32_t>(config.max_lanes),
+                  static_cast<uint32_t>(config.preferred_lanes), warp_size);
+          }
+          if (config.require_full_subgroups) {
+              auto block_size = kernel.block_size();
+              auto block_threads = static_cast<uint64_t>(block_size.x) *
+                                   static_cast<uint64_t>(block_size.y) *
+                                   static_cast<uint64_t>(block_size.z);
+              if ((block_threads % warp_size) != 0u) [[unlikely]] {
+                  LUISA_ERROR(
+                      "Metal kernel requires full subgroups, but its block size "
+                      "({}, {}, {}) is not a multiple of the SIMD width {}.",
+                      block_size.x, block_size.y, block_size.z, warp_size);
+              }
+          }
+      }
+      if (kernel.requires_autodiff()) {
 #ifdef LUISA_ENABLE_XIR
         auto lowered = backend_detail::lower_autodiff_to_ast(kernel);
         return create_shader(option, lowered->function());

@@ -7,6 +7,7 @@
 #include <luisa/runtime/rhi/stream_tag.h>
 #include <luisa/runtime/rhi/command.h>
 #include <luisa/runtime/rhi/dstorage.h>
+#include <luisa/runtime/rhi/subgroup_capabilities.h>
 #include <luisa/runtime/rhi/tile_modification.h>
 #include <luisa/runtime/command_list.h>
 #include <luisa/runtime/depth_format.h>
@@ -115,6 +116,16 @@ public:
     // native handle
     [[nodiscard]] virtual void *native_handle() const noexcept = 0;
     [[nodiscard]] virtual uint compute_warp_size() const noexcept = 0;
+    // Backend-neutral subgroup/warp capability query. The default derives the
+    // legacy warp size for out-of-tree backends that have not implemented it.
+    [[nodiscard]] virtual SubgroupCapabilities query_subgroup_capabilities() const noexcept {
+        auto size = compute_warp_size();
+        return {.features = SubgroupFeatureFlags::None,
+                .default_size = size,
+                .min_size = size,
+                .max_size = size,
+                .supported = size > 0u};
+    }
     // Zero means that the backend cannot report a portable static
     // workgroup-memory limit. Callers must not guess a backend limit in that
     // case.

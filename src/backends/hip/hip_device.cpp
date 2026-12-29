@@ -11,8 +11,9 @@
 #ifdef _WIN32
 #include "../common/device_memory_info_win32.h"
 #endif
-#include <limits>
-#include <tuple>
+  #include <limits>
+  #include <tuple>
+  #include <cstdlib>
 
 #include "hip_check.h"
 #include "hip_buffer.h"
@@ -632,32 +633,100 @@ make_hip_bound_arguments(Function kernel) noexcept {
     return (attributes & llvm::AMDGPU::FEATURE_WAVE32) != 0u;
 }
 
-[[nodiscard]] static uint32_t select_hip_wave_size(
-    luisa::string_view amdgpu_arch, uint32_t native_wave_size,
-    luisa::optional<uint8_t> requested_wave_size,
-    bool requires_hiprt, bool uses_hardware_rt_stack) noexcept {
-    auto wave_size = static_cast<uint32_t>(requested_wave_size.value_or(
-        static_cast<uint8_t>(native_wave_size)));
-    if (!requested_wave_size) {
-        if (auto env = std::getenv("LUISA_HIP_WAVE64");
-            env && luisa::string_view{env} == "1") {
-            wave_size = 64u;
-        }
-    }
-    if (!hip_wave_size_supported(amdgpu_arch, wave_size)) {
-        LUISA_ERROR_WITH_LOCATION(
-            "HIP wave{} code generation is not supported on AMDGPU architecture '{}'. "
-            "HIP kernels may request only native wave32 or wave64 modes supported by the target.",
-            wave_size, amdgpu_arch);
-    }
-    if (requires_hiprt && uses_hardware_rt_stack && wave_size != 32u) {
-        LUISA_ERROR_WITH_LOCATION(
-            "HIPRT ray tracing on AMDGPU architecture '{}' requires wave32, "
-            "but the kernel requests wave{}.",
-            amdgpu_arch, wave_size);
-    }
-    return wave_size;
-}
+  [[nodiscard]] static uint32_t select_hip_wave_size(
+      luisa::string_view amdgpu_arch, uint32_t native_wave_size,
+      SubgroupConfig const &config,
+      bool requires_hiprt, bool uses_hardware_rt_stack) noexcept {
+      auto supported = [amdgpu_arch](uint32_t wave_size) noexcept {
+          return (wave_size == 32u || wave_size == 64u) &&
+                 hip_wave_size_supported(amdgpu_arch, wave_size);
+      };
+      auto default_wave_size = (native_wave_size == 32u || native_wave_size == 64u) ?
+                                   native_wave_size :
+                                   64u;
+      if (auto env = std::getenv("LUISA_HIP_WAVE64");
+          env && luisa::string_view{env} == "1") {
+          default_wave_size = 64u;
+      }
+      if (!supported(default_wave_size)) { default_wave_size = 64u; }
+      auto single_requested_lanes = [&config]() noexcept -> uint32_t {
+          if (auto single = config.single_lane_count(); single != 0u) { return single; }
+          if (config.min_lanes != 0u) { return config.min_lanes; }
+          if (config.max_lanes != 0u) { return config.max_lanes; }
+          return config.preferred_lanes;
+      };
+      auto pick_in_range = [&](uint32_t min_lanes, uint32_t max_lanes) noexcept -> uint32_t {
+          auto fits = [&](uint32_t wave_size) noexcept {
+              return wave_size >= min_lanes && wave_size <= max_lanes && supported(wave_size);
+          };
+          if (config.preferred_lanes != 0u && fits(config.preferred_lanes)) {
+              return config.preferred_lanes;
+          }
+          if (fits(default_wave_size)) { return default_wave_size; }
+          if (fits(64u)) { return 64u; }
+          if (fits(32u)) { return 32u; }
+          return 0u;
+      };
+      auto wave_size = default_wave_size;
+      if (config.mode == SubgroupSizeMode::Required) {
+          if (config.is_range()) {
+              auto min_lanes = static_cast<uint32_t>(config.min_lanes);
+              auto max_lanes = static_cast<uint32_t>(config.max_lanes);
+              wave_size = pick_in_range(min_lanes, max_lanes);
+              if (wave_size == 0u) [[unlikely]] {
+                  LUISA_ERROR_WITH_LOCATION(
+                      "HIP kernel requires a subgroup size in [{}, {}], but no supported "
+                      "wave size on AMDGPU architecture '{}' lies in that range.",
+                      min_lanes, max_lanes, amdgpu_arch);
+              }
+          } else if (auto requested = single_requested_lanes(); requested != 0u) {
+              if (!supported(requested)) [[unlikely]] {
+                  LUISA_ERROR_WITH_LOCATION(
+                      "HIP kernel requires wave{}, which is not supported on AMDGPU "
+                      "architecture '{}'.",
+                      requested, amdgpu_arch);
+              }
+              wave_size = requested;
+          }
+      } else if (config.mode == SubgroupSizeMode::Hint) {
+          if (config.is_range()) {
+              auto min_lanes = static_cast<uint32_t>(config.min_lanes);
+              auto max_lanes = static_cast<uint32_t>(config.max_lanes);
+              if (auto chosen = pick_in_range(min_lanes, max_lanes); chosen != 0u) {
+                  wave_size = chosen;
+              } else {
+                  LUISA_WARNING_WITH_LOCATION(
+                      "HIP kernel hints a subgroup size in [{}, {}], which is unsupported "
+                      "on AMDGPU architecture '{}'; running at wave{}.",
+                      min_lanes, max_lanes, amdgpu_arch, default_wave_size);
+                  wave_size = default_wave_size;
+              }
+          } else if (auto requested = single_requested_lanes(); requested != 0u) {
+              if (supported(requested)) {
+                  wave_size = requested;
+              } else {
+                  LUISA_WARNING_WITH_LOCATION(
+                      "HIP kernel hints wave{}, which is unsupported on AMDGPU "
+                      "architecture '{}'; running at wave{}.",
+                      requested, amdgpu_arch, default_wave_size);
+                  wave_size = default_wave_size;
+              }
+          }
+      }
+      if (!supported(wave_size)) {
+          LUISA_ERROR_WITH_LOCATION(
+              "HIP wave{} code generation is not supported on AMDGPU architecture '{}'. "
+              "HIP kernels may request only native wave32 or wave64 modes supported by the target.",
+              wave_size, amdgpu_arch);
+      }
+      if (requires_hiprt && uses_hardware_rt_stack && wave_size != 32u) {
+          LUISA_ERROR_WITH_LOCATION(
+              "HIPRT ray tracing on AMDGPU architecture '{}' requires wave32, "
+              "but the kernel requests wave{}.",
+              amdgpu_arch, wave_size);
+      }
+      return wave_size;
+  }
 
 static void verify_xir_or_error(const xir::Module *module,
                                 luisa::string_view stage) noexcept {
@@ -1174,14 +1243,46 @@ void *HIPDevice::native_handle() const noexcept {
     return _hip_context;
 }
 
-uint HIPDevice::compute_warp_size() const noexcept {
-    int warp_size = 0;
-    LUISA_CHECK_HIP(hipDeviceGetAttribute(
-        &warp_size,
-        hipDeviceAttributeWarpSize,
-        _device_id));
-    return static_cast<uint>(warp_size);
-}
+  uint HIPDevice::compute_warp_size() const noexcept {
+      int warp_size = 0;
+      LUISA_CHECK_HIP(hipDeviceGetAttribute(
+          &warp_size,
+          hipDeviceAttributeWarpSize,
+          _device_id));
+      return static_cast<uint>(warp_size);
+  }
+
+  SubgroupCapabilities HIPDevice::query_subgroup_capabilities() const noexcept {
+      auto wave_size = compute_warp_size();
+      if (auto env = std::getenv("LUISA_HIP_WAVE64");
+          env && luisa::string_view{env} == "1") {
+          wave_size = 64u;
+      }
+      auto features = SubgroupFeatureFlags::Basic |
+                      SubgroupFeatureFlags::Vote |
+                      SubgroupFeatureFlags::Arithmetic |
+                      SubgroupFeatureFlags::Ballot |
+                      SubgroupFeatureFlags::Shuffle |
+                      SubgroupFeatureFlags::ShuffleRelative |
+                      SubgroupFeatureFlags::Clustered |
+                      SubgroupFeatureFlags::Quad |
+                      SubgroupFeatureFlags::QuadVote |
+                      SubgroupFeatureFlags::Partitioned |
+                      SubgroupFeatureFlags::MultiPrefix |
+                      SubgroupFeatureFlags::Rotate |
+                      SubgroupFeatureFlags::SubgroupBarrier |
+                      SubgroupFeatureFlags::ExtendedTypesInt8 |
+                      SubgroupFeatureFlags::ExtendedTypesInt16 |
+                      SubgroupFeatureFlags::ExtendedTypesInt64 |
+                      SubgroupFeatureFlags::ExtendedTypesFloat16 |
+                      SubgroupFeatureFlags::ExtendedTypesFloat64;
+      return {
+          .features = features,
+          .default_size = wave_size,
+          .min_size = wave_size,
+          .max_size = wave_size,
+          .supported = true};
+  }
 
 uint64_t HIPDevice::memory_granularity() const noexcept {
     LUISA_NOT_IMPLEMENTED();
@@ -1361,11 +1462,24 @@ ShaderCreationInfo HIPDevice::create_shader(const ShaderOption &option, Function
                             luisa::format("kernel_{:016x}", kernel.hash()) :
                             luisa::string{"kernel_main"};
     auto builtin_callables = kernel.propagated_builtin_callables();
-    auto requires_hiprt = kernel.requires_raytracing() ||
-                          builtin_callables.uses_ray_query();
-    auto wave_size = select_hip_wave_size(
-        _amdgpu_arch, compute_warp_size(), kernel.allowed_warp_size(),
-        requires_hiprt, uses_hardware_rt_stack());
+      auto requires_hiprt = kernel.requires_raytracing() ||
+                            builtin_callables.uses_ray_query();
+      auto subgroup_config = kernel.subgroup_config();
+      auto wave_size = select_hip_wave_size(
+          _amdgpu_arch, compute_warp_size(), subgroup_config,
+          requires_hiprt, uses_hardware_rt_stack());
+      if (subgroup_config.require_full_subgroups) {
+          auto block_size = kernel.block_size();
+          auto block_threads = static_cast<uint64_t>(block_size.x) *
+                               static_cast<uint64_t>(block_size.y) *
+                               static_cast<uint64_t>(block_size.z);
+          if ((block_threads % wave_size) != 0u) [[unlikely]] {
+              LUISA_ERROR_WITH_LOCATION(
+                  "HIP kernel requires full subgroups, but its block size ({}, {}, {}) "
+                  "is not a multiple of the selected wave size {}.",
+                  block_size.x, block_size.y, block_size.z, wave_size);
+          }
+      }
     auto expected_metadata = make_hip_shader_metadata(
         kernel, option, uses_hardware_rt_stack());
 

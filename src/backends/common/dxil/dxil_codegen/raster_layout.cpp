@@ -41,6 +41,13 @@ struct StagePlan {
             result.timings.normalize_ms = clock.toc();
             clock.tic();
         }
+        if (plan.function(role).subgroup_config().mode == luisa::compute::SubgroupSizeMode::Required) {
+            result.diagnostics.emplace_back(DxilDiagnostic{
+                DxilDiagnosticSeverity::Error, "raster",
+                "a required subgroup/wave size cannot be enforced on a DXIL raster stage "
+                "(WaveSize metadata is compute/node-only)"});
+            return false;
+        }
         stage.info = raster::analyze_stage(plan, role, *module);
         if (!stage.info.diagnostic.empty()) {
             result.diagnostics.emplace_back(DxilDiagnostic{DxilDiagnosticSeverity::Error, "raster",

@@ -55,11 +55,12 @@ class ShaderCompiler final : public vstd::IOperatorNewBase {
     // `-sccp` + `-simplifycfg` + `-dce` while preserving full `-O3` codegen
     // quality. Returns std::nullopt on any setup/pass failure so the caller can
     // fall back to standard single-call `IDxcCompiler3::Compile`.
-    std::optional<CompileResult> _try_compile_large_dxil_fast(
-        vstd::string_view code,
-        vstd::wstring_view profile,
-        vstd::span<LPCWSTR> base_args,
-        IDxcIncludeHandler *include_handler) const;
+      std::optional<CompileResult> _try_compile_large_dxil_fast(
+          vstd::string_view code,
+          vstd::wstring_view profile,
+          uint shaderModel,
+          vstd::span<LPCWSTR> base_args,
+          IDxcIncludeHandler *include_handler) const;
     // Shared body of `compile_compute` and `compile_graphics_stage`: the two
     // differ only in the profile (target) string, so every HLSL stage flag
     // (`-spirv`, `/DSPV`, `-fspv-target-env`, `-HV 2021`, ...) lives in exactly

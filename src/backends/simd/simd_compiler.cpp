@@ -42,6 +42,7 @@
 #include <luisa/xir/metadata/no_inline.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/module.h>
+#include <luisa/xir/special_register.h>
 #include <luisa/xir/passes/dce.h>
 #include <luisa/xir/passes/destructure_cfg.h>
 #include <luisa/xir/passes/fast_math_simplify.h>
@@ -1916,27 +1917,53 @@ void sanitize_ineligible_outlined_callables(
                 eligible = false;
             }
         }
-        if (eligible) {
-            fn->definition()->traverse_instructions(
-                [&](const xir::Instruction *inst) noexcept {
-                    if (!eligible) { return; }
-                    switch (inst->derived_instruction_tag()) {
-                        case xir::DerivedInstructionTag::ALLOCA:
-                            if (static_cast<const xir::AllocaInst *>(inst)->op() ==
-                                xir::AllocaOp::SHARED) {
-                                eligible = false;
-                            }
-                            break;
-                        case xir::DerivedInstructionTag::THREAD_GROUP:
-                            if (static_cast<const xir::ThreadGroupInst *>(inst)->op() ==
-                                xir::ThreadGroupOp::SYNCHRONIZE_BLOCK) {
-                                eligible = false;
-                            }
-                            break;
-                        default: break;
-                    }
-                });
-        }
+          if (eligible) {
+              fn->definition()->traverse_instructions(
+                  [&](const xir::Instruction *inst) noexcept {
+                      if (!eligible) { return; }
+                      // Subgroup-count/id and per-lane warp lane masks depend on
+                      // the source packet width and physical lane id. A sparse
+                      // W1 outlined callback executes one lane with a patched
+                      // launch thread index, so keep such callables inlined
+                      // where the full packet geometry is available.
+                      for (auto *use : inst->operand_uses()) {
+                          auto *value = use->value();
+                          if (value == nullptr ||
+                              !value->isa<xir::SpecialRegister>()) {
+                              continue;
+                          }
+                          using S = xir::DerivedSpecialRegisterTag;
+                          switch (static_cast<const xir::SpecialRegister *>(value)
+                                      ->derived_special_register_tag()) {
+                              case S::SUBGROUP_COUNT:
+                              case S::SUBGROUP_ID:
+                              case S::WARP_LANE_MASK_EQ:
+                              case S::WARP_LANE_MASK_GE:
+                              case S::WARP_LANE_MASK_GT:
+                              case S::WARP_LANE_MASK_LE:
+                              case S::WARP_LANE_MASK_LT:
+                                  eligible = false;
+                                  return;
+                              default: break;
+                          }
+                      }
+                      switch (inst->derived_instruction_tag()) {
+                          case xir::DerivedInstructionTag::ALLOCA:
+                              if (static_cast<const xir::AllocaInst *>(inst)->op() ==
+                                  xir::AllocaOp::SHARED) {
+                                  eligible = false;
+                              }
+                              break;
+                          case xir::DerivedInstructionTag::THREAD_GROUP:
+                              if (static_cast<const xir::ThreadGroupInst *>(inst)->op() ==
+                                  xir::ThreadGroupOp::SYNCHRONIZE_BLOCK) {
+                                  eligible = false;
+                              }
+                              break;
+                          default: break;
+                      }
+                  });
+          }
         if (!eligible) { strip_noinline(fn); }
     }
 
@@ -3183,13 +3210,15 @@ SIMDCompiledKernel compile_simd_kernel(
                         if (tag == xir::DerivedSpecialRegisterTag::THREAD_ID ||
                             tag == xir::DerivedSpecialRegisterTag::DISPATCH_ID) {
                             uses_lane_launch_index = true;
-                        } else if (tag != xir::DerivedSpecialRegisterTag::BLOCK_ID &&
-                                   tag != xir::DerivedSpecialRegisterTag::BLOCK_SIZE &&
-                                   tag != xir::DerivedSpecialRegisterTag::DISPATCH_SIZE &&
-                                   tag != xir::DerivedSpecialRegisterTag::KERNEL_ID) {
-                            eligible_w1 = false;
-                            break;
-                        }
+                          } else if (tag != xir::DerivedSpecialRegisterTag::BLOCK_ID &&
+                                     tag != xir::DerivedSpecialRegisterTag::BLOCK_SIZE &&
+                                     tag != xir::DerivedSpecialRegisterTag::DISPATCH_SIZE &&
+                                     tag != xir::DerivedSpecialRegisterTag::KERNEL_ID) {
+                              // Block-local/subgroup special registers cannot be
+                              // reconstructed by a sparse W1 callback.
+                              eligible_w1 = false;
+                              break;
+                          }
                     }
                 }
                 if (eligible_w1) {

@@ -13,6 +13,8 @@
 #include <luisa/xir/instructions/atomic.h>
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/instructions/thread_group.h>
+#include <luisa/xir/special_register.h>
 
 #include "target.h"// `is_dxil_res_may_alias_forced`
 #include "type.h"
@@ -906,30 +908,89 @@ void collect_model_definitions(const xir::FunctionDefinition *definition,
     return found;
 }
 
-// True when one reachable definition contains a 64-bit atomic, i.e. one of the SM
-// 6.6 `Int64Atomics` forms.
-[[nodiscard]] bool definition_has_int64_atomic(const xir::FunctionDefinition *definition) noexcept {
-    if (definition == nullptr) { return false; }
-    auto found = false;
-    definition->traverse_basic_blocks(
-        xir::BasicBlockTraversalOrder::REVERSE_POST_ORDER,
-        [&found](const xir::BasicBlock *block) noexcept {
-            for (auto *instruction : block->instructions()) {
-                if (found) { return; }
-                if (instruction->derived_instruction_tag() !=
-                    xir::DerivedInstructionTag::ATOMIC) {
-                    continue;
-                }
-                auto *type = instruction->type();
-                if (type != nullptr && type->is_scalar() &&
-                    dxil_scalar_bit_width(type) == 64u) {
-                    found = true;
-                    return;
-                }
-            }
-        });
-    return found;
-}
+  // True when one reachable definition contains a 64-bit atomic, i.e. one of the SM
+  // 6.6 `Int64Atomics` forms.
+  [[nodiscard]] bool definition_has_int64_atomic(const xir::FunctionDefinition *definition) noexcept {
+      if (definition == nullptr) { return false; }
+      auto found = false;
+      definition->traverse_basic_blocks(
+          xir::BasicBlockTraversalOrder::REVERSE_POST_ORDER,
+          [&found](const xir::BasicBlock *block) noexcept {
+              for (auto *instruction : block->instructions()) {
+                  if (found) { return; }
+                  if (instruction->derived_instruction_tag() !=
+                      xir::DerivedInstructionTag::ATOMIC) {
+                      continue;
+                  }
+                  auto *type = instruction->type();
+                  if (type != nullptr && type->is_scalar() &&
+                      dxil_scalar_bit_width(type) == 64u) {
+                      found = true;
+                      return;
+                  }
+              }
+          });
+      return found;
+  }
+
+  // Feature requirements that decide the minimum shader model:
+  //  * `wave_match`        - `WARP_MATCH_ANY` needs SM 6.5 `dx.op.waveMatch`;
+  //  * `wave_multi_prefix` - `WARP_MULTI_PREFIX_*` uses SM 6.5
+  //    `dx.op.waveMultiPrefix*` when the target provides SM 6.5, otherwise the
+  //    SM 6.0 ballot/shuffle software fallback;
+  //  * `quad_vote`         - unused by current codegen (`QUAD_ALL`/`QUAD_ANY`
+  //    lower via two SM 6.0 `WaveActiveBallot` calls for sparse active-quad
+  //    correctness across all shader models);
+  //  * `group_wave_id`     - `SUBGROUP_COUNT`/`SUBGROUP_ID` uses SM 6.10
+  //    `dx.op.getGroupWaveCount`/`getGroupWaveIndex` when the target provides
+  //    SM 6.10, otherwise the portable arithmetic fallback.
+  struct DefinitionWaveModelNeeds {
+      bool wave_match{false};
+      bool wave_multi_prefix{false};
+      bool group_wave_id{false};
+  };
+
+  void collect_wave_model_needs(const xir::FunctionDefinition *definition,
+                                DefinitionWaveModelNeeds &needs) noexcept {
+      if (definition == nullptr) { return; }
+      definition->traverse_instructions([&](const xir::Instruction *instruction) noexcept {
+          if (instruction->derived_instruction_tag() ==
+              xir::DerivedInstructionTag::THREAD_GROUP) {
+              auto op = static_cast<const xir::ThreadGroupInst *>(instruction)->op();
+              switch (op) {
+                  case xir::ThreadGroupOp::WARP_MATCH_ANY:
+                      needs.wave_match = true;
+                      break;
+                  case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+                  case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+                  case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+                  case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+                  case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+                  case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+                      needs.wave_multi_prefix = true;
+                      break;
+                  case xir::ThreadGroupOp::QUAD_ALL:
+                  case xir::ThreadGroupOp::QUAD_ANY:
+                      // Lowered via SM 6.0 WaveActiveBallot; no SM 6.7 lift needed.
+                      break;
+                  default: break;
+              }
+          }
+          for (auto i = 0u; i < instruction->operand_count(); ++i) {
+              auto *operand = instruction->operand(i);
+              if (operand == nullptr ||
+                  operand->derived_value_tag() != xir::DerivedValueTag::SPECIAL_REGISTER) {
+                  continue;
+              }
+              auto tag = static_cast<const xir::SpecialRegister *>(operand)
+                             ->derived_special_register_tag();
+              if (tag == xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT ||
+                  tag == xir::DerivedSpecialRegisterTag::SUBGROUP_ID) {
+                  needs.group_wave_id = true;
+              }
+          }
+      });
+  }
 
 }// namespace
 
@@ -957,12 +1018,14 @@ bool select_required_shader_model(luisa::compute::Function kernel,
     auto uses_int64_atomic = false;
     auto pixel = xir_kernel->derived_function_tag() == xir::DerivedFunctionTag::RASTER_STAGE &&
                  static_cast<const xir::RasterStageFunction *>(xir_kernel)->stage() == xir::RasterStage::FRAGMENT;
-    auto needs_helper = resources.has_printers;
-    auto discard = false;
-    auto side_effect = false;
-    for (auto *definition : definitions) {
-        uses_8bit = uses_8bit || definition_mentions_8bit(definition);
-        if (pixel && !needs_helper) {
+      auto needs_helper = resources.has_printers;
+      auto discard = false;
+      auto side_effect = false;
+      auto wave_needs = DefinitionWaveModelNeeds{};
+      for (auto *definition : definitions) {
+          uses_8bit = uses_8bit || definition_mentions_8bit(definition);
+          collect_wave_model_needs(definition, wave_needs);
+          if (pixel && !needs_helper) {
             needs_helper = definition_has_cas_loop(definition);
             if (!needs_helper) {
                 definition->traverse_instructions([&](const xir::Instruction *inst) noexcept {
@@ -985,33 +1048,92 @@ bool select_required_shader_model(luisa::compute::Function kernel,
             break;
         }
     }
-    // Wave-size metadata only exists from Shader Model 6.6 on, so a target that
-    // cannot provide 6.6 keeps its floor and never emits the metadata (exactly what
-    // `DxilCodegenContext` decides when it resolves `_wave_size`).
+    // Wave-size metadata only exists from Shader Model 6.6 on, and a ranged
+    // `WaveSize(min, max, preferred)` is a Shader Model 6.8 feature. A
+    // kernel-pinned `allowed_warp_size()` overrides a device default range with
+    // a single lane count, exactly as `DxilCodegenContext` resolves `_wave_size`.
     auto supports_6_6 = target.max_shader_model.at_least(6u, 6u);
+    auto subgroup_config = kernel ? kernel.subgroup_config() : luisa::compute::SubgroupConfig{};
+    auto required_range = subgroup_config.mode == luisa::compute::SubgroupSizeMode::Required &&
+                          subgroup_config.is_range();
+    auto required_preferred_only = subgroup_config.mode == luisa::compute::SubgroupSizeMode::Required &&
+                                   subgroup_config.min_lanes == 0u &&
+                                   subgroup_config.max_lanes == 0u &&
+                                   subgroup_config.preferred_lanes != 0u;
     auto wave_size_requested = xir_kernel->derived_function_tag() == xir::DerivedFunctionTag::KERNEL &&
                                (target.default_wave_size.has_value() ||
-                                (kernel && kernel.allowed_warp_size().has_value()));
-    auto needs_6_6 = uses_int64_atomic ||
-                     ((wave_size_requested || (pixel && needs_helper)) && supports_6_6);
-    auto needs_6_9 = uses_stride1 || (uses_8bit && !target.emulate_8bit);
-    if (needs_6_9) {
-        model = luisa::dxil::ShaderModel::cs(6u, 9u);
-    } else if (needs_6_6 && !model.at_least(6u, 6u)) {
-        model = luisa::dxil::ShaderModel::cs(6u, 6u);
+                                (kernel && (kernel.allowed_warp_size().has_value() ||
+                                            required_range ||
+                                            required_preferred_only)));
+    auto ranged_wave_size = false;
+    if (xir_kernel->derived_function_tag() == xir::DerivedFunctionTag::KERNEL) {
+        if (required_range) {
+            ranged_wave_size = true;
+        } else if (target.default_wave_size.has_value()) {
+            auto const &wave_size = *target.default_wave_size;
+            auto overridden = false;
+            if (kernel) {
+                if (auto allowed = kernel.allowed_warp_size()) {
+                    auto lanes = static_cast<uint32_t>(*allowed);
+                    overridden = luisa::dxil::WaveSize::is_valid_lane_count(lanes) &&
+                                lanes >= target.wave_lane_count_min &&
+                                lanes <= target.wave_lane_count_max &&
+                                supports_6_6;
+                }
+            }
+            ranged_wave_size = !overridden && wave_size.lane_count == 0u &&
+                               wave_size.max_lanes > wave_size.min_lanes;
+        }
     }
-    if (!target.max_shader_model.at_least(model.major, model.minor)) {
-        auto prefix = pixel ? "ps" : xir_kernel->isa<xir::RasterStageFunction>() ? "vs" : "cs";
-        diagnostic = luisa::format(
-            "the reachable shader requires {}_{}_{} ({}), but the selected target "
-            "provides at most {}_{}_{}",
-            prefix, model.major, model.minor,
-            needs_6_9 ? (uses_stride1 ? luisa::string_view{"stride-1 structured buffer"} :
-                                        luisa::string_view{"native 8-bit integers"}) :
-                        luisa::string_view{"SM 6.6 64-bit atomics or wave-size metadata"},
-            prefix, target.max_shader_model.major, target.max_shader_model.minor);
-        return false;
-    }
-    return true;
-}
+      auto needs_6_6 = uses_int64_atomic ||
+                       ((wave_size_requested || (pixel && needs_helper)) && supports_6_6);
+      auto needs_6_8 = ranged_wave_size;
+      auto needs_6_9 = uses_stride1 || (uses_8bit && !target.emulate_8bit);
+      // SM 6.5 `WaveMatch` has no software fallback, so `WARP_MATCH_ANY` always
+      // lifts the required model to 6.5 (and fails closed when the target cannot
+      // provide it). `WaveMultiPrefix*` and `GetGroupWave*` are only emitted when
+      // the target can provide their shader model; otherwise the SM 6.0/portable
+      // fallbacks are used without lifting the model.
+      auto supports_6_5 = target.max_shader_model.at_least(6u, 5u);
+      auto supports_6_10 = target.max_shader_model.at_least(6u, 10u);
+      auto needs_6_5 = wave_needs.wave_match ||
+                       (wave_needs.wave_multi_prefix && supports_6_5);
+      auto needs_6_10 = wave_needs.group_wave_id && supports_6_10;
+      auto model_reason = luisa::string_view{};
+      // Check SM 6.10 before 6.9: 6.10 is the highest shader model and must win
+      // when a kernel needs both a 6.9 feature (stride-1 buffer or native 8-bit)
+      // and the native 6.10 group wave queries.
+      if (needs_6_10 && !model.at_least(6u, 10u)) {
+          model = luisa::dxil::ShaderModel::cs(6u, 10u);
+          model_reason = "SM 6.10 group wave count/index";
+      } else if (needs_6_9 && !model.at_least(6u, 9u)) {
+          model = luisa::dxil::ShaderModel::cs(6u, 9u);
+          model_reason = uses_stride1 ?
+                             luisa::string_view{"stride-1 structured buffer"} :
+                             luisa::string_view{"native 8-bit integers"};
+      } else if (needs_6_8 && !model.at_least(6u, 8u)) {
+          model = luisa::dxil::ShaderModel::cs(6u, 8u);
+          model_reason = "SM 6.8 ranged wave size";
+      } else if (needs_6_6 && !model.at_least(6u, 6u)) {
+          model = luisa::dxil::ShaderModel::cs(6u, 6u);
+          model_reason = "SM 6.6 64-bit atomics or wave-size metadata";
+      } else if (needs_6_5 && !model.at_least(6u, 5u)) {
+          model = luisa::dxil::ShaderModel::cs(6u, 5u);
+          model_reason = "SM 6.5 wave match/multi-prefix";
+      }
+      if (!target.max_shader_model.at_least(model.major, model.minor)) {
+          auto prefix = pixel ? "ps" : xir_kernel->isa<xir::RasterStageFunction>() ? "vs" : "cs";
+          if (model_reason.empty()) {
+              model_reason = "the required shader model";
+          }
+          diagnostic = luisa::format(
+              "the reachable shader requires {}_{}_{} ({}), but the selected target "
+              "provides at most {}_{}_{}",
+              prefix, model.major, model.minor,
+              model_reason,
+              prefix, target.max_shader_model.major, target.max_shader_model.minor);
+          return false;
+      }
+      return true;
+  }
 }// namespace lc::dxil

@@ -131,7 +131,7 @@ public:
     // ---------------------------------------------------------------------
     // Native XIR -> DXIL AOT
     // ---------------------------------------------------------------------
-    // Writes the v8 `XIR_DXIL` artifact for an already compiled result. Returns
+    // Writes the v9 `XIR_DXIL` artifact for an already compiled result. Returns
     // true when the artifact exists after the call (freshly written or already up
     // to date) and false when the compile failed or the write was rejected.
     // Nothing here touches DXC or a shader compiler: the file is produced purely

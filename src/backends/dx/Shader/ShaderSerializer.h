@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <luisa/core/dll_export.h>
 #include <d3dx12.h>
 #include <Shader/Shader.h>
@@ -32,9 +33,10 @@ class RasterShader;
 //
 //   * `LegacyHLSL` (header version 7): the payload carries a DXIL container
 //     produced by DXC from generated HLSL text.
-//   * `XIR_DXIL`    (header version 8): the payload carries a DXIL container
+//   * `XIR_DXIL`    (header version 9): the payload carries a DXIL container
 //     produced by the native XIR -> DXIL compiler, plus the exact codegen ABI
-//     version and the target requirements the container depends on.
+//     version and the target requirements (including the wave-size contract)
+//     the container depends on.
 //
 // The dialect is an explicit field (not an inference from the payload) so a v7
 // artifact is *rejected*, never reinterpreted, by the native reader: silently
@@ -47,12 +49,35 @@ enum class ShaderArtifactDialect : uint32_t {
 };
 
 /// Header version of the native (dialect `XIR_DXIL`) artifact layout.
-static constexpr uint64_t kNativeHeaderVersion = 8ull;
+/// Version 9 adds the packed `NativeWaveSizeMetadata` requirement block.
+static constexpr uint64_t kNativeHeaderVersion = 9ull;
 
 /// Smallest DXIL container the native reader accepts. A real compute container
 /// is far larger; the bound only rejects obviously truncated payloads before the
 /// `DXBC` framing check runs.
 static constexpr uint32_t kMinNativeCodeBytes = 32u;
+
+/// Wave-size contract persisted with one native artifact.
+///
+/// The struct is packed into exactly 8 bytes with no padding, so the artifact
+/// header has the same layout on every compiler/target. `lane_count != 0` is a
+/// fixed single wave size (SM 6.6+ `WaveSize` metadata); otherwise
+/// `min_lanes`/`max_lanes`/`preferred_lanes` describe an SM 6.8+ ranged
+/// `WaveSize(min, max, preferred)` requirement. All-zero means "no wave-size
+/// requirement". `require_full_subgroups` is a 0/1 flag; `reserved` must stay
+/// zero and is validated by the reader.
+struct NativeWaveSizeMetadata {
+    uint8_t lane_count{0u};
+    uint8_t min_lanes{0u};
+    uint8_t max_lanes{0u};
+    uint8_t preferred_lanes{0u};
+    uint8_t require_full_subgroups{0u};
+    uint8_t reserved[3]{0u, 0u, 0u};
+};
+static_assert(std::is_trivially_copyable_v<NativeWaveSizeMetadata>,
+              "the native wave-size metadata is written with memcpy");
+static_assert(sizeof(NativeWaveSizeMetadata) == 8u,
+              "the native wave-size metadata must be exactly 8 packed bytes");
 
 /// The target requirements of one native artifact.
 ///
@@ -60,11 +85,24 @@ static constexpr uint32_t kMinNativeCodeBytes = 32u;
 /// minor`), i.e. `0x65` for Shader Model 6.5 and `0x69` for 6.9, so it can be
 /// compared against `FeatureCheck::highest_shader_model()` without translation.
 /// `required_target_features` is the `lc::dxil::DxilTargetFeatureMask` bit set the
-/// emitted module really depends on.
+/// emitted module really depends on. `required_wave_size` is the exact wave-size
+/// contract (`WaveSize`/`WaveSizeRange` metadata) the module asks for.
 struct NativeShaderArtifactMetadata {
     uint32_t codegen_abi_version{1u};
     uint32_t required_shader_model{0x65u};
     uint64_t required_target_features{0ull};
+    NativeWaveSizeMetadata required_wave_size{};
+};
+
+/// Device wave-size facts a loaded artifact is reconciled against (D-X4).
+///
+/// `wave_ops_supported == false` rejects any artifact that asks for a wave size;
+/// otherwise the requested single size or range must sit inside
+/// `[min_lanes, max_lanes]`, matching the `FeatureCheck` probe of the device.
+struct NativeDeviceWaveSizeLimits {
+    uint32_t min_lanes{0u};
+    uint32_t max_lanes{0u};
+    bool wave_ops_supported{false};
 };
 
 /// The persisted header of a native artifact.
@@ -80,6 +118,7 @@ struct NativeShaderHeader {
     uint32_t requiredShaderModel;
     uint32_t reserved0{0u};
     uint64_t requiredTargetFeatures;
+    NativeWaveSizeMetadata requiredWaveSize;
     vstd::MD5 md5;
     vstd::MD5 typeMD5;
     uint64_t rootSigBytes;
@@ -94,8 +133,12 @@ struct NativeShaderHeader {
 };
 static_assert(std::is_trivially_copyable_v<NativeShaderHeader>,
               "the native artifact header is written with memcpy");
-static_assert(sizeof(NativeShaderHeader) == 120u,
+static_assert(sizeof(NativeShaderHeader) == 128u,
               "the native artifact header layout is part of the on-disk format");
+static_assert(offsetof(NativeShaderHeader, requiredWaveSize) == 32u,
+              "the native wave-size block sits after requiredTargetFeatures");
+static_assert(offsetof(NativeShaderHeader, payloadChecksum) == 120u,
+              "the payload checksum stays the final header field");
 
 /// Everything `ParseNativeArtifact` recovers from one native artifact.
 ///
@@ -203,12 +246,17 @@ public:
     /// shader model outside Shader Model 6.5..6.9 or above
     /// `maxSupportedShaderModel`, a thread-group shape outside the D3D12 limits
     /// (1..1024 x 1..1024 x 1..64 and at most 1024 threads), a feature bit outside
-    /// `supportedTargetFeatures`, a container that is too small or is not a
-    /// self-consistent `DXBC` container carrying at least one `DXIL` part, an empty
-    /// root signature, any section that does not fit inside `bytes` (overflow-safe
-    /// arithmetic), any trailing garbage, a payload checksum mismatch, a
-    /// `checkMD5`/`typeMD5` disagreement, or a persisted `Property`/`SavedArgument`
-    /// whose enum fields are not valid enumerators.
+    /// `supportedTargetFeatures`, a wave-size requirement that is malformed, that
+    /// the device cannot honour (`waveLimits` / shader model), a container that is
+    /// too small or is not a self-consistent `DXBC` container carrying at least one
+    /// `DXIL` part, an empty root signature, any section that does not fit inside
+    /// `bytes` (overflow-safe arithmetic), any trailing garbage, a payload checksum
+    /// mismatch, a `checkMD5`/`typeMD5` disagreement, or a persisted
+    /// `Property`/`SavedArgument` whose enum fields are not valid enumerators.
+    ///
+    /// Every target requirement (shader model, feature mask and wave size) is
+    /// reconciled unconditionally, even when `checkMD5` is empty (`load_shader`
+    /// passes no compile key).
     [[nodiscard]] LC_DX_ARTIFACT_API static bool ParseNativeArtifact(
         vstd::span<std::byte const> bytes,
         vstd::optional<vstd::MD5> const &checkMD5,
@@ -216,7 +264,8 @@ public:
         uint32_t maxSupportedShaderModel,
         uint64_t supportedTargetFeatures,
         ParsedNativeArtifact &out,
-        vstd::string *out_error = nullptr);
+        vstd::string *out_error = nullptr,
+        NativeDeviceWaveSizeLimits waveLimits = {});
 
     /// Reads, validates and instantiates one native artifact: root signature +
     /// compute pipeline state. Returns `nullptr` (never aborts) when the file is

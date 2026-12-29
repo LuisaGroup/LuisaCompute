@@ -148,6 +148,7 @@ public:
     [[nodiscard]] auto const &impl_shared() const & noexcept { return _impl; }
     [[nodiscard]] auto &&impl_shared() && noexcept { return std::move(_impl); }
     [[nodiscard]] auto compute_warp_size() const noexcept { return _impl->compute_warp_size(); }
+    [[nodiscard]] SubgroupCapabilities query_subgroup_capabilities() const noexcept;
     [[nodiscard]] auto compute_max_shared_memory_size() const noexcept {
         return _impl->compute_max_shared_memory_size();
     }
@@ -432,9 +433,7 @@ public:
         return _create<Shader<N, Args...>>(shader_name);
     }
 
-    [[nodiscard]] auto query(luisa::string_view meta_expr) const noexcept {
-        return _impl->query(meta_expr);
-    }
+    [[nodiscard]] luisa::string query(luisa::string_view meta_expr) const noexcept;
 
     // Typed queries use the existing plugin ABI. A schema owns its versioned
     // key and decodes a borrowed reply into an owning result (empty if unknown).

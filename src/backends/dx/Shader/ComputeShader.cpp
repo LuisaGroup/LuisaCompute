@@ -96,6 +96,27 @@ namespace {
     return args;
 }
 
+/// Persisted wave-size contract for one compile result. Codegen only emits
+/// `WaveSize`/`WaveSizeRange` metadata on SM 6.6+, so `result.wave_size` is the
+/// exact requirement the module depends on (`nullopt` = no requirement).
+[[nodiscard]] NativeWaveSizeMetadata native_wave_size_metadata(
+    luisa::optional<luisa::dxil::WaveSize> const &wave_size) noexcept {
+    NativeWaveSizeMetadata metadata{};
+    if (!wave_size.has_value()) { return metadata; }
+    auto const &wave = *wave_size;
+    // `WaveSize::is_valid` bounds every field to a power of two in [4, 128], so
+    // the uint8_t fields can never truncate a valid requirement.
+    if (!wave.is_valid() || wave.lane_count > 0xffu || wave.min_lanes > 0xffu ||
+        wave.max_lanes > 0xffu || wave.preferred_lanes > 0xffu) {
+        return metadata;
+    }
+    metadata.lane_count = static_cast<uint8_t>(wave.lane_count);
+    metadata.min_lanes = static_cast<uint8_t>(wave.min_lanes);
+    metadata.max_lanes = static_cast<uint8_t>(wave.max_lanes);
+    metadata.preferred_lanes = static_cast<uint8_t>(wave.preferred_lanes);
+    return metadata;
+}
+
 /// The target requirements recorded in the artifact for one compile result.
 [[nodiscard]] NativeShaderArtifactMetadata native_artifact_metadata(
     lc::dxil::DxilResult const &result) noexcept {
@@ -106,7 +127,8 @@ namespace {
     return NativeShaderArtifactMetadata{
         .codegen_abi_version = result.codegen_abi_version,
         .required_shader_model = required_model,
-        .required_target_features = static_cast<uint64_t>(result.required_target_features)};
+        .required_target_features = static_cast<uint64_t>(result.required_target_features),
+        .required_wave_size = native_wave_size_metadata(result.wave_size)};
 }
 
 /// Number of bindless descriptor tables the dispatch path has to push.

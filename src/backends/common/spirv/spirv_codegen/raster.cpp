@@ -38,41 +38,131 @@ void decorate_varying(spv::Builder &builder, spv::Id id, RasterInterpolation mod
 
 }// namespace
 
-spv::Id SpirvCodegenEntry::_emit_raster_register(xir::DerivedSpecialRegisterTag tag) noexcept {
-    using Tag = xir::DerivedSpecialRegisterTag;
-    auto builtin = [&](spv::Id &variable, BuiltIn kind, spv::Id type, bool flat) noexcept {
-        if (!variable) {
-            variable = _builder.createVariable(spv::NoPrecision, Storage::Input, type, "raster_input");
-            _builder.addDecoration(variable, Decoration::BuiltIn, static_cast<int32_t>(kind));
-            if (flat) { _builder.addDecoration(variable, Decoration::Flat); }
-            _register_entry_point_interface(variable);
-        }
-        return _builder.createLoad(variable, spv::NoPrecision);
-    };
-    switch (tag) {
-        case Tag::RASTER_OBJECT_ID:
-        case Tag::RASTER_BASE_INSTANCE: {
-            auto zero = _builder.makeUintConstant(0u);
-            auto index = _builder.makeUintConstant(tag == Tag::RASTER_OBJECT_ID ? 0u : 1u);
-            auto ptr = _create_access_chain(Storage::PushConstant, _property_ids.front(), {zero, index});
-            return _builder.createLoad(ptr, spv::NoPrecision);
-        }
-        case Tag::KERNEL_ID: {
-            if (_raster->info.vertex()) { return _builder.makeUintConstant(0u); }
-            _builder.addCapability(spv::Capability::Geometry);
-            auto primitive = builtin(_raster->primitive, BuiltIn::PrimitiveId, _builder.makeIntType(32), true);
-            return _builder.createUnaryOp(Op::OpBitcast, _builder.makeUintType(32), primitive);
-        }
-        case Tag::RASTER_FRONT_FACING:
-            return builtin(_raster->front, BuiltIn::FrontFacing, _builder.makeBoolType(), true);
-        case Tag::RASTER_BARYCENTRICS:
-            _builder.addExtension("SPV_KHR_fragment_shader_barycentric");
-            _builder.addCapability(spv::Capability::FragmentBarycentricKHR);
-            return builtin(_raster->barycentrics, BuiltIn::BaryCoordKHR,
-                           _builder.makeVectorType(_builder.makeFloatType(32), 3), false);
-        default: LUISA_ERROR("Invalid SPIR-V raster special register '{}'.", xir::to_string(tag));
-    }
-}
+  spv::Id SpirvCodegenEntry::_emit_raster_register(xir::DerivedSpecialRegisterTag tag) noexcept {
+      using Tag = xir::DerivedSpecialRegisterTag;
+      auto builtin = [&](spv::Id &variable, BuiltIn kind, spv::Id type, bool flat) noexcept {
+          if (!variable) {
+              variable = _builder.createVariable(spv::NoPrecision, Storage::Input, type, "raster_input");
+              _builder.addDecoration(variable, Decoration::BuiltIn, static_cast<int32_t>(kind));
+              if (flat) { _builder.addDecoration(variable, Decoration::Flat); }
+              _register_entry_point_interface(variable);
+          }
+          return _builder.createLoad(variable, spv::NoPrecision);
+      };
+      auto load_subgroup_size_builtin = [&]() noexcept {
+          auto uint_type = _builder.makeUintType(32u);
+          _require_target_feature(target_feature::subgroup_basic,
+                                  _target_features.subgroup_basic);
+          _builder.addCapability(spv::Capability::GroupNonUniform);
+          return _load_builtin(BuiltIn::SubgroupSize, uint_type);
+      };
+      auto load_lane_mask_builtin = [&](BuiltIn kind) noexcept {
+          _require_target_feature(target_feature::subgroup_basic,
+                                  _target_features.subgroup_basic);
+          _require_target_feature(target_feature::subgroup_ballot,
+                                  _target_features.subgroup_ballot);
+          _builder.addCapability(spv::Capability::GroupNonUniform);
+          _builder.addCapability(spv::Capability::GroupNonUniformBallot);
+          auto uint_type = _builder.makeUintType(32u);
+          auto mask_type = _builder.makeVectorType(uint_type, 4u);
+          auto raw = _load_builtin(kind, mask_type);
+          // SPIR-V leaves bits at or above SubgroupSize unspecified for the
+          // lane-mask builtins. Clear them so unused lanes are always 0, as
+          // required by the cross-backend mask contract.
+          auto bool_type = _builder.makeBoolType();
+          auto size = _load_builtin(BuiltIn::SubgroupSize, uint_type);
+          auto all_ones = _builder.makeUintConstant(0xFFFFFFFFu);
+          auto zero = _builder.makeUintConstant(0u);
+          auto one = _builder.makeUintConstant(1u);
+          std::vector<spv::Id> word_masks;
+          word_masks.reserve(4u);
+          for (auto i = 0u; i < 4u; ++i) {
+              auto low = _builder.makeUintConstant(32u * i);
+              auto high = _builder.makeUintConstant(32u * (i + 1u));
+              auto full = _builder.createBinOp(
+                  spv::Op::OpUGreaterThanEqual, bool_type, size, high);
+              auto remainder = _builder.createBinOp(
+                  spv::Op::OpISub, uint_type, size, low);
+              auto less_than_32 = _builder.createBinOp(
+                  spv::Op::OpULessThan, bool_type, remainder,
+                  _builder.makeUintConstant(32u));
+              auto shift_bits = _builder.createTriOp(
+                  spv::Op::OpSelect, uint_type, less_than_32,
+                  remainder, _builder.makeUintConstant(31u));
+              auto shifted = _builder.createBinOp(
+                  spv::Op::OpShiftLeftLogical, uint_type, one, shift_bits);
+              auto partial = _builder.createBinOp(
+                  spv::Op::OpISub, uint_type, shifted, one);
+              spv::Id word_mask;
+              if (i == 0u) {
+                  word_mask = _builder.createTriOp(
+                      spv::Op::OpSelect, uint_type, full, all_ones, partial);
+              } else {
+                  auto ge = _builder.createBinOp(
+                      spv::Op::OpUGreaterThanEqual, bool_type, size, low);
+                  auto partial_or_zero = _builder.createTriOp(
+                      spv::Op::OpSelect, uint_type, ge, partial, zero);
+                  word_mask = _builder.createTriOp(
+                      spv::Op::OpSelect, uint_type, full, all_ones,
+                      partial_or_zero);
+              }
+              word_masks.emplace_back(word_mask);
+          }
+          auto word_mask_vector =
+              _builder.createCompositeConstruct(mask_type, word_masks);
+          return _builder.createBinOp(
+              spv::Op::OpBitwiseAnd, mask_type, raw, word_mask_vector);
+      };
+      switch (tag) {
+          case Tag::RASTER_OBJECT_ID:
+          case Tag::RASTER_BASE_INSTANCE: {
+              auto zero = _builder.makeUintConstant(0u);
+              auto index = _builder.makeUintConstant(tag == Tag::RASTER_OBJECT_ID ? 0u : 1u);
+              auto ptr = _create_access_chain(Storage::PushConstant, _property_ids.front(), {zero, index});
+              return _builder.createLoad(ptr, spv::NoPrecision);
+          }
+          case Tag::KERNEL_ID: {
+              if (_raster->info.vertex()) { return _builder.makeUintConstant(0u); }
+              _builder.addCapability(spv::Capability::Geometry);
+              auto primitive = builtin(_raster->primitive, BuiltIn::PrimitiveId, _builder.makeIntType(32), true);
+              return _builder.createUnaryOp(Op::OpBitcast, _builder.makeUintType(32), primitive);
+          }
+          case Tag::RASTER_FRONT_FACING:
+              return builtin(_raster->front, BuiltIn::FrontFacing, _builder.makeBoolType(), true);
+          case Tag::RASTER_BARYCENTRICS:
+              _builder.addExtension("SPV_KHR_fragment_shader_barycentric");
+              _builder.addCapability(spv::Capability::FragmentBarycentricKHR);
+              return builtin(_raster->barycentrics, BuiltIn::BaryCoordKHR,
+                             _builder.makeVectorType(_builder.makeFloatType(32), 3), false);
+          case Tag::WARP_LANE_ID: {
+              _require_target_feature(target_feature::subgroup_basic,
+                                      _target_features.subgroup_basic);
+              _builder.addCapability(spv::Capability::GroupNonUniform);
+              return _load_builtin(BuiltIn::SubgroupLocalInvocationId,
+                                   _builder.makeUintType(32u));
+          }
+          case Tag::WARP_SIZE:
+              return load_subgroup_size_builtin();
+          case Tag::WARP_LANE_MASK_EQ:
+              return load_lane_mask_builtin(BuiltIn::SubgroupEqMask);
+          case Tag::WARP_LANE_MASK_GE:
+              return load_lane_mask_builtin(BuiltIn::SubgroupGeMask);
+          case Tag::WARP_LANE_MASK_GT:
+              return load_lane_mask_builtin(BuiltIn::SubgroupGtMask);
+          case Tag::WARP_LANE_MASK_LE:
+              return load_lane_mask_builtin(BuiltIn::SubgroupLeMask);
+          case Tag::WARP_LANE_MASK_LT:
+              return load_lane_mask_builtin(BuiltIn::SubgroupLtMask);
+          case Tag::SUBGROUP_COUNT:
+          case Tag::SUBGROUP_ID:
+              LUISA_ERROR(
+                  "Raster SPIR-V stage cannot read special register '{}': "
+                  "BuiltIn SubgroupId/NumSubgroups is only valid in compute, "
+                  "mesh, and task execution models.",
+                  xir::to_string(tag));
+          default: LUISA_ERROR("Invalid SPIR-V raster special register '{}'.", xir::to_string(tag));
+      }
+  }
 
 void SpirvCodegenEntry::_emit_raster_interface(spv::Function *function) noexcept {
     auto &stage = *_raster;
@@ -234,32 +324,47 @@ void SpirvCodegenEntry::_emit_raster_return(const xir::Value *value) noexcept {
     _builder.makeReturn(false);
 }
 
-void SpirvCodegenEntry::_emit_raster_op(const xir::ThreadGroupInst *inst) noexcept {
-    auto value = _emit_value(inst->operand(0u));
-    if (raster::depth_mode(inst->op()) != raster::Depth::none) {
-        if (!_raster->depth) {
-            // Callable bodies are emitted before the entry. Register this
-            // stage-global output now and attach its modes at the entry.
-            _raster->depth = _builder.createVariable(spv::NoPrecision, Storage::Output, _builder.makeFloatType(32), "depth");
-            _builder.addDecoration(_raster->depth, Decoration::BuiltIn, static_cast<int32_t>(BuiltIn::FragDepth));
-            _register_entry_point_interface(_raster->depth);
-        }
-        auto merge = _raster->info.discard ? _begin_raster_write() : nullptr;
-        _builder.createStore(value, _raster->depth);
-        _end_raster_write(merge);
-        return;
-    }
-    _builder.addCapability(spv::Capability::DerivativeControl);
-    auto op = inst->op() == xir::ThreadGroupOp::RASTER_QUAD_DDX ? Op::OpDPdxFine : Op::OpDPdyFine;
-    // Vulkan derivatives operate on 32-bit components. Keep the DSL's half
-    // quantization on both sides, including the rounding of the difference.
-    auto type = _convert_type(inst->type(), Usage::READ);
-    auto wide = _convert_type(interface_type(inst->type()), Usage::READ);
-    if (type != wide) { value = _builder.createUnaryOp(Op::OpFConvert, wide, value); }
-    auto derivative = _builder.createUnaryOp(op, wide, value);
-    if (type != wide) { derivative = _builder.createUnaryOp(Op::OpFConvert, type, derivative); }
-    _value_map.emplace(inst, derivative);
-}
+  void SpirvCodegenEntry::_emit_raster_op(const xir::ThreadGroupInst *inst) noexcept {
+      auto op = inst->op();
+      if (raster::depth_mode(op) != raster::Depth::none) {
+          auto value = _emit_value(inst->operand(0u));
+          if (!_raster->depth) {
+              // Callable bodies are emitted before the entry. Register this
+              // stage-global output now and attach its modes at the entry.
+              _raster->depth = _builder.createVariable(spv::NoPrecision, Storage::Output, _builder.makeFloatType(32), "depth");
+              _builder.addDecoration(_raster->depth, Decoration::BuiltIn, static_cast<int32_t>(BuiltIn::FragDepth));
+              _register_entry_point_interface(_raster->depth);
+          }
+          auto merge = _raster->info.discard ? _begin_raster_write() : nullptr;
+          _builder.createStore(value, _raster->depth);
+          _end_raster_write(merge);
+          return;
+      }
+      if (op == xir::ThreadGroupOp::RASTER_QUAD_DDX || op == xir::ThreadGroupOp::RASTER_QUAD_DDY) {
+          auto value = _emit_value(inst->operand(0u));
+          _builder.addCapability(spv::Capability::DerivativeControl);
+          auto derivative_op = op == xir::ThreadGroupOp::RASTER_QUAD_DDX ? Op::OpDPdxFine : Op::OpDPdyFine;
+          // Vulkan derivatives operate on 32-bit components. Keep the DSL's half
+          // quantization on both sides, including the rounding of the difference.
+          auto type = _convert_type(inst->type(), Usage::READ);
+          auto wide = _convert_type(interface_type(inst->type()), Usage::READ);
+          if (type != wide) { value = _builder.createUnaryOp(Op::OpFConvert, wide, value); }
+          auto derivative = _builder.createUnaryOp(derivative_op, wide, value);
+          if (type != wide) { derivative = _builder.createUnaryOp(Op::OpFConvert, type, derivative); }
+          _value_map.emplace(inst, derivative);
+          return;
+      }
+      if (raster::is_raster_subgroup_operation(op) ||
+          op == xir::ThreadGroupOp::SHADER_EXECUTION_REORDER) {
+          // Subgroup/quad collectives share the exact compute lowering (and
+          // its capability/target checks); SHADER_EXECUTION_REORDER is the same
+          // optimization-only no-op in every execution model.
+          _emit_thread_group_inst(inst);
+          return;
+      }
+      LUISA_ERROR("Invalid SPIR-V raster thread-group operation '{}'.",
+                  xir::to_string(op));
+  }
 
 bool SpirvCodegenEntry::_defer_raster_projection(const xir::Value *value, spv::Id offset) noexcept {
     if (!xir_codegen::extraction_only(value)) { return false; }

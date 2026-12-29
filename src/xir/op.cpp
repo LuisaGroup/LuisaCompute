@@ -758,6 +758,39 @@ luisa::string_view to_string(ThreadGroupOp op) noexcept {
         case ThreadGroupOp::SPLIT_BARRIER_WAIT: return "split_barrier_wait"sv;
         case ThreadGroupOp::PREFETCH_L2: return "prefetch_l2"sv;
         case ThreadGroupOp::SET_MAX_NREG: return "set_max_nreg"sv;
+        case ThreadGroupOp::WARP_BROADCAST: return "warp_broadcast"sv;
+        case ThreadGroupOp::WARP_SHUFFLE_XOR: return "warp_shuffle_xor"sv;
+        case ThreadGroupOp::WARP_SHUFFLE_UP: return "warp_shuffle_up"sv;
+        case ThreadGroupOp::WARP_SHUFFLE_DOWN: return "warp_shuffle_down"sv;
+        case ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE: return "warp_prefix_count_bits_inclusive"sv;
+        case ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE: return "warp_prefix_sum_inclusive"sv;
+        case ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE: return "warp_prefix_product_inclusive"sv;
+        case ThreadGroupOp::WARP_LAST_ACTIVE_LANE: return "warp_last_active_lane"sv;
+        case ThreadGroupOp::WARP_BALLOT_FIND_MSB: return "warp_ballot_find_msb"sv;
+        case ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT: return "warp_ballot_bit_extract"sv;
+        case ThreadGroupOp::WARP_INVERSE_BALLOT: return "warp_inverse_ballot"sv;
+        case ThreadGroupOp::SYNCHRONIZE_SUBGROUP: return "synchronize_subgroup"sv;
+        case ThreadGroupOp::WARP_MATCH_ANY: return "warp_match_any"sv;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_SUM: return "warp_multi_prefix_sum"sv;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT: return "warp_multi_prefix_product"sv;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND: return "warp_multi_prefix_bit_and"sv;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR: return "warp_multi_prefix_bit_or"sv;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR: return "warp_multi_prefix_bit_xor"sv;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS: return "warp_multi_prefix_count_bits"sv;
+        case ThreadGroupOp::WARP_CLUSTERED_SUM: return "warp_clustered_sum"sv;
+        case ThreadGroupOp::WARP_CLUSTERED_PRODUCT: return "warp_clustered_product"sv;
+        case ThreadGroupOp::WARP_CLUSTERED_MIN: return "warp_clustered_min"sv;
+        case ThreadGroupOp::WARP_CLUSTERED_MAX: return "warp_clustered_max"sv;
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_AND: return "warp_clustered_bit_and"sv;
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_OR: return "warp_clustered_bit_or"sv;
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_XOR: return "warp_clustered_bit_xor"sv;
+        case ThreadGroupOp::QUAD_READ_LANE_AT: return "quad_read_lane_at"sv;
+        case ThreadGroupOp::QUAD_SWAP_X: return "quad_swap_x"sv;
+        case ThreadGroupOp::QUAD_SWAP_Y: return "quad_swap_y"sv;
+        case ThreadGroupOp::QUAD_SWAP_DIAGONAL: return "quad_swap_diagonal"sv;
+        case ThreadGroupOp::QUAD_ALL: return "quad_all"sv;
+        case ThreadGroupOp::QUAD_ANY: return "quad_any"sv;
+        case ThreadGroupOp::WARP_ROTATE: return "warp_rotate"sv;
     }
     LUISA_ERROR_WITH_LOCATION("Unknown thread_group operation (code = {}).", static_cast<uint32_t>(op));
 }
@@ -803,6 +836,39 @@ ThreadGroupOp thread_group_op_from_string(luisa::string_view name) noexcept {
         {"split_barrier_wait"sv, ThreadGroupOp::SPLIT_BARRIER_WAIT},
         {"prefetch_l2"sv, ThreadGroupOp::PREFETCH_L2},
         {"set_max_nreg"sv, ThreadGroupOp::SET_MAX_NREG},
+        {"warp_broadcast"sv, ThreadGroupOp::WARP_BROADCAST},
+        {"warp_shuffle_xor"sv, ThreadGroupOp::WARP_SHUFFLE_XOR},
+        {"warp_shuffle_up"sv, ThreadGroupOp::WARP_SHUFFLE_UP},
+        {"warp_shuffle_down"sv, ThreadGroupOp::WARP_SHUFFLE_DOWN},
+        {"warp_prefix_count_bits_inclusive"sv, ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE},
+        {"warp_prefix_sum_inclusive"sv, ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE},
+        {"warp_prefix_product_inclusive"sv, ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE},
+        {"warp_last_active_lane"sv, ThreadGroupOp::WARP_LAST_ACTIVE_LANE},
+        {"warp_ballot_find_msb"sv, ThreadGroupOp::WARP_BALLOT_FIND_MSB},
+        {"warp_ballot_bit_extract"sv, ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT},
+        {"warp_inverse_ballot"sv, ThreadGroupOp::WARP_INVERSE_BALLOT},
+        {"synchronize_subgroup"sv, ThreadGroupOp::SYNCHRONIZE_SUBGROUP},
+        {"warp_match_any"sv, ThreadGroupOp::WARP_MATCH_ANY},
+        {"warp_multi_prefix_sum"sv, ThreadGroupOp::WARP_MULTI_PREFIX_SUM},
+        {"warp_multi_prefix_product"sv, ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT},
+        {"warp_multi_prefix_bit_and"sv, ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND},
+        {"warp_multi_prefix_bit_or"sv, ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR},
+        {"warp_multi_prefix_bit_xor"sv, ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR},
+        {"warp_multi_prefix_count_bits"sv, ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS},
+        {"warp_clustered_sum"sv, ThreadGroupOp::WARP_CLUSTERED_SUM},
+        {"warp_clustered_product"sv, ThreadGroupOp::WARP_CLUSTERED_PRODUCT},
+        {"warp_clustered_min"sv, ThreadGroupOp::WARP_CLUSTERED_MIN},
+        {"warp_clustered_max"sv, ThreadGroupOp::WARP_CLUSTERED_MAX},
+        {"warp_clustered_bit_and"sv, ThreadGroupOp::WARP_CLUSTERED_BIT_AND},
+        {"warp_clustered_bit_or"sv, ThreadGroupOp::WARP_CLUSTERED_BIT_OR},
+        {"warp_clustered_bit_xor"sv, ThreadGroupOp::WARP_CLUSTERED_BIT_XOR},
+        {"quad_read_lane_at"sv, ThreadGroupOp::QUAD_READ_LANE_AT},
+        {"quad_swap_x"sv, ThreadGroupOp::QUAD_SWAP_X},
+        {"quad_swap_y"sv, ThreadGroupOp::QUAD_SWAP_Y},
+        {"quad_swap_diagonal"sv, ThreadGroupOp::QUAD_SWAP_DIAGONAL},
+        {"quad_all"sv, ThreadGroupOp::QUAD_ALL},
+        {"quad_any"sv, ThreadGroupOp::QUAD_ANY},
+        {"warp_rotate"sv, ThreadGroupOp::WARP_ROTATE},
     };
     auto iter = m.find(name);
     LUISA_ASSERT(iter != m.end(), "Unknown thread_group operation: {}.", name);

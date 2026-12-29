@@ -159,4 +159,19 @@ reconcile_spirv_target_features(
     SpirvTargetFeatureMask emitted_requirements,
     SpirvRasterFeatureMask *raster_requirements = nullptr) noexcept;
 
+// Reconciles capability- and extension-backed v2 subgroup requirements
+// recorded during emission against the final, validated SPIR-V artifact.
+// Non-capability policy bits (subgroup_rotate_clustered,
+// subgroup_uniform_control_flow, maximal_reconvergence, subgroup_clock) remain
+// emission-owned.
+[[nodiscard]] SpirvTargetFeatureMask2
+reconcile_spirv_target_features2(
+    const uint32_t *words, size_t word_count,
+    SpirvTargetFeatureMask2 emitted_requirements2) noexcept;
+
+[[nodiscard]] SpirvTargetFeatureMask2
+reconcile_spirv_target_features2(
+    luisa::span<const luisa::span<const uint32_t>> modules,
+    SpirvTargetFeatureMask2 emitted_requirements2) noexcept;
+
 }// namespace lc::spirv

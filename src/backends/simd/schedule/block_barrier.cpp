@@ -13,54 +13,76 @@ namespace luisa::compute::simd::schedule {
 
 namespace {
 
-[[nodiscard]] bool is_block_barrier(
-    const xir::Instruction *instruction) noexcept {
-    return instruction != nullptr &&
-           instruction->isa<xir::ThreadGroupInst>() &&
-           static_cast<const xir::ThreadGroupInst *>(instruction)->op() ==
-               xir::ThreadGroupOp::SYNCHRONIZE_BLOCK;
-}
+  [[nodiscard]] bool is_block_barrier(
+      const xir::Instruction *instruction) noexcept {
+      return instruction != nullptr &&
+             instruction->isa<xir::ThreadGroupInst>() &&
+             static_cast<const xir::ThreadGroupInst *>(instruction)->op() ==
+                 xir::ThreadGroupOp::SYNCHRONIZE_BLOCK;
+  }
 
-}// namespace
+  [[nodiscard]] bool is_subgroup_barrier(
+      const xir::Instruction *instruction) noexcept {
+      return instruction != nullptr &&
+             instruction->isa<xir::ThreadGroupInst>() &&
+             static_cast<const xir::ThreadGroupInst *>(instruction)->op() ==
+                 xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP;
+  }
 
-BlockBarrierCanonicalizationResult canonicalize_block_barriers(
-    xir::Function *function) noexcept {
-    BlockBarrierCanonicalizationResult result;
-    if (function == nullptr || function->definition() == nullptr ||
-        function->definition()->body_block() == nullptr) {
-        result.error =
-            "block-barrier canonicalization requires a function body";
-        return result;
-    }
+  [[nodiscard]] bool is_barrier_like(
+      const xir::Instruction *instruction) noexcept {
+      return is_block_barrier(instruction) ||
+             is_subgroup_barrier(instruction);
+  }
 
-    std::vector<xir::BasicBlock *> blocks;
-    function->definition()->traverse_basic_blocks(
-        [&](xir::BasicBlock *block) noexcept {
-            blocks.emplace_back(block);
-        });
-    xir::XIRBuilder builder;
-    for (auto block_index = size_t{0u};
-         block_index < blocks.size(); block_index++) {
-        auto *block = blocks[block_index];
-        std::vector<xir::Instruction *> instructions;
-        for (auto *instruction : block->instructions()) {
-            instructions.emplace_back(instruction);
-        }
-        auto barrier_index = instructions.size();
-        for (auto i = size_t{0u}; i < instructions.size(); i++) {
-            if (is_block_barrier(instructions[i])) {
-                barrier_index = i;
-                break;
-            }
-        }
-        if (barrier_index == instructions.size()) { continue; }
-        result.barrier_count++;
-        if (!block->is_terminated() || instructions.empty() ||
-            instructions.back() != block->terminator()) {
-            result.error =
-                "block barrier appears in an unterminated XIR block";
-            return result;
-        }
+  }// namespace
+
+  BlockBarrierCanonicalizationResult canonicalize_block_barriers(
+      xir::Function *function) noexcept {
+      BlockBarrierCanonicalizationResult result;
+      if (function == nullptr || function->definition() == nullptr ||
+          function->definition()->body_block() == nullptr) {
+          result.error =
+              "block-barrier canonicalization requires a function body";
+          return result;
+      }
+
+      std::vector<xir::BasicBlock *> blocks;
+      function->definition()->traverse_basic_blocks(
+          [&](xir::BasicBlock *block) noexcept {
+              blocks.emplace_back(block);
+          });
+      xir::XIRBuilder builder;
+      for (auto block_index = size_t{0u};
+           block_index < blocks.size(); block_index++) {
+          auto *block = blocks[block_index];
+          std::vector<xir::Instruction *> instructions;
+          for (auto *instruction : block->instructions()) {
+              instructions.emplace_back(instruction);
+          }
+          auto barrier_index = instructions.size();
+          for (auto i = size_t{0u}; i < instructions.size(); i++) {
+              if (is_barrier_like(instructions[i])) {
+                  barrier_index = i;
+                  break;
+              }
+          }
+          if (barrier_index == instructions.size()) { continue; }
+          auto barrier_is_block = is_block_barrier(instructions[barrier_index]);
+          if (barrier_is_block) {
+              result.barrier_count++;
+          } else {
+              // Packet-level subgroup synchronization: isolate the marker from
+              // speculative rewrites, but never convert it into a cooperative
+              // block barrier terminator.
+              result.subgroup_barrier_count++;
+          }
+          if (!block->is_terminated() || instructions.empty() ||
+              instructions.back() != block->terminator()) {
+              result.error =
+                  "barrier appears in an unterminated XIR block";
+              return result;
+          }
         // Schedule lowering models a barrier as a suspension terminator with
         // one unconditional resume edge. A barrier immediately before return
         // (or any other non-branch terminator) is not canonical yet: move the

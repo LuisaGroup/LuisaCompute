@@ -770,6 +770,79 @@ LUISA_AST_API void check_builtin_call_valid(CallOp op, const Type *return_type, 
             }
             break;
         }
+        case CallOp::WARP_CLUSTERED_SUM:
+        case CallOp::WARP_CLUSTERED_PRODUCT:
+        case CallOp::WARP_CLUSTERED_MIN:
+        case CallOp::WARP_CLUSTERED_MAX:
+        case CallOp::WARP_CLUSTERED_BIT_AND:
+        case CallOp::WARP_CLUSTERED_BIT_OR:
+        case CallOp::WARP_CLUSTERED_BIT_XOR: {
+            // Clustered reductions need a compile-time power-of-two cluster size.
+            auto *value_type = args.size() == 2u ? args[0]->type() : nullptr;
+            auto *cluster_type = args.size() == 2u ? args[1]->type() : nullptr;
+            if (!(value_type != nullptr && return_type == value_type &&
+                  value_type->is_scalar_or_vector() &&
+                  !value_type->is_bool_or_bool_vector() &&
+                  cluster_type != nullptr && cluster_type->is_uint32() &&
+                  args[1]->tag() == Expression::Tag::LITERAL)) [[unlikely]] {
+                LUISA_ERROR(
+                    "WARP_CLUSTERED_* expects (value, literal uint cluster_size) "
+                    "and returns the value type.");
+            }
+            auto cluster_size_literal = static_cast<const LiteralExpr *>(args[1])->value();
+            if (!luisa::holds_alternative<uint>(cluster_size_literal)) [[unlikely]] {
+                LUISA_ERROR("WARP_CLUSTERED_* expects a uint cluster_size literal.");
+            }
+            auto cluster_size = luisa::get<uint>(cluster_size_literal);
+            if (cluster_size < 1u || cluster_size > 128u ||
+                (cluster_size & (cluster_size - 1u)) != 0u) [[unlikely]] {
+                LUISA_ERROR(
+                    "WARP_CLUSTERED_* cluster size {} must be a power of two in [1, 128].",
+                    cluster_size);
+            }
+            break;
+        }
+        case CallOp::WARP_ROTATE: {
+            // Rotate accepts an optional compile-time power-of-two cluster size
+            // (0 means full-subgroup rotation).
+            auto *value_type = args.size() >= 2u ? args[0]->type() : nullptr;
+            auto valid = (args.size() == 2u || args.size() == 3u) &&
+                         value_type != nullptr && return_type == value_type &&
+                         (value_type->is_scalar() || value_type->is_vector() ||
+                          value_type->is_matrix()) &&
+                         args[1]->type() != nullptr && args[1]->type()->is_uint32();
+            if (!valid) [[unlikely]] {
+                LUISA_ERROR(
+                    "WARP_ROTATE expects (value, uint delta[, literal uint cluster_size]) "
+                    "and returns the value type.");
+            }
+            if (args.size() == 3u) {
+                auto *cluster_type = args[2]->type();
+                if (!(cluster_type != nullptr && cluster_type->is_uint32() &&
+                      args[2]->tag() == Expression::Tag::LITERAL)) [[unlikely]] {
+                    LUISA_ERROR("WARP_ROTATE cluster_size must be a literal uint.");
+                }
+                auto cluster_size_literal = static_cast<const LiteralExpr *>(args[2])->value();
+                if (!luisa::holds_alternative<uint>(cluster_size_literal)) [[unlikely]] {
+                    LUISA_ERROR("WARP_ROTATE cluster_size must be a uint literal.");
+                }
+                auto cluster_size = luisa::get<uint>(cluster_size_literal);
+                if (!(cluster_size == 0u ||
+                      (cluster_size >= 1u && cluster_size <= 128u &&
+                       (cluster_size & (cluster_size - 1u)) == 0u))) [[unlikely]] {
+                    LUISA_ERROR(
+                        "WARP_ROTATE cluster size {} must be 0 or a power of two in [1, 128].",
+                        cluster_size);
+                }
+            }
+            break;
+        }
+        case CallOp::SYNCHRONIZE_SUBGROUP: {
+            if (!(return_type == Type::of<void>() && args.empty())) [[unlikely]] {
+                LUISA_ERROR("SYNCHRONIZE_SUBGROUP expects no arguments and returns void.");
+            }
+            break;
+        }
         default: break;
     }
 }

@@ -139,6 +139,18 @@ struct SpirvTargetFeatures {
     bool vertex_pipeline_stores_and_atomics{false};
     bool fragment_stores_and_atomics{false};
     bool shader_demote_to_helper_invocation{false};
+    // Second persistent mask (SpirvTargetFeatureMask2): subgroup operations
+    // and execution-mode policies that have no bit left in the v1 mask.
+    bool subgroup_shuffle_relative{false};
+    bool subgroup_clustered{false};
+    bool subgroup_quad{false};
+    bool subgroup_rotate{false};
+    bool subgroup_rotate_clustered{false};
+    bool subgroup_quad_control{false};
+    bool subgroup_uniform_control_flow{false};
+    bool maximal_reconvergence{false};
+    bool subgroup_clock{false};
+    bool subgroup_partitioned_ext{false};
     SpirvBufferFloat32AtomicRmwPolicy buffer_float32_atomic_rmw_policy{
         SpirvBufferFloat32AtomicRmwPolicy::NATIVE_IF_SUPPORTED};
     // Default to the contract-preserving portable sequence; see SpirvRoundPolicy.
@@ -270,6 +282,77 @@ struct SpirvTargetFeatures {
                (vertex_pipeline_stores_and_atomics ? raster_feature::kVertexPipelineStoresAndAtomics : 0u) |
                (fragment_stores_and_atomics ? raster_feature::kFragmentStoresAndAtomics : 0u) |
                (shader_demote_to_helper_invocation ? raster_feature::kShaderDemoteToHelperInvocation : 0u);
+    }
+
+    [[nodiscard]] constexpr SpirvTargetFeatureMask2 enabled_mask2() const noexcept {
+        SpirvTargetFeatureMask2 mask{};
+        auto enable = [&mask](bool enabled,
+                              SpirvTargetFeatureMask2 bit) noexcept {
+            if (enabled) { mask |= bit; }
+        };
+        enable(subgroup_shuffle_relative,
+               target_feature_v2::subgroup_shuffle_relative);
+        enable(subgroup_clustered,
+               target_feature_v2::subgroup_clustered);
+        enable(subgroup_quad,
+               target_feature_v2::subgroup_quad);
+        enable(subgroup_rotate,
+               target_feature_v2::subgroup_rotate);
+        enable(subgroup_rotate_clustered,
+               target_feature_v2::subgroup_rotate_clustered);
+        enable(subgroup_quad_control,
+               target_feature_v2::subgroup_quad_control);
+        enable(subgroup_uniform_control_flow,
+               target_feature_v2::subgroup_uniform_control_flow);
+        enable(maximal_reconvergence,
+               target_feature_v2::maximal_reconvergence);
+        enable(subgroup_clock,
+               target_feature_v2::subgroup_clock);
+        enable(subgroup_partitioned_ext,
+               target_feature_v2::subgroup_partitioned_ext);
+        return mask;
+    }
+
+    constexpr void apply_enabled_mask2(
+        SpirvTargetFeatureMask2 mask) noexcept {
+        auto has = [mask](SpirvTargetFeatureMask2 bit) noexcept {
+            return (mask & bit) != 0u;
+        };
+        subgroup_shuffle_relative =
+            has(target_feature_v2::subgroup_shuffle_relative);
+        subgroup_clustered =
+            has(target_feature_v2::subgroup_clustered);
+        subgroup_quad =
+            has(target_feature_v2::subgroup_quad);
+        subgroup_rotate =
+            has(target_feature_v2::subgroup_rotate);
+        subgroup_rotate_clustered =
+            has(target_feature_v2::subgroup_rotate_clustered);
+        subgroup_quad_control =
+            has(target_feature_v2::subgroup_quad_control);
+        subgroup_uniform_control_flow =
+            has(target_feature_v2::subgroup_uniform_control_flow);
+        maximal_reconvergence =
+            has(target_feature_v2::maximal_reconvergence);
+        subgroup_clock =
+            has(target_feature_v2::subgroup_clock);
+        subgroup_partitioned_ext =
+            has(target_feature_v2::subgroup_partitioned_ext);
+    }
+
+    [[nodiscard]] static constexpr SpirvTargetFeatures from_enabled_mask2(
+        SpirvTargetFeatureMask2 mask2) noexcept {
+        SpirvTargetFeatures features{};
+        features.apply_enabled_mask2(mask2);
+        return features;
+    }
+
+    [[nodiscard]] static constexpr SpirvTargetFeatures from_enabled_mask(
+        SpirvTargetFeatureMask mask, SpirvRasterFeatureMask raster,
+        SpirvTargetFeatureMask2 mask2) noexcept {
+        auto features = from_enabled_mask(mask, raster);
+        features.apply_enabled_mask2(mask2);
+        return features;
     }
 
     [[nodiscard]] static constexpr SpirvTargetFeatures from_enabled_mask(

@@ -235,6 +235,51 @@ void restore_structured_codegen_boundary(Module *module) {
     expect(dialect.succeeded());
 }
 
+[[nodiscard]] size_t count_call_instructions(xir::Module *module) noexcept {
+    auto count = size_t{0u};
+    for (auto *function : module->function_list()) {
+        if (auto *definition = function->definition()) {
+            definition->traverse_instructions(
+                [&](Instruction *instruction) noexcept {
+                    count += instruction->isa<CallInst>() ? 1u : 0u;
+                });
+        }
+    }
+    return count;
+}
+
+[[nodiscard]] auto make_early_exit_pointer_module(bool with_convergent_op) {
+    Callable update = [](UInt &value, UInt selector) noexcept {
+        $if (selector == 0u) {
+            value = 11u;
+            $return();
+        };
+        $if (selector == 1u) {
+            value += 7u;
+            $return();
+        };
+        value = 29u;
+    };
+    Kernel1D kernel = [&update, with_convergent_op](
+                          BufferUInt output, UInt selector) noexcept {
+        Var<std::array<uint32_t, 2u>> values;
+        values[0u] = 3u;
+        values[1u] = 5u;
+        update(values[1u], selector);
+        if (with_convergent_op) {
+            output.write(0u, warp_active_sum(values[1u]));
+        } else {
+            output.write(0u, values[1u]);
+        }
+    };
+    auto module = ast_to_xir_translate(
+        kernel.function()->function(), {});
+    auto destructured =
+        destructure_cfg_pass_run_on_module(module.get());
+    expect(destructured.succeeded());
+    return module;
+}
+
 }// namespace
 
 int main(int argc, char *argv[]) {
@@ -1538,5 +1583,95 @@ int main(int argc, char *argv[]) {
                second.orphan_switch);
         expect(first_call->is_linked());
         expect(second_call->is_linked());
+    };
+
+    // V5/D5 regression: `legalize_spirv_pointer_arguments` must default to
+    // `preserve_invocation_convergence = true`. A multi-block early-exit
+    // pointer callee must not be inlined into a caller that executes WARP_*
+    // collectives, because cloning the early return would turn the post-call
+    // warp operation into a per-invocation conditional region.
+    "spirv_pointer_legalization_defaults_to_convergence_preserving_inline"_test = [] {
+        // 1. Default argument with a convergent caller fails closed.
+        {
+            auto module = make_early_exit_pointer_module(true);
+            expect(eq(count_call_instructions(module.get()), 1u));
+            auto result =
+                lc::spirv::legalize_spirv_pointer_arguments(module.get());
+            expect(!result.succeeded());
+            expect(result.status ==
+                   lc::spirv::SpirvPointerLegalizationStatus::
+                       INLINE_RETRY_FAILED);
+            expect(eq(result.planned_pointer_call_count, 1u));
+            expect(eq(result.inline_info.inlined_call_count, 0u));
+            expect(eq(result.inline_info.skipped_convergence_call_count, 1u));
+            expect(eq(result.remaining_pointer_call_count, 1u));
+            expect(result.diagnostic.find("invocation convergence") !=
+                   luisa::string::npos)
+                << result.diagnostic;
+            expect(eq(count_call_instructions(module.get()), 1u))
+                << "the call site must be preserved as a reconvergence point";
+        }
+        // 2. Passing true explicitly produces the same fail-closed verdict.
+        {
+            auto module = make_early_exit_pointer_module(true);
+            auto result = lc::spirv::legalize_spirv_pointer_arguments(
+                module.get(), true);
+            expect(!result.succeeded());
+            expect(eq(result.inline_info.inlined_call_count, 0u));
+            expect(eq(result.inline_info.skipped_convergence_call_count, 1u));
+            expect(eq(count_call_instructions(module.get()), 1u));
+        }
+        // 3. The legacy opt-out still inlines the early-exit callee.
+        {
+            auto module = make_early_exit_pointer_module(true);
+            auto result = lc::spirv::legalize_spirv_pointer_arguments(
+                module.get(), false);
+            expect(result.succeeded()) << result.diagnostic;
+            expect(eq(result.planned_pointer_call_count, 1u));
+            expect(eq(result.inline_info.inlined_call_count, 1u));
+            expect(eq(result.inline_info.skipped_convergence_call_count, 0u));
+            expect(eq(result.remaining_pointer_call_count, 0u));
+            expect(eq(count_call_instructions(module.get()), 0u));
+            expect(xir_verify_module(module.get()).succeeded());
+        }
+        // 4. Without a convergence-sensitive operation the default still
+        //    inlines the same multi-block early-exit pointer callee.
+        {
+            auto module = make_early_exit_pointer_module(false);
+            auto result =
+                lc::spirv::legalize_spirv_pointer_arguments(module.get());
+            expect(result.succeeded()) << result.diagnostic;
+            expect(eq(result.planned_pointer_call_count, 1u));
+            expect(eq(result.inline_info.inlined_call_count, 1u));
+            expect(eq(result.inline_info.skipped_convergence_call_count, 0u));
+            expect(eq(result.remaining_pointer_call_count, 0u));
+            expect(xir_verify_module(module.get()).succeeded());
+        }
+        // 5. A single-block pointer callee alongside WARP_* is unaffected.
+        {
+            Callable update = [](UInt &value) noexcept {
+                value += 1u;
+            };
+            Kernel1D kernel = [&update](BufferUInt output) noexcept {
+                Var<std::array<uint32_t, 2u>> values;
+                values[0u] = 3u;
+                values[1u] = 5u;
+                update(values[1u]);
+                output.write(0u, warp_active_sum(values[1u]));
+            };
+            auto module = ast_to_xir_translate(
+                kernel.function()->function(), {});
+            auto destructured =
+                destructure_cfg_pass_run_on_module(module.get());
+            expect(destructured.succeeded());
+            auto result =
+                lc::spirv::legalize_spirv_pointer_arguments(module.get());
+            expect(result.succeeded()) << result.diagnostic;
+            expect(eq(result.planned_pointer_call_count, 1u));
+            expect(eq(result.inline_info.inlined_call_count, 1u));
+            expect(eq(result.inline_info.skipped_convergence_call_count, 0u));
+            expect(eq(result.remaining_pointer_call_count, 0u));
+            expect(xir_verify_module(module.get()).succeeded());
+        }
     };
 }

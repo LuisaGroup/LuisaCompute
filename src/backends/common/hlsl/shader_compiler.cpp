@@ -387,6 +387,13 @@ namespace {
     return passes;
 }
 
+[[nodiscard]] constexpr bool shader_model_supports_wave_size_range(uint shader_model) noexcept {
+    // Luisa's packed shader-model encoding is `major * 10 + minor` (65 == 6.5).
+    auto major = shader_model / 10u;
+    auto minor = shader_model % 10u;
+    return major > 6u || (major == 6u && minor >= 8u);
+}
+
 [[nodiscard]] uint32_t parse_entry_wave_size(std::string_view code) noexcept {
     constexpr std::string_view kPrefix = "[WaveSize(";
     const size_t pos = code.rfind(kPrefix);
@@ -414,7 +421,7 @@ struct WaveSizePatchResult {
 };
 
 [[nodiscard]] WaveSizePatchResult inject_dxil_entry_wave_size(
-    std::string_view ir, uint32_t wave_size) {
+    std::string_view ir, uint32_t wave_size, bool ranged) {
     WaveSizePatchResult res;
     constexpr std::string_view kEntryDecl = "\n!dx.entryPoints = !{!";
     const size_t ep_decl = ir.rfind(kEntryDecl);
@@ -492,12 +499,15 @@ struct WaveSizePatchResult {
         }
         res.patched_ir.append("!");
         res.patched_ir.append(std::to_string(props_id));
-        res.patched_ir.append(" = !{i32 11, !");
+        res.patched_ir.append(ranged ? " = !{i32 23, !" : " = !{i32 11, !");
         res.patched_ir.append(std::to_string(wave_id));
         res.patched_ir.append("}\n!");
         res.patched_ir.append(std::to_string(wave_id));
         res.patched_ir.append(" = !{i32 ");
         res.patched_ir.append(std::to_string(wave_size));
+        if (ranged) {
+            res.patched_ir.append(", i32 0, i32 0");
+        }
         res.patched_ir.append("}\n");
         res.ok = true;
         return res;
@@ -536,7 +546,7 @@ struct WaveSizePatchResult {
     const size_t insert_pos = props_line_start + props_close;
     res.patched_ir.reserve(ir.size() + 64u);
     res.patched_ir.append(ir.substr(0u, insert_pos));
-    res.patched_ir.append(", i32 11, !");
+    res.patched_ir.append(ranged ? ", i32 23, !" : ", i32 11, !");
     res.patched_ir.append(std::to_string(wave_id));
     res.patched_ir.append(ir.substr(insert_pos));
     if (!res.patched_ir.empty() && res.patched_ir.back() != '\n') {
@@ -546,6 +556,9 @@ struct WaveSizePatchResult {
     res.patched_ir.append(std::to_string(wave_id));
     res.patched_ir.append(" = !{i32 ");
     res.patched_ir.append(std::to_string(wave_size));
+    if (ranged) {
+        res.patched_ir.append(", i32 0, i32 0");
+    }
     res.patched_ir.append("}\n");
     res.ok = true;
     return res;
@@ -712,7 +725,7 @@ struct BitcodeAbbrevOp {
 // length words and appending new metadata nodes to !dx.entryPoints without
 // shifting any existing value or metadata IDs.
 [[nodiscard]] WaveSizeBitcodePatchResult inject_dxil_entry_wave_size_bitcode(
-    std::span<const uint8_t> bc, uint32_t wave_size) {
+    std::span<const uint8_t> bc, uint32_t wave_size, bool ranged) {
     WaveSizeBitcodePatchResult res;
     if (bc.size() < 12u || (bc.size() & 3u) != 0u) {
         return res;
@@ -840,6 +853,8 @@ struct BitcodeAbbrevOp {
 
     uint64_t total_md_count = 0u;
     uint64_t existing_md_val_11 = UINT64_MAX;
+    uint64_t existing_md_val_23 = UINT64_MAX;
+    uint64_t existing_md_val_0 = UINT64_MAX;
     uint64_t existing_md_val_wave = UINT64_MAX;
     std::unordered_map<uint64_t, int64_t> md_id_to_i32;
     std::unordered_map<uint64_t, std::vector<uint64_t>> md_nodes;
@@ -1010,6 +1025,12 @@ struct BitcodeAbbrevOp {
                             if (it->second == 11 && existing_md_val_11 == UINT64_MAX) {
                                 existing_md_val_11 = md_id;
                             }
+                            if (it->second == 23 && existing_md_val_23 == UINT64_MAX) {
+                                existing_md_val_23 = md_id;
+                            }
+                            if (it->second == 0 && existing_md_val_0 == UINT64_MAX) {
+                                existing_md_val_0 = md_id;
+                            }
                             if (it->second == static_cast<int64_t>(wave_size) &&
                                 existing_md_val_wave == UINT64_MAX) {
                                 existing_md_val_wave = md_id;
@@ -1121,9 +1142,18 @@ struct BitcodeAbbrevOp {
         }
     }
 
-    auto val11_it = i32_val_to_id.find(11);
+    auto val_tag_it = i32_val_to_id.find(ranged ? 23 : 11);
     auto valw_it = i32_val_to_id.find(static_cast<int64_t>(wave_size));
-    if (val11_it == i32_val_to_id.end() || valw_it == i32_val_to_id.end()) {
+    auto val0_it = i32_val_to_id.end();
+    if (ranged) {
+        val0_it = i32_val_to_id.find(0);
+        if (val0_it == i32_val_to_id.end()) {
+            // Constant 0 is not in CONSTANTS_BLOCK; caller falls back to text IR
+            // assembly, which can encode the tag 23 tuple inline.
+            return res;
+        }
+    }
+    if (val_tag_it == i32_val_to_id.end() || valw_it == i32_val_to_id.end()) {
         // Constants not present in CONSTANTS_BLOCK (only on minimal shaders);
         // caller falls back to text IR assembly.
         return res;
@@ -1137,10 +1167,10 @@ struct BitcodeAbbrevOp {
                  ep_info.end_block_start_bit - ep_info.ep_named_end_bit);
 
     uint64_t next_md = total_md_count;
-    uint64_t md_11 = existing_md_val_11;
-    if (md_11 == UINT64_MAX) {
-        md_11 = next_md++;
-        const uint64_t ops_arr[2] = {i32_tid, val11_it->second};
+    uint64_t md_tag = ranged ? existing_md_val_23 : existing_md_val_11;
+    if (md_tag == UINT64_MAX) {
+        md_tag = next_md++;
+        const uint64_t ops_arr[2] = {i32_tid, val_tag_it->second};
         bw.write_unabbrev(ep_info.aw, 2u, ops_arr);
     }
     uint64_t md_wave = existing_md_val_wave;
@@ -1149,12 +1179,24 @@ struct BitcodeAbbrevOp {
         const uint64_t ops_arr[2] = {i32_tid, valw_it->second};
         bw.write_unabbrev(ep_info.aw, 2u, ops_arr);
     }
+    uint64_t md_zero = UINT64_MAX;
+    if (ranged) {
+        md_zero = existing_md_val_0;
+        if (md_zero == UINT64_MAX) {
+            md_zero = next_md++;
+            const uint64_t ops_arr[2] = {i32_tid, val0_it->second};
+            bw.write_unabbrev(ep_info.aw, 2u, ops_arr);
+        }
+    }
     const uint64_t md_wave_tuple = next_md++;
-    {
+    if (ranged) {
+        const uint64_t ops_arr[3] = {md_wave + 1u, md_zero + 1u, md_zero + 1u};
+        bw.write_unabbrev(ep_info.aw, 3u, ops_arr);
+    } else {
         const uint64_t ops_arr[1] = {md_wave + 1u};
         bw.write_unabbrev(ep_info.aw, 3u, ops_arr);
     }
-    props_ops.push_back(md_11 + 1u);
+    props_ops.push_back(md_tag + 1u);
     props_ops.push_back(md_wave_tuple + 1u);
     const uint64_t md_new_props = next_md++;
     bw.write_unabbrev(ep_info.aw, 3u, props_ops);
@@ -1203,6 +1245,7 @@ struct BitcodeAbbrevOp {
 std::optional<CompileResult> ShaderCompiler::_try_compile_large_dxil_fast(
     vstd::string_view code,
     vstd::wstring_view profile,
+    uint shaderModel,
     vstd::span<LPCWSTR> base_args,
     IDxcIncludeHandler *include_handler) const {
     if (compiler_module.dxc_create_instance == nullptr ||
@@ -1318,11 +1361,14 @@ std::optional<CompileResult> ShaderCompiler::_try_compile_large_dxil_fast(
     ComUniquePtr<IDxcBlobEncoding> patched_ir_blob;
     if (const uint32_t wave_size = parse_entry_wave_size({code.data(), code.size()});
         wave_size != 0u) {
-        bool preserved = false;
-        std::span<const uint8_t> opt_bytes{
-            static_cast<const uint8_t *>(opt_blob->GetBufferPointer()),
-            opt_blob->GetBufferSize()};
-        auto bc_patch = inject_dxil_entry_wave_size_bitcode(opt_bytes, wave_size);
+          const bool ranged_wave_size =
+              shader_model_supports_wave_size_range(shaderModel);
+          bool preserved = false;
+          std::span<const uint8_t> opt_bytes{
+              static_cast<const uint8_t *>(opt_blob->GetBufferPointer()),
+              opt_blob->GetBufferSize()};
+          auto bc_patch = inject_dxil_entry_wave_size_bitcode(
+              opt_bytes, wave_size, ranged_wave_size);
         if (bc_patch.ok) {
             if (bc_patch.already_present) {
                 preserved = true;
@@ -1353,7 +1399,8 @@ std::optional<CompileResult> ShaderCompiler::_try_compile_large_dxil_fast(
                     std::string_view ir_view{
                         static_cast<char const *>(dis_txt->GetBufferPointer()),
                         dis_txt->GetBufferSize()};
-                    auto patch = inject_dxil_entry_wave_size(ir_view, wave_size);
+                                          auto patch = inject_dxil_entry_wave_size(
+                          ir_view, wave_size, ranged_wave_size);
                     if (patch.ok) {
                         if (patch.already_present) {
                             preserved = true;
@@ -1464,16 +1511,16 @@ CompileResult ShaderCompiler::_compile_with_profile(
     }
     if (!spirv && optimize && !debug && profile.starts_with(L"cs_") &&
         code.size() >= large_dxil_fast_opt_threshold()) {
-        if (include_dirs.empty()) {
-            if (auto fast = _try_compile_large_dxil_fast(code, profile, args, nullptr)) {
-                return std::move(*fast);
-            }
-        } else {
-            FileSystemIncludeHandler handler{utils(), include_dirs};
-            if (auto fast = _try_compile_large_dxil_fast(code, profile, args, &handler)) {
-                return std::move(*fast);
-            }
-        }
+      if (include_dirs.empty()) {
+          if (auto fast = _try_compile_large_dxil_fast(code, profile, shaderModel, args, nullptr)) {
+              return std::move(*fast);
+          }
+      } else {
+          FileSystemIncludeHandler handler{utils(), include_dirs};
+          if (auto fast = _try_compile_large_dxil_fast(code, profile, shaderModel, args, &handler)) {
+              return std::move(*fast);
+          }
+      }
     }
     if (spirv && spirv_fcgl) {
         // Emit unlegalized SPIR-V directly so the caller can run SPIRV-Tools

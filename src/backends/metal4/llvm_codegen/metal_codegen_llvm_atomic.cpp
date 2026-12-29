@@ -418,6 +418,44 @@ llvm::Value *MetalCodegenLLVMImpl::_translate_thread_group(
             call->setConvergent();
             return nullptr;
         }
+        // Appended subgroup/warp operations: fail closed until a macOS
+        // verification host is available.
+        case xir::ThreadGroupOp::WARP_BROADCAST: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_SHUFFLE_XOR: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_SHUFFLE_UP: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_LAST_ACTIVE_LANE: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_INVERSE_BALLOT: [[fallthrough]];
+        case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MATCH_ANY: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_SUM: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_MIN: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_MAX: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_READ_LANE_AT: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_SWAP_X: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_SWAP_Y: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_ALL: [[fallthrough]];
+        case xir::ThreadGroupOp::QUAD_ANY: [[fallthrough]];
+        case xir::ThreadGroupOp::WARP_ROTATE:
+            LUISA_NOT_IMPLEMENTED(
+                "Subgroup operation '{}' is not yet implemented on Metal AIR (no macOS verification host available for verification).",
+                xir::to_string(inst->op()));
         case xir::ThreadGroupOp::PREFETCH_L2: [[fallthrough]];
         case xir::ThreadGroupOp::SET_MAX_NREG:
             // CUDA-only inline-PTX hardware hints; preflight rejects them

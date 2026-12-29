@@ -120,7 +120,8 @@ public:
     // ([WaveSize(32)]), prefer Wave32 as the default compute warp size so
     // warp-size-specialized kernels and small threadgroups use full 32-lane waves.
     [[nodiscard]] bool prefers_default_wave32() const noexcept {
-        return feature_check.wave_lane_count_min() == 32u &&
+        return feature_check.wave_operation_supported() &&
+               feature_check.wave_lane_count_min() == 32u &&
                feature_check.wave_lane_count_max() > 32u &&
                static_cast<uint>(feature_check.highest_shader_model()) >= 0x66u;
     }

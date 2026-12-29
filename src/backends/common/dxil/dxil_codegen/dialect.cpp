@@ -82,8 +82,8 @@ constexpr auto k_reason_autodiff =
     "automatic-differentiation constructs must be lowered before the native "
     "DXIL handoff";
 constexpr auto k_reason_raster =
-    "the native DXIL compiler emits compute entry points only, so no raster "
-    "stage builtin exists for this value";
+    "raster stage builtins are available only to the native DXIL raster stage "
+    "pipeline, not to a compute kernel entry point";
 constexpr auto k_reason_m3_query =
     "resource queries (sizes, sampling) are scheduled for M3";
 constexpr auto k_reason_m3_texture =
@@ -366,45 +366,87 @@ validate_dxil_xir_kernel_abi(luisa::compute::Function ast_kernel,
                                   ast_block_size.x, ast_block_size.y, ast_block_size.z));
     }
 
-    // -----------------------------------------------------------------------
-    // M3b: the kernel-declared wave size (`set_warp_size`)
-    // -----------------------------------------------------------------------
-    // A required wave size is emitted as DXIL `WaveSize` metadata, which exists
-    // from Shader Model 6.6 on. Below 6.6 the only acceptable case is a device whose
-    // wave size is already fixed to exactly the requested lane count (nothing has
-    // to be signalled); every other combination fails closed instead of silently
-    // running the kernel at a different wave size.
-    if (auto allowed = ast_kernel.allowed_warp_size()) {
-        auto lanes = static_cast<uint32_t>(*allowed);
-        if (!luisa::dxil::WaveSize::is_valid_lane_count(lanes)) {
-            return fail(DxilXirKernelAbiStatus::WAVE_SIZE_OUT_OF_RANGE,
-                        luisa::format("the kernel requires wave size {}, but a DXIL wave "
-                                      "size must be a power of two in [4, 128]",
-                                      lanes));
-        }
-        if (lanes < target.wave_lane_count_min || lanes > target.wave_lane_count_max) {
-            return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
-                        luisa::format("the kernel requires wave size {}, which is outside "
-                                      "the device wave-size interval [{}, {}]",
-                                      lanes, target.wave_lane_count_min,
-                                      target.wave_lane_count_max));
-        }
-        if (!target.max_shader_model.at_least(6u, 6u) &&
-            !(target.wave_lane_count_min == lanes &&
-              target.wave_lane_count_max == lanes)) {
-            return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
-                        luisa::format("the kernel requires wave size {}, but the target "
-                                      "is Shader Model cs_6_{} and its wave size is not "
-                                      "fixed to {}; wave-size control requires SM 6.6+",
-                                      lanes, target.max_shader_model.minor, lanes));
-        }
-        if (!target.enable_wave_ops) {
-            return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
-                        luisa::format("the kernel requires wave size {}, but the native "
-                                      "XIR-to-DXIL target has enable_wave_ops == false",
-                                      lanes));
-        }
-    }
+      // -----------------------------------------------------------------------
+      // M3b/M1: the kernel-declared subgroup contract
+      // -----------------------------------------------------------------------
+      // Only a `Required` subgroup configuration is a hard contract. A single
+      // required size becomes DXIL `WaveSize` metadata (SM 6.6+); below 6.6 the
+      // only acceptable case is a device whose wave size is already fixed to
+      // exactly the requested lane count. A required range is SM 6.8+ metadata.
+      // Hints are resolved by the backend against the device and never fail here.
+      auto subgroup_config = ast_kernel.subgroup_config();
+      if (subgroup_config.mode == SubgroupSizeMode::Required) {
+          if (subgroup_config.is_range()) {
+              auto min_lanes = static_cast<uint32_t>(subgroup_config.min_lanes);
+              auto max_lanes = static_cast<uint32_t>(subgroup_config.max_lanes);
+              if (!luisa::dxil::WaveSize::is_valid_lane_count(min_lanes) ||
+                  !luisa::dxil::WaveSize::is_valid_lane_count(max_lanes)) {
+                  return fail(DxilXirKernelAbiStatus::WAVE_SIZE_OUT_OF_RANGE,
+                              luisa::format("the kernel requires wave size range [{}, {}], "
+                                            "but a DXIL wave size must be a power of two "
+                                            "in [4, 128]",
+                                            min_lanes, max_lanes));
+              }
+              if (!target.enable_wave_ops) {
+                  return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
+                              luisa::format("the kernel requires wave size range [{}, {}], "
+                                            "but the native XIR-to-DXIL target has "
+                                            "enable_wave_ops == false",
+                                            min_lanes, max_lanes));
+              }
+              if (!target.max_shader_model.at_least(6u, 8u)) {
+                  return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
+                              luisa::format("the kernel requires wave size range [{}, {}], "
+                                            "but the target is Shader Model cs_6_{} and a "
+                                            "ranged wave size requires SM 6.8+",
+                                            min_lanes, max_lanes,
+                                            target.max_shader_model.minor));
+              }
+              if (min_lanes < target.wave_lane_count_min ||
+                  max_lanes > target.wave_lane_count_max) {
+                  return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
+                              luisa::format("the kernel requires wave size range [{}, {}], "
+                                            "which is outside the device wave-size interval "
+                                            "[{}, {}]",
+                                            min_lanes, max_lanes,
+                                            target.wave_lane_count_min,
+                                            target.wave_lane_count_max));
+              }
+          } else if (auto allowed = ast_kernel.allowed_warp_size();
+                     allowed.has_value() || subgroup_config.preferred_lanes != 0u) {
+              auto lanes = allowed.has_value() ?
+                               static_cast<uint32_t>(*allowed) :
+                               static_cast<uint32_t>(subgroup_config.preferred_lanes);
+              if (!luisa::dxil::WaveSize::is_valid_lane_count(lanes)) {
+                  return fail(DxilXirKernelAbiStatus::WAVE_SIZE_OUT_OF_RANGE,
+                              luisa::format("the kernel requires wave size {}, but a DXIL wave "
+                                            "size must be a power of two in [4, 128]",
+                                            lanes));
+              }
+              if (!target.enable_wave_ops) {
+                  return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
+                              luisa::format("the kernel requires wave size {}, but the native "
+                                            "XIR-to-DXIL target has enable_wave_ops == false",
+                                            lanes));
+              }
+              if (lanes < target.wave_lane_count_min || lanes > target.wave_lane_count_max) {
+                  return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
+                              luisa::format("the kernel requires wave size {}, which is outside "
+                                            "the device wave-size interval [{}, {}]",
+                                            lanes, target.wave_lane_count_min,
+                                            target.wave_lane_count_max));
+              }
+              if (!target.max_shader_model.at_least(6u, 6u) &&
+                  !(target.wave_lane_count_min == lanes &&
+                    target.wave_lane_count_max == lanes)) {
+                  return fail(DxilXirKernelAbiStatus::WAVE_SIZE_UNSUPPORTED_BY_TARGET,
+                              luisa::format("the kernel requires wave size {}, but the target "
+                                            "is Shader Model cs_6_{} and its wave size is not "
+                                            "fixed to {}; wave-size control requires SM 6.6+",
+                                            lanes, target.max_shader_model.minor, lanes));
+              }
+          }
+      }
 
     auto ast_arguments = ast_kernel.arguments();
     luisa::vector<const xir::Argument *> xir_arguments;
@@ -828,6 +870,40 @@ DxilDialectClassification classify_resource_write_op(xir::ResourceWriteOp op) no
     return unknown();
 }
 
+namespace {
+
+// ---------------------------------------------------------------------------
+// DXIL stage legality of the wave/quad thread-group surface
+// ---------------------------------------------------------------------------
+// The vendored DXIL opcode table (`OP::GetMinShaderModelAndMask` in
+// `DxilOperations.cpp`) fixes the supported shader stages of every wave op:
+//
+//  * `dx.op.wave*` (`WaveGetLaneIndex`, `WaveGetLaneCount`, `WaveIsFirstLane`,
+//    `WaveActive*`, `WavePrefix*`, `WaveReadLane*`, `WaveActiveBallot`) and the
+//    SM 6.5 `WaveMatch` / `WaveMultiPrefix*` intrinsics carry the full stage
+//    mask (VS/PS/CS), so they are legal in vertex, pixel and compute stages.
+//  * `dx.op.quadReadLaneAt` / `dx.op.quadOp` and the SM 6.7 `dx.op.quadVote`
+//    carry a `Library | Compute | Amplification | Mesh | Pixel | Node` mask:
+//    they are legal in pixel (and compute) stages, NOT in a vertex shader.
+//  * `dx.op.getGroupWaveIndex` / `dx.op.getGroupWaveCount` (SM 6.10) and
+//    `dx.op.flattenedThreadIdInGroup` are `Compute | Mesh | Amplification |
+//    Node` only: there is no concept of a thread group / `numthreads` in a
+//    vertex or pixel shader, so `SUBGROUP_ID`/`SUBGROUP_COUNT` and the
+//    workgroup barrier (`SYNCHRONIZE_BLOCK`) are compute-only.
+[[nodiscard]] constexpr bool is_quad_only_thread_group_op(xir::ThreadGroupOp op) noexcept {
+    switch (op) {
+        case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+        case xir::ThreadGroupOp::QUAD_SWAP_X:
+        case xir::ThreadGroupOp::QUAD_SWAP_Y:
+        case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+        case xir::ThreadGroupOp::QUAD_ALL:
+        case xir::ThreadGroupOp::QUAD_ANY: return true;
+        default: return false;
+    }
+}
+
+} // namespace
+
 DxilDialectClassification classify_thread_group_op(xir::ThreadGroupOp op) noexcept {
     switch (op) {
         // Shader execution reordering has no compute-shader DXIL contract:
@@ -870,9 +946,49 @@ DxilDialectClassification classify_thread_group_op(xir::ThreadGroupOp op) noexce
         case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS:
         case xir::ThreadGroupOp::WARP_PREFIX_SUM:
         case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT:
-        case xir::ThreadGroupOp::WARP_READ_LANE:
-        case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
-        case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK: return supported();
+          case xir::ThreadGroupOp::WARP_READ_LANE:
+          case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+          case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK: return supported();
+          // Tier 1 subgroup/warp operations. `SYNCHRONIZE_SUBGROUP` is supported
+          // but lowered as a documented no-op wave-reconvergence marker because
+          // DXIL `BarrierMode` has no wave-only barrier (see wave.cpp).
+          case xir::ThreadGroupOp::WARP_BROADCAST:
+          case xir::ThreadGroupOp::WARP_SHUFFLE_XOR:
+          case xir::ThreadGroupOp::WARP_SHUFFLE_UP:
+          case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN:
+          case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+          case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+          case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+          case xir::ThreadGroupOp::WARP_LAST_ACTIVE_LANE:
+          case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+          case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+          case xir::ThreadGroupOp::WARP_INVERSE_BALLOT:
+          case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP:
+          // Tier 2 subgroup/warp operations: multi-component collectives,
+          // partitioned match/multi-prefix, clustered reductions, quad lane
+          // operations and rotate. The SM 6.5/6.7 requirements are selected by
+          // `select_required_shader_model` (with software fallbacks where noted).
+          case xir::ThreadGroupOp::WARP_MATCH_ANY:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_SUM:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_MIN:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_MAX:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+          case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+          case xir::ThreadGroupOp::QUAD_SWAP_X:
+          case xir::ThreadGroupOp::QUAD_SWAP_Y:
+          case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+          case xir::ThreadGroupOp::QUAD_ALL:
+          case xir::ThreadGroupOp::QUAD_ANY:
+          case xir::ThreadGroupOp::WARP_ROTATE: return supported();
         // Split barriers are a SPIR-V extension; DXIL has no arrive/wait pair.
         case xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE:
         case xir::ThreadGroupOp::SPLIT_BARRIER_WAIT:
@@ -952,12 +1068,28 @@ DxilDialectClassification classify_special_register_tag(xir::DerivedSpecialRegis
         case xir::DerivedSpecialRegisterTag::KERNEL_ID:
         case xir::DerivedSpecialRegisterTag::BLOCK_SIZE:
         case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: return supported();
-        case xir::DerivedSpecialRegisterTag::WARP_LANE_ID:
-        case xir::DerivedSpecialRegisterTag::WARP_SIZE:
-            // M3b: `dx.op.waveGetLaneIndex` / `dx.op.waveGetLaneCount`. The
-            // `enable_wave_ops` requirement is a target check in the special
-            // register validator.
-            return supported();
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_ID:
+          case xir::DerivedSpecialRegisterTag::WARP_SIZE:
+              // M3b: `dx.op.waveGetLaneIndex` / `dx.op.waveGetLaneCount`. The
+              // `enable_wave_ops` requirement is a target check in the special
+              // register validator.
+              return supported();
+          case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT:
+          case xir::DerivedSpecialRegisterTag::SUBGROUP_ID:
+              // SM 6.10 `dx.op.getGroupWaveCount`/`getGroupWaveIndex` when the
+              // required shader model is 6.10+, otherwise the exact portable
+              // `(block_threads + lane_count - 1) / lane_count` and
+              // `flattened_thread_id / lane_count` arithmetic.
+              return supported();
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT:
+              // The exact 128-bit lane masks are derived from
+              // `WaveGetLaneIndex()`/`WaveGetLaneCount()` with the unused lanes
+              // (`>= lane_count`) cleared to zero.
+              return supported();
         case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID:
         case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS:
         case xir::DerivedSpecialRegisterTag::RASTER_FRONT_FACING:
@@ -3755,8 +3887,6 @@ switch (op) {
     [[nodiscard]] static bool is_wave_operation(xir::ThreadGroupOp op) noexcept {
         switch (op) {
             case xir::ThreadGroupOp::SHADER_EXECUTION_REORDER:
-            case xir::ThreadGroupOp::RASTER_QUAD_DDX:
-            case xir::ThreadGroupOp::RASTER_QUAD_DDY:
             case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK:
             case xir::ThreadGroupOp::RASTER_SET_Z_DEPTH:
             case xir::ThreadGroupOp::RASTER_SET_Z_DEPTH_GREATER_EQUAL:
@@ -3773,6 +3903,8 @@ switch (op) {
             case xir::ThreadGroupOp::PREFETCH_L2:
             case xir::ThreadGroupOp::SET_MAX_NREG:
             case xir::ThreadGroupOp::SPLIT_BARRIER_WAIT: return false;
+            // Both wave/subgroup collectives and the compute quad derivatives
+            // (`dx.op.quadOp`) require the device wave-operation capability.
             default: return true;
         }
     }
@@ -3799,10 +3931,54 @@ switch (op) {
             _error(function, block, instruction,
                    luisa::format("{} must produce the operand shape '{}', not '{}'",
                                  what, operand->description(), result->description()));
+            return;
+        }
+        auto *result_element = dxil_scalar_element(result);
+        auto *operand_element = dxil_scalar_element(operand);
+        if (result_element == nullptr || operand_element == nullptr ||
+            *result_element != *operand_element) {
+            _error(function, block, instruction,
+                   luisa::format("{} must produce the operand element type '{}', not '{}'",
+                                 what, operand->description(), result->description()));
         }
     }
 
-    void _validate_thread_group(const xir::Function *function,
+        // Raster stages share the wave/subgroup/quad lowering with the compute
+        // profile, but the DXIL stage mask restricts which operations a vertex or
+        // pixel shader may issue (see `is_quad_only_thread_group_op`). The
+        // compute-only workgroup barrier fails closed here; the
+        // shader-execution-reorder hint stays the documented semantic no-op and
+        // everything else goes through `_validate_thread_group` for the
+        // operand-shape and `enable_wave_ops` checks.
+        void _validate_raster_thread_group(const xir::Function *function,
+                                         const xir::BasicBlock *block,
+                                         const xir::ThreadGroupInst *group) noexcept {
+          auto op = group->op();
+          switch (op) {
+              case xir::ThreadGroupOp::SHADER_EXECUTION_REORDER:
+                  // Scheduling hint only: a semantic no-op in every stage
+                  // (raster_stage.h accepts it as such; `_validate_thread_group`
+                  // still checks the shape of the optional hint operands).
+                  break;
+              case xir::ThreadGroupOp::SYNCHRONIZE_BLOCK:
+                  _error(function, block, group,
+                         "the thread-group barrier (`SYNCHRONIZE_BLOCK`) is not available in a "
+                         "raster stage: a vertex/pixel shader has no thread group or TGSM");
+                  return;
+              default: break;
+          }
+          if (is_quad_only_thread_group_op(op) && _raster->vertex()) {
+              _error(function, block, group,
+                     luisa::format("quad operation '{}' is not valid in a DXIL vertex shader: "
+                                   "dx.op.quadReadLaneAt/quadOp/quadVote have a "
+                                   "pixel/compute-stage-only stage mask",
+                                   xir::to_string(op)));
+              return;
+          }
+          _validate_thread_group(function, block, group);
+      }
+
+      void _validate_thread_group(const xir::Function *function,
                                 const xir::BasicBlock *block,
                                 const xir::ThreadGroupInst *group) noexcept {
         auto op = group->op();
@@ -3810,34 +3986,51 @@ switch (op) {
                                  classify_thread_group_op(op))) {
             return;
         }
-        // M4d-1: no wave/quad intrinsic declares an `i8` overload, and a collective over
-        // the canonical 32-bit image would not be an 8-bit collective at all, so an 8-bit
-        // value operand fails closed instead of being silently widened.
-        if (is_wave_operation(op)) {
-         for (auto i = size_t{0u}; i < group->operand_count(); ++i) {
-         auto *value = group->operand(i);
-         auto *type = value == nullptr ? nullptr : value->type();
-         if (type != nullptr && dxil_contains_byte_scalar(type)) {
-         _error(function, block, group,
-         luisa::format("thread-group operation '{}' consumes the 8-bit "
-         "value '{}'; no wave/quad DXIL intrinsic has an "
-         "8-bit overload, so widen the value explicitly",
-         xir::to_string(op), type->description()));
-         return;
-         }
-         // M4d-2: no wave/quad DXIL intrinsic has a BF16 payload overload either, so a
-         // `bfloat16` value operand fails closed instead of being passed as an `i16`
-         // register to an intrinsic that would silently reinterpret it.
-         if (type != nullptr && dxil_has_bfloat16_element(type)) {
-             _error(function, block, group,
-                    luisa::format("thread-group operation '{}' consumes the BF16 value "
-                                  "'{}'; no wave/quad DXIL intrinsic has a bfloat16 "
-                                  "overload, so convert the value explicitly",
-                                  xir::to_string(op), type->description()));
-             return;
-         }
-         }
-        }
+          // M4d-1/M4d-2: the 8-bit integers and BF16 payloads are implemented by
+          // widening in the emitter (`int8`/`uint8` -> canonical 32-bit image,
+          // `bfloat16` -> binary32 for arithmetic/comparison and the 16-bit payload
+          // for bit-preserving moves), so they are accepted here. The quantized
+          // sub-byte types (`int4`/`fp4`) and FP8 stay explicitly rejected so a
+          // packed nibble/byte is never silently mis-lowered as an 8-bit integer.
+          if (is_wave_operation(op)) {
+              auto contains_quantized_subbyte = [](const Type *type, auto &&self) noexcept -> bool {
+                  if (type == nullptr) { return false; }
+                  if (type->is_scalar()) { return type->is_quantized(); }
+                  if (type->is_vector() || type->is_matrix() ||
+                      type->is_array() || type->is_cooperative_vector()) {
+                      return self(type->element(), self);
+                  }
+                  if (type->is_structure()) {
+                      for (auto *member : type->members()) {
+                          if (self(member, self)) { return true; }
+                      }
+                  }
+                  return false;
+              };
+              for (auto i = size_t{0u}; i < group->operand_count(); ++i) {
+                  auto *value = group->operand(i);
+                  auto *type = value == nullptr ? nullptr : value->type();
+                  if (contains_quantized_subbyte(type, contains_quantized_subbyte)) {
+                      _error(function, block, group,
+                             luisa::format("thread-group operation '{}' consumes the "
+                                           "sub-byte quantized value '{}'; packed "
+                                           "int4/fp4 values have no wave/quad DXIL "
+                                           "lowering",
+                                           xir::to_string(op), type->description()));
+                      return;
+                  }
+                  // M4d-3: 8-bit float payloads have no DXIL wave/quad overload either;
+                  // reject them explicitly instead of letting the emitter fail later.
+                  if (type != nullptr && dxil_contains_float8_scalar(type)) {
+                      _error(function, block, group,
+                             luisa::format("thread-group operation '{}' consumes the FP8 "
+                                           "(8-bit float) value '{}'; no wave/quad DXIL "
+                                           "intrinsic has an 8-bit float overload",
+                                           xir::to_string(op), type->description()));
+                      return;
+                  }
+              }
+          }
         // Every wave intrinsic requires a device with wave-operation support.
         if (is_wave_operation(op) && !_target.enable_wave_ops) {
             _error(function, block, group,
@@ -3852,15 +4045,106 @@ switch (op) {
             auto *type = value == nullptr ? nullptr : value->type();
             return type;
         };
-        auto *result = group->type();
-        auto require_scalar = [&](const Type *type, luisa::string_view what) noexcept {
-            if (type != nullptr && type->is_scalar()) { return true; }
-            _error(function, block, group,
-                   luisa::format("{} must be a scalar, not '{}'", what,
-                                 type == nullptr ? "<null>" : type->description()));
-            return false;
-        };
-        switch (op) {
+            auto *result = group->type();
+              auto require_bool_scalar = [&](const Type *type, luisa::string_view what) noexcept {
+                if (type != nullptr && type->is_bool()) { return true; }
+                _error(function, block, group,
+                       luisa::format("{} must be a scalar bool, not '{}'", what,
+                                     type == nullptr ? "<null>" : type->description()));
+                return false;
+            };
+            auto require_uint32 = [&](const Type *type, luisa::string_view what) noexcept {
+                if (type != nullptr && type->is_uint32()) { return true; }
+                _error(function, block, group,
+                       luisa::format("{} must be a uint32, not '{}'", what,
+                                     type == nullptr ? "<null>" : type->description()));
+                return false;
+            };
+            auto require_uint4 = [&](const Type *type, luisa::string_view what) noexcept {
+                if (type != nullptr && type->is_uint32_vector() && type->dimension() == 4u) {
+                    return true;
+                }
+                _error(function, block, group,
+                       luisa::format("{} must be a uint4, not '{}'", what,
+                                     type == nullptr ? "<null>" : type->description()));
+                return false;
+            };
+            // A value operand copied into a same-shaped result (scalar/vector, or
+            // scalar/vector/matrix for the lane-copy operations).
+            auto require_value = [&](const Type *type, bool allow_matrix, bool allow_bool,
+                                     luisa::string_view what) noexcept {
+                if (type == nullptr ||
+                    !(type->is_scalar() || type->is_vector() ||
+                      (allow_matrix && type->is_matrix()))) {
+                    _error(function, block, group,
+                           luisa::format("{} operand must be a {}scalar or vector, not '{}'",
+                                         what, allow_matrix ? "matrix/" : "",
+                                         type == nullptr ? "<null>" : type->description()));
+                    return false;
+                }
+                auto *element = type->element();
+                if (element == nullptr || (!allow_bool && element->is_bool())) {
+                    _error(function, block, group,
+                           luisa::format("{} operand must be a numeric scalar or vector, not '{}'",
+                                         what, type->description()));
+                    return false;
+                }
+                if (!is_dxil_value_type(type)) {
+                    _error(function, block, group,
+                           luisa::format("{} value type '{}' is not representable: {}",
+                                         what, type->description(),
+                                         dxil_type_rejection_reason(type)));
+                    return false;
+                }
+                if (result != type) {
+                    _error(function, block, group,
+                           luisa::format("{} must reproduce its operand type '{}', not '{}'",
+                                         what, type->description(),
+                                         result == nullptr ? "<null>" : result->description()));
+                }
+                return true;
+            };
+            auto require_integral_value = [&](const Type *type, luisa::string_view what) noexcept {
+                if (type == nullptr ||
+                    !(type->is_int_or_int_vector() || type->is_uint_or_uint_vector())) {
+                    _error(function, block, group,
+                           luisa::format("{} operand must be an integer scalar or vector, not '{}'",
+                                         what, type == nullptr ? "<null>" : type->description()));
+                    return false;
+                }
+                if (!is_dxil_value_type(type)) {
+                    _error(function, block, group,
+                           luisa::format("{} value type '{}' is not representable: {}",
+                                         what, type->description(),
+                                         dxil_type_rejection_reason(type)));
+                    return false;
+                }
+                if (result != type) {
+                    _error(function, block, group,
+                           luisa::format("{} must reproduce its operand type '{}', not '{}'",
+                                         what, type->description(),
+                                         result == nullptr ? "<null>" : result->description()));
+                }
+                return true;
+            };
+            auto require_cluster_size = [&](size_t operand_index, bool allow_zero,
+                                            luisa::string_view what) noexcept {
+                uint64_t raw = 0u;
+                if (operand_index >= group->operand_count() ||
+                    !xir::try_decode_constant_nonnegative_integer(group->operand(operand_index),
+                                                                  raw) ||
+                    raw > 128u ||
+                    (!(allow_zero && raw == 0u) &&
+                     (raw == 0u || (raw & (raw - 1u)) != 0u))) {
+                    _error(function, block, group,
+                           luisa::format("{} cluster size must be a constant power of two in "
+                                         "[1, 128]{}",
+                                         what, allow_zero ? " (or 0 for the full wave)" : ""));
+                    return false;
+                }
+                return true;
+            };
+          switch (op) {
             case xir::ThreadGroupOp::SHADER_EXECUTION_REORDER: {
                 // Lowered as a documented semantic no-op, so only the shape of the
                 // (ignored) hint operands is checked.
@@ -3887,10 +4171,13 @@ switch (op) {
             case xir::ThreadGroupOp::RASTER_QUAD_DDY: {
                 auto *type = operand(0u);
                 if (type == nullptr || !(type->is_scalar() || type->is_vector()) ||
-                    type->element() == nullptr || !type->element()->is_float()) {
+                    type->element() == nullptr ||
+                    !(type->element()->is_float16() ||
+                      type->element()->is_float32() ||
+                      type->element()->is_float64())) {
                     _error(function, block, group,
-                           luisa::format("quad derivative operand must be a float "
-                                         "scalar or vector, not '{}'",
+                           luisa::format("quad derivative operand must be a float16/"
+                                         "float32/float64 scalar or vector, not '{}'",
                                          type == nullptr ? "<null>" : type->description()));
                     break;
                 }
@@ -3901,7 +4188,7 @@ switch (op) {
             case xir::ThreadGroupOp::WARP_ACTIVE_ALL:
             case xir::ThreadGroupOp::WARP_ACTIVE_ANY: {
                 if (op != xir::ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE &&
-                    !require_scalar(operand(0u), "the wave vote predicate")) {
+                    !require_bool_scalar(operand(0u), "the wave vote predicate")) {
                     break;
                 }
                 if (result == nullptr || !result->is_bool()) {
@@ -3917,7 +4204,7 @@ switch (op) {
             case xir::ThreadGroupOp::WARP_ACTIVE_COUNT_BITS:
             case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS: {
                 if (op != xir::ThreadGroupOp::WARP_FIRST_ACTIVE_LANE &&
-                    !require_scalar(operand(0u), "the wave bit-count predicate")) {
+                    !require_bool_scalar(operand(0u), "the wave bit-count predicate")) {
                     break;
                 }
                 if (result == nullptr || !result->is_uint32()) {
@@ -3930,7 +4217,7 @@ switch (op) {
                 break;
             }
             case xir::ThreadGroupOp::WARP_ACTIVE_BIT_MASK: {
-                if (!require_scalar(operand(0u), "the wave ballot predicate")) { break; }
+                if (!require_bool_scalar(operand(0u), "the wave ballot predicate")) { break; }
                 if (result == nullptr || !result->is_uint32_vector() ||
                     result->dimension() != 4u) {
                     _error(function, block, group,
@@ -4033,27 +4320,254 @@ switch (op) {
                 }
                 break;
             }
-            case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE: {
-                auto *type = operand(0u);
-                if (type == nullptr || !is_dxil_value_type(type)) {
-                    _error(function, block, group,
-                           luisa::format("WARP_READ_FIRST_ACTIVE_LANE value type '{}' is not "
-                                         "representable: {}",
-                                         type == nullptr ? "<null>" : type->description(),
-                                         dxil_type_rejection_reason(type)));
-                    break;
-                }
-                if (result != type) {
-                    _error(function, block, group,
-                           luisa::format("WARP_READ_FIRST_ACTIVE_LANE must reproduce its "
-                                         "operand type '{}', not '{}'",
-                                         type->description(),
-                                         result == nullptr ? "<null>" :
-                                                             result->description()));
-                }
-                break;
-            }
-            default: break;
+              case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE: {
+                  auto *type = operand(0u);
+                  if (type == nullptr || !is_dxil_value_type(type)) {
+                      _error(function, block, group,
+                             luisa::format("WARP_READ_FIRST_ACTIVE_LANE value type '{}' is not "
+                                           "representable: {}",
+                                           type == nullptr ? "<null>" : type->description(),
+                                           dxil_type_rejection_reason(type)));
+                      break;
+                  }
+                  if (result != type) {
+                      _error(function, block, group,
+                             luisa::format("WARP_READ_FIRST_ACTIVE_LANE must reproduce its "
+                                           "operand type '{}', not '{}'",
+                                           type->description(),
+                                           result == nullptr ? "<null>" :
+                                                               result->description()));
+                  }
+                  break;
+              }
+              // -----------------------------------------------------------------
+              // Tier 1 subgroup / warp operations
+              // -----------------------------------------------------------------
+              case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP: {
+                  if (group->operand_count() != 0u || result != nullptr) {
+                      _error(function, block, group,
+                             "SYNCHRONIZE_SUBGROUP takes no operands and produces no result");
+                  }
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_BROADCAST:
+              case xir::ThreadGroupOp::WARP_SHUFFLE_XOR:
+              case xir::ThreadGroupOp::WARP_SHUFFLE_UP:
+              case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN: {
+                  if (group->operand_count() != 2u) {
+                      _error(function, block, group,
+                             luisa::format("'{}' expects (value, uint) operands",
+                                           xir::to_string(op)));
+                      break;
+                  }
+                  (void)require_value(operand(0u), true, true, xir::to_string(op));
+                  (void)require_uint32(operand(1u), "the wave shuffle/broadcast lane/delta");
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE: {
+                  if (!require_bool_scalar(operand(0u), "the inclusive prefix bit-count predicate")) {
+                      break;
+                  }
+                  if (result == nullptr || !result->is_uint32()) {
+                      _error(function, block, group,
+                             luisa::format("'{}' must produce a uint32, not '{}'",
+                                           xir::to_string(op),
+                                           result == nullptr ? "<null>" :
+                                                               result->description()));
+                  }
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+              case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE: {
+                  (void)require_value(operand(0u), false, false, xir::to_string(op));
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_LAST_ACTIVE_LANE: {
+                  if (group->operand_count() != 0u) {
+                      _error(function, block, group,
+                             "WARP_LAST_ACTIVE_LANE takes no operands");
+                      break;
+                  }
+                  if (result == nullptr || !result->is_uint32()) {
+                      _error(function, block, group,
+                             luisa::format("WARP_LAST_ACTIVE_LANE must produce a uint32, not '{}'",
+                                           result == nullptr ? "<null>" :
+                                                               result->description()));
+                  }
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB: {
+                  if (!require_uint4(operand(0u), "the ballot find-MSB mask")) { break; }
+                  if (result == nullptr || !result->is_uint32()) {
+                      _error(function, block, group,
+                             luisa::format("WARP_BALLOT_FIND_MSB must produce a uint32, not '{}'",
+                                           result == nullptr ? "<null>" :
+                                                               result->description()));
+                  }
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT: {
+                  if (!require_uint4(operand(0u), "the ballot bit-extract mask")) { break; }
+                  (void)require_uint32(operand(1u), "the ballot bit-extract lane");
+                  if (result == nullptr || !result->is_bool()) {
+                      _error(function, block, group,
+                             luisa::format("WARP_BALLOT_BIT_EXTRACT must produce a bool, not '{}'",
+                                           result == nullptr ? "<null>" :
+                                                               result->description()));
+                  }
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_INVERSE_BALLOT: {
+                  if (!require_uint4(operand(0u), "the inverse ballot mask")) { break; }
+                  if (result == nullptr || !result->is_bool()) {
+                      _error(function, block, group,
+                             luisa::format("WARP_INVERSE_BALLOT must produce a bool, not '{}'",
+                                           result == nullptr ? "<null>" :
+                                                               result->description()));
+                  }
+                  break;
+              }
+              // -----------------------------------------------------------------
+              // Tier 2 subgroup / warp operations
+              // -----------------------------------------------------------------
+              case xir::ThreadGroupOp::WARP_MATCH_ANY: {
+                  if (group->operand_count() != 1u) {
+                      _error(function, block, group,
+                             "WARP_MATCH_ANY expects one (value) operand");
+                      break;
+                  }
+                  auto *type = operand(0u);
+                  if (type == nullptr || !(type->is_scalar() || type->is_vector()) ||
+                      !is_dxil_value_type(type)) {
+                      _error(function, block, group,
+                             luisa::format("WARP_MATCH_ANY operand must be a representable "
+                                           "scalar or vector, not '{}'",
+                                           type == nullptr ? "<null>" : type->description()));
+                      break;
+                  }
+                  if (!require_uint4(result, "the WARP_MATCH_ANY result")) { break; }
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT: {
+                  if (group->operand_count() != 2u) {
+                      _error(function, block, group,
+                             luisa::format("'{}' expects (value, uint4 mask) operands",
+                                           xir::to_string(op)));
+                      break;
+                  }
+                  (void)require_value(operand(0u), false, false, xir::to_string(op));
+                  (void)require_uint4(operand(1u), "the multi-prefix mask");
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR: {
+                  if (group->operand_count() != 2u) {
+                      _error(function, block, group,
+                             luisa::format("'{}' expects (value, uint4 mask) operands",
+                                           xir::to_string(op)));
+                      break;
+                  }
+                  (void)require_integral_value(operand(0u), xir::to_string(op));
+                  (void)require_uint4(operand(1u), "the multi-prefix mask");
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS: {
+                  if (group->operand_count() != 2u) {
+                      _error(function, block, group,
+                             "WARP_MULTI_PREFIX_COUNT_BITS expects (bool, uint4 mask) operands");
+                      break;
+                  }
+                  if (!require_bool_scalar(operand(0u), "the multi-prefix bit-count predicate")) {
+                      break;
+                  }
+                  (void)require_uint4(operand(1u), "the multi-prefix mask");
+                  if (result == nullptr || !result->is_uint32()) {
+                      _error(function, block, group,
+                             luisa::format("WARP_MULTI_PREFIX_COUNT_BITS must produce a uint32, "
+                                           "not '{}'",
+                                           result == nullptr ? "<null>" :
+                                                               result->description()));
+                  }
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_CLUSTERED_SUM:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_MIN:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_MAX: {
+                  if (group->operand_count() != 2u) {
+                      _error(function, block, group,
+                             luisa::format("'{}' expects (value, literal cluster_size) operands",
+                                           xir::to_string(op)));
+                      break;
+                  }
+                  (void)require_value(operand(0u), false, false, xir::to_string(op));
+                  (void)require_cluster_size(1u, false, xir::to_string(op));
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+              case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR: {
+                  if (group->operand_count() != 2u) {
+                      _error(function, block, group,
+                             luisa::format("'{}' expects (value, literal cluster_size) operands",
+                                           xir::to_string(op)));
+                      break;
+                  }
+                  (void)require_integral_value(operand(0u), xir::to_string(op));
+                  (void)require_cluster_size(1u, false, xir::to_string(op));
+                  break;
+              }
+              case xir::ThreadGroupOp::QUAD_READ_LANE_AT: {
+                  if (group->operand_count() != 2u) {
+                      _error(function, block, group,
+                             "QUAD_READ_LANE_AT expects (value, uint lane_in_quad) operands");
+                      break;
+                  }
+                  (void)require_value(operand(0u), true, true, "QUAD_READ_LANE_AT");
+                  (void)require_uint32(operand(1u), "the quad lane index");
+                  break;
+              }
+              case xir::ThreadGroupOp::QUAD_SWAP_X:
+              case xir::ThreadGroupOp::QUAD_SWAP_Y:
+              case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL: {
+                  if (group->operand_count() != 1u) {
+                      _error(function, block, group,
+                             luisa::format("'{}' expects one (value) operand",
+                                           xir::to_string(op)));
+                      break;
+                  }
+                  (void)require_value(operand(0u), true, true, xir::to_string(op));
+                  break;
+              }
+              case xir::ThreadGroupOp::QUAD_ALL:
+              case xir::ThreadGroupOp::QUAD_ANY: {
+                  if (!require_bool_scalar(operand(0u), "the quad vote predicate")) { break; }
+                  if (result == nullptr || !result->is_bool()) {
+                      _error(function, block, group,
+                             luisa::format("'{}' must produce a scalar bool, not '{}'",
+                                           xir::to_string(op),
+                                           result == nullptr ? "<null>" :
+                                                               result->description()));
+                  }
+                  break;
+              }
+              case xir::ThreadGroupOp::WARP_ROTATE: {
+                  if (group->operand_count() != 2u && group->operand_count() != 3u) {
+                      _error(function, block, group,
+                             "WARP_ROTATE expects (value, uint delta[, literal cluster_size]) "
+                             "operands");
+                      break;
+                  }
+                  (void)require_value(operand(0u), true, true, "WARP_ROTATE");
+                  (void)require_uint32(operand(1u), "the wave rotate delta");
+                  if (group->operand_count() == 3u) {
+                      (void)require_cluster_size(2u, true, "WARP_ROTATE");
+                  }
+                  break;
+              }
+              default: break;
         }
     }
 
@@ -4126,21 +4640,41 @@ void _validate_assert(const xir::Function *function,
     void _validate_instruction(const xir::Function *function,
                                const xir::BasicBlock *block,
                                const xir::Instruction *instruction) noexcept {
-        auto tag = instruction->derived_instruction_tag();
-        // analyze_stage already checked operand/result types, stage legality
-        // and the all-paths depth rule for these operations.
-        if (_raster && (tag == xir::DerivedInstructionTag::RASTER_DISCARD ||
-                        tag == xir::DerivedInstructionTag::THREAD_GROUP)) {
-            if (_inside_outlined_callable) {
-                if (tag == xir::DerivedInstructionTag::RASTER_DISCARD && function->type()) {
-                    _error(function, block, instruction, "A discard helper must return void.");
-                } else if (tag == xir::DerivedInstructionTag::THREAD_GROUP &&
-                           raster::depth_mode(static_cast<const xir::ThreadGroupInst *>(instruction)->op()) != raster::Depth::none) {
-                    _error(function, block, instruction, "A depth write cannot remain in an outlined callable.");
-                }
-            }
-            return;
-        }
+          auto tag = instruction->derived_instruction_tag();
+          // analyze_stage already checked the operand/result types and the
+          // all-paths depth rule for the raster-only operations, but the
+          // wave/quad thread-group surface is validated here against the exact
+          // DXIL stage mask (VS/PS wave ops, PS-only quad ops).
+          if (_raster && (tag == xir::DerivedInstructionTag::RASTER_DISCARD ||
+                          tag == xir::DerivedInstructionTag::THREAD_GROUP)) {
+              if (_inside_outlined_callable) {
+                  if (tag == xir::DerivedInstructionTag::RASTER_DISCARD && function->type()) {
+                      _error(function, block, instruction, "A discard helper must return void.");
+                  } else if (tag == xir::DerivedInstructionTag::THREAD_GROUP &&
+                             raster::depth_mode(static_cast<const xir::ThreadGroupInst *>(instruction)->op()) != raster::Depth::none) {
+                      _error(function, block, instruction, "A depth write cannot remain in an outlined callable.");
+                  }
+              }
+              if (tag == xir::DerivedInstructionTag::THREAD_GROUP) {
+                  auto *group = static_cast<const xir::ThreadGroupInst *>(instruction);
+                  auto op = group->op();
+                  auto fragment_only =
+                      raster::depth_mode(op) != raster::Depth::none ||
+                      op == xir::ThreadGroupOp::RASTER_QUAD_DDX ||
+                      op == xir::ThreadGroupOp::RASTER_QUAD_DDY;
+                  if (fragment_only) {
+                      if (_raster->vertex()) {
+                          _error(function, block, instruction,
+                                 luisa::format("thread-group operation '{}' is fragment-only "
+                                               "in a raster stage",
+                                               xir::to_string(op)));
+                      }
+                  } else {
+                      _validate_raster_thread_group(function, block, group);
+                  }
+              }
+              return;
+          }
         auto info = classify_instruction_tag(tag);
         if (!info.known()) {
             _error(function, block, instruction,
@@ -4368,32 +4902,116 @@ void _validate_special_registers(const xir::Function *function,
                                                xir::to_string(tag)));
                           continue;
                       }
-                      auto info = classify_special_register_tag(tag);
-                      if (!_require_classified(function, block, nullptr,
-                                               "special register", tag, info)) {
-                          continue;
-                      }
-                      if ((tag == xir::DerivedSpecialRegisterTag::WARP_LANE_ID ||
-                           tag == xir::DerivedSpecialRegisterTag::WARP_SIZE) &&
-                          !_target.enable_wave_ops) {
-                          _error(function, block, nullptr,
-                                 luisa::format("special register '{}' is a wave "
-                                               "intrinsic, but the native XIR-to-DXIL "
-                                               "target has enable_wave_ops == false",
-                                               xir::to_string(tag)));
-                          continue;
-                      }
-                      auto *type = reg->type();
-                      auto expects_vector =
-                          tag == xir::DerivedSpecialRegisterTag::THREAD_ID ||
-                          tag == xir::DerivedSpecialRegisterTag::BLOCK_ID ||
-                          tag == xir::DerivedSpecialRegisterTag::DISPATCH_ID ||
-                          tag == xir::DerivedSpecialRegisterTag::BLOCK_SIZE ||
-                          tag == xir::DerivedSpecialRegisterTag::DISPATCH_SIZE;
-                      auto ok = expects_vector ?
-                                    (type != nullptr && type->is_uint32_vector() &&
-                                     type->dimension() == 3u) :
-                                    (type != nullptr && type->is_uint32());
+                        auto info = classify_special_register_tag(tag);
+                        if (_raster) {
+                            // `analyze_stage` admits only the stage-valid raster special
+                            // registers; the compute-only registers have no VS/PS DXIL
+                            // contract at all, so fail closed with an exact reason instead
+                            // of letting emission reach an illegal compute instruction.
+                            switch (tag) {
+                                case xir::DerivedSpecialRegisterTag::THREAD_ID:
+                                case xir::DerivedSpecialRegisterTag::BLOCK_ID:
+                                case xir::DerivedSpecialRegisterTag::DISPATCH_ID:
+                                case xir::DerivedSpecialRegisterTag::BLOCK_SIZE:
+                                case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE:
+                                    _error(function, block, nullptr,
+                                           luisa::format("special register '{}' is compute-only and "
+                                                         "has no DXIL vertex/pixel stage equivalent",
+                                                         xir::to_string(tag)));
+                                    continue;
+                                case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT:
+                                case xir::DerivedSpecialRegisterTag::SUBGROUP_ID:
+                                    // `dx.op.getGroupWaveIndex/Count` (SM 6.10) has a
+                                    // Compute|Mesh|Amplification|Node stage mask, and the
+                                    // portable fallback relies on
+                                    // `FlattenedThreadIdInGroup` / `numthreads`, neither of
+                                    // which exists in a vertex or pixel shader.
+                                    _error(function, block, nullptr,
+                                           luisa::format("special register '{}' is compute-only in "
+                                                         "DXIL: group-relative wave queries and "
+                                                         "SV_GroupIndex/numthreads do not exist in a "
+                                                         "vertex or pixel shader",
+                                                         xir::to_string(tag)));
+                                    continue;
+                                case xir::DerivedSpecialRegisterTag::RASTER_OBJECT_ID:
+                                case xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS:
+                                case xir::DerivedSpecialRegisterTag::RASTER_FRONT_FACING:
+                                case xir::DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE:
+                                    // Supplied from the raster signature prologue; the
+                                    // raster stage analyzer already checked the stage rules.
+                                    info = supported();
+                                    break;
+                                default: break;
+                            }
+                            if (tag == xir::DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE &&
+                                !_raster->vertex()) {
+                                _error(function, block, nullptr,
+                                       "special register 'base_instance' is vertex-only in a "
+                                       "raster stage");
+                                continue;
+                            }
+                            if ((tag == xir::DerivedSpecialRegisterTag::RASTER_FRONT_FACING ||
+                                 tag == xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS) &&
+                                _raster->vertex()) {
+                                _error(function, block, nullptr,
+                                       luisa::format("special register '{}' is fragment-only in a "
+                                                     "raster stage",
+                                                     xir::to_string(tag)));
+                                continue;
+                            }
+                        }
+                        if (!_require_classified(function, block, nullptr,
+                                                 "special register", tag, info)) {
+                            continue;
+                        }
+                        if ((tag == xir::DerivedSpecialRegisterTag::WARP_LANE_ID ||
+                             tag == xir::DerivedSpecialRegisterTag::WARP_SIZE ||
+                             tag == xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT ||
+                             tag == xir::DerivedSpecialRegisterTag::SUBGROUP_ID ||
+                             tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ ||
+                             tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE ||
+                             tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT ||
+                             tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE ||
+                             tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT) &&
+                            !_target.enable_wave_ops) {
+                            _error(function, block, nullptr,
+                                   luisa::format("special register '{}' is a wave "
+                                                 "intrinsic, but the native XIR-to-DXIL "
+                                                 "target has enable_wave_ops == false",
+                                                 xir::to_string(tag)));
+                            continue;
+                        }
+                        auto *type = reg->type();
+                        auto expects_uint3 =
+                            tag == xir::DerivedSpecialRegisterTag::THREAD_ID ||
+                            tag == xir::DerivedSpecialRegisterTag::BLOCK_ID ||
+                            tag == xir::DerivedSpecialRegisterTag::DISPATCH_ID ||
+                            tag == xir::DerivedSpecialRegisterTag::BLOCK_SIZE ||
+                            tag == xir::DerivedSpecialRegisterTag::DISPATCH_SIZE;
+                          auto expects_uint4 =
+                              tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ ||
+                              tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE ||
+                              tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT ||
+                              tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE ||
+                              tag == xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT;
+                          auto expects_bool =
+                              tag == xir::DerivedSpecialRegisterTag::RASTER_FRONT_FACING;
+                          auto expects_float3 =
+                              tag == xir::DerivedSpecialRegisterTag::RASTER_BARYCENTRICS;
+                          auto ok = expects_uint4 ?
+                                        (type != nullptr && type->is_uint32_vector() &&
+                                         type->dimension() == 4u) :
+                                    expects_uint3 ?
+                                        (type != nullptr && type->is_uint32_vector() &&
+                                         type->dimension() == 3u) :
+                                    expects_bool ?
+                                        (type != nullptr && type->is_bool()) :
+                                    expects_float3 ?
+                                        (type != nullptr && type->is_vector() &&
+                                         type->dimension() == 3u &&
+                                         type->element() != nullptr &&
+                                         type->element()->is_float32()) :
+                                        (type != nullptr && type->is_uint32());
                       if (!ok) {
                           _error(function, block, nullptr,
                                  luisa::format("special register '{}' has type '{}', which "
@@ -4635,12 +5253,11 @@ case xir::DerivedArgumentTag::RESOURCE: {
                        "a kernel-reachable basic block is not terminated");
             }
             for (auto *instruction : block->instructions()) {
-                _validate_instruction(kernel, block, instruction);
-                _validate_constants(kernel, block, instruction);
-                if (_raster) { continue; }// analyze_stage checks every register use
-                for (auto i = 0u; i < instruction->operand_count(); ++i) {
-                    _validate_special_registers(kernel, block, instruction->operand(i));
-                }
+                  _validate_instruction(kernel, block, instruction);
+                  _validate_constants(kernel, block, instruction);
+                  for (auto i = 0u; i < instruction->operand_count(); ++i) {
+                      _validate_special_registers(kernel, block, instruction->operand(i));
+                  }
             }
         }
         // M4c: the opaque ray-query representation/lifetime contract of the kernel

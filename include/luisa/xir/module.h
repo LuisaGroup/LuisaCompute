@@ -77,6 +77,13 @@ public:
     [[nodiscard]] SPR_BlockSize *create_block_size() noexcept;
     [[nodiscard]] SPR_WarpSize *create_warp_size() noexcept;
     [[nodiscard]] SPR_DispatchSize *create_dispatch_size() noexcept;
+    [[nodiscard]] SPR_SubgroupCount *create_subgroup_count() noexcept;
+    [[nodiscard]] SPR_SubgroupId *create_subgroup_id() noexcept;
+    [[nodiscard]] SPR_WarpLaneMaskEq *create_warp_lane_mask_eq() noexcept;
+    [[nodiscard]] SPR_WarpLaneMaskGe *create_warp_lane_mask_ge() noexcept;
+    [[nodiscard]] SPR_WarpLaneMaskGt *create_warp_lane_mask_gt() noexcept;
+    [[nodiscard]] SPR_WarpLaneMaskLe *create_warp_lane_mask_le() noexcept;
+    [[nodiscard]] SPR_WarpLaneMaskLt *create_warp_lane_mask_lt() noexcept;
 };
 
 }// namespace luisa::compute::xir

@@ -98,6 +98,11 @@ CUDACodegenLLVMImpl::_get_llvm_type(const Type *type) noexcept {
                 auto llvm_half_type = llvm::Type::getHalfTy(_llvm_context);
                 return make_llvm_type_info(llvm_half_type, llvm_half_type, sizeof(luisa::half), alignof(luisa::half));
             }
+            case Type::Tag::BFLOAT16: {
+                auto llvm_bfloat16_type = llvm::Type::getInt16Ty(_llvm_context);
+                return make_llvm_type_info(llvm_bfloat16_type, llvm_bfloat16_type,
+                                           sizeof(luisa::bfloat16), alignof(luisa::bfloat16));
+            }
             case Type::Tag::FLOAT32: {
                 auto llvm_float_type = llvm::Type::getFloatTy(_llvm_context);
                 return make_llvm_type_info(llvm_float_type, llvm_float_type, sizeof(float), alignof(float));

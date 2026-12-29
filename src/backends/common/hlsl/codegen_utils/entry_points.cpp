@@ -193,13 +193,15 @@ bool IsCBuffer(Variable::Tag t);
 }// namespace detail
 
 // Main compute kernel codegen
-CodegenResult CodegenUtility::Codegen(Function kernel, luisa::string_view native_code, uint custom_mask, bool isSpirV, bool noRegister, bool enable_debug_info, bool enable_fast_math, bool fallback_rtx, bool bf16_fallback, SpirvShaderCapabilities spirv_capabilities, bool emulate_8bit, luisa::optional<uint8_t> default_warp_size) {
-    opt = CodegenStackData::Allocate(this);
-    opt->isSpirv = isSpirV;
-    opt->fallback_rtx = fallback_rtx;
-    opt->bf16_fallback = bf16_fallback;
-    opt->emulate_8bit = emulate_8bit && !isSpirV;
-    opt->default_warp_size = isSpirV ? luisa::nullopt : default_warp_size;
+    CodegenResult CodegenUtility::Codegen(Function kernel, luisa::string_view native_code, uint custom_mask, bool isSpirV, bool noRegister, bool enable_debug_info, bool enable_fast_math, bool fallback_rtx, bool bf16_fallback, SpirvShaderCapabilities spirv_capabilities, bool emulate_8bit, luisa::optional<uint8_t> default_warp_size, bool wave_size_attribute_supported, bool prefer_default_warp_size) {
+        opt = CodegenStackData::Allocate(this);
+        opt->isSpirv = isSpirV;
+        opt->fallback_rtx = fallback_rtx;
+        opt->bf16_fallback = bf16_fallback;
+        opt->emulate_8bit = emulate_8bit && !isSpirV;
+        opt->default_warp_size = isSpirV ? luisa::nullopt : default_warp_size;
+        opt->wave_size_attribute_supported = wave_size_attribute_supported;
+        opt->prefer_default_warp_size = prefer_default_warp_size;
     opt->spirv_capabilities = spirv_capabilities;
     opt->noRegister = noRegister;
     opt->enable_debug_info = enable_debug_info;
@@ -1151,13 +1153,26 @@ uint3 grpId = uint3(0,0,0);
                 // Bounds check using DispatchRaysDimensions
                 result << "if(any(dspId >= "sv << dsp_c << ")) return;\n"sv;
             } else {
-                // Compute shader: generate standard entry point
-                auto warp_size = func.allowed_warp_size();
-                if (!warp_size.has_value()) {
-                    warp_size = opt->default_warp_size;
-                }
-                if (warp_size.has_value() && !opt->isSpirv) {
-                    result << luisa::format("[WaveSize({})]\n", int(warp_size.value()));
+                    // Compute shader: generate standard entry point
+                    // `default_warp_size` is the backend-resolved effective warp
+                    // size. When the backend marked it authoritative (a kernel
+                    // Hint that the device had to downgrade, or a Required size
+                    // validated by the backend), it overrides the kernel's
+                    // `allowed_warp_size()`. Direct codegen callers keep the
+                    // kernel declaration winning over the default.
+                    auto warp_size = func.allowed_warp_size();
+                    if (opt->prefer_default_warp_size || !warp_size.has_value()) {
+                        warp_size = opt->default_warp_size;
+                    }
+                // `[WaveSize(N)]` requires Shader Model 6.6 and a power-of-two
+                // lane count in [4, 128]; emit it only when both hold.
+                if (warp_size.has_value() && !opt->isSpirv &&
+                    opt->wave_size_attribute_supported) {
+                    auto lanes = static_cast<uint32_t>(*warp_size);
+                    if (lanes >= 4u && lanes <= 128u &&
+                        (lanes & (lanes - 1u)) == 0u) {
+                        result << luisa::format("[WaveSize({})]\n", int(lanes));
+                    }
                 }
                 result << "[numthreads("
                        << vstd::to_string(func.block_size().x)

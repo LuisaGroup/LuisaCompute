@@ -29,6 +29,7 @@ llvm::Value *HIPCodegenLLVMImpl::_get_llvm_literal(IB &b, const Type *type, cons
         case Type::Tag::INT64: [[fallthrough]];
         case Type::Tag::UINT64: return b.getInt64(decode_scalar(data, uint64_t{}));
         case Type::Tag::FLOAT16: return llvm::ConstantFP::get(b.getHalfTy(), decode_scalar(data, luisa::half{}));
+        case Type::Tag::BFLOAT16: return b.getInt16(decode_scalar(data, uint16_t{}));
         case Type::Tag::FLOAT32: return llvm::ConstantFP::get(b.getFloatTy(), decode_scalar(data, float{}));
         case Type::Tag::FLOAT64: return llvm::ConstantFP::get(b.getDoubleTy(), decode_scalar(data, double{}));
         case Type::Tag::VECTOR: {
@@ -56,7 +57,8 @@ llvm::Value *HIPCodegenLLVMImpl::_get_llvm_literal(IB &b, const Type *type, cons
             auto dim = type->dimension();
             LUISA_DEBUG_ASSERT(dim > 0u);
             auto elem_type = type->element();
-            LUISA_DEBUG_ASSERT(elem_type->is_float16() || elem_type->is_float32() || elem_type->is_float64());
+            LUISA_DEBUG_ASSERT(elem_type->is_float16() || elem_type->is_bfloat16() ||
+                               elem_type->is_float32() || elem_type->is_float64());
             auto col_type = Type::vector(elem_type, dim);
             auto col_stride = col_type->size();
             llvm::SmallVector<llvm::Constant *, 4> llvm_cols;

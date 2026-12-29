@@ -76,6 +76,13 @@ ResourceCreationInfo DxRasterExt::create_raster_shader(const MeshFormat &mesh_fo
         return ResourceCreationInfo::make_invalid();
     }
     auto target = detail::native_dxil_target(&device);
+    // `native_dxil_target` (`build_dxil_target`) keeps the device's
+    // `enable_wave_ops` and `[wave_lane_count_min, wave_lane_count_max]` interval
+    // unchanged: SM 6.0+ wave intrinsics are stage-legal in vertex and pixel
+    // shaders as well as compute (quad ops are pixel/compute-only). DXIL
+    // `WaveSize` metadata is compute/node-only (`SmWaveSizeOnComputeOrNode`), so
+    // the raster target never emits the compute default wave-size preference.
+    target.default_wave_size = luisa::nullopt;
     target.use_fallback_rtx = _fallback_rtx;
     target.enable_ray_query = !_fallback_rtx && device.feature_check.raytracing_supported();
     if (!target.validate()) {

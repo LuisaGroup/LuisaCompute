@@ -42,7 +42,16 @@ public:
         RASTER_OBJECT_ID,
         RASTER_BARYCENTRICS,
         RASTER_FRONT_FACING,
-        RASTER_BASE_INSTANCE
+        RASTER_BASE_INSTANCE,
+
+        // subgroup / warp builtins
+        SUBGROUP_COUNT,
+        SUBGROUP_ID,
+        WARP_LANE_MASK_EQ,
+        WARP_LANE_MASK_GE,
+        WARP_LANE_MASK_GT,
+        WARP_LANE_MASK_LE,
+        WARP_LANE_MASK_LT
     };
 
 private:
@@ -82,7 +91,14 @@ public:
                _tag == Tag::RASTER_OBJECT_ID ||
                _tag == Tag::RASTER_BARYCENTRICS ||
                _tag == Tag::RASTER_FRONT_FACING ||
-               _tag == Tag::RASTER_BASE_INSTANCE;
+               _tag == Tag::RASTER_BASE_INSTANCE ||
+               _tag == Tag::SUBGROUP_COUNT ||
+               _tag == Tag::SUBGROUP_ID ||
+               _tag == Tag::WARP_LANE_MASK_EQ ||
+               _tag == Tag::WARP_LANE_MASK_GE ||
+               _tag == Tag::WARP_LANE_MASK_GT ||
+               _tag == Tag::WARP_LANE_MASK_LE ||
+               _tag == Tag::WARP_LANE_MASK_LT;
     }
 };
 

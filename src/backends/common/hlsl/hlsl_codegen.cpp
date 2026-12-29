@@ -989,7 +989,14 @@ template<typename EvalArg>
                    tag == Variable::Tag::THREAD_ID || tag == Variable::Tag::BLOCK_ID ||
                    tag == Variable::Tag::DISPATCH_ID || tag == Variable::Tag::DISPATCH_SIZE ||
                    tag == Variable::Tag::KERNEL_ID || tag == Variable::Tag::WARP_LANE_COUNT ||
-                   tag == Variable::Tag::WARP_LANE_ID;
+                   tag == Variable::Tag::WARP_LANE_ID ||
+                   tag == Variable::Tag::SUBGROUP_COUNT ||
+                   tag == Variable::Tag::SUBGROUP_ID ||
+                   tag == Variable::Tag::WARP_LANE_MASK_EQ ||
+                   tag == Variable::Tag::WARP_LANE_MASK_GE ||
+                   tag == Variable::Tag::WARP_LANE_MASK_GT ||
+                   tag == Variable::Tag::WARP_LANE_MASK_LE ||
+                   tag == Variable::Tag::WARP_LANE_MASK_LT;
         }
         case Expression::Tag::UNARY:
             return is_pure_inlineable_expr(static_cast<UnaryExpr const *>(expr)->operand());

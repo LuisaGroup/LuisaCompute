@@ -262,19 +262,17 @@ inline constexpr VkStructureType backend_owned_device_feature_structure_types[]{
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_MOTION_BLUR_FEATURES_NV,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_2_FEATURES_EXT,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_VECTOR_FEATURES_NV,
@@ -329,9 +327,11 @@ inline constexpr VkStructureType backend_owned_device_feature_structure_types[]{
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_MEMORY_HEAP_FEATURES_QCOM,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PARTITIONED_ACCELERATION_STRUCTURE_FEATURES_NV,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_LINEAR_SWEPT_SPHERES_FEATURES_NV,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW_FEATURES_KHR,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR,
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT,
 
     // Aliases promoted into VkPhysicalDeviceVulkan11Features (VUID 02829).
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES,
@@ -379,13 +379,20 @@ enum class DeviceFeatureChainValidationError : uint8_t {
     CYCLE,
 };
 
-struct DeviceFeatureChainValidationResult {
-    DeviceFeatureChainValidationError error{
-        DeviceFeatureChainValidationError::NONE};
-    VkStructureType structure_type{VK_STRUCTURE_TYPE_MAX_ENUM};
-    size_t node_index{};
-    size_t related_node_index{};
-    const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures *demote{};
+  struct DeviceFeatureChainValidationResult {
+      DeviceFeatureChainValidationError error{
+          DeviceFeatureChainValidationError::NONE};
+      VkStructureType structure_type{VK_STRUCTURE_TYPE_MAX_ENUM};
+      size_t node_index{};
+      size_t related_node_index{};
+      const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures *demote{};
+      // Standalone nodes that may appear in the caller-supplied chain and whose
+      // bits the backend merges instead of chaining a duplicate structure:
+      // VK_KHR_shader_clock (shaderSubgroupClock / shaderDeviceClock) and
+      // VkPhysicalDeviceSubgroupSizeControlFeatures (subgroupSizeControl /
+      // computeFullSubgroups).
+      const VkPhysicalDeviceShaderClockFeaturesKHR *shader_clock{};
+      const VkPhysicalDeviceSubgroupSizeControlFeatures *subgroup_size_control{};
 
     [[nodiscard]] constexpr bool succeeded() const noexcept {
         return error == DeviceFeatureChainValidationError::NONE;
@@ -420,9 +427,15 @@ validate_device_feature_settings_chain(
                 .structure_type = node->sType,
                 .node_index = node_index};
         }
-        if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES) {
-            result.demote = reinterpret_cast<const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures *>(node);
-        }
+          if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES) {
+              result.demote = reinterpret_cast<const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures *>(node);
+          }
+          if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_CLOCK_FEATURES_KHR) {
+              result.shader_clock = reinterpret_cast<const VkPhysicalDeviceShaderClockFeaturesKHR *>(node);
+          }
+          if (node->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES) {
+              result.subgroup_size_control = reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures *>(node);
+          }
         size_t previous_index = 0u;
         for (auto *previous = head; previous != node;
              previous = previous->pNext, ++previous_index) {

@@ -287,7 +287,7 @@ int main(int argc, char *argv[]) {
             ResourceReadOp::COOPERATIVE_VECTOR_NOT_EQUAL, 44u);
         expect_complete_matrix(
             ResourceWriteOp::COOPERATIVE_VECTOR_WORKGROUP_STORE, 3u);
-        expect_complete_matrix(ThreadGroupOp::SET_MAX_NREG, 15u, 1u);
+        expect_complete_matrix(ThreadGroupOp::WARP_ROTATE, 15u, 1u);
         // CUDA-only thread-group hardware hints (prefetch.global.L2 /
         // setmaxnreg): fail closed with the op name and CUDA-only.
         for (auto op : {ThreadGroupOp::PREFETCH_L2, ThreadGroupOp::SET_MAX_NREG}) {
@@ -306,7 +306,7 @@ int main(int argc, char *argv[]) {
             RayQueryObjectReadOp::RAY_QUERY_OBJECT_IS_TERMINATED, 0u);
         expect_complete_matrix(
             RayQueryObjectWriteOp::RAY_QUERY_OBJECT_PROCEED, 0u);
-        expect_complete_matrix(DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE, 4u);
+        expect_complete_matrix(DerivedSpecialRegisterTag::WARP_LANE_MASK_LT, 4u);
         expect_complete_matrix(DerivedInstructionTag::INDEXED_BRANCH, 13u, 1u);
 
     };

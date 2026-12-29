@@ -1,4 +1,4 @@
-// Host test for the native DirectX shader artifact (v8 `XIR_DXIL` dialect),
+// Host test for the native DirectX shader artifact (v9 `XIR_DXIL` dialect),
 // target `test_dxil_shader_artifact` of the M1c plan.
 //
 // The whole test runs on a plain host process: `ShaderSerializer::SerializeNativeRaw`
@@ -24,7 +24,12 @@
 //      part (size, part table, part offsets, part payloads, part kind);
 //  14  every persisted `Property::type` must be a real `ShaderVariableType`;
 //  15  every persisted `SavedArgument` must carry a real `Type::Tag` and usage
-//      flags inside `Usage::READ_WRITE`.
+//      flags inside `Usage::READ_WRITE`;
+//  16  the v9 packed wave-size metadata round-trips (single, SM 6.8 range and
+//      `require_full_subgroups`) and writes its reserved tail as zero;
+//  17  D-X4 load-time validation reconciles the required wave size against the
+//      device wave-size interval, wave-operation capability and shader model,
+//      including when `checkMD5 == nullopt`.
 //
 // The translation unit includes no HLSL header, no DXC header and no D3D12 device.
 #include "ut/ut.hpp"
@@ -61,8 +66,10 @@ using namespace lc::dxil::test;
 // the names are pulled in explicitly rather than with a `using namespace`.
 using lc::dx::kMinNativeCodeBytes;
 using lc::dx::kNativeHeaderVersion;
+using lc::dx::NativeDeviceWaveSizeLimits;
 using lc::dx::NativeShaderArtifactMetadata;
 using lc::dx::NativeShaderHeader;
+using lc::dx::NativeWaveSizeMetadata;
 using lc::dx::ParsedNativeArtifact;
 using lc::dx::SavedArgument;
 using lc::dx::ShaderArtifactDialect;
@@ -97,12 +104,24 @@ constexpr auto k_block_size = luisa::uint3{256u, 1u, 1u};
     return args;
 }
 
+[[nodiscard]] NativeWaveSizeMetadata wave_size_metadata_of(const DxilResult &result) noexcept {
+    NativeWaveSizeMetadata metadata{};
+    if (!result.wave_size.has_value()) { return metadata; }
+    auto const &wave = *result.wave_size;
+    metadata.lane_count = static_cast<uint8_t>(wave.lane_count);
+    metadata.min_lanes = static_cast<uint8_t>(wave.min_lanes);
+    metadata.max_lanes = static_cast<uint8_t>(wave.max_lanes);
+    metadata.preferred_lanes = static_cast<uint8_t>(wave.preferred_lanes);
+    return metadata;
+}
+
 [[nodiscard]] NativeShaderArtifactMetadata metadata_of(const DxilResult &result) noexcept {
     auto model = result.shader_model;
     return NativeShaderArtifactMetadata{
         .codegen_abi_version = result.codegen_abi_version,
         .required_shader_model = shader_model_to_header_value(model.major, model.minor),
-        .required_target_features = static_cast<uint64_t>(result.required_target_features)};
+        .required_target_features = static_cast<uint64_t>(result.required_target_features),
+        .required_wave_size = wave_size_metadata_of(result)};
 }
 
 /// Everything one artifact case needs, kept alive for the whole case.
@@ -175,9 +194,12 @@ void refresh_checksum(vstd::vector<std::byte> &bytes) noexcept {
                          uint32_t max_shader_model = shader_model_to_header_value(6u, 6u),
                          uint64_t supported_features = 0ull,
                          vstd::optional<vstd::MD5> const &check_md5 = {},
-                         vstd::optional<vstd::MD5> const &type_md5 = {}) noexcept {
+                         vstd::optional<vstd::MD5> const &type_md5 = {},
+                         NativeDeviceWaveSizeLimits wave_limits = NativeDeviceWaveSizeLimits{
+                             .min_lanes = 32u, .max_lanes = 32u, .wave_ops_supported = true}) noexcept {
     return ShaderSerializer::ParseNativeArtifact(
-        view(bytes), check_md5, type_md5, max_shader_model, supported_features, out, error);
+        view(bytes), check_md5, type_md5, max_shader_model, supported_features,
+        out, error, wave_limits);
 }
 
 /// Asserts that a parse fails and that the rejection reason mentions `needle`,
@@ -187,11 +209,13 @@ void expect_rejected(vstd::vector<std::byte> const &bytes,
                      uint32_t max_shader_model = shader_model_to_header_value(6u, 6u),
                      uint64_t supported_features = 0ull,
                      vstd::optional<vstd::MD5> const &check_md5 = {},
-                     vstd::optional<vstd::MD5> const &type_md5 = {}) {
+                     vstd::optional<vstd::MD5> const &type_md5 = {},
+                     NativeDeviceWaveSizeLimits wave_limits = NativeDeviceWaveSizeLimits{
+                         .min_lanes = 32u, .max_lanes = 32u, .wave_ops_supported = true}) {
     ParsedNativeArtifact parsed;
     vstd::string error;
     auto accepted = parse(bytes, parsed, &error, max_shader_model, supported_features,
-                          check_md5, type_md5);
+                          check_md5, type_md5, wave_limits);
     expect(!accepted) << "the artifact must be rejected";
     expect(!error.empty()) << "a rejection must report a reason";
     if (!needle.empty()) {
@@ -408,7 +432,7 @@ int main(int argc, char *argv[]) {
         expect(!parse(fixture.bytes, parsed, &error));
         expect(has_diagnostic_containing(error, "7"));
         // An unknown future version is rejected the same way.
-        header.headerVersion = 9ull;
+        header.headerVersion = kNativeHeaderVersion + 1u;
         write_header(fixture.bytes, header);
         expect_rejected(fixture.bytes, "header version");
     };
@@ -558,6 +582,322 @@ int main(int argc, char *argv[]) {
                      static_cast<uint64_t>(DxilTargetFeatureMask::Native8Bit)));
         expect_rejected(bytes, "shader model", shader_model_to_header_value(6u, 6u),
                         static_cast<uint64_t>(DxilTargetFeatureMask::Native8Bit));
+    };
+
+    // -----------------------------------------------------------------------
+    // 6c. D-X4: v9 packed wave-size metadata round-trip
+    // -----------------------------------------------------------------------
+    static_assert(sizeof(NativeWaveSizeMetadata) == 8u,
+                  "the wave-size metadata block is exactly 8 packed bytes");
+    static_assert(sizeof(NativeShaderHeader) == 128u,
+                  "the v9 native artifact header is 128 bytes");
+
+    "native_artifact_wave_size_round_trip"_test = [] {
+        Kernel1D kernel = [](BufferFloat out) noexcept {
+            out.write(dispatch_x(), 1.0f);
+        };
+        auto fixture = make_fixture(kernel.function()->function());
+        auto encode = [&](NativeShaderArtifactMetadata metadata) {
+            auto args = saved_arguments(fixture.result);
+            return ShaderSerializer::SerializeNativeRaw(
+                metadata, fixture.result.properties, args,
+                {fixture.root_sig.data(), fixture.root_sig.size()},
+                {reinterpret_cast<std::byte const *>(fixture.result.dxil_container.data()),
+                 luisa::size_bytes(fixture.result.dxil_container)},
+                fixture.compile_key, fixture.result.type_md5, 0u,
+                fixture.result.validation_count, k_block_size, fixture.result.printers);
+        };
+        // The default fixture has no wave-size requirement, and the v9 header
+        // writes the whole packed block as zero.
+        auto default_header = read_header(fixture.bytes);
+        expect(default_header.requiredWaveSize.lane_count == 0u);
+        expect(default_header.requiredWaveSize.min_lanes == 0u);
+        expect(default_header.requiredWaveSize.max_lanes == 0u);
+        expect(default_header.requiredWaveSize.preferred_lanes == 0u);
+        expect(default_header.requiredWaveSize.require_full_subgroups == 0u);
+        expect(default_header.requiredWaveSize.reserved[0] == 0u &&
+               default_header.requiredWaveSize.reserved[1] == 0u &&
+               default_header.requiredWaveSize.reserved[2] == 0u);
+        ParsedNativeArtifact parsed;
+        expect(parse(fixture.bytes, parsed, nullptr));
+        expect(parsed.metadata.required_wave_size.lane_count == 0u);
+
+        // Single fixed wave size (SM 6.6+).
+        auto single = fixture.metadata;
+        single.required_shader_model = shader_model_to_header_value(6u, 6u);
+        single.required_wave_size = {};
+        single.required_wave_size.lane_count = 64u;
+        auto single_bytes = encode(single);
+        ParsedNativeArtifact single_parsed;
+        vstd::string single_error;
+        expect(parse(single_bytes, single_parsed, &single_error,
+                     shader_model_to_header_value(6u, 6u), 0ull,
+                     vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{},
+                     NativeDeviceWaveSizeLimits{.min_lanes = 32u,
+                                                .max_lanes = 64u,
+                                                .wave_ops_supported = true}))
+            << single_error.c_str();
+        expect(single_parsed.metadata.required_shader_model ==
+               shader_model_to_header_value(6u, 6u));
+        expect(single_parsed.metadata.required_wave_size.lane_count == 64u);
+        expect(single_parsed.metadata.required_wave_size.min_lanes == 0u);
+        expect(single_parsed.metadata.required_wave_size.max_lanes == 0u);
+        expect(single_parsed.metadata.required_wave_size.preferred_lanes == 0u);
+        expect(single_parsed.metadata.required_wave_size.require_full_subgroups == 0u);
+        expect(read_header(single_bytes).requiredWaveSize.reserved[0] == 0u);
+
+        // SM 6.8 ranged wave size with a preferred lane count and full-subgroup flag.
+        auto ranged = fixture.metadata;
+        ranged.required_shader_model = shader_model_to_header_value(6u, 8u);
+        ranged.required_wave_size = {};
+        ranged.required_wave_size.min_lanes = 32u;
+        ranged.required_wave_size.max_lanes = 64u;
+        ranged.required_wave_size.preferred_lanes = 32u;
+        ranged.required_wave_size.require_full_subgroups = 1u;
+        // A producer-supplied non-zero reserved tail must still be written as zero.
+        ranged.required_wave_size.reserved[0] = 0x7fu;
+        ranged.required_wave_size.reserved[1] = 0x7fu;
+        ranged.required_wave_size.reserved[2] = 0x7fu;
+        auto ranged_bytes = encode(ranged);
+        auto ranged_header = read_header(ranged_bytes);
+        expect(ranged_header.requiredWaveSize.reserved[0] == 0u &&
+               ranged_header.requiredWaveSize.reserved[1] == 0u &&
+               ranged_header.requiredWaveSize.reserved[2] == 0u)
+            << "the reserved tail must be written as zero";
+        ParsedNativeArtifact ranged_parsed;
+        expect(parse(ranged_bytes, ranged_parsed, nullptr,
+                     shader_model_to_header_value(6u, 8u), 0ull,
+                     vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{},
+                     NativeDeviceWaveSizeLimits{.min_lanes = 32u,
+                                                .max_lanes = 64u,
+                                                .wave_ops_supported = true}));
+        expect(ranged_parsed.metadata.required_wave_size.lane_count == 0u);
+        expect(ranged_parsed.metadata.required_wave_size.min_lanes == 32u);
+        expect(ranged_parsed.metadata.required_wave_size.max_lanes == 64u);
+        expect(ranged_parsed.metadata.required_wave_size.preferred_lanes == 32u);
+        expect(ranged_parsed.metadata.required_wave_size.require_full_subgroups == 1u);
+    };
+
+    // -----------------------------------------------------------------------
+    // 6d. D-X4: wave-size requirement vs. device interval and wave-ops support
+    // -----------------------------------------------------------------------
+    "native_artifact_reconciles_wave_size_against_device"_test = [] {
+        Kernel1D kernel = [](BufferFloat out) noexcept {
+            out.write(dispatch_x(), 1.0f);
+        };
+        auto fixture = make_fixture(kernel.function()->function());
+        auto with_wave = [&](uint8_t lane, uint8_t min_lanes, uint8_t max_lanes,
+                             uint8_t preferred, uint32_t sm_minor = 8u) {
+            auto bytes = fixture.bytes;
+            auto header = read_header(bytes);
+            header.requiredShaderModel = shader_model_to_header_value(6u, sm_minor);
+            header.requiredWaveSize = {};
+            header.requiredWaveSize.lane_count = lane;
+            header.requiredWaveSize.min_lanes = min_lanes;
+            header.requiredWaveSize.max_lanes = max_lanes;
+            header.requiredWaveSize.preferred_lanes = preferred;
+            write_header(bytes, header);
+            return bytes;
+        };
+        auto const fixed32 = NativeDeviceWaveSizeLimits{
+            .min_lanes = 32u, .max_lanes = 32u, .wave_ops_supported = true};
+        auto const range32_64 = NativeDeviceWaveSizeLimits{
+            .min_lanes = 32u, .max_lanes = 64u, .wave_ops_supported = true};
+        auto const no_wave_ops = NativeDeviceWaveSizeLimits{
+            .min_lanes = 32u, .max_lanes = 64u, .wave_ops_supported = false};
+
+        auto single64 = with_wave(64u, 0u, 0u, 0u, 6u);
+        auto single32 = with_wave(32u, 0u, 0u, 0u, 6u);
+        auto range32_64_bytes = with_wave(0u, 32u, 64u, 32u, 8u);
+        auto range16_32 = with_wave(0u, 16u, 32u, 0u, 8u);
+
+        // A single required wave size must be inside [WaveLaneCountMin, WaveLaneCountMax].
+        expect_rejected(single64, "interval", shader_model_to_header_value(6u, 6u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, fixed32);
+        ParsedNativeArtifact parsed;
+        expect(parse(single64, parsed, nullptr, shader_model_to_header_value(6u, 6u),
+                     0ull, vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, range32_64));
+        expect(parse(single32, parsed, nullptr, shader_model_to_header_value(6u, 6u),
+                     0ull, vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, fixed32));
+
+        // A required range must be fully contained in the device interval.
+        expect_rejected(range32_64_bytes, "interval", shader_model_to_header_value(6u, 8u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, fixed32);
+        expect_rejected(range16_32, "interval", shader_model_to_header_value(6u, 8u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, range32_64);
+        expect(parse(range32_64_bytes, parsed, nullptr, shader_model_to_header_value(6u, 8u),
+                     0ull, vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, range32_64));
+
+        // A device without wave operations rejects any wave-size requirement.
+        expect_rejected(single32, "wave operations", shader_model_to_header_value(6u, 6u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, no_wave_ops);
+        expect_rejected(range32_64_bytes, "wave operations", shader_model_to_header_value(6u, 8u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, no_wave_ops);
+    };
+
+    // -----------------------------------------------------------------------
+    // 6e. D-X4: the required shader model gates single and ranged wave sizes
+    // -----------------------------------------------------------------------
+    "native_artifact_wave_size_requires_shader_model"_test = [] {
+        Kernel1D kernel = [](BufferFloat out) noexcept {
+            out.write(dispatch_x(), 1.0f);
+        };
+        auto fixture = make_fixture(kernel.function()->function());
+        auto with_wave = [&](uint8_t lane, uint8_t min_lanes, uint8_t max_lanes,
+                             uint8_t preferred, uint32_t sm_minor) {
+            auto bytes = fixture.bytes;
+            auto header = read_header(bytes);
+            header.requiredShaderModel = shader_model_to_header_value(6u, sm_minor);
+            header.requiredWaveSize = {};
+            header.requiredWaveSize.lane_count = lane;
+            header.requiredWaveSize.min_lanes = min_lanes;
+            header.requiredWaveSize.max_lanes = max_lanes;
+            header.requiredWaveSize.preferred_lanes = preferred;
+            write_header(bytes, header);
+            return bytes;
+        };
+        auto const limits = NativeDeviceWaveSizeLimits{
+            .min_lanes = 32u, .max_lanes = 64u, .wave_ops_supported = true};
+
+        // Single wave size is an SM 6.6 feature: an inconsistent artifact is
+        // rejected on its own declaration...
+        auto single_on_65 = with_wave(32u, 0u, 0u, 0u, 5u);
+        expect_rejected(single_on_65, "wave size", shader_model_to_header_value(6u, 6u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+        expect_rejected(single_on_65, "6.6", shader_model_to_header_value(6u, 6u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+        // ...and on a device whose shader model is below 6.6.
+        auto single_on_66 = with_wave(32u, 0u, 0u, 0u, 6u);
+        expect_rejected(single_on_66, "wave size", shader_model_to_header_value(6u, 5u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+        expect_rejected(single_on_66, "6.6", shader_model_to_header_value(6u, 5u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+
+        // Ranged wave size is an SM 6.8 feature.
+        auto range_on_67 = with_wave(0u, 32u, 64u, 32u, 7u);
+        expect_rejected(range_on_67, "wave size", shader_model_to_header_value(6u, 8u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+        expect_rejected(range_on_67, "6.8", shader_model_to_header_value(6u, 8u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+        auto range_on_68 = with_wave(0u, 32u, 64u, 32u, 8u);
+        expect_rejected(range_on_68, "wave size", shader_model_to_header_value(6u, 7u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+        expect_rejected(range_on_68, "6.8", shader_model_to_header_value(6u, 7u), 0ull,
+                        vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+        ParsedNativeArtifact parsed;
+        expect(parse(single_on_66, parsed, nullptr, shader_model_to_header_value(6u, 6u),
+                     0ull, vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits));
+        expect(parse(range_on_68, parsed, nullptr, shader_model_to_header_value(6u, 8u),
+                     0ull, vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits));
+    };
+
+    // -----------------------------------------------------------------------
+    // 6f. D-X4: malformed packed wave-size metadata fails closed
+    // -----------------------------------------------------------------------
+    "native_artifact_rejects_malformed_wave_size_metadata"_test = [] {
+        Kernel1D kernel = [](BufferFloat out) noexcept {
+            out.write(dispatch_x(), 1.0f);
+        };
+        auto fixture = make_fixture(kernel.function()->function());
+        auto mutate = [&](auto &&fn) {
+            auto bytes = fixture.bytes;
+            auto header = read_header(bytes);
+            header.requiredShaderModel = shader_model_to_header_value(6u, 8u);
+            header.requiredWaveSize = {};
+            fn(header);
+            write_header(bytes, header);
+            return bytes;
+        };
+        auto const limits = NativeDeviceWaveSizeLimits{
+            .min_lanes = 32u, .max_lanes = 64u, .wave_ops_supported = true};
+        auto reject = [&](vstd::vector<std::byte> const &bytes, luisa::string_view needle) {
+            expect_rejected(bytes, needle, shader_model_to_header_value(6u, 8u), 0ull,
+                            vstd::optional<vstd::MD5>{}, vstd::optional<vstd::MD5>{}, limits);
+        };
+
+        // Lane counts must be a power of two in [4, 128].
+        reject(mutate([](auto &h) { h.requiredWaveSize.lane_count = 48u; }), "wave size");
+        reject(mutate([](auto &h) { h.requiredWaveSize.lane_count = 3u; }), "wave size");
+        reject(mutate([](auto &h) { h.requiredWaveSize.lane_count = 130u; }), "wave size");
+        // A single size cannot be combined with a range.
+        reject(mutate([](auto &h) {
+                   h.requiredWaveSize.lane_count = 32u;
+                   h.requiredWaveSize.min_lanes = 32u;
+               }),
+               "wave size");
+        // A range must be ordered and its preferred count must lie inside it.
+        reject(mutate([](auto &h) {
+                   h.requiredWaveSize.min_lanes = 64u;
+                   h.requiredWaveSize.max_lanes = 32u;
+               }),
+               "wave size");
+        reject(mutate([](auto &h) {
+                   h.requiredWaveSize.min_lanes = 32u;
+                   h.requiredWaveSize.max_lanes = 64u;
+                   h.requiredWaveSize.preferred_lanes = 128u;
+               }),
+               "wave size");
+        // The packed reserved tail and the 0/1 flag are checked explicitly.
+        reject(mutate([](auto &h) { h.requiredWaveSize.reserved[0] = 1u; }), "reserved");
+        reject(mutate([](auto &h) { h.requiredWaveSize.reserved[2] = 1u; }), "reserved");
+        reject(mutate([](auto &h) { h.requiredWaveSize.require_full_subgroups = 2u; }),
+               "require_full_subgroups");
+    };
+
+    // -----------------------------------------------------------------------
+    // 6g. D-X4: load-time validation runs even when no compile key is supplied
+    // -----------------------------------------------------------------------
+    "native_artifact_load_validation_ignores_missing_compile_key"_test = [] {
+        Kernel1D kernel = [](BufferFloat out) noexcept {
+            out.write(dispatch_x(), 1.0f);
+        };
+        auto fixture = make_fixture(kernel.function()->function());
+        vstd::optional<vstd::MD5> const no_key{};
+        vstd::optional<vstd::MD5> const no_type_key{};
+
+        // An out-of-interval wave size is rejected with `checkMD5 == nullopt`.
+        auto wave_bytes = fixture.bytes;
+        auto wave_header = read_header(wave_bytes);
+        wave_header.requiredShaderModel = shader_model_to_header_value(6u, 6u);
+        wave_header.requiredWaveSize = {};
+        wave_header.requiredWaveSize.lane_count = 64u;
+        write_header(wave_bytes, wave_header);
+        expect_rejected(wave_bytes, "interval", shader_model_to_header_value(6u, 6u), 0ull,
+                        no_key, no_type_key,
+                        NativeDeviceWaveSizeLimits{.min_lanes = 32u,
+                                                   .max_lanes = 32u,
+                                                   .wave_ops_supported = true});
+
+        // Device shader-model / feature mismatches are equally unconditional.
+        expect_rejected(wave_bytes, "shader model", shader_model_to_header_value(6u, 5u), 0ull,
+                        no_key, no_type_key,
+                        NativeDeviceWaveSizeLimits{.min_lanes = 32u,
+                                                   .max_lanes = 64u,
+                                                   .wave_ops_supported = true});
+        auto feature_bytes = fixture.bytes;
+        auto feature_header = read_header(feature_bytes);
+        feature_header.requiredTargetFeatures |= static_cast<uint64_t>(
+            DxilTargetFeatureMask::QuadVote);
+        write_header(feature_bytes, feature_header);
+        expect_rejected(feature_bytes, "target feature", shader_model_to_header_value(6u, 6u),
+                        0ull, no_key, no_type_key);
+
+        // The same artifact is accepted when the device can honour every requirement.
+        ParsedNativeArtifact parsed;
+        auto valid_bytes = fixture.bytes;
+        auto valid_header = read_header(valid_bytes);
+        valid_header.requiredShaderModel = shader_model_to_header_value(6u, 6u);
+        valid_header.requiredWaveSize = {};
+        valid_header.requiredWaveSize.lane_count = 32u;
+        write_header(valid_bytes, valid_header);
+        vstd::string error;
+        expect(parse(valid_bytes, parsed, &error, shader_model_to_header_value(6u, 6u),
+                     0ull, no_key, no_type_key,
+                     NativeDeviceWaveSizeLimits{.min_lanes = 32u,
+                                                .max_lanes = 32u,
+                                                .wave_ops_supported = true}))
+            << error.c_str();
+        expect(parsed.metadata.required_wave_size.lane_count == 32u);
     };
 
     // 7. Truncation at every boundary fails closed
@@ -739,12 +1079,13 @@ int main(int argc, char *argv[]) {
             out.write(dispatch_x(), 1.0f);
         };
         auto fixture = make_fixture(kernel.function()->function());
-        // 6.5..6.9 is the whole range the native compiler can emit, so anything
+        // 6.5..6.11 is the whole range the native compiler can emit, so anything
         // else is rejected structurally - even on a device that reports a model
         // whose comparison would otherwise succeed.
         const uint32_t models[] = {
             shader_model_to_header_value(6u, 0u),// 6.0
             shader_model_to_header_value(6u, 4u),// 6.4
+            shader_model_to_header_value(6u, 12u),// 6.12
             0x6fu,                               // 6.15
             shader_model_to_header_value(7u, 0u),// 7.0
             0u,                                  // no requirement at all
@@ -755,7 +1096,34 @@ int main(int argc, char *argv[]) {
             header.requiredShaderModel = model;
             write_header(bytes, header);
             expect_rejected(bytes, "not a Shader Model",
-                            shader_model_to_header_value(6u, 9u));
+                            shader_model_to_header_value(6u, 11u));
+        }
+        // SM 6.10 and 6.11 artifacts round-trip when the device supports them.
+        for (auto minor : {10u, 11u}) {
+            auto bytes = fixture.bytes;
+            auto header = read_header(bytes);
+            header.requiredShaderModel = shader_model_to_header_value(6u, minor);
+            write_header(bytes, header);
+            refresh_checksum(bytes);
+            ParsedNativeArtifact parsed;
+            expect(parse(bytes, parsed, nullptr,
+                         shader_model_to_header_value(6u, minor)));
+        }
+        // Min-only single WaveSize (lane_count=0, min_lanes=32, max_lanes=0)
+        // is a valid SM 6.6 single wave size, not an SM 6.8 range.
+        {
+            auto bytes = fixture.bytes;
+            auto header = read_header(bytes);
+            header.requiredShaderModel = shader_model_to_header_value(6u, 6u);
+            header.requiredWaveSize.lane_count = 0u;
+            header.requiredWaveSize.min_lanes = 32u;
+            header.requiredWaveSize.max_lanes = 0u;
+            header.requiredWaveSize.preferred_lanes = 0u;
+            write_header(bytes, header);
+            refresh_checksum(bytes);
+            ParsedNativeArtifact parsed;
+            expect(parse(bytes, parsed, nullptr,
+                         shader_model_to_header_value(6u, 6u)));
         }
         // The unmodified 6.5 requirement still parses.
         ParsedNativeArtifact parsed;

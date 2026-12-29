@@ -691,6 +691,16 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
         "Vulkan compute shader serialization received unknown SPIR-V target-feature bits 0x{:016x}.",
         info.required_spirv_features & ~spirv::target_feature::known_mask);
     LUISA_ASSERT(
+        spirv::unknown_target_feature_bits2(info.required_spirv_features2) == 0u,
+        "Vulkan compute shader serialization received unknown SPIR-V "
+        "target-feature2 bits 0x{:016x}.",
+        spirv::unknown_target_feature_bits2(info.required_spirv_features2));
+    LUISA_ASSERT(
+        valid_binary_flag(info.require_full_subgroups),
+        "Vulkan compute shader serialization received non-canonical "
+        "require_full_subgroups flag {}.",
+        info.require_full_subgroups);
+    LUISA_ASSERT(
         valid_shader_table_sizes(
             info.properties.size(), info.arguments.size(),
             info.printers.size(), 0u) &&
@@ -765,7 +775,9 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
         .codegen_dialect = static_cast<uint8_t>(info.codegen_dialect),
         .required_spirv_features = info.required_spirv_features,
         .indirect_spv_byte_size = info.indirect_spirv.size_bytes(),
-        .push_constant_size = info.push_constant_size};
+        .push_constant_size = info.push_constant_size,
+        .required_spirv_features2 = info.required_spirv_features2,
+        .require_full_subgroups = info.require_full_subgroups};
     header.property_md5 = shader_property_md5(info.properties);
     header.argument_md5 = saved_argument_md5(info.arguments);
     header.spv_md5 = binary_md5(info.spirv);
@@ -832,6 +844,11 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
         "Vulkan raster shader serialization received unknown SPIR-V target-feature bits 0x{:016x}.",
         info.required_spirv_features & ~spirv::target_feature::known_mask);
     LUISA_ASSERT(
+        spirv::unknown_target_feature_bits2(info.required_spirv_features2) == 0u,
+        "Vulkan raster shader serialization received unknown SPIR-V "
+        "target-feature2 bits 0x{:016x}.",
+        spirv::unknown_target_feature_bits2(info.required_spirv_features2));
+    LUISA_ASSERT(
         valid_shader_table_sizes(
             info.properties.size(), info.arguments.size(),
             info.printers.size(), 0u) &&
@@ -870,7 +887,8 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
         .use_bindless_tex2d = static_cast<uint8_t>(info.use_tex2d_bindless),
         .use_bindless_tex3d = static_cast<uint8_t>(info.use_tex3d_bindless),
         .codegen_dialect = static_cast<uint8_t>(info.codegen_dialect),
-        .required_spirv_features = info.required_spirv_features};
+        .required_spirv_features = info.required_spirv_features,
+        .required_spirv_features2 = info.required_spirv_features2};
     header.property_md5 = shader_property_md5(info.properties);
     header.argument_md5 = saved_argument_md5(info.arguments);
     header.vert_spv_md5 = binary_md5(info.vertex_spirv);
@@ -939,6 +957,8 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
         !valid_shader_codegen_dialect(header.codegen_dialect) ||
         header.validation_count > max_shader_validation_count ||
         (header.required_spirv_features & ~spirv::target_feature::known_mask) != 0u ||
+        spirv::unknown_target_feature_bits2(header.required_spirv_features2) != 0u ||
+        !valid_binary_flag(header.require_full_subgroups) ||
         (header.indirect_spv_byte_size != 0u &&
          !valid_spirv_byte_size(header.indirect_spv_byte_size)) ||
         header.push_constant_size < 32u ||
@@ -1098,7 +1118,8 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
         !valid_binary_flag(header.use_bindless_tex3d) ||
         !valid_shader_codegen_dialect(header.codegen_dialect) ||
         header.validation_count > max_shader_validation_count ||
-        (header.required_spirv_features & ~spirv::target_feature::known_mask) != 0u) {
+        (header.required_spirv_features & ~spirv::target_feature::known_mask) != 0u ||
+        spirv::unknown_target_feature_bits2(header.required_spirv_features2) != 0u) {
         return fail(ShaderArtifactCodecError::INVALID_HEADER);
     }
     if ((expected_shader_md5 && *expected_shader_md5 != header.md5) ||

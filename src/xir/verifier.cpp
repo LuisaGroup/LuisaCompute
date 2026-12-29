@@ -548,8 +548,117 @@ case ResourceQueryOp::LOCAL_DEVICE_ADDRESS: return count == 1u;
         // CUDA-only thread-group hardware hints (see ThreadGroupOp).
         case ThreadGroupOp::PREFETCH_L2: return count == 1u;
         case ThreadGroupOp::SET_MAX_NREG: return count == 2u;
+        // Appended subgroup / warp ops.
+        case ThreadGroupOp::SYNCHRONIZE_SUBGROUP:
+        case ThreadGroupOp::WARP_LAST_ACTIVE_LANE: return count == 0u;
+        case ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+        case ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+        case ThreadGroupOp::WARP_INVERSE_BALLOT:
+        case ThreadGroupOp::WARP_MATCH_ANY:
+        case ThreadGroupOp::QUAD_SWAP_X:
+        case ThreadGroupOp::QUAD_SWAP_Y:
+        case ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+        case ThreadGroupOp::QUAD_ALL:
+        case ThreadGroupOp::QUAD_ANY: return count == 1u;
+        case ThreadGroupOp::WARP_BROADCAST:
+        case ThreadGroupOp::WARP_SHUFFLE_XOR:
+        case ThreadGroupOp::WARP_SHUFFLE_UP:
+        case ThreadGroupOp::WARP_SHUFFLE_DOWN:
+        case ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+        case ThreadGroupOp::WARP_CLUSTERED_SUM:
+        case ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+        case ThreadGroupOp::WARP_CLUSTERED_MIN:
+        case ThreadGroupOp::WARP_CLUSTERED_MAX:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+        case ThreadGroupOp::QUAD_READ_LANE_AT: return count == 2u;
+        case ThreadGroupOp::WARP_ROTATE: return count == 2u || count == 3u;
     }
     return false;
+}
+
+[[nodiscard]] bool thread_group_operand_types_valid(
+    ThreadGroupOp op, const luisa::vector<const Value *> &operands) noexcept {
+    auto type_at = [&](size_t index) noexcept -> const Type * {
+        if (index >= operands.size() || operands[index] == nullptr) { return nullptr; }
+        return operands[index]->type();
+    };
+    auto is_uint32_at = [&](size_t index) noexcept {
+        auto type = type_at(index);
+        return type != nullptr && type->is_uint32();
+    };
+    auto is_uint4_at = [&](size_t index) noexcept {
+        auto type = type_at(index);
+        return type != nullptr && type->is_uint32_vector() && type->dimension() == 4u;
+    };
+    auto is_bool_at = [&](size_t index) noexcept {
+        auto type = type_at(index);
+        return type != nullptr && type->is_bool();
+    };
+    auto constant_pow2_cluster_size = [&](size_t index, bool allow_zero) noexcept {
+        if (!is_uint32_at(index) || !operands[index]->isa<Constant>()) { return false; }
+        auto cluster_size = static_cast<const Constant *>(operands[index])->as<uint32_t>();
+        if (cluster_size == 0u) { return allow_zero; }
+        return cluster_size >= 1u && cluster_size <= 128u &&
+               (cluster_size & (cluster_size - 1u)) == 0u;
+    };
+    switch (op) {
+        case ThreadGroupOp::WARP_READ_LANE:
+            // Lane indices are exactly uint32 across all backends (matching
+            // xir_interchange.cpp, DXIL, SPIR-V, Metal, and CUDA).
+            return operands.size() == 2u && is_uint32_at(1u);
+        case ThreadGroupOp::WARP_BROADCAST:
+        case ThreadGroupOp::WARP_SHUFFLE_XOR:
+        case ThreadGroupOp::WARP_SHUFFLE_UP:
+        case ThreadGroupOp::WARP_SHUFFLE_DOWN:
+            return operands.size() == 2u && is_uint32_at(1u);
+        case ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+            return operands.size() == 1u && is_bool_at(0u);
+        case ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+        case ThreadGroupOp::WARP_INVERSE_BALLOT:
+            return operands.size() == 1u && is_uint4_at(0u);
+        case ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+            return operands.size() == 2u && is_uint4_at(0u) && is_uint32_at(1u);
+        case ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+            return operands.size() == 2u && is_uint4_at(1u);
+        case ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+            return operands.size() == 2u && is_bool_at(0u) && is_uint4_at(1u);
+        case ThreadGroupOp::WARP_CLUSTERED_SUM:
+        case ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+        case ThreadGroupOp::WARP_CLUSTERED_MIN:
+        case ThreadGroupOp::WARP_CLUSTERED_MAX:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+            return operands.size() == 2u && is_uint32_at(1u) &&
+                   constant_pow2_cluster_size(1u, false);
+        case ThreadGroupOp::QUAD_READ_LANE_AT:
+            return operands.size() == 2u && is_uint32_at(1u);
+        case ThreadGroupOp::QUAD_ALL:
+        case ThreadGroupOp::QUAD_ANY:
+            return operands.size() == 1u && is_bool_at(0u);
+        case ThreadGroupOp::WARP_ROTATE:
+            if ((operands.size() != 2u && operands.size() != 3u) ||
+                !is_uint32_at(1u)) {
+                return false;
+            }
+            return operands.size() == 2u ||
+                   (is_uint32_at(2u) && constant_pow2_cluster_size(2u, true));
+        default: return true;
+    }
 }
 
 [[nodiscard]] bool ray_query_object_write_operand_count_valid(
@@ -601,10 +710,10 @@ template<typename Enum>
                 static_cast<const ArithmeticInst *>(instruction)->op(),
                 ArithmeticOp::UNARY_MINUS, ArithmeticOp::SINCOS_2PI);
         case DerivedInstructionTag::THREAD_GROUP:
-            return enum_value_between(
-                static_cast<const ThreadGroupInst *>(instruction)->op(),
-                ThreadGroupOp::SHADER_EXECUTION_REORDER,
-                ThreadGroupOp::SET_MAX_NREG);
+              return enum_value_between(
+                  static_cast<const ThreadGroupInst *>(instruction)->op(),
+                  ThreadGroupOp::SHADER_EXECUTION_REORDER,
+                  ThreadGroupOp::WARP_ROTATE);
         case DerivedInstructionTag::RESOURCE_QUERY:
             return enum_value_between(
                 static_cast<const ResourceQueryInst *>(instruction)->op(),
@@ -910,6 +1019,12 @@ template<typename Enum>
         if (static_cast<uint8_t>(alloca->coro_dedicated_slot_kind()) >
             static_cast<uint8_t>(CoroDedicatedSlotKind::SHARED_READ)) { return false; }
         if (alloca->coro_dedicated_slot() && !alloca->is_local()) { return false; }
+    }
+    if (tag == DerivedInstructionTag::THREAD_GROUP) {
+        auto *group = static_cast<const ThreadGroupInst *>(instruction);
+        if (!thread_group_operand_types_valid(group->op(), operands)) {
+            return false;
+        }
     }
     auto bindless_access = [&]() noexcept {
         switch (tag) {

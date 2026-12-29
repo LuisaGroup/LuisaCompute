@@ -181,7 +181,7 @@ void FunctionDefinition::_traverse_basic_block_reverse_post_order(BasicBlock *bl
 }
 
 KernelFunction::KernelFunction(Module *parent_module, luisa::uint3 block_size) noexcept
-    : Super{parent_module}, _block_size{} { set_block_size(block_size); }
+    : Super{parent_module}, _block_size{}, _subgroup_config{} { set_block_size(block_size); }
 
 bool KernelFunction::is_valid_block_size(luisa::uint3 size) noexcept {
     constexpr auto max_thread_count = uint64_t{1024u};
@@ -203,6 +203,22 @@ void KernelFunction::set_block_size(luisa::uint3 size) noexcept {
 
 luisa::uint3 KernelFunction::block_size() const noexcept {
     return luisa::make_uint3(_block_size[0], _block_size[1], _block_size[2]);
+}
+
+void KernelFunction::set_subgroup_config(SubgroupConfig config) noexcept {
+    LUISA_ASSERT(is_valid_subgroup_config(config),
+                 "Invalid subgroup configuration: mode={}, min={}, max={}, preferred={}, require_full_subgroups={}.",
+                 static_cast<uint32_t>(config.mode), config.min_lanes,
+                 config.max_lanes, config.preferred_lanes,
+                 config.require_full_subgroups);
+    _subgroup_config = config;
+}
+
+luisa::optional<uint8_t> KernelFunction::allowed_warp_size() const noexcept {
+    if (auto size = _subgroup_config.single_lane_count(); size != 0u) {
+        return size;
+    }
+    return luisa::nullopt;
 }
 
 }// namespace luisa::compute::xir

@@ -16,8 +16,72 @@
 #include "shader_binary_contract.h"
 #include "descriptor_interface_plan.h"
 #include "shader_interface_plan.h"
+#include "vk_extension_registry.h"
+#include <luisa/runtime/rhi/subgroup_capabilities.h>
 
 namespace lc::vk {
+
+spirv::SpirvTargetFeatureMask2
+enabled_spirv_artifact_features2(const Device *device) noexcept {
+    using namespace spirv;
+    SpirvTargetFeatureMask2 mask{};
+    if (device == nullptr) { return mask; }
+    auto enable = [&mask](bool enabled,
+                          SpirvTargetFeatureMask2 bit) noexcept {
+        if (enabled) { mask |= bit; }
+    };
+    // Core Vulkan subgroup operations are physical-device capabilities, queried
+    // exactly like the v1 subgroup_* bits in enabled_spirv_artifact_features().
+    VkPhysicalDeviceSubgroupProperties subgroup_properties{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceProperties2 properties2{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = &subgroup_properties};
+    vkGetPhysicalDeviceProperties2(device->physical_device(), &properties2);
+    auto subgroup_compute_supported =
+        (subgroup_properties.supportedStages &
+         VK_SHADER_STAGE_COMPUTE_BIT) != 0u;
+    auto subgroup_operation_supported =
+        [&](VkSubgroupFeatureFlagBits feature) noexcept {
+            return subgroup_compute_supported &&
+                   (subgroup_properties.supportedOperations & feature) != 0u;
+        };
+    enable(subgroup_operation_supported(
+               VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT),
+           target_feature_v2::subgroup_shuffle_relative);
+    enable(subgroup_operation_supported(VK_SUBGROUP_FEATURE_CLUSTERED_BIT),
+           target_feature_v2::subgroup_clustered);
+    enable(subgroup_operation_supported(VK_SUBGROUP_FEATURE_QUAD_BIT),
+           target_feature_v2::subgroup_quad);
+      // Subgroup rotate / quad control require optional shader extensions that
+      // this backend does not negotiate yet; keeping them false is fail-closed.
+      // Uniform control flow and maximal reconvergence are negotiated through
+      // OptionalExtension and reported from the logical extension state here;
+      // an imported device or a device without the extension/feature keeps the
+      // bit clear.
+      enable(device->optional_extension_enabled(
+                 detail::OptionalExtension::
+                     SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW),
+             target_feature_v2::subgroup_uniform_control_flow);
+      enable(device->optional_extension_enabled(
+                 detail::OptionalExtension::SHADER_MAXIMAL_RECONVERGENCE),
+             target_feature_v2::maximal_reconvergence);
+      enable(device->shader_subgroup_clock_enabled,
+             target_feature_v2::subgroup_clock);
+    for (auto const &state : device->optional_extensions()) {
+        if (state.enabled &&
+            state.id ==
+                detail::OptionalExtension::SHADER_SUBGROUP_PARTITIONED &&
+            state.name != nullptr &&
+            luisa::string_view{state.name} ==
+                luisa::string_view{
+                    VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME}) {
+            enable(true, target_feature_v2::subgroup_partitioned_ext);
+        }
+    }
+    return mask;
+}
+
 namespace detail {
 struct PSODataPackage {
     VkPipelineCacheHeaderVersionOne header;
@@ -91,10 +155,64 @@ namespace {
 [[nodiscard]] bool validate_spirv_target_feature_requirements(
     const Device *device,
     spirv::SpirvTargetFeatureMask required_features,
+    spirv::SpirvTargetFeatureMask2 required_features2,
     luisa::string_view file_name,
-    luisa::string_view shader_kind) noexcept {
+    luisa::string_view shader_kind,
+    bool is_raster = false) noexcept {
+    auto enabled_features = device->enabled_spirv_artifact_features();
+    auto enabled_features2 = enabled_spirv_artifact_features2(device);
+    if (is_raster) {
+        auto subgroup_caps = device->query_subgroup_capabilities();
+        auto raster_supported = has_subgroup_feature(
+            subgroup_caps.features, SubgroupFeatureFlags::RasterStages);
+        VkPhysicalDeviceSubgroupProperties subgroup_properties{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 properties2{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &subgroup_properties};
+        vkGetPhysicalDeviceProperties2(device->physical_device(), &properties2);
+        auto set_bit = [](auto &mask, auto bit, bool on) noexcept {
+            if (on) {
+                mask |= bit;
+            } else {
+                mask &= ~bit;
+            }
+        };
+        auto op_supported = [&](VkSubgroupFeatureFlagBits feature) noexcept {
+            return raster_supported &&
+                   (subgroup_properties.supportedOperations & feature) != 0u;
+        };
+        set_bit(enabled_features, spirv::target_feature::subgroup_basic,
+                op_supported(VK_SUBGROUP_FEATURE_BASIC_BIT));
+        set_bit(enabled_features, spirv::target_feature::subgroup_vote,
+                op_supported(VK_SUBGROUP_FEATURE_VOTE_BIT));
+        set_bit(enabled_features, spirv::target_feature::subgroup_arithmetic,
+                op_supported(VK_SUBGROUP_FEATURE_ARITHMETIC_BIT));
+        set_bit(enabled_features, spirv::target_feature::subgroup_ballot,
+                op_supported(VK_SUBGROUP_FEATURE_BALLOT_BIT));
+        set_bit(enabled_features, spirv::target_feature::subgroup_shuffle,
+                op_supported(VK_SUBGROUP_FEATURE_SHUFFLE_BIT));
+        set_bit(enabled_features, spirv::target_feature::subgroup_extended_types,
+                raster_supported &&
+                    (enabled_features & spirv::target_feature::subgroup_extended_types) != 0u);
+        set_bit(enabled_features, spirv::target_feature::shader_subgroup_partitioned,
+                raster_supported &&
+                    (enabled_features & spirv::target_feature::shader_subgroup_partitioned) != 0u);
+        set_bit(enabled_features2, spirv::target_feature_v2::subgroup_shuffle_relative,
+                op_supported(VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT));
+        set_bit(enabled_features2, spirv::target_feature_v2::subgroup_clustered,
+                op_supported(VK_SUBGROUP_FEATURE_CLUSTERED_BIT));
+        set_bit(enabled_features2, spirv::target_feature_v2::subgroup_quad,
+                op_supported(VK_SUBGROUP_FEATURE_QUAD_BIT));
+        if (!raster_supported) {
+            enabled_features2 &= ~(spirv::target_feature_v2::subgroup_rotate |
+                                   spirv::target_feature_v2::subgroup_rotate_clustered |
+                                   spirv::target_feature_v2::subgroup_quad_control |
+                                   spirv::target_feature_v2::subgroup_partitioned_ext);
+        }
+    }
     auto check = spirv::check_spirv_target_feature_requirements(
-        required_features, device->enabled_spirv_artifact_features());
+        required_features, enabled_features);
     if (check.unknown_required_bits != 0u) {
         LUISA_WARNING(
             "Rejecting Vulkan {} shader '{}' because its persisted SPIR-V "
@@ -110,7 +228,24 @@ namespace {
                 shader_kind, file_name, feature.name);
         }
     }
-    return static_cast<bool>(check);
+    auto check2 = spirv::check_spirv_target_feature_requirements2(
+        required_features2, enabled_features2);
+    if (check2.unknown_required_bits != 0u) {
+        LUISA_WARNING(
+            "Rejecting Vulkan {} shader '{}' because its persisted SPIR-V "
+            "target-feature2 mask contains unknown bits 0x{:016x}.",
+            shader_kind, file_name, check2.unknown_required_bits);
+    }
+    if (check2.missing_required_bits != 0u) {
+        for (auto feature : spirv::describe_target_feature_mask2(
+                 check2.missing_required_bits)) {
+            LUISA_WARNING(
+                "Rejecting Vulkan {} shader '{}' because it requires SPIR-V "
+                "target feature '{}', which is not enabled on this logical device.",
+                shader_kind, file_name, feature.name);
+        }
+    }
+    return static_cast<bool>(check) && static_cast<bool>(check2);
 }
 
 }// namespace
@@ -165,7 +300,8 @@ void ShaderSerializer::serialize_raster(
          .use_tex2d_bindless = use_tex2d_bindless,
          .use_tex3d_bindless = use_tex3d_bindless,
          .codegen_dialect = codegen_dialect,
-         .required_spirv_features = required_spirv_features.mask});
+         .required_spirv_features = required_spirv_features.mask,
+         .required_spirv_features2 = required_spirv_features.mask2});
 
     switch (serde_type) {
         case SerdeType::kCache:
@@ -206,6 +342,10 @@ bool ShaderSerializer::require_recompile_from_bytes(
     if (requirements.required_subgroup_size &&
         decoded.artifact.header.required_subgroup_size !=
             *requirements.required_subgroup_size) {
+        return true;
+    }
+    if ((decoded.artifact.header.require_full_subgroups != 0u) !=
+        requirements.require_full_subgroups) {
         return true;
     }
     return false;
@@ -249,7 +389,8 @@ luisa::vector<std::byte> ShaderSerializer::encode_bytecode_artifact(
     SpirvArtifactFeatureRequirements required_spirv_features,
     detail::ShaderCodegenDialect codegen_dialect,
     vstd::span<const uint> indirect_spv_code,
-    uint32_t push_constant_size) noexcept {
+    uint32_t push_constant_size,
+    bool require_full_subgroups) noexcept {
     return detail::encode_compute_shader_artifact(
         {.properties = binds,
          .arguments = saved_args,
@@ -267,7 +408,10 @@ luisa::vector<std::byte> ShaderSerializer::encode_bytecode_artifact(
          .use_tex2d_bindless = use_tex2d_bindless,
          .use_tex3d_bindless = use_tex3d_bindless,
          .codegen_dialect = codegen_dialect,
-         .required_spirv_features = required_spirv_features.mask});
+         .required_spirv_features = required_spirv_features.mask,
+         .required_spirv_features2 = required_spirv_features.mask2,
+         .require_full_subgroups =
+             require_full_subgroups ? uint8_t{1u} : uint8_t{0u}});
 }
 
 void ShaderSerializer::write_bytecode_artifact(
@@ -306,7 +450,8 @@ void ShaderSerializer::serialize_bytecode(
     luisa::optional<uint8_t> required_subgroup_size,
     SpirvArtifactFeatureRequirements required_spirv_features,
     detail::ShaderCodegenDialect codegen_dialect,
-    uint32_t push_constant_size) {
+    uint32_t push_constant_size,
+    bool require_full_subgroups) {
     // Encode and write are separate steps (plan P5.1): a batch encodes on a worker
     // thread and writes on the publishing thread, and both use these two helpers so
     // the bytes cannot drift from the serial path.
@@ -315,7 +460,7 @@ void ShaderSerializer::serialize_bytecode(
         use_tex2d_bindless, use_tex3d_bindless, use_buffer_bindless,
         printers, validation_count, constant_ubo_data,
         required_subgroup_size, required_spirv_features, codegen_dialect,
-        {}, push_constant_size);
+        {}, push_constant_size, require_full_subgroups);
     write_bytecode_artifact(serde_type, bin_io, file_name, artifact);
 }
 auto ShaderSerializer::try_deser_raster(
@@ -373,7 +518,7 @@ auto ShaderSerializer::try_deser_raster(
             header.use_bindless_tex3d != 0u) ||
         !validate_spirv_target_feature_requirements(
             device, header.required_spirv_features,
-            file_name, "raster")) {
+            header.required_spirv_features2, file_name, "raster", true)) {
         return result;
     }
     result.type_md5 = header.type_md5;
@@ -475,7 +620,11 @@ bool ShaderSerializer::load_compute_artifact_from_bytes(
             header.use_bindless_tex3d != 0u) ||
         !validate_spirv_target_feature_requirements(
             device, header.required_spirv_features,
-            file_name, "compute")) {
+            header.required_spirv_features2, file_name, "compute")) {
+        return false;
+    }
+    if (header.require_full_subgroups != 0u &&
+        !device->compute_full_subgroups_enabled) {
         return false;
     }
     if (header.required_subgroup_size != 0u) {
@@ -488,10 +637,18 @@ bool ShaderSerializer::load_compute_artifact_from_bytes(
             subgroup_size > subgroup.maxSubgroupSize) {
             return false;
         }
+        if (header.require_full_subgroups != 0u &&
+            (block_invocations % subgroup_size) != 0u) {
+            return false;
+        }
         required_subgroup_size = static_cast<uint8_t>(subgroup_size);
     }
     if (requirements.required_subgroup_size &&
         header.required_subgroup_size != *requirements.required_subgroup_size) {
+        return false;
+    }
+    if ((header.require_full_subgroups != 0u) !=
+        requirements.require_full_subgroups) {
         return false;
     }
     // Identity of the pre-P1.3 per-shader PSO blob this shader would have written.
@@ -502,7 +659,8 @@ bool ShaderSerializer::load_compute_artifact_from_bytes(
             .header = device->pso_header(),
             .pipeline_cache_identity =
                 ComputeShader::pipeline_cache_identity_for(
-                    enable_driver_optimization, required_subgroup_size),
+                    enable_driver_optimization, required_subgroup_size,
+                    header.require_full_subgroups != 0u),
             .contract_version =
                 pso_identity_contract_version};
         auto shader_md5 = requirements.shader_md5;
@@ -517,6 +675,7 @@ bool ShaderSerializer::load_compute_artifact_from_bytes(
     out.block_size = block_size;
     out.push_constant_size = header.push_constant_size;
     out.required_subgroup_size = required_subgroup_size;
+    out.require_full_subgroups = header.require_full_subgroups != 0u;
     out.validation_count = header.validation_count;
     out.type_md5 = header.type_md5;
     out.codegen_dialect = static_cast<detail::ShaderCodegenDialect>(
@@ -612,8 +771,9 @@ ShaderSerializer::DeserResult ShaderSerializer::try_deser_compute(
         enable_driver_optimization,
         /*allow_push_descriptors=*/true,
         /*capture_pipeline_stats=*/false,
-        label.empty() ? vstd::string_view{file_name.data(), file_name.size()} : label,
-        vstd::span<const uint>{load.indirect_spirv.data(), load.indirect_spirv.size()}};
+          label.empty() ? vstd::string_view{file_name.data(), file_name.size()} : label,
+          vstd::span<const uint>{load.indirect_spirv.data(), load.indirect_spirv.size()},
+          load.require_full_subgroups};
     return result;
 }
 vstd::vector<SavedArgument> ShaderSerializer::serialize_saved_args(Function kernel) {

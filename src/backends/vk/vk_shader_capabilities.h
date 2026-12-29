@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <luisa/core/stl/string.h>
+
 #include "../common/spirv/spirv_codegen/target_feature_mask.h"
 
 namespace lc::vk {
@@ -153,7 +155,12 @@ inline constexpr std::array shader_spirv_capability_declarations{
                                      "SPV_EXT_long_vector", 5425u,
                                      "LongVectorEXT"},
     // SPV_EXT_shader_subgroup_partitioned: OpGroupNonUniformPartitionEXT and
-    // the PartitionedReduce/InclusiveScan/ExclusiveScan group operations.
+    // the PartitionedReduce/InclusiveScan/ExclusiveScan group operations. An
+    // NV-only device negotiated through VK_NV_shader_subgroup_partitioned must
+    // instead declare SPV_NV_shader_subgroup_partitioned /
+    // GroupNonUniformPartitionedNV (same numeric values); use
+    // shader_spirv_capability_spelling() / device_shader_spirv_capability_spelling()
+    // rather than these EXT defaults.
     ShaderSpirvCapabilityDeclaration{ShaderCapability::SUBGROUP_PARTITIONED,
                                      "SPV_EXT_shader_subgroup_partitioned", 5297u,
                                      "GroupNonUniformPartitionedEXT"},
@@ -209,13 +216,115 @@ shader_capability_declaration(ShaderCapability capability) noexcept {
     return shader_capability_declarations.front();
 }
 
-// Host-testable snapshot of the negotiated optional device extensions that
-// decide the shader capability set. `true` means the extension is *enabled* on
-// the device that compiles the shader: supported by the physical device, asked
-// for by VulkanDeviceConfigExt, and its required feature bits negotiated. There
-// is deliberately no "supported" field - a supported-but-not-enabled extension
-// must behave exactly like an unsupported one.
-struct ShaderExtensionAvailability {
+// Concrete SPIR-V spelling for one capability under the Vulkan extension name
+// the device actually negotiated. Most capabilities have a single spelling, but
+// VK_NV_shader_subgroup_partitioned is the legacy pre-EXT name: it shares the
+// numeric OpCapability/opcode (5297/5296) with the EXT form, while a module
+// targeting an NV-only device must declare the NV OpExtension string and
+// capability name. `negotiated_vulkan_extension` is the `OptionalExtensionState::name`
+// selected by the registry (either the EXT or the NV spelling).
+struct ShaderSpirvCapabilitySpelling {
+    const char *spirv_extension{nullptr};
+    const char *spirv_capability_name{nullptr};
+    uint32_t spirv_capability{0u};
+};
+
+[[nodiscard]] constexpr ShaderSpirvCapabilitySpelling
+shader_spirv_capability_spelling(
+    ShaderCapability capability,
+    luisa::string_view negotiated_vulkan_extension) noexcept {
+    if (capability == ShaderCapability::SUBGROUP_PARTITIONED &&
+        negotiated_vulkan_extension ==
+            luisa::string_view{"VK_NV_shader_subgroup_partitioned"}) {
+        return {"SPV_NV_shader_subgroup_partitioned",
+                "GroupNonUniformPartitionedNV", 5297u};
+    }
+    for (auto const &declaration : shader_spirv_capability_declarations) {
+        if (declaration.capability == capability) {
+            return {declaration.spirv_extension,
+                    declaration.spirv_capability_name,
+                    declaration.spirv_capability};
+        }
+    }
+    return {};
+}
+
+  // Optional shader *policy* extensions whose persistent requirement lives in
+  // `SpirvTargetFeatureMask2` (target_feature_v2). They are kept out of
+  // `ShaderCapability` because that enum/mask is the one-to-one v1 ABI (one bit
+  // per `SpirvTargetFeatureMask` bit) and must keep its existing values.
+  //
+  // VK_KHR_shader_subgroup_uniform_control_flow allows a module to declare
+  // `OpExecutionMode SubgroupUniformControlFlowKHR`; the backend exposes that
+  // capability but never declares the execution mode without a source-level
+  // uniform-control-flow contract.
+  // VK_KHR_shader_maximal_reconvergence allows a module to declare
+  // `OpExecutionMode MaximallyReconvergesKHR`; there is no XIR hint for it yet,
+  // so the bit is negotiated and persisted but no instruction requires it.
+  enum class ShaderPolicyCapability : uint32_t {
+      SUBGROUP_UNIFORM_CONTROL_FLOW,
+      MAXIMAL_RECONVERGENCE,
+      COUNT
+  };
+
+  inline constexpr size_t shader_policy_capability_count =
+      static_cast<size_t>(ShaderPolicyCapability::COUNT);
+
+  using ShaderPolicyCapabilityMask = uint32_t;
+
+  [[nodiscard]] constexpr ShaderPolicyCapabilityMask
+  shader_policy_capability_bit(ShaderPolicyCapability capability) noexcept {
+      return ShaderPolicyCapabilityMask{1u} << static_cast<uint32_t>(capability);
+  }
+
+  struct ShaderPolicyCapabilityDeclaration {
+      ShaderPolicyCapability capability{ShaderPolicyCapability::COUNT};
+      const char *vulkan_extension{nullptr};
+      const char *spirv_extension{nullptr};
+      spirv::SpirvTargetFeatureMask2 target_feature{0u};
+  };
+
+  inline constexpr std::array shader_policy_capability_declarations{
+      ShaderPolicyCapabilityDeclaration{
+          ShaderPolicyCapability::SUBGROUP_UNIFORM_CONTROL_FLOW,
+          "VK_KHR_shader_subgroup_uniform_control_flow",
+          "SPV_KHR_subgroup_uniform_control_flow",
+          spirv::target_feature_v2::subgroup_uniform_control_flow},
+      ShaderPolicyCapabilityDeclaration{
+          ShaderPolicyCapability::MAXIMAL_RECONVERGENCE,
+          "VK_KHR_shader_maximal_reconvergence",
+          "SPV_KHR_maximal_reconvergence",
+          spirv::target_feature_v2::maximal_reconvergence}};
+
+  [[nodiscard]] constexpr ShaderPolicyCapabilityDeclaration const &
+  shader_policy_capability_declaration(
+      ShaderPolicyCapability capability) noexcept {
+      for (auto const &declaration : shader_policy_capability_declarations) {
+          if (declaration.capability == capability) { return declaration; }
+      }
+      return shader_policy_capability_declarations.front();
+  }
+
+  // Target-feature2 bits of the policy capabilities named by `used`,
+  // independent of any device.
+  [[nodiscard]] constexpr spirv::SpirvTargetFeatureMask2
+  shader_policy_target_features(ShaderPolicyCapabilityMask used) noexcept {
+      spirv::SpirvTargetFeatureMask2 features{0u};
+      for (auto const &declaration : shader_policy_capability_declarations) {
+          if ((used & shader_policy_capability_bit(declaration.capability)) != 0u) {
+              features |= declaration.target_feature;
+          }
+      }
+      return features;
+  }
+
+  // Host-testable snapshot of the negotiated optional device extensions that
+  // decide the shader capability set. `true` means the extension is *enabled* on
+  // the device that compiles the shader: supported by the physical device, asked
+  // for by VulkanDeviceConfigExt, and its required feature bits negotiated. There
+  // is deliberately no "supported" field - a supported-but-not-enabled extension
+  // must behave exactly like an unsupported one.
+  struct ShaderExtensionAvailability {
     bool fma{false};
     bool indexing_64bit{false};
     bool uniform_buffer_unsized_array{false};
@@ -225,69 +334,96 @@ struct ShaderExtensionAvailability {
     bool ocp_microscaling_types{false};
     bool constant_data{false};
     bool abort{false};
-    bool mixed_float_dot_product{false};
-    bool expect_assume{false};
+      bool mixed_float_dot_product{false};
+      bool expect_assume{false};
+      // Subgroup policy extensions (target_feature_v2 bits).
+      bool subgroup_uniform_control_flow{false};
+      bool maximal_reconvergence{false};
 
-    [[nodiscard]] constexpr bool enabled(
-        ShaderCapability capability) const noexcept {
-        switch (capability) {
-            case ShaderCapability::FMA: return fma;
-            case ShaderCapability::INDEXING_64BIT: return indexing_64bit;
-            case ShaderCapability::UNIFORM_BUFFER_UNSIZED_ARRAY:
-                return uniform_buffer_unsized_array;
-            case ShaderCapability::LONG_VECTOR: return long_vector;
-            case ShaderCapability::SUBGROUP_PARTITIONED:
-                return subgroup_partitioned;
-            case ShaderCapability::SPLIT_BARRIER: return split_barrier;
-            case ShaderCapability::OCP_MICROSCALING_TYPES:
-                return ocp_microscaling_types;
-            case ShaderCapability::CONSTANT_DATA: return constant_data;
-            case ShaderCapability::ABORT: return abort;
-            case ShaderCapability::MIXED_FLOAT_DOT_PRODUCT:
-                return mixed_float_dot_product;
-            case ShaderCapability::EXPECT_ASSUME: return expect_assume;
-            case ShaderCapability::COUNT: break;
-        }
-        return false;
-    }
-};
+      [[nodiscard]] constexpr bool enabled(
+          ShaderCapability capability) const noexcept {
+          switch (capability) {
+              case ShaderCapability::FMA: return fma;
+              case ShaderCapability::INDEXING_64BIT: return indexing_64bit;
+              case ShaderCapability::UNIFORM_BUFFER_UNSIZED_ARRAY:
+                  return uniform_buffer_unsized_array;
+              case ShaderCapability::LONG_VECTOR: return long_vector;
+              case ShaderCapability::SUBGROUP_PARTITIONED:
+                  return subgroup_partitioned;
+              case ShaderCapability::SPLIT_BARRIER: return split_barrier;
+              case ShaderCapability::OCP_MICROSCALING_TYPES:
+                  return ocp_microscaling_types;
+              case ShaderCapability::CONSTANT_DATA: return constant_data;
+              case ShaderCapability::ABORT: return abort;
+              case ShaderCapability::MIXED_FLOAT_DOT_PRODUCT:
+                  return mixed_float_dot_product;
+              case ShaderCapability::EXPECT_ASSUME: return expect_assume;
+              case ShaderCapability::COUNT: break;
+          }
+          return false;
+      }
 
-// What a shader compiled for this device may use.
-//
-// `available_target_features` is the union of the persistent target-feature bits
-// of every available capability. It is a *capability* set, not a requirement:
-// an artifact only records the bits of the capabilities it really emitted.
-struct ShaderCapabilityPlan {
-    ShaderCapabilityMask available{0u};
-    spirv::SpirvTargetFeatureMask available_target_features{0u};
+      [[nodiscard]] constexpr bool enabled(
+          ShaderPolicyCapability capability) const noexcept {
+          switch (capability) {
+              case ShaderPolicyCapability::SUBGROUP_UNIFORM_CONTROL_FLOW:
+                  return subgroup_uniform_control_flow;
+              case ShaderPolicyCapability::MAXIMAL_RECONVERGENCE:
+                  return maximal_reconvergence;
+              case ShaderPolicyCapability::COUNT: break;
+          }
+          return false;
+      }
+  };
 
-    [[nodiscard]] constexpr bool is_available(
-        ShaderCapability capability) const noexcept {
-        return (available & shader_capability_bit(capability)) != 0u;
-    }
-    [[nodiscard]] constexpr bool any() const noexcept { return available != 0u; }
-    [[nodiscard]] constexpr size_t count() const noexcept {
-        auto bits = available;
-        auto result = size_t{0u};
-        while (bits != 0u) {
-            bits &= bits - 1u;
-            result++;
-        }
-        return result;
-    }
-};
+  // What a shader compiled for this device may use.
+  //
+  // `available_target_features` is the union of the persistent target-feature bits
+  // of every available capability. It is a *capability* set, not a requirement:
+  // an artifact only records the bits of the capabilities it really emitted.
+  // `available_target_features2` is the same union for the v2 subgroup/policy
+  // mask; it only contains the two policy bits above, while subgroup operation
+  // bits are capability-owned device properties reported separately by
+  // `enabled_spirv_artifact_features2()`.
+  struct ShaderCapabilityPlan {
+      ShaderCapabilityMask available{0u};
+      spirv::SpirvTargetFeatureMask available_target_features{0u};
+      spirv::SpirvTargetFeatureMask2 available_target_features2{0u};
 
-[[nodiscard]] constexpr ShaderCapabilityPlan plan_shader_capabilities(
-    ShaderExtensionAvailability availability) noexcept {
-    ShaderCapabilityPlan plan;
-    for (auto const &declaration : shader_capability_declarations) {
-        if (availability.enabled(declaration.capability)) {
-            plan.available |= shader_capability_bit(declaration.capability);
-            plan.available_target_features |= declaration.target_feature;
-        }
-    }
-    return plan;
-}
+      [[nodiscard]] constexpr bool is_available(
+          ShaderCapability capability) const noexcept {
+          return (available & shader_capability_bit(capability)) != 0u;
+      }
+      [[nodiscard]] constexpr bool any() const noexcept {
+          return available != 0u || available_target_features2 != 0u;
+      }
+      [[nodiscard]] constexpr size_t count() const noexcept {
+          auto bits = available;
+          auto result = size_t{0u};
+          while (bits != 0u) {
+              bits &= bits - 1u;
+              result++;
+          }
+          return result;
+      }
+  };
+
+  [[nodiscard]] constexpr ShaderCapabilityPlan plan_shader_capabilities(
+      ShaderExtensionAvailability availability) noexcept {
+      ShaderCapabilityPlan plan;
+      for (auto const &declaration : shader_capability_declarations) {
+          if (availability.enabled(declaration.capability)) {
+              plan.available |= shader_capability_bit(declaration.capability);
+              plan.available_target_features |= declaration.target_feature;
+          }
+      }
+      for (auto const &declaration : shader_policy_capability_declarations) {
+          if (availability.enabled(declaration.capability)) {
+              plan.available_target_features2 |= declaration.target_feature;
+          }
+      }
+      return plan;
+  }
 
 // ---- declaration path ----------------------------------------------------
 
@@ -352,26 +488,55 @@ namespace vk_shader_capability_contract_detail {
             ~spirv::target_feature::known_mask) == 0u;
 }
 
-// A SPIR-V declaration row either names a capability together with its
-// extension, or documents an extension that needs no new OpCapability.
-[[nodiscard]] constexpr bool valid_shader_spirv_capability_declarations() noexcept {
-    for (auto const &declaration : shader_spirv_capability_declarations) {
-        auto has_capability = declaration.spirv_capability != 0u;
-        auto has_name = declaration.spirv_capability_name != nullptr;
-        if (declaration.capability == ShaderCapability::COUNT ||
-            has_capability != has_name ||
-            (has_capability && declaration.spirv_extension == nullptr)) {
-            return false;
-        }
-    }
-    return true;
-}
+  // A SPIR-V declaration row either names a capability together with its
+  // extension, or documents an extension that needs no new OpCapability.
+  [[nodiscard]] constexpr bool valid_shader_spirv_capability_declarations() noexcept {
+      for (auto const &declaration : shader_spirv_capability_declarations) {
+          auto has_capability = declaration.spirv_capability != 0u;
+          auto has_name = declaration.spirv_capability_name != nullptr;
+          if (declaration.capability == ShaderCapability::COUNT ||
+              has_capability != has_name ||
+              (has_capability && declaration.spirv_extension == nullptr)) {
+              return false;
+          }
+      }
+      return true;
+  }
 
-}// namespace vk_shader_capability_contract_detail
+  // Every policy extension has one declaration, a single known v2 bit, and the
+  // full policy table covers exactly the two negotiated policy extensions.
+  [[nodiscard]] constexpr bool valid_shader_policy_capability_declarations() noexcept {
+      ShaderPolicyCapabilityMask described{0u};
+      spirv::SpirvTargetFeatureMask2 features{0u};
+      for (auto const &declaration : shader_policy_capability_declarations) {
+          if (declaration.capability == ShaderPolicyCapability::COUNT ||
+              declaration.vulkan_extension == nullptr ||
+              declaration.spirv_extension == nullptr ||
+              declaration.target_feature == 0u ||
+              (declaration.target_feature & (declaration.target_feature - 1u)) != 0u ||
+              (declaration.target_feature & ~spirv::kKnownSpirvTargetFeatureMask2) != 0u ||
+              (features & declaration.target_feature) != 0u ||
+              (described & shader_policy_capability_bit(declaration.capability)) != 0u) {
+              return false;
+          }
+          described |= shader_policy_capability_bit(declaration.capability);
+          features |= declaration.target_feature;
+      }
+      auto all = (ShaderPolicyCapabilityMask{1u} <<
+                  static_cast<uint32_t>(ShaderPolicyCapability::COUNT)) - 1u;
+      return described == all &&
+             shader_policy_capability_declarations.size() ==
+                 shader_policy_capability_count &&
+             features == (spirv::target_feature_v2::subgroup_uniform_control_flow |
+                          spirv::target_feature_v2::maximal_reconvergence);
+  }
 
-static_assert(vk_shader_capability_contract_detail::valid_shader_capability_declarations());
-static_assert(vk_shader_capability_contract_detail::known_shader_capability_features());
-static_assert(vk_shader_capability_contract_detail::valid_shader_spirv_capability_declarations());
+  }// namespace vk_shader_capability_contract_detail
+
+  static_assert(vk_shader_capability_contract_detail::valid_shader_capability_declarations());
+  static_assert(vk_shader_capability_contract_detail::known_shader_capability_features());
+  static_assert(vk_shader_capability_contract_detail::valid_shader_spirv_capability_declarations());
+  static_assert(vk_shader_capability_contract_detail::valid_shader_policy_capability_declarations());
 
 // ---- device-facing adapter (vk_shader_capabilities.cpp) ------------------
 //
@@ -387,13 +552,31 @@ static_assert(vk_shader_capability_contract_detail::valid_shader_spirv_capabilit
 [[nodiscard]] ShaderCapabilityPlan device_shader_capability_plan(
     const Device *device) noexcept;
 
-// Union of the target-feature bits of every capability `device` enables. This
-// is the capability set, never a per-artifact requirement.
-[[nodiscard]] spirv::SpirvTargetFeatureMask
-device_shader_capability_target_features(const Device *device) noexcept;
+  // Union of the target-feature bits of every capability `device` enables. This
+  // is the capability set, never a per-artifact requirement.
+  [[nodiscard]] spirv::SpirvTargetFeatureMask
+  device_shader_capability_target_features(const Device *device) noexcept;
 
-// Whether exactly one capability is enabled on `device`.
-[[nodiscard]] bool shader_capability_available(
+  // Union of the v2 target-feature bits of every policy capability `device`
+  // enables (`subgroupUniformControlFlow` / `maximalReconvergence`).
+  [[nodiscard]] spirv::SpirvTargetFeatureMask2
+  device_shader_policy_target_features(const Device *device) noexcept;
+
+  // Whether exactly one capability is enabled on `device`.
+  [[nodiscard]] bool shader_capability_available(
+      const Device *device, ShaderCapability capability) noexcept;
+
+  // Whether exactly one subgroup policy capability is enabled on `device`.
+  [[nodiscard]] bool shader_policy_capability_available(
+      const Device *device, ShaderPolicyCapability capability) noexcept;
+
+// SPIR-V extension/capability spelling for one capability under the Vulkan
+// extension spelling the device actually negotiated. This is the explicit
+// OpExtension path for the EXT/NV subgroup-partitioned twin: an NV-only device
+// returns `SPV_NV_shader_subgroup_partitioned` / `GroupNonUniformPartitionedNV`,
+// while an EXT device (or a null/disabled device) returns the EXT spelling.
+[[nodiscard]] ShaderSpirvCapabilitySpelling
+device_shader_spirv_capability_spelling(
     const Device *device, ShaderCapability capability) noexcept;
 
 // Records that the backend really routes work through this capability

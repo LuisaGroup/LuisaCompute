@@ -95,6 +95,13 @@ const HIPCodegenLLVMImpl::LLVMTypeInfo *HIPCodegenLLVMImpl::_get_llvm_type(const
                 auto t = llvm::Type::getHalfTy(_llvm_context);
                 return make_info(t, t, sizeof(luisa::half), alignof(luisa::half));
             }
+            case Type::Tag::BFLOAT16: {
+                // Software bfloat16 keeps its raw 16-bit image in registers
+                // and memory; arithmetic and comparisons widen to f32 at
+                // their use sites.
+                auto t = llvm::Type::getInt16Ty(_llvm_context);
+                return make_info(t, t, sizeof(luisa::bfloat16), alignof(luisa::bfloat16));
+            }
             case Type::Tag::FLOAT32: {
                 auto t = llvm::Type::getFloatTy(_llvm_context);
                 return make_info(t, t, sizeof(float), alignof(float));

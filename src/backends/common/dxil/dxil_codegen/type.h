@@ -103,10 +103,14 @@ struct DxilTypeLayout {
 [[nodiscard]] bool dxil_is_8bit_integer(const luisa::compute::Type *type) noexcept;
 
 // M4d-2: true for the `bfloat16` scalar itself (never for a vector: use
-// `dxil_has_bfloat16_element` for the scalar-or-vector question).
+// `dxil_has_bfloat16_element` for the scalar-or-vector-or-aggregate question).
 [[nodiscard]] bool dxil_is_bfloat16(const luisa::compute::Type *type) noexcept;
-// True when `type` is `bfloat16` or a 2/3/4-lane vector of `bfloat16`.
+// True when `type` is `bfloat16` or contains a `bfloat16` leaf anywhere
+// (vector, matrix, array, cooperative vector or structure, recursively).
 [[nodiscard]] bool dxil_has_bfloat16_element(const luisa::compute::Type *type) noexcept;
+// True when `type` is an 8-bit float (`float8_e4m3`/`float8_e5m2`) or contains
+// one anywhere in its aggregate/vector/matrix elements, recursively.
+[[nodiscard]] bool dxil_contains_float8_scalar(const luisa::compute::Type *type) noexcept;
 // True when the *register* type of `type` is a DXIL floating type (`half`, `float`,
 // `double`, scalar or `<N x ...>`). `bfloat16` is deliberately excluded: its SSA
 // type is `i16` (scalar) or `<N x i16>`, so a `BitCast` is only needed for

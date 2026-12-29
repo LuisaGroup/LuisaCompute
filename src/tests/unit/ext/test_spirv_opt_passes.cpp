@@ -5446,4 +5446,65 @@ OpFunctionEnd
                 << ir;
         }
     };
+
+    "subgroup_barrier_and_feature2_reconciliation"_test = [] {
+        constexpr std::string_view barrier_module = R"(
+OpCapability Shader
+OpCapability GroupNonUniform
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 64 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%scope_subgroup = OpConstant %uint 3
+%sem = OpConstant %uint 328
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpControlBarrier %scope_subgroup %scope_subgroup %sem
+OpReturn
+OpFunctionEnd
+)";
+        auto words = assemble_words(barrier_module, vulkan_env);
+        expect_fixture_valid(words, vulkan_env);
+        auto report = lc::spirv::optimize_spirv(
+            words, {.level = 1, .preset = "compute"});
+        expect(report.attempted);
+        expect(report.succeeded) << report.diagnostics.c_str();
+        expect(!report.capability_trim_registered)
+            << "trim-capabilities must not strip GroupNonUniform backing a subgroup barrier";
+        auto ir = normalize_ir(disassemble(words, vulkan_env));
+        expect(ir.find("OpCapability GroupNonUniform") != std::string::npos) << ir;
+        auto reconciled = lc::spirv::reconcile_spirv_target_features(
+            words.data(), words.size(), 0u);
+        expect((reconciled & lc::spirv::target_feature::subgroup_basic) != 0u);
+
+        constexpr std::string_view ext_part_module = R"(
+OpCapability Shader
+OpCapability GroupNonUniform
+OpCapability GroupNonUniformShuffleRelative
+OpCapability GroupNonUniformClustered
+OpCapability GroupNonUniformQuad
+OpCapability GroupNonUniformPartitionedEXT
+OpExtension "SPV_EXT_shader_subgroup_partitioned"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 64 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%entry = OpLabel
+OpReturn
+OpFunctionEnd
+)";
+        auto ext_words = assemble_words(ext_part_module, vulkan_env);
+        auto reconciled2 = lc::spirv::reconcile_spirv_target_features2(
+            ext_words.data(), ext_words.size(),
+            lc::spirv::target_feature_v2::subgroup_clock);
+        expect((reconciled2 & lc::spirv::target_feature_v2::subgroup_shuffle_relative) != 0u);
+        expect((reconciled2 & lc::spirv::target_feature_v2::subgroup_clustered) != 0u);
+        expect((reconciled2 & lc::spirv::target_feature_v2::subgroup_quad) != 0u);
+        expect((reconciled2 & lc::spirv::target_feature_v2::subgroup_partitioned_ext) != 0u);
+        expect((reconciled2 & lc::spirv::target_feature_v2::subgroup_clock) != 0u);
+    };
 }

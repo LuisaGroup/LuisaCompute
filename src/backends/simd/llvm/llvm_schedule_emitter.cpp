@@ -1526,51 +1526,192 @@ void ScheduleEmitter::_ensure_launch_vectors() {
     }
 }
 
-[[nodiscard]] ::llvm::Value *ScheduleEmitter::_triplet(
-    const Type *type, const std::array<::llvm::Value *, 3u> &values,
-    bool varying) {
-    return _assemble(type, varying, [&](uint32_t i) {
-        return values[i];
-    });
-}
+  [[nodiscard]] ::llvm::Value *ScheduleEmitter::_triplet(
+      const Type *type, const std::array<::llvm::Value *, 3u> &values,
+      bool varying) {
+      return _assemble(type, varying, [&](uint32_t i) {
+          return values[i];
+      });
+  }
 
-[[nodiscard]] ::llvm::Value *ScheduleEmitter::_special_register(
-    const schedule::Value &value,
-    xir::DerivedSpecialRegisterTag tag) {
-    switch (tag) {
-        case xir::DerivedSpecialRegisterTag::WARP_LANE_ID:
-            return _lane_ids();
-        case xir::DerivedSpecialRegisterTag::WARP_SIZE:
-            return _builder.getInt32(_width);
-        case xir::DerivedSpecialRegisterTag::KERNEL_ID:
-            return _load_launch_u32(
-                offsetof(SIMDPacketLaunchConfig, kernel_id));
-        case xir::DerivedSpecialRegisterTag::THREAD_ID:
-        case xir::DerivedSpecialRegisterTag::BLOCK_ID:
-        case xir::DerivedSpecialRegisterTag::DISPATCH_ID:
-        case xir::DerivedSpecialRegisterTag::BLOCK_SIZE:
-        case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE:
-            _ensure_launch_vectors();
-            break;
-        default:
-            _fail("packet ABI does not provide this special register");
-            return nullptr;
-    }
-    switch (tag) {
-        case xir::DerivedSpecialRegisterTag::THREAD_ID:
-            return _triplet(value.type, _thread_id, true);
-        case xir::DerivedSpecialRegisterTag::BLOCK_ID:
-            return _triplet(value.type, _block_id, false);
-        case xir::DerivedSpecialRegisterTag::DISPATCH_ID:
-            return _triplet(value.type, _dispatch_id, true);
-        case xir::DerivedSpecialRegisterTag::BLOCK_SIZE:
-            return _triplet(value.type, _block_size, false);
-        case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE:
-            return _triplet(value.type, _dispatch_size, false);
-        default: break;
-    }
-    return nullptr;
-}
+  [[nodiscard]] uint32_t ScheduleEmitter::_subgroup_width() const noexcept {
+      // A W1 outlined-callable specialization executes one active lane of a
+      // wider source packet; the stride carries that source packet width.
+      if (_width == 1u && _is_outlined_callable_entry() &&
+          _outlined_parameter_soa_stride > 1u) {
+          return _outlined_parameter_soa_stride;
+      }
+      return _width;
+  }
+
+  [[nodiscard]] ::llvm::Value *ScheduleEmitter::_subgroup_lane_ids() {
+      if (_width > 1u || !_is_outlined_callable_entry() ||
+          _outlined_parameter_soa_stride <= 1u) {
+          return _lane_ids();
+      }
+      // Sparse W1 outlined calls patch thread_index to the source packet base
+      // plus the active lane, so modulo the source packet width recovers the
+      // original physical lane id.
+      auto *thread_index = _load_launch_u32(
+          offsetof(SIMDPacketLaunchConfig, thread_index));
+      auto *lane = _builder.CreateURem(
+          thread_index, _builder.getInt32(_outlined_parameter_soa_stride),
+          "outlined.subgroup.lane");
+      return _builder.CreateVectorSplat(1u, lane);
+  }
+
+  [[nodiscard]] ::llvm::Value *ScheduleEmitter::_warp_lane_mask_value(
+      const schedule::Value &value,
+      xir::DerivedSpecialRegisterTag tag) {
+      auto *lane_ids = _subgroup_lane_ids();
+      if (lane_ids == nullptr) { return nullptr; }
+      auto width = _subgroup_width();
+      auto *i32_lanes = ::llvm::FixedVectorType::get(
+          _builder.getInt32Ty(), _width);
+      auto *zero_vec = ::llvm::Constant::getNullValue(i32_lanes);
+      auto splat = [&](uint32_t scalar) noexcept {
+          return _builder.CreateVectorSplat(_width, _builder.getInt32(scalar));
+      };
+      std::array<::llvm::Value *, 4u> words{};
+      for (auto word = uint32_t{0u}; word < 4u; word++) {
+          auto base = word * 32u;
+          if (base >= width) {
+              words[word] = zero_vec;
+              continue;
+          }
+          auto end = std::min<uint32_t>(base + 32u, width);
+          auto span = end - base;
+          auto valid_bits = span == 32u ?
+                                0xffffffffu :
+                                ((uint32_t{1u} << span) - 1u);
+          auto prefix_mask = [&](::llvm::Value *bound) noexcept -> ::llvm::Value * {
+              auto *base_vec = splat(base);
+              auto *end_vec = splat(end);
+              auto *zero = splat(0u);
+              auto *one = splat(1u);
+              auto *le_base = _builder.CreateICmpULE(bound, base_vec);
+              auto *ge_end = _builder.CreateICmpUGE(bound, end_vec);
+              auto *diff = _builder.CreateSub(bound, base_vec);
+              auto *clamped = _builder.CreateSelect(
+                  le_base, zero,
+                  _builder.CreateSelect(ge_end, splat(span), diff));
+              auto *full = _builder.CreateICmpUGE(clamped, splat(32u));
+              auto *shift = _builder.CreateSelect(full, splat(31u), clamped);
+              auto *shifted = _builder.CreateShl(one, shift);
+              auto *partial = _builder.CreateSub(shifted, one);
+              auto *masked = _builder.CreateSelect(
+                  full, splat(valid_bits), partial);
+              return _builder.CreateSelect(le_base, zero, masked);
+          };
+          auto *less_than = prefix_mask(lane_ids);
+          auto *less_equal = prefix_mask(_builder.CreateAdd(lane_ids, splat(1u)));
+          auto *valid = splat(valid_bits);
+          switch (tag) {
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT:
+                  words[word] = less_than;
+                  break;
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+                  words[word] = less_equal;
+                  break;
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+                  words[word] = _builder.CreateAnd(valid, _builder.CreateNot(less_than));
+                  break;
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+                  words[word] = _builder.CreateAnd(valid, _builder.CreateNot(less_equal));
+                  break;
+              case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+                  words[word] = _builder.CreateAnd(valid, _builder.CreateAnd(
+                                                              less_equal,
+                                                              _builder.CreateNot(less_than)));
+                  break;
+              default: break;
+          }
+      }
+      if (value.value_class != schedule::ValueClass::varying) {
+          // Defensive uniform shape (unused by the current classification):
+          // all physical lanes carry the same lane id in that case.
+          return _assemble(value.type, false, [&](uint32_t i) {
+              return _builder.CreateExtractElement(words[i], uint64_t{0u});
+          });
+      }
+      return _assemble(value.type, true, [&](uint32_t i) {
+          return words[i];
+      });
+  }
+
+  [[nodiscard]] ::llvm::Value *ScheduleEmitter::_special_register(
+      const schedule::Value &value,
+      xir::DerivedSpecialRegisterTag tag) {
+      auto splat_if_varying = [&](::llvm::Value *scalar) noexcept -> ::llvm::Value * {
+          if (scalar == nullptr) { return nullptr; }
+          if (value.value_class == schedule::ValueClass::varying) {
+              return _builder.CreateVectorSplat(_width, scalar);
+          }
+          return scalar;
+      };
+      switch (tag) {
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_ID:
+              return _lane_ids();
+          case xir::DerivedSpecialRegisterTag::WARP_SIZE:
+              return _builder.getInt32(_width);
+          case xir::DerivedSpecialRegisterTag::KERNEL_ID:
+              return _load_launch_u32(
+                  offsetof(SIMDPacketLaunchConfig, kernel_id));
+          case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT: {
+              _ensure_launch_vectors();
+              auto *total = _builder.CreateMul(
+                  _builder.CreateMul(_block_size[0u], _block_size[1u]),
+                  _block_size[2u], "subgroup.block.threads");
+              auto *width = _builder.getInt32(_subgroup_width());
+              auto *quotient = _builder.CreateUDiv(total, width, "subgroup.count.quot");
+              auto *remainder = _builder.CreateURem(total, width, "subgroup.count.rem");
+              auto *round_up = _builder.CreateZExt(
+                  _builder.CreateICmpNE(remainder, _builder.getInt32(0u)),
+                  _builder.getInt32Ty());
+              return splat_if_varying(_builder.CreateAdd(
+                  quotient, round_up, "subgroup.count"));
+          }
+          case xir::DerivedSpecialRegisterTag::SUBGROUP_ID: {
+              _ensure_launch_vectors();
+              auto *thread_index = _load_launch_u32(
+                  offsetof(SIMDPacketLaunchConfig, thread_index));
+              auto *id = _builder.CreateUDiv(
+                  thread_index, _builder.getInt32(_subgroup_width()),
+                  "subgroup.id");
+              return splat_if_varying(id);
+          }
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+          case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT:
+              return _warp_lane_mask_value(value, tag);
+          case xir::DerivedSpecialRegisterTag::THREAD_ID:
+          case xir::DerivedSpecialRegisterTag::BLOCK_ID:
+          case xir::DerivedSpecialRegisterTag::DISPATCH_ID:
+          case xir::DerivedSpecialRegisterTag::BLOCK_SIZE:
+          case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE:
+              _ensure_launch_vectors();
+              break;
+          default:
+              _fail("packet ABI does not provide this special register");
+              return nullptr;
+      }
+      switch (tag) {
+          case xir::DerivedSpecialRegisterTag::THREAD_ID:
+              return _triplet(value.type, _thread_id, true);
+          case xir::DerivedSpecialRegisterTag::BLOCK_ID:
+              return _triplet(value.type, _block_id, false);
+          case xir::DerivedSpecialRegisterTag::DISPATCH_ID:
+              return _triplet(value.type, _dispatch_id, true);
+          case xir::DerivedSpecialRegisterTag::BLOCK_SIZE:
+              return _triplet(value.type, _block_size, false);
+          case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE:
+              return _triplet(value.type, _dispatch_size, false);
+          default: break;
+      }
+      return nullptr;
+  }
 
 void ScheduleEmitter::_create_external_values() {
     _external_values.resize(_source.values().size(), nullptr);

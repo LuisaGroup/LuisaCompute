@@ -9,6 +9,7 @@
 #include <luisa/ast/attribute.h>
 #include <luisa/ast/expression.h>
 #include <luisa/ast/constant_data.h>
+#include <luisa/ast/subgroup_config.h>
 #include <luisa/ast/type_registry.h>
 #include <luisa/ast/external_function.h>
 #include <luisa/core/stl/unordered_map.h>
@@ -154,6 +155,7 @@ private:
     CurveBasisSet _required_curve_bases;
     Tag _tag;
     uint8_t _allowed_warp_size{255u};
+    SubgroupConfig _subgroup_config{};
     CoroFeature _direct_coro_features{CoroFeature::NONE};
     CoroFeature _propagated_coro_features{CoroFeature::NONE};
     bool _hash_computed{false};
@@ -436,6 +438,20 @@ public:
     [[nodiscard]] const RefExpr *warp_lane_count() noexcept;
     /// Return warp lane count
     [[nodiscard]] const RefExpr *warp_lane_id() noexcept;
+    /// Return subgroup count (uniform across the workgroup).
+    [[nodiscard]] const RefExpr *subgroup_count() noexcept;
+    /// Return subgroup id (uniform within a subgroup).
+    [[nodiscard]] const RefExpr *subgroup_id() noexcept;
+    /// Return the 128-bit mask of lanes equal to this lane.
+    [[nodiscard]] const RefExpr *warp_lane_mask_eq() noexcept;
+    /// Return the 128-bit mask of lanes greater than or equal to this lane.
+    [[nodiscard]] const RefExpr *warp_lane_mask_ge() noexcept;
+    /// Return the 128-bit mask of lanes greater than this lane.
+    [[nodiscard]] const RefExpr *warp_lane_mask_gt() noexcept;
+    /// Return the 128-bit mask of lanes less than or equal to this lane.
+    [[nodiscard]] const RefExpr *warp_lane_mask_le() noexcept;
+    /// Return the 128-bit mask of lanes less than this lane.
+    [[nodiscard]] const RefExpr *warp_lane_mask_lt() noexcept;
     // cooperative
     bool use_cooperative_operations() const noexcept { return _use_cooperative_operations; }
 
@@ -645,6 +661,10 @@ public:
     [[nodiscard]] luisa::optional<uint8_t> allowed_warp_size() const noexcept;
     void set_allowed_warp_size(uint8_t value) noexcept;
     void clear_allowed_warp_size() noexcept;
+    // subgroup/warp size contract
+    [[nodiscard]] SubgroupConfig subgroup_config() const noexcept;
+    void set_subgroup_config(SubgroupConfig config) noexcept;
+    void set_require_full_subgroups(bool required = true) noexcept;
     /// Return a Function object constructed from this
     [[nodiscard]] auto function() const noexcept { return Function{this}; }
 

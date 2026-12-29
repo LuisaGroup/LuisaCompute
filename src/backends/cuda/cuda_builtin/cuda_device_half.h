@@ -3,6 +3,7 @@
 //
 
 #ifndef __CUDA_FP16_H__// avoid including this header if a future NVRTC version brings it by default.
+#define __CUDA_FP16_H__
 
 struct alignas(2) __half_raw {
     unsigned short x;

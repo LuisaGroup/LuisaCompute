@@ -910,4 +910,135 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    // V2/D2: VK_NV_shader_subgroup_partitioned is the legacy alias of
+    // VK_EXT_shader_subgroup_partitioned. The NV spelling predates
+    // VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT and has no feature
+    // structure or feature bit of its own, so extension presence alone implies
+    // support: the registry must neither probe nor chain the EXT feature
+    // structure, and the post-1.4.321 validation-layer gate (which guards the
+    // EXT structure) must not suppress the NV alias.
+    "vk_optional_extension_nv_subgroup_partitioned_alias_uses_presence_only"_test = [] {
+        auto declares = [](const OptionalExtensionRegistry &registry,
+                           const char *name) {
+            for (auto enabled : registry.enabled_extension_names()) {
+                if (luisa::string_view{enabled} == name) { return true; }
+            }
+            return false;
+        };
+        constexpr auto old_layer = VK_MAKE_API_VERSION(0, 1, 4, 321);
+        constexpr auto new_layer = VK_MAKE_API_VERSION(0, 1, 4, 368);
+        auto nv_only = names({VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME});
+        auto ext_only = names({VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME});
+        auto both = names({VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME,
+                           VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME});
+        AllEnabledConfig config;
+        {
+            // NV alias exposed, old validation layer: presence alone negotiates
+            // the extension without any EXT feature probe or suppression.
+            OptionalExtensionRegistry registry;
+            select_names(registry, nv_only, config, false, 0u, old_layer);
+            expect(registry.supported(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.requested(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(luisa::string_view{
+                       registry.state(OptionalExtension::SHADER_SUBGROUP_PARTITIONED).name} ==
+                   VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME)
+                << "the spelling the device exposes must be the one enabled";
+            expect(registry.validation_suppressed_extension_count() == 0u)
+                << "the featureless NV alias must not be suppressed by the "
+                   "post-1.4.321 EXT structure gate";
+            expect(registry.feature_query_chain() == nullptr)
+                << "NV alias presence alone must not chain the EXT feature "
+                   "structure";
+            registry.resolve();
+            expect(registry.enabled(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.device_feature_chain(nullptr) == nullptr)
+                << "a featureless alias must not extend the device chain";
+            expect(declares(registry, VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME));
+            expect(!declares(registry, VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME));
+        }
+        {
+            // NV alias on a modern layer behaves identically.
+            OptionalExtensionRegistry registry;
+            select_names(registry, nv_only, config, false, 0u, new_layer);
+            expect(registry.supported(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.feature_query_chain() == nullptr);
+            expect(registry.validation_suppressed_extension_count() == 0u);
+            registry.resolve();
+            expect(registry.enabled(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.device_feature_chain(nullptr) == nullptr);
+        }
+        {
+            // EXT spelling only, old layer: the EXT feature structure is newer
+            // than the layer, so it stays suppressed and fails closed.
+            OptionalExtensionRegistry registry;
+            select_names(registry, ext_only, config, false, 0u, old_layer);
+            expect(!registry.supported(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.validation_suppressed_extension_count() == 1u)
+                << "the EXT structure must still respect the validation layer gate";
+            expect(registry.feature_query_chain() == nullptr);
+            registry.resolve();
+            expect(!registry.enabled(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.enabled_extension_names().empty());
+        }
+        {
+            // EXT spelling only, modern layer: the EXT structure is probed and
+            // its feature bit decides enablement.
+            OptionalExtensionRegistry registry;
+            select_names(registry, ext_only, config, false, 0u, new_layer);
+            expect(registry.supported(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            auto feature = find_feature(
+                registry.feature_query_chain(),
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_PARTITIONED_FEATURES_EXT);
+            expect(feature != nullptr)
+                << "the EXT spelling must probe its feature structure";
+            expect(registry.validation_suppressed_extension_count() == 0u);
+            registry.resolve();
+            expect(!registry.enabled(OptionalExtension::SHADER_SUBGROUP_PARTITIONED))
+                << "a clear EXT feature bit must reject the extension";
+            if (feature != nullptr) {
+                static_cast<VkPhysicalDeviceShaderSubgroupPartitionedFeaturesEXT *>(feature)
+                    ->shaderSubgroupPartitioned = VK_TRUE;
+            }
+            registry.resolve();
+            expect(registry.enabled(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.device_feature_chain(nullptr) == feature);
+            expect(declares(registry, VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME));
+        }
+        {
+            // Both spellings, old layer: the EXT primary is suppressed while the
+            // NV alias still negotiates by presence alone.
+            OptionalExtensionRegistry registry;
+            select_names(registry, both, config, false, 0u, old_layer);
+            expect(registry.supported(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(luisa::string_view{
+                       registry.state(OptionalExtension::SHADER_SUBGROUP_PARTITIONED).name} ==
+                   VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME)
+                << "the older alias must win when the EXT structure is unknown "
+                   "to the active validation layer";
+            expect(registry.validation_suppressed_extension_count() == 0u);
+            expect(registry.feature_query_chain() == nullptr);
+            registry.resolve();
+            expect(registry.enabled(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.device_feature_chain(nullptr) == nullptr);
+            expect(declares(registry, VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME));
+            expect(!declares(registry, VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME));
+        }
+        {
+            // force_enable() on a switched-off NV alias needs no probed feature
+            // state: extension presence is the entire contract.
+            AllDisabledConfig disabled;
+            OptionalExtensionRegistry registry;
+            select_names(registry, nv_only, disabled, false, 0u, old_layer);
+            expect(registry.supported(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(!registry.requested(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            registry.resolve();
+            expect(!registry.enabled(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.force_enable(OptionalExtension::SHADER_SUBGROUP_PARTITIONED))
+                << "the featureless NV alias must be force-enableable by presence alone";
+            expect(registry.enabled(OptionalExtension::SHADER_SUBGROUP_PARTITIONED));
+            expect(registry.device_feature_chain(nullptr) == nullptr);
+            expect(declares(registry, VK_NV_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME));
+        }
+    };
+
 }

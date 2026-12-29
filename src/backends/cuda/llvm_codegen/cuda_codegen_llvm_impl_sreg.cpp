@@ -17,6 +17,18 @@ llvm::Value *CUDACodegenLLVMImpl::_read_special_register(IB &b, const FunctionCo
         case xir::DerivedSpecialRegisterTag::BLOCK_SIZE: return _read_block_size(b, func_ctx);
         case xir::DerivedSpecialRegisterTag::WARP_SIZE: return _read_warp_size(b, func_ctx);
         case xir::DerivedSpecialRegisterTag::DISPATCH_SIZE: return _read_dispatch_size(b, func_ctx);
+        case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT: return _read_subgroup_count(b, func_ctx);
+        case xir::DerivedSpecialRegisterTag::SUBGROUP_ID: return _read_subgroup_id(b, func_ctx);
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+            return _read_warp_lane_mask(b, llvm::Intrinsic::nvvm_read_ptx_sreg_lanemask_eq);
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+            return _read_warp_lane_mask(b, llvm::Intrinsic::nvvm_read_ptx_sreg_lanemask_ge);
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+            return _read_warp_lane_mask(b, llvm::Intrinsic::nvvm_read_ptx_sreg_lanemask_gt);
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+            return _read_warp_lane_mask(b, llvm::Intrinsic::nvvm_read_ptx_sreg_lanemask_le);
+        case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT:
+            return _read_warp_lane_mask(b, llvm::Intrinsic::nvvm_read_ptx_sreg_lanemask_lt);
         default: break;
     }
     LUISA_NOT_IMPLEMENTED("Special register {} not implemented.", xir::to_string(tag));
@@ -116,6 +128,32 @@ llvm::Value *CUDACodegenLLVMImpl::_read_warp_size(IB &b, const FunctionContext &
 llvm::Value *CUDACodegenLLVMImpl::_read_warp_lane_id(IB &b, const FunctionContext &) const noexcept {
     return b.CreateIntrinsic(b.getInt32Ty(), llvm::Intrinsic::nvvm_read_ptx_sreg_laneid,
                              {}, {}, "sreg.warp.lane.id");
+}
+
+llvm::Value *CUDACodegenLLVMImpl::_read_subgroup_count(IB &b, const FunctionContext &) const noexcept {
+    auto [bx, by, bz] = _config.block_size;
+    auto threads = static_cast<uint64_t>(bx) * static_cast<uint64_t>(by) * static_cast<uint64_t>(bz);
+    auto count = static_cast<uint32_t>((threads + 31u) / 32u);
+    return b.getInt32(count);
+}
+
+llvm::Value *CUDACodegenLLVMImpl::_read_subgroup_id(IB &b, const FunctionContext &func_ctx) noexcept {
+    auto llvm_tid = _read_thread_id(b, func_ctx);
+    auto [bx, by, bz] = _config.block_size;
+    auto tx = b.CreateExtractElement(llvm_tid, static_cast<uint64_t>(0u));
+    auto ty = b.CreateExtractElement(llvm_tid, static_cast<uint64_t>(1u));
+    auto tz = b.CreateExtractElement(llvm_tid, static_cast<uint64_t>(2u));
+    auto linear_y = b.CreateMul(ty, b.getInt32(bx), "sreg.subgroup.id.ty");
+    auto linear_z = b.CreateMul(tz, b.getInt32(bx * by), "sreg.subgroup.id.tz");
+    auto linear = b.CreateAdd(b.CreateAdd(tx, linear_y, "sreg.subgroup.id.x"),
+                              linear_z, "sreg.subgroup.id");
+    return b.CreateLShr(linear, b.getInt32(5u), "sreg.subgroup.id.div32");
+}
+
+llvm::Value *CUDACodegenLLVMImpl::_read_warp_lane_mask(IB &b, llvm::Intrinsic::ID id) const noexcept {
+    auto llvm_mask = b.CreateIntrinsic(b.getInt32Ty(), id, {}, {}, "sreg.warp.lane.mask");
+    auto llvm_zero = llvm::Constant::getNullValue(llvm::VectorType::get(b.getInt32Ty(), 4u, false));
+    return b.CreateInsertElement(llvm_zero, llvm_mask, b.getInt64(0));
 }
 
 llvm::Value *CUDACodegenLLVMImpl::_read_kernel_id(IB &, const FunctionContext &func_ctx) noexcept {

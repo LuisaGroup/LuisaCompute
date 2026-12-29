@@ -435,12 +435,17 @@ private:
         ::llvm::Value *base);
     [[nodiscard]] ::llvm::Value *_load_launch_u32(size_t offset);
     void _ensure_launch_vectors();
-    [[nodiscard]] ::llvm::Value *_triplet(
-        const Type *type, const std::array<::llvm::Value *, 3u> &values,
-        bool varying);
-    [[nodiscard]] ::llvm::Value *_special_register(
-        const schedule::Value &value,
-        xir::DerivedSpecialRegisterTag tag);
+      [[nodiscard]] ::llvm::Value *_triplet(
+          const Type *type, const std::array<::llvm::Value *, 3u> &values,
+          bool varying);
+      [[nodiscard]] uint32_t _subgroup_width() const noexcept;
+      [[nodiscard]] ::llvm::Value *_subgroup_lane_ids();
+      [[nodiscard]] ::llvm::Value *_warp_lane_mask_value(
+          const schedule::Value &value,
+          xir::DerivedSpecialRegisterTag tag);
+      [[nodiscard]] ::llvm::Value *_special_register(
+          const schedule::Value &value,
+          xir::DerivedSpecialRegisterTag tag);
     void _create_external_values();
     [[nodiscard]] ::llvm::Value *_load_value(schedule::ValueId id);
     [[nodiscard]] ::llvm::Value *_as_lane_vector(

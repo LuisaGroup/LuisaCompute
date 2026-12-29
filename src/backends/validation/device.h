@@ -37,6 +37,9 @@ public:
     DeviceStats *device_stats{nullptr};
     [[nodiscard]] auto underlying_device() const noexcept { return _native.get(); }
     uint compute_warp_size() const noexcept override { return _native->compute_warp_size(); }
+    [[nodiscard]] SubgroupCapabilities query_subgroup_capabilities() const noexcept override {
+        return _native->query_subgroup_capabilities();
+    }
     size_t compute_max_shared_memory_size() const noexcept override {
         return _native->compute_max_shared_memory_size();
     }

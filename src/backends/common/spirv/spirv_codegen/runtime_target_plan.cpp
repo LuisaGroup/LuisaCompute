@@ -64,6 +64,53 @@ namespace {
         case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT:
         case xir::ThreadGroupOp::WARP_READ_LANE:
         case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+        case xir::ThreadGroupOp::WARP_BROADCAST:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_XOR:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_UP:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN:
+        case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case xir::ThreadGroupOp::WARP_MATCH_ANY:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+        case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_SUM:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_MIN:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_MAX:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+        case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+        case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+        case xir::ThreadGroupOp::QUAD_SWAP_X:
+        case xir::ThreadGroupOp::QUAD_SWAP_Y:
+        case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+        case xir::ThreadGroupOp::WARP_ROTATE:
+            return true;
+        default: return false;
+    }
+}
+
+// bfloat16 has no native subgroup value instruction on Vulkan; value-moving
+// operations bitcast to i16 and therefore need shaderSubgroupExtendedTypes +
+// shaderInt16. Arithmetic/comparison operations widen to float32 and do not.
+[[nodiscard]] bool thread_group_op_bitcasts_bfloat16(
+    xir::ThreadGroupOp op) noexcept {
+    switch (op) {
+        case xir::ThreadGroupOp::WARP_BROADCAST:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_XOR:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_UP:
+        case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN:
+        case xir::ThreadGroupOp::WARP_READ_LANE:
+        case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+        case xir::ThreadGroupOp::WARP_MATCH_ANY:
+        case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+        case xir::ThreadGroupOp::QUAD_SWAP_X:
+        case xir::ThreadGroupOp::QUAD_SWAP_Y:
+        case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+        case xir::ThreadGroupOp::WARP_ROTATE:
             return true;
         default: return false;
     }
@@ -77,11 +124,16 @@ bool spirv_subgroup_type_requires_extended_types(
            (type->is_vector() || type->is_matrix())) {
         type = type->element();
     }
+    // The 4-bit quantized types INT4/FP4_E2M1 share Type::is_scalar() but have
+    // no SPIR-V scalar value representation and no subgroup instruction. Treat
+    // them as fail-closed here as well (defense in depth for callers that
+    // bypassed dialect validation); codegen rejects them outright in
+    // `_require_subgroup_type` and the runtime plan emits a direct diagnostic.
     return type != nullptr &&
            (type->is_int8() || type->is_uint8() ||
             type->is_int16() || type->is_uint16() ||
             type->is_int64() || type->is_uint64() ||
-            type->is_float16());
+            type->is_float16() || type->is_int4() || type->is_fp4());
 }
 
 SpirvRuntimeTargetPlanResult plan_spirv_runtime_target_contract(
@@ -222,18 +274,43 @@ SpirvRuntimeTargetPlanResult plan_spirv_runtime_target_contract(
                         ray_instruction = instruction;
                     }
                 }
-                if (!result.plan.uses_subgroup_extended_types &&
-                    instruction->isa<xir::ThreadGroupInst>()) {
+                if (instruction->isa<xir::ThreadGroupInst>()) {
                     auto *thread_group =
                         static_cast<const xir::ThreadGroupInst *>(instruction);
                     if (thread_group_op_uses_value_type(thread_group->op()) &&
                         thread_group->operand_count() != 0u &&
-                        thread_group->operand(0u) != nullptr &&
-                        spirv_subgroup_type_requires_extended_types(
-                            thread_group->operand(0u)->type())) {
-                        result.plan.uses_subgroup_extended_types = true;
-                        subgroup_function = function;
-                        subgroup_instruction = instruction;
+                        thread_group->operand(0u) != nullptr) {
+                        auto *value_type = thread_group->operand(0u)->type();
+                        auto *scalar = value_type;
+                        while (scalar != nullptr &&
+                               (scalar->is_vector() || scalar->is_matrix())) {
+                            scalar = scalar->element();
+                        }
+                        if (scalar != nullptr &&
+                            (scalar->is_int4() || scalar->is_fp4())) {
+                            result.diagnostics.emplace_back(
+                                SpirvRuntimeTargetDiagnostic{
+                                    .function = function,
+                                    .instruction = instruction,
+                                    .feature = 0u,
+                                    .message = luisa::format(
+                                        "Subgroup operation '{}' does not support "
+                                        "the 4-bit quantized type {}; INT4 and "
+                                        "FP4_E2M1 have no Vulkan subgroup value "
+                                        "representation.",
+                                        xir::to_string(thread_group->op()),
+                                        scalar->description())});
+                        } else if (!result.plan.uses_subgroup_extended_types &&
+                                   (spirv_subgroup_type_requires_extended_types(
+                                        value_type) ||
+                                    (scalar != nullptr &&
+                                     scalar->is_bfloat16() &&
+                                     thread_group_op_bitcasts_bfloat16(
+                                         thread_group->op())))) {
+                            result.plan.uses_subgroup_extended_types = true;
+                            subgroup_function = function;
+                            subgroup_instruction = instruction;
+                        }
                     }
                 }
                 if (!result.plan.uses_shader_device_clock &&

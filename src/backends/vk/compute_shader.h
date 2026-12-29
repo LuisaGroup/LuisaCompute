@@ -32,6 +32,7 @@ class ComputeShader : public Shader {
     uint3 _block_size;
     VkPipelineCreateFlags _pipeline_create_flags{};
     luisa::optional<uint8_t> _required_subgroup_size;
+    bool _require_full_subgroups{false};
 
     [[nodiscard]] PipelineRef *_create_pipeline(
         Device *device, luisa::span<const uint32_t> code,
@@ -48,10 +49,12 @@ public:
     [[nodiscard]] static uint64_t
     pipeline_cache_identity_for(
         bool enable_driver_optimization,
-        luisa::optional<uint8_t> required_subgroup_size = luisa::nullopt) noexcept {
+        luisa::optional<uint8_t> required_subgroup_size = luisa::nullopt,
+        bool require_full_subgroups = false) noexcept {
         return static_cast<uint64_t>(
                    pipeline_create_flags(enable_driver_optimization)) |
-               (static_cast<uint64_t>(required_subgroup_size.value_or(0u)) << 32u);
+               (static_cast<uint64_t>(required_subgroup_size.value_or(0u)) << 32u) |
+               (static_cast<uint64_t>(require_full_subgroups ? 1u : 0u) << 40u);
     }
     auto pipeline() const { return _pipeline_ref ? _pipeline_ref->pipeline : VK_NULL_HANDLE; }
     PipelineRef *pipeline_ref() const noexcept override { return _pipeline_ref; }
@@ -60,10 +63,14 @@ public:
     [[nodiscard]] PipelineRef *indirect_pipeline_ref(Device *device) const noexcept;
     [[nodiscard]] uint64_t pipeline_cache_identity() const noexcept override {
         return static_cast<uint64_t>(_pipeline_create_flags) |
-               (static_cast<uint64_t>(_required_subgroup_size.value_or(0u)) << 32u);
+               (static_cast<uint64_t>(_required_subgroup_size.value_or(0u)) << 32u) |
+               (static_cast<uint64_t>(_require_full_subgroups ? 1u : 0u) << 40u);
     }
     [[nodiscard]] luisa::optional<uint8_t> required_subgroup_size() const noexcept {
         return _required_subgroup_size;
+    }
+    [[nodiscard]] bool require_full_subgroups() const noexcept {
+        return _require_full_subgroups;
     }
     auto block_size() const { return _block_size; }
     ComputeShader(
@@ -93,7 +100,9 @@ public:
         vstd::string_view label = {},
         // Optional indirect-dispatch-capable module variant. Copy the words
         // for deferred driver compilation; an empty span means direct only.
-        vstd::span<uint const> indirect_spv_code = {});
+        vstd::span<uint const> indirect_spv_code = {},
+        // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT request.
+        bool require_full_subgroups = false);
     ~ComputeShader();
 #ifndef LC_NO_HLSL_BUILTIN
     // Legacy HLSL-to-SPIR-V compile route (compatibility builds only).
@@ -126,7 +135,8 @@ public:
         vstd::string_view dump_name_override = {},
         bool bypass_cache_read = false,
         lc::cost::KernelStatsReport *stats_out = nullptr,
-        vstd::function<void(vstd::span<const uint32_t>, double)> spirv_observer = {});
+        vstd::function<void(vstd::span<const uint32_t>, double)> spirv_observer = {},
+        bool require_full_subgroups = false);
 #endif
 };
 }// namespace lc::vk

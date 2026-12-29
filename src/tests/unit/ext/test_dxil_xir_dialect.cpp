@@ -311,17 +311,23 @@ int main(int argc, char *argv[]) {
         expect(!inverted.validate());
         expect(inverted.validate_reason().find("wave_lane_count") != luisa::string_view::npos);
 
-        // A required wave size must stay inside the device lane-count interval.
-        auto outside_interval = make_default_test_target();// 32..32
+        // A required wave size must stay inside the device lane-count interval
+        // and requires SM 6.6+ metadata support.
+        auto single_on_65 = make_default_test_target(5u);
+        single_on_65.default_wave_size = luisa::dxil::WaveSize{.lane_count = 32u};
+        expect(!single_on_65.validate());
+        expect(single_on_65.validate_reason().find("6.6") != luisa::string_view::npos);
+
+        auto outside_interval = make_default_test_target(6u);// 32..32
         outside_interval.default_wave_size = luisa::dxil::WaveSize{.lane_count = 64u};
         expect(!outside_interval.validate());
         expect(outside_interval.validate_reason().find("default_wave_size") != luisa::string_view::npos);
 
-        auto inside_interval = make_default_test_target();
+        auto inside_interval = make_default_test_target(6u);
         inside_interval.default_wave_size = luisa::dxil::WaveSize{.lane_count = 32u};
         expect(inside_interval.validate());
 
-        auto invalid_wave_size = make_default_test_target();
+        auto invalid_wave_size = make_default_test_target(6u);
         invalid_wave_size.wave_lane_count_min = 4u;
         invalid_wave_size.wave_lane_count_max = 128u;
         invalid_wave_size.default_wave_size = luisa::dxil::WaveSize{.lane_count = 3u};
@@ -386,24 +392,37 @@ int main(int argc, char *argv[]) {
         static_assert(!has_feature(wave, bindless));
         static_assert((wave & bindless) == Mask::None);
         static_assert(((wave | bindless) & Mask::WaveOps) == Mask::WaveOps);
-        static_assert(((wave | bindless) & Mask::Bindless) == Mask::Bindless);
-        static_assert(has_feature(wave | bindless, Mask::WaveOps | Mask::Bindless));
+          static_assert(((wave | bindless) & Mask::Bindless) == Mask::Bindless);
+          static_assert(has_feature(wave | bindless, Mask::WaveOps | Mask::Bindless));
+          // The persisted feature mask keeps bits 0..11 stable and appends the
+          // Milestone 1 wave/quad capabilities in bits 12..16.
+          static_assert(static_cast<uint64_t>(Mask::Dot4AddPacked) == (1ull << 11ull));
+          static_assert(static_cast<uint64_t>(Mask::WaveMatch) == (1ull << 12ull));
+          static_assert(static_cast<uint64_t>(Mask::WaveMultiPrefix) == (1ull << 13ull));
+          static_assert(static_cast<uint64_t>(Mask::QuadVote) == (1ull << 14ull));
+          static_assert(static_cast<uint64_t>(Mask::GroupWaveId) == (1ull << 15ull));
+          static_assert(static_cast<uint64_t>(Mask::WaveSizeRangeSM68) == (1ull << 16ull));
 
-        // Every named bit is distinct so no two requirements alias.
-        constexpr std::array<Mask, 12u> named_bits{
-            Mask::Native16Bit,
-            Mask::Int64Atomics,
-            Mask::WaveOps,
-            Mask::WaveSizeControl,
-            Mask::Bindless,
-            Mask::InlineRayQuery,
-            Mask::ShaderExecutionReorder,
-            Mask::Native8Bit,
-            Mask::Float64,
-            Mask::CooperativeVector,
-            Mask::Dot2AddHalf,
-            Mask::Dot4AddPacked,
-        };
+          // Every named bit is distinct so no two requirements alias.
+          constexpr std::array<Mask, 17u> named_bits{
+              Mask::Native16Bit,
+              Mask::Int64Atomics,
+              Mask::WaveOps,
+              Mask::WaveSizeControl,
+              Mask::Bindless,
+              Mask::InlineRayQuery,
+              Mask::ShaderExecutionReorder,
+              Mask::Native8Bit,
+              Mask::Float64,
+              Mask::CooperativeVector,
+              Mask::Dot2AddHalf,
+              Mask::Dot4AddPacked,
+              Mask::WaveMatch,
+              Mask::WaveMultiPrefix,
+              Mask::QuadVote,
+              Mask::GroupWaveId,
+              Mask::WaveSizeRangeSM68,
+          };
         for (auto i = 0u; i < named_bits.size(); ++i) {
             expect(static_cast<uint64_t>(named_bits[i]) != 0ull)
                 << "a named feature bit must be nonempty";
@@ -593,9 +612,10 @@ int main(int argc, char *argv[]) {
         }
     };
 
-    "dxil_dialect_rejects_8bit_wave_collectives"_test = [] {
-        // No wave/quad DXIL intrinsic has an 8-bit overload, so an 8-bit value operand
-        // fails closed with an actionable message instead of being widened silently.
+    "dxil_dialect_widens_8bit_wave_collectives"_test = [] {
+        // 8-bit integers are widened to the canonical 32-bit image before the DXIL
+        // wave intrinsic and narrowed back afterwards, so an int8 collective now
+        // compiles to a validated container instead of being rejected.
         Kernel1D ast = [](BufferVar<int8_t> output) noexcept {
             output.write(dispatch_x(), cast<int8_t>(0));
         };
@@ -617,10 +637,16 @@ int main(int argc, char *argv[]) {
         auto result = compile_dxil_xir(ast.function()->function(), module.get(),
                                        ShaderOption{.enable_cache = false},
                                        make_default_test_target(5u));
-        expect(!result.succeeded());
-        expect(has_diagnostic_containing(result, "8-bit overload"))
-            << "the rejection must explain the missing i8 intrinsic form:\n"
-            << result.format_diagnostics().c_str();
+        expect(result.succeeded()) << result.format_diagnostics().c_str();
+        expect(!result.dxil_container.empty());
+        expect(has_feature(result.required_target_features,
+                           DxilTargetFeatureMask::WaveOps));
+        auto error = luisa::string{};
+        expect(validate_dxil_container(
+            luisa::span<const std::byte>{result.dxil_container.data(),
+                                         result.dxil_container.size()},
+            &error))
+            << error.c_str();
         expect(!has_diagnostic_containing(result, "HLSL"));
     };
     "dxil_dialect_accepts_bfloat16_arithmetic_and_math"_test = [] {
@@ -696,7 +722,10 @@ int main(int argc, char *argv[]) {
         expect(!has_diagnostic_containing(result, "HLSL"));
     };
 
-    "dxil_dialect_rejects_bfloat16_wave_collectives"_test = [] {
+    "dxil_dialect_widens_bfloat16_wave_collectives"_test = [] {
+        // BF16 arithmetic collectives widen the 16-bit payload to binary32, run the
+        // f32 wave intrinsic and round-to-nearest-even back to the payload, so the
+        // module now compiles and validates (it still needs Native16Bit).
         Kernel1D ast = [](BufferBFloat16 output) noexcept {
             output.write(dispatch_x(), cast<bfloat16>(0.0f));
         };
@@ -718,11 +747,46 @@ int main(int argc, char *argv[]) {
         auto result = compile_dxil_xir(ast.function()->function(), module.get(),
                                        ShaderOption{.enable_cache = false},
                                        make_default_test_target(5u));
-        expect(!result.succeeded());
-        expect(has_diagnostic_containing(result, "bfloat16 overload"))
-            << "the rejection must explain the missing BF16 intrinsic form:\n"
-            << result.format_diagnostics().c_str();
+        expect(result.succeeded()) << result.format_diagnostics().c_str();
+        expect(!result.dxil_container.empty());
+        expect(has_feature(result.required_target_features,
+                           DxilTargetFeatureMask::Native16Bit));
+        auto error = luisa::string{};
+        expect(validate_dxil_container(
+            luisa::span<const std::byte>{result.dxil_container.data(),
+                                         result.dxil_container.size()},
+            &error))
+            << error.c_str();
         expect(!has_diagnostic_containing(result, "HLSL"));
+    };
+
+    "dxil_dialect_rejects_bfloat16_quad_derivatives"_test = [] {
+        // D-X6: RASTER_QUAD_DDX/DDY remain float16/float32/float64 only; the
+        // software BF16 payload (`i16`) has no `QuadOp` subtraction semantics.
+        Kernel1D ast = [](BufferBFloat16 output) noexcept {
+            output.write(dispatch_x(), cast<bfloat16>(0.0f));
+        };
+        auto module = luisa::make_unique<xir::Module>();
+        auto *kernel = module->create_kernel();
+        kernel->set_block_size(luisa::uint3{256u, 1u, 1u});
+        xir::XIRBuilder builder;
+        auto *body = kernel->create_body_block();
+        builder.set_insertion_point(body);
+        auto *source = kernel->create_resource_argument(Type::buffer(Type::of<bfloat16>()));
+        auto *index = module->create_constant(Type::of<uint32_t>(),
+                                              std::array<uint32_t, 1u>{0u}.data());
+        auto *value = builder.call(Type::of<bfloat16>(), xir::ResourceReadOp::BUFFER_READ,
+                                   {source, index});
+        auto *delta = builder.call(Type::of<bfloat16>(),
+                                   xir::ThreadGroupOp::RASTER_QUAD_DDX, {value});
+        builder.call(xir::ResourceWriteOp::BUFFER_WRITE, {source, index, delta});
+        builder.return_void();
+        auto result = compile_dxil_xir(ast.function()->function(), module.get(),
+                                       ShaderOption{.enable_cache = false},
+                                       make_default_test_target(5u));
+        expect(!result.succeeded());
+        expect(has_diagnostic_containing(result, "quad derivative operand"))
+            << result.format_diagnostics().c_str();
     };
 
     "dxil_dialect_matrix_element_stays_a_native_float"_test = [] {
@@ -985,7 +1049,7 @@ int main(int argc, char *argv[]) {
 
     "dxil_dialect_classifies_every_thread_group_op"_test = [] {
         expect_contiguous_enum_coverage(xir::ThreadGroupOp::SHADER_EXECUTION_REORDER,
-                                        xir::ThreadGroupOp::SET_MAX_NREG,
+                                        xir::ThreadGroupOp::WARP_ROTATE,
                                         &classify_thread_group_op, "ThreadGroupOp");
         // CUDA-only thread-group hardware hints: classify as UNSUPPORTED with a
         // reason naming the op and the CUDA-only boundary.
@@ -1027,7 +1091,7 @@ int main(int argc, char *argv[]) {
     "dxil_dialect_classifies_every_special_register_tag"_test = [] {
         expect_contiguous_enum_coverage(
             xir::DerivedSpecialRegisterTag::THREAD_ID,
-            xir::DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE,
+            xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT,
             &classify_special_register_tag, "DerivedSpecialRegisterTag");
         for (auto tag : {xir::DerivedSpecialRegisterTag::THREAD_ID,
                          xir::DerivedSpecialRegisterTag::BLOCK_ID,

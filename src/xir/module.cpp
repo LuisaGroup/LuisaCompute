@@ -111,6 +111,13 @@ SpecialRegister *Module::create_special_register(DerivedSpecialRegisterTag tag) 
                 case DerivedSpecialRegisterTag::DISPATCH_SIZE: return luisa::make_managed<SPR_DispatchSize>(this);
                 case DerivedSpecialRegisterTag::RASTER_FRONT_FACING: return luisa::make_managed<SPR_FrontFacing>(this);
                 case DerivedSpecialRegisterTag::RASTER_BASE_INSTANCE: return luisa::make_managed<SPR_BaseInstance>(this);
+                case DerivedSpecialRegisterTag::SUBGROUP_COUNT: return luisa::make_managed<SPR_SubgroupCount>(this);
+                case DerivedSpecialRegisterTag::SUBGROUP_ID: return luisa::make_managed<SPR_SubgroupId>(this);
+                case DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ: return luisa::make_managed<SPR_WarpLaneMaskEq>(this);
+                case DerivedSpecialRegisterTag::WARP_LANE_MASK_GE: return luisa::make_managed<SPR_WarpLaneMaskGe>(this);
+                case DerivedSpecialRegisterTag::WARP_LANE_MASK_GT: return luisa::make_managed<SPR_WarpLaneMaskGt>(this);
+                case DerivedSpecialRegisterTag::WARP_LANE_MASK_LE: return luisa::make_managed<SPR_WarpLaneMaskLe>(this);
+                case DerivedSpecialRegisterTag::WARP_LANE_MASK_LT: return luisa::make_managed<SPR_WarpLaneMaskLt>(this);
                 default: break;
             }
             LUISA_ERROR_WITH_LOCATION("Unsupported special register tag.");
@@ -190,6 +197,48 @@ SPR_DispatchSize *Module::create_dispatch_size() noexcept {
     auto sreg = create_special_register(DerivedSpecialRegisterTag::DISPATCH_SIZE);
     LUISA_DEBUG_ASSERT(sreg->isa<SPR_DispatchSize>(), "Invalid special register type.");
     return static_cast<SPR_DispatchSize *>(sreg);
+}
+
+SPR_SubgroupCount *Module::create_subgroup_count() noexcept {
+    auto sreg = create_special_register(DerivedSpecialRegisterTag::SUBGROUP_COUNT);
+    LUISA_DEBUG_ASSERT(sreg->isa<SPR_SubgroupCount>(), "Invalid special register type.");
+    return static_cast<SPR_SubgroupCount *>(sreg);
+}
+
+SPR_SubgroupId *Module::create_subgroup_id() noexcept {
+    auto sreg = create_special_register(DerivedSpecialRegisterTag::SUBGROUP_ID);
+    LUISA_DEBUG_ASSERT(sreg->isa<SPR_SubgroupId>(), "Invalid special register type.");
+    return static_cast<SPR_SubgroupId *>(sreg);
+}
+
+SPR_WarpLaneMaskEq *Module::create_warp_lane_mask_eq() noexcept {
+    auto sreg = create_special_register(DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ);
+    LUISA_DEBUG_ASSERT(sreg->isa<SPR_WarpLaneMaskEq>(), "Invalid special register type.");
+    return static_cast<SPR_WarpLaneMaskEq *>(sreg);
+}
+
+SPR_WarpLaneMaskGe *Module::create_warp_lane_mask_ge() noexcept {
+    auto sreg = create_special_register(DerivedSpecialRegisterTag::WARP_LANE_MASK_GE);
+    LUISA_DEBUG_ASSERT(sreg->isa<SPR_WarpLaneMaskGe>(), "Invalid special register type.");
+    return static_cast<SPR_WarpLaneMaskGe *>(sreg);
+}
+
+SPR_WarpLaneMaskGt *Module::create_warp_lane_mask_gt() noexcept {
+    auto sreg = create_special_register(DerivedSpecialRegisterTag::WARP_LANE_MASK_GT);
+    LUISA_DEBUG_ASSERT(sreg->isa<SPR_WarpLaneMaskGt>(), "Invalid special register type.");
+    return static_cast<SPR_WarpLaneMaskGt *>(sreg);
+}
+
+SPR_WarpLaneMaskLe *Module::create_warp_lane_mask_le() noexcept {
+    auto sreg = create_special_register(DerivedSpecialRegisterTag::WARP_LANE_MASK_LE);
+    LUISA_DEBUG_ASSERT(sreg->isa<SPR_WarpLaneMaskLe>(), "Invalid special register type.");
+    return static_cast<SPR_WarpLaneMaskLe *>(sreg);
+}
+
+SPR_WarpLaneMaskLt *Module::create_warp_lane_mask_lt() noexcept {
+    auto sreg = create_special_register(DerivedSpecialRegisterTag::WARP_LANE_MASK_LT);
+    LUISA_DEBUG_ASSERT(sreg->isa<SPR_WarpLaneMaskLt>(), "Invalid special register type.");
+    return static_cast<SPR_WarpLaneMaskLt *>(sreg);
 }
 
 }// namespace luisa::compute::xir

@@ -50,8 +50,13 @@ struct SpirvRuntimeTargetPlanResult {
 
 // Returns true only for the scalar widths whose use by a GroupNonUniform
 // value operation is gated by VkPhysicalDeviceVulkan12Features::
-// shaderSubgroupExtendedTypes. Generic scalar arithmetic/storage features are
-// accounted independently by the emitted SPIR-V capabilities.
+// shaderSubgroupExtendedTypes. The 4-bit quantized types INT4 / FP4_E2M1 have
+// no subgroup value representation at all; they also return true so a caller
+// that bypassed dialect validation fails closed against the extended-types
+// preflight (the runtime plan additionally emits a direct quantized-type
+// diagnostic and codegen rejects them in `_require_subgroup_type`). Generic
+// scalar arithmetic/storage features are accounted independently by the
+// emitted SPIR-V capabilities.
 [[nodiscard]] bool spirv_subgroup_type_requires_extended_types(
     const luisa::compute::Type *type) noexcept;
 

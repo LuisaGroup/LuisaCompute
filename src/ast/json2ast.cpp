@@ -457,6 +457,11 @@ private:
                 return false;
             }
         }
+          if (!is_valid_subgroup_config(function.subgroup_config())) {
+              _active_functions.erase(builder);
+              _fail("Invalid subgroup configuration.");
+              return false;
+          }
         auto ok = _visit_stmt(function.body(), depth + 1u);
         _active_functions.erase(builder);
         return ok;
@@ -576,6 +581,17 @@ private:
             return false;
         }
         result = static_cast<uint32_t>(wide);
+          return true;
+      }
+
+      [[nodiscard]] bool _bool(
+          yyjson_val *value, bool &result,
+          luisa::string_view path) noexcept {
+          if (!yyjson_is_bool(value)) {
+              _fail(path, "expected a boolean.");
+              return false;
+          }
+          result = yyjson_get_bool(value);
         return true;
     }
 
@@ -1188,6 +1204,52 @@ private:
         }
         if (op == CallOp::CUDA_SET_MAX_NREG) {
             return require(2u, true);
+        }
+        switch (op) {
+            case CallOp::SYNCHRONIZE_SUBGROUP:
+            case CallOp::WARP_LAST_ACTIVE_LANE:
+                return require(0u, true);
+            case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+            case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+            case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+            case CallOp::WARP_BALLOT_FIND_MSB:
+            case CallOp::WARP_INVERSE_BALLOT:
+            case CallOp::WARP_MATCH_ANY:
+            case CallOp::QUAD_SWAP_X:
+            case CallOp::QUAD_SWAP_Y:
+            case CallOp::QUAD_SWAP_DIAGONAL:
+            case CallOp::QUAD_ALL:
+            case CallOp::QUAD_ANY:
+                return require(1u, true);
+            case CallOp::WARP_BROADCAST:
+            case CallOp::WARP_SHUFFLE_XOR:
+            case CallOp::WARP_SHUFFLE_UP:
+            case CallOp::WARP_SHUFFLE_DOWN:
+            case CallOp::WARP_BALLOT_BIT_EXTRACT:
+            case CallOp::WARP_MULTI_PREFIX_SUM:
+            case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+            case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+            case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+            case CallOp::WARP_MULTI_PREFIX_BIT_XOR:
+            case CallOp::WARP_MULTI_PREFIX_COUNT_BITS:
+            case CallOp::WARP_CLUSTERED_SUM:
+            case CallOp::WARP_CLUSTERED_PRODUCT:
+            case CallOp::WARP_CLUSTERED_MIN:
+            case CallOp::WARP_CLUSTERED_MAX:
+            case CallOp::WARP_CLUSTERED_BIT_AND:
+            case CallOp::WARP_CLUSTERED_BIT_OR:
+            case CallOp::WARP_CLUSTERED_BIT_XOR:
+            case CallOp::QUAD_READ_LANE_AT:
+                return require(2u, true);
+            case CallOp::WARP_ROTATE:
+                if (arguments.size() != 2u && arguments.size() != 3u) {
+                    _fail(path, luisa::format(
+                                    "operation {} requires 2 or 3 argument(s), got {}.",
+                                    luisa::to_string(op), arguments.size()));
+                    return false;
+                }
+                return true;
+            default: break;
         }
         switch (op) {
             case CallOp::BUFFER_VOLATILE_WRITE:
@@ -2091,6 +2153,13 @@ private:
                 case Variable::Tag::KERNEL_ID: ref = context.builder->kernel_id(); break;
                 case Variable::Tag::WARP_LANE_COUNT: ref = context.builder->warp_lane_count(); break;
                 case Variable::Tag::WARP_LANE_ID: ref = context.builder->warp_lane_id(); break;
+                case Variable::Tag::SUBGROUP_COUNT: ref = context.builder->subgroup_count(); break;
+                case Variable::Tag::SUBGROUP_ID: ref = context.builder->subgroup_id(); break;
+                case Variable::Tag::WARP_LANE_MASK_EQ: ref = context.builder->warp_lane_mask_eq(); break;
+                case Variable::Tag::WARP_LANE_MASK_GE: ref = context.builder->warp_lane_mask_ge(); break;
+                case Variable::Tag::WARP_LANE_MASK_GT: ref = context.builder->warp_lane_mask_gt(); break;
+                case Variable::Tag::WARP_LANE_MASK_LE: ref = context.builder->warp_lane_mask_le(); break;
+                case Variable::Tag::WARP_LANE_MASK_LT: ref = context.builder->warp_lane_mask_lt(); break;
                 case Variable::Tag::RASTER_OBJECT_ID:
                 case Variable::Tag::RASTER_BARYCENTRICS:
                 case Variable::Tag::RASTER_FRONT_FACING:
@@ -2173,7 +2242,7 @@ private:
         auto path = luisa::format("$.functions[{}]", index);
         if (!_check_keys(
                 object,
-                {"tag", "name", "allowed_warp_size", "curve_bases",
+                  {"tag", "name", "allowed_warp_size", "subgroup_config", "curve_bases",
                  "variables", "arguments", "bound_arguments", "block_size",
                  "return_type", "body", "constants"},
                 path)) {
@@ -2219,7 +2288,46 @@ private:
                 if (success) { builder->set_name(name); }
             }
             if (success) {
-                if (auto warp_value = _member(object, "allowed_warp_size", path, false)) {
+                  if (auto config_value = _member(object, "subgroup_config", path, false)) {
+                      auto config_path = luisa::format("{}.subgroup_config", path);
+                      success = _check_keys(
+                          config_value,
+                          {"mode", "min_lanes", "max_lanes", "preferred_lanes", "require_full_subgroups"},
+                          config_path);
+                      SubgroupConfig config{};
+                      if (success) {
+                          success = _enum(
+                              _member(config_value, "mode", config_path), config.mode,
+                              luisa::format("{}.mode", config_path));
+                      }
+                      uint32_t min_lanes = 0u, max_lanes = 0u, preferred_lanes = 0u;
+                      if (success) {
+                          success =
+                              _uint32(_member(config_value, "min_lanes", config_path), min_lanes,
+                                      luisa::format("{}.min_lanes", config_path)) &&
+                              _uint32(_member(config_value, "max_lanes", config_path), max_lanes,
+                                      luisa::format("{}.max_lanes", config_path)) &&
+                              _uint32(_member(config_value, "preferred_lanes", config_path), preferred_lanes,
+                                      luisa::format("{}.preferred_lanes", config_path)) &&
+                              _bool(_member(config_value, "require_full_subgroups", config_path),
+                                    config.require_full_subgroups,
+                                    luisa::format("{}.require_full_subgroups", config_path));
+                      }
+                      if (success && (min_lanes > 255u || max_lanes > 255u || preferred_lanes > 255u)) {
+                          _fail(config_path, "subgroup lane counts are out of range.");
+                          success = false;
+                      }
+                      if (success) {
+                          config.min_lanes = static_cast<uint8_t>(min_lanes);
+                          config.max_lanes = static_cast<uint8_t>(max_lanes);
+                          config.preferred_lanes = static_cast<uint8_t>(preferred_lanes);
+                          if (!is_valid_subgroup_config(config)) {
+                              _fail(config_path, "invalid subgroup configuration.");
+                              success = false;
+                          }
+                      }
+                      if (success) { builder->set_subgroup_config(config); }
+                  } else if (auto warp_value = _member(object, "allowed_warp_size", path, false)) {
                     uint32_t warp{};
                     success = _uint32(
                         warp_value, warp,

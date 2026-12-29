@@ -729,6 +729,13 @@ void export_runtime(py::module &m) {
         .def("kernel_id", &FunctionBuilder::kernel_id, pyref_internal)
         .def("warp_lane_count", &FunctionBuilder::warp_lane_count, pyref_internal)
         .def("warp_lane_id", &FunctionBuilder::warp_lane_id, pyref_internal)
+        .def("subgroup_count", &FunctionBuilder::subgroup_count, pyref_internal)
+        .def("subgroup_id", &FunctionBuilder::subgroup_id, pyref_internal)
+        .def("warp_lane_mask_eq", &FunctionBuilder::warp_lane_mask_eq, pyref_internal)
+        .def("warp_lane_mask_ge", &FunctionBuilder::warp_lane_mask_ge, pyref_internal)
+        .def("warp_lane_mask_gt", &FunctionBuilder::warp_lane_mask_gt, pyref_internal)
+        .def("warp_lane_mask_le", &FunctionBuilder::warp_lane_mask_le, pyref_internal)
+        .def("warp_lane_mask_lt", &FunctionBuilder::warp_lane_mask_lt, pyref_internal)
         .def("dispatch_size", &FunctionBuilder::dispatch_size, pyref_internal)
 
         .def("local", &FunctionBuilder::local, pyref_internal)

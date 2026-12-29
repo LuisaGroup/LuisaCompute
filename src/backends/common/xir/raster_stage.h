@@ -44,21 +44,91 @@ struct StageInfo {
     bool primitive_id{};
     bool barycentrics{};
     bool front_facing{};
-    bool discard{};
-    bool has_quad_operations{};
-    bool protect_quad_operations{};
-    luisa::string diagnostic;
-    [[nodiscard]] bool vertex() const noexcept { return stage == Stage::vertex; }
-};
+      bool discard{};
+      bool has_quad_operations{};
+      bool protect_quad_operations{};
+      // The stage reads a subgroup special register or executes a subgroup/quad
+      // collective. Kept separate from `has_quad_operations` (which also covers
+      // fragment derivatives and implicit sampling and drives convergence
+      // protection) so callers can inspect subgroup use independently.
+      bool uses_subgroup_operations{};
+      luisa::string diagnostic;
+      [[nodiscard]] bool vertex() const noexcept { return stage == Stage::vertex; }
+  };
 
-[[nodiscard]] constexpr Depth depth_mode(xir::ThreadGroupOp op) noexcept {
-    switch (op) {
-        case xir::ThreadGroupOp::RASTER_SET_Z_DEPTH: return Depth::any;
-        case xir::ThreadGroupOp::RASTER_SET_Z_DEPTH_GREATER_EQUAL: return Depth::greater_equal;
-        case xir::ThreadGroupOp::RASTER_SET_Z_DEPTH_LESS_EQUAL: return Depth::less_equal;
-        default: return Depth::none;
-    }
-}
+  [[nodiscard]] constexpr Depth depth_mode(xir::ThreadGroupOp op) noexcept {
+      switch (op) {
+          case xir::ThreadGroupOp::RASTER_SET_Z_DEPTH: return Depth::any;
+          case xir::ThreadGroupOp::RASTER_SET_Z_DEPTH_GREATER_EQUAL: return Depth::greater_equal;
+          case xir::ThreadGroupOp::RASTER_SET_Z_DEPTH_LESS_EQUAL: return Depth::less_equal;
+          default: return Depth::none;
+      }
+  }
+
+  // Subgroup and quad collectives that are legal in vertex and fragment stages
+  // when the target supports the corresponding subgroup capability. Workgroup
+  // operations (`SYNCHRONIZE_BLOCK`, split barriers) and raster-only operations
+  // (`RASTER_*`) are deliberately not part of this predicate. Vulkan's
+  // `SubgroupId` / `NumSubgroups` builtins are compute/mesh/task-only and are
+  // special registers rather than thread-group operations.
+  [[nodiscard]] constexpr bool is_raster_subgroup_operation(
+      xir::ThreadGroupOp op) noexcept {
+      switch (op) {
+          case xir::ThreadGroupOp::WARP_IS_FIRST_ACTIVE_LANE:
+          case xir::ThreadGroupOp::WARP_FIRST_ACTIVE_LANE:
+          case xir::ThreadGroupOp::WARP_ACTIVE_ALL_EQUAL:
+          case xir::ThreadGroupOp::WARP_ACTIVE_BIT_AND:
+          case xir::ThreadGroupOp::WARP_ACTIVE_BIT_OR:
+          case xir::ThreadGroupOp::WARP_ACTIVE_BIT_XOR:
+          case xir::ThreadGroupOp::WARP_ACTIVE_COUNT_BITS:
+          case xir::ThreadGroupOp::WARP_ACTIVE_MAX:
+          case xir::ThreadGroupOp::WARP_ACTIVE_MIN:
+          case xir::ThreadGroupOp::WARP_ACTIVE_PRODUCT:
+          case xir::ThreadGroupOp::WARP_ACTIVE_SUM:
+          case xir::ThreadGroupOp::WARP_ACTIVE_ALL:
+          case xir::ThreadGroupOp::WARP_ACTIVE_ANY:
+          case xir::ThreadGroupOp::WARP_ACTIVE_BIT_MASK:
+          case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS:
+          case xir::ThreadGroupOp::WARP_PREFIX_SUM:
+          case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT:
+          case xir::ThreadGroupOp::WARP_READ_LANE:
+          case xir::ThreadGroupOp::WARP_READ_FIRST_ACTIVE_LANE:
+          case xir::ThreadGroupOp::WARP_BROADCAST:
+          case xir::ThreadGroupOp::WARP_SHUFFLE_XOR:
+          case xir::ThreadGroupOp::WARP_SHUFFLE_UP:
+          case xir::ThreadGroupOp::WARP_SHUFFLE_DOWN:
+          case xir::ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+          case xir::ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE:
+          case xir::ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+          case xir::ThreadGroupOp::WARP_LAST_ACTIVE_LANE:
+          case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB:
+          case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT:
+          case xir::ThreadGroupOp::WARP_INVERSE_BALLOT:
+          case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP:
+          case xir::ThreadGroupOp::WARP_MATCH_ANY:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR:
+          case xir::ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_SUM:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_PRODUCT:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_MIN:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_MAX:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_AND:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_OR:
+          case xir::ThreadGroupOp::WARP_CLUSTERED_BIT_XOR:
+          case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+          case xir::ThreadGroupOp::QUAD_SWAP_X:
+          case xir::ThreadGroupOp::QUAD_SWAP_Y:
+          case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+          case xir::ThreadGroupOp::QUAD_ALL:
+          case xir::ThreadGroupOp::QUAD_ANY:
+          case xir::ThreadGroupOp::WARP_ROTATE: return true;
+          default: return false;
+      }
+  }
 
 [[nodiscard]] inline bool implicit_sample(xir::ResourceQueryOp op) noexcept {
     using Query = xir::ResourceQueryOp;
@@ -168,10 +238,16 @@ struct FragmentQuads {
     for (auto f : module.function_list()) {
         if (!reachable.contains(f) || !f->definition()) { continue; }
         f->definition()->traverse_instructions([&](Instruction *inst) noexcept {
-            if (inst->isa<ThreadGroupInst>()) {
-                auto op = static_cast<ThreadGroupInst *>(inst)->op();
-                result.protect |= op == ThreadGroupOp::RASTER_QUAD_DDX || op == ThreadGroupOp::RASTER_QUAD_DDY;
-            } else if (inst->isa<ResourceQueryInst>()) {
+              if (inst->isa<ThreadGroupInst>()) {
+                  auto op = static_cast<ThreadGroupInst *>(inst)->op();
+                  // Subgroup/quad collectives and derivatives are convergence
+                  // sensitive: a lane that exits early must instead demote to a
+                  // helper and rejoin its continuation so the remaining active
+                  // lanes still observe the complete subgroup/quad.
+                  result.protect |= is_raster_subgroup_operation(op) ||
+                                    op == ThreadGroupOp::RASTER_QUAD_DDX ||
+                                    op == ThreadGroupOp::RASTER_QUAD_DDY;
+              } else if (inst->isa<ResourceQueryInst>()) {
                 result.protect |= lc::raster::implicit_sample(static_cast<ResourceQueryInst *>(inst)->op());
             } else if (inst->isa<RasterDiscardInst>() && f->isa<CallableFunction>()) {
                 callable_exits.emplace_back(inst->parent_block());
@@ -353,25 +429,48 @@ struct FragmentQuads {
                 if (invalid_type(value->type())) { return; }
                 if (value->derived_value_tag() != xir::DerivedValueTag::SPECIAL_REGISTER) { continue; }
                 auto reg = static_cast<const xir::SpecialRegister *>(value)->derived_special_register_tag();
-                switch (reg) {
-                    case Reg::RASTER_OBJECT_ID: info.object_id = true; break;
-                    case Reg::KERNEL_ID: info.primitive_id = fragment; break;
-                    case Reg::RASTER_BASE_INSTANCE:
-                        if (fragment) { info.diagnostic = "Raster base instance is vertex-only."; return; }
-                        info.base_instance = true;
-                        break;
-                    case Reg::RASTER_FRONT_FACING:
-                        if (!fragment) { info.diagnostic = "Raster front facing is fragment-only."; return; }
-                        info.front_facing = true;
-                        break;
-                    case Reg::RASTER_BARYCENTRICS:
-                        if (!fragment) { info.diagnostic = "Raster barycentrics are fragment-only."; return; }
-                        info.barycentrics = true;
-                        break;
-                    default:
-                        info.diagnostic = luisa::format("Invalid raster special register '{}'.", xir::to_string(reg));
-                        return;
-                }
+                  switch (reg) {
+                      case Reg::RASTER_OBJECT_ID: info.object_id = true; break;
+                      case Reg::KERNEL_ID: info.primitive_id = fragment; break;
+                      case Reg::RASTER_BASE_INSTANCE:
+                          if (fragment) { info.diagnostic = "Raster base instance is vertex-only."; return; }
+                          info.base_instance = true;
+                          break;
+                      case Reg::RASTER_FRONT_FACING:
+                          if (!fragment) { info.diagnostic = "Raster front facing is fragment-only."; return; }
+                          info.front_facing = true;
+                          break;
+                      case Reg::RASTER_BARYCENTRICS:
+                          if (!fragment) { info.diagnostic = "Raster barycentrics are fragment-only."; return; }
+                          info.barycentrics = true;
+                          break;
+                      case Reg::WARP_LANE_ID:
+                      case Reg::WARP_SIZE:
+                      case Reg::WARP_LANE_MASK_EQ:
+                      case Reg::WARP_LANE_MASK_GE:
+                      case Reg::WARP_LANE_MASK_GT:
+                      case Reg::WARP_LANE_MASK_LE:
+                      case Reg::WARP_LANE_MASK_LT:
+                          info.uses_subgroup_operations = true;
+                          break;
+                      case Reg::SUBGROUP_COUNT:
+                          info.diagnostic =
+                              "Invalid raster special register 'subgroup_count': "
+                              "BuiltIn NumSubgroups is only valid in compute, mesh, "
+                              "and task execution models (VUID-NumSubgroups-NumSubgroups-04293); "
+                              "vertex and fragment shaders cannot use it.";
+                          return;
+                      case Reg::SUBGROUP_ID:
+                          info.diagnostic =
+                              "Invalid raster special register 'subgroup_id': "
+                              "BuiltIn SubgroupId is only valid in compute, mesh, "
+                              "and task execution models (VUID-SubgroupId-SubgroupId-04367); "
+                              "vertex and fragment shaders cannot use it.";
+                          return;
+                      default:
+                          info.diagnostic = luisa::format("Invalid raster special register '{}'.", xir::to_string(reg));
+                          return;
+                  }
             }
             auto quad_operation = false;
             switch (inst->derived_instruction_tag()) {
@@ -391,35 +490,52 @@ struct FragmentQuads {
                     if (f != info.entry && f->type()) { info.diagnostic = "A discard helper must return void."; }
                     info.discard = true;
                     break;
-                case Tag::THREAD_GROUP: {
-                    auto op = static_cast<const xir::ThreadGroupInst *>(inst)->op();
-                    if (!fragment || inst->operand_count() != 1u) {
-                        info.diagnostic = "Invalid thread-group operation in raster stage.";
-                        return;
-                    }
-                    auto type = inst->operand(0u)->type();
-                    auto depth = depth_mode(op);
-                    if (depth != Depth::none) {
-                        if (!type || !type->is_float32() || inst->type()) {
-                            info.diagnostic = "Raster depth output requires a float in the fragment stage.";
-                            return;
-                        }
-                        if (info.depth != Depth::none && info.depth != depth) {
-                            info.diagnostic = "Raster fragment depth qualifiers must match.";
-                            return;
-                        }
-                        info.depth = depth;
-                    } else if ((op == xir::ThreadGroupOp::RASTER_QUAD_DDX ||
-                                op == xir::ThreadGroupOp::RASTER_QUAD_DDY) &&
-                               type && type == inst->type() &&
-                               (type->is_float16() || type->is_float32() ||
-                                type->is_float16_vector() || type->is_float32_vector())) {
-                        quad_operation = true;
-                    } else {
-                        info.diagnostic = "Only float/half derivatives and depth writes are valid raster thread-group operations.";
-                    }
-                    break;
-                }
+                  case Tag::THREAD_GROUP: {
+                      auto op = static_cast<const xir::ThreadGroupInst *>(inst)->op();
+                      auto depth = depth_mode(op);
+                      if (depth != Depth::none ||
+                          op == xir::ThreadGroupOp::RASTER_QUAD_DDX ||
+                          op == xir::ThreadGroupOp::RASTER_QUAD_DDY) {
+                          if (!fragment || inst->operand_count() != 1u) {
+                              info.diagnostic = "Invalid thread-group operation in raster stage.";
+                              return;
+                          }
+                          auto type = inst->operand(0u)->type();
+                          if (depth != Depth::none) {
+                              if (!type || !type->is_float32() || inst->type()) {
+                                  info.diagnostic = "Raster depth output requires a float in the fragment stage.";
+                                  return;
+                              }
+                              if (info.depth != Depth::none && info.depth != depth) {
+                                  info.diagnostic = "Raster fragment depth qualifiers must match.";
+                                  return;
+                              }
+                              info.depth = depth;
+                          } else if (type && type == inst->type() &&
+                                     (type->is_float16() || type->is_float32() ||
+                                      type->is_float16_vector() || type->is_float32_vector())) {
+                              quad_operation = true;
+                          } else {
+                              info.diagnostic = "Only float/half derivatives and depth writes are valid raster thread-group operations.";
+                          }
+                      } else if (op == xir::ThreadGroupOp::SHADER_EXECUTION_REORDER) {
+                          // Scheduling hint only; a semantic no-op in every stage.
+                      } else if (is_raster_subgroup_operation(op)) {
+                          // Operand/result shape and target capability checks are
+                          // enforced by the SPIR-V dialect handoff and emitter.
+                          info.uses_subgroup_operations = true;
+                          // Subgroup and quad collectives are convergence-sensitive
+                          // for helper-lane/discard protection just like derivatives.
+                          quad_operation = true;
+                      } else if (op == xir::ThreadGroupOp::SYNCHRONIZE_BLOCK ||
+                                 op == xir::ThreadGroupOp::SPLIT_BARRIER_ARRIVE ||
+                                 op == xir::ThreadGroupOp::SPLIT_BARRIER_WAIT) {
+                          info.diagnostic = "Raster stages only support subgroup and quad thread-group operations; workgroup barriers are unavailable.";
+                      } else {
+                          info.diagnostic = "Invalid thread-group operation in raster stage.";
+                      }
+                      break;
+                  }
                 case Tag::RESOURCE_QUERY: {
                     using Query = xir::ResourceQueryOp;
                     auto query = static_cast<const xir::ResourceQueryInst *>(inst)->op();

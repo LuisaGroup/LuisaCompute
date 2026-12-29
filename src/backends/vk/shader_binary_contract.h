@@ -26,7 +26,7 @@ namespace lc::vk::detail {
 // by individually hashed sections. The integrity digest below never hashes a
 // raw struct: padding is deliberately excluded by appending every semantic
 // field to a canonical little-endian byte sequence.
-inline constexpr uint32_t kShaderSerVersion = 11u;
+inline constexpr uint32_t kShaderSerVersion = 12u;
 inline constexpr uint32_t kXIRPipelineVersion = 7u;
 
 struct ShaderSerHeader {
@@ -60,6 +60,10 @@ struct ShaderSerHeader {
     // Push-constant block size including the fixed dispatch block and the
     // optional direct-buffer bias words.
     uint32_t push_constant_size;
+    // Second persistent SPIR-V target-feature mask (v2 subgroup/policy bits).
+    spirv::SpirvTargetFeatureMask2 required_spirv_features2{0ull};
+    // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT request.
+    uint8_t require_full_subgroups{0u};
     vstd::MD5 semantic_header_md5;
 };
 
@@ -85,6 +89,8 @@ struct RasterSerHeader {
     uint8_t use_bindless_tex3d;
     uint8_t codegen_dialect;
     spirv::SpirvTargetFeatureMask required_spirv_features;
+    // Second persistent SPIR-V target-feature mask (v2 subgroup/policy bits).
+    spirv::SpirvTargetFeatureMask2 required_spirv_features2{0ull};
     vstd::MD5 semantic_header_md5;
 };
 
@@ -143,8 +149,8 @@ public:
 
 }// namespace shader_binary_detail
 
-inline constexpr size_t shader_semantic_header_byte_size = 228u;
-inline constexpr size_t raster_semantic_header_byte_size = 184u;
+inline constexpr size_t shader_semantic_header_byte_size = 237u;
+inline constexpr size_t raster_semantic_header_byte_size = 192u;
 
 [[nodiscard]] inline vstd::MD5 shader_semantic_header_md5(
     const ShaderSerHeader &header) {
@@ -180,6 +186,8 @@ inline constexpr size_t raster_semantic_header_byte_size = 184u;
     bytes.append_u64(header.indirect_spv_byte_size);
     bytes.append_md5(header.indirect_spv_md5);
     bytes.append_u32(header.push_constant_size);
+    bytes.append_u64(header.required_spirv_features2);
+    bytes.append_u8(header.require_full_subgroups);
     return bytes.digest();
 }
 
@@ -210,6 +218,7 @@ inline constexpr size_t raster_semantic_header_byte_size = 184u;
     bytes.append_u8(header.use_bindless_tex3d);
     bytes.append_u8(header.codegen_dialect);
     bytes.append_u64(header.required_spirv_features);
+    bytes.append_u64(header.required_spirv_features2);
     return bytes.digest();
 }
 

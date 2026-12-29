@@ -557,68 +557,170 @@ namespace luisa::compute::simd::detail {
     }
     return _componentwise_unary(
         result->type, value, source->type, varying,
-        [&](::llvm::Value *scalar, const Type *source_type) {
-            auto *destination_type = result->type;
-            while (!_is_scalar_data(destination_type)) {
-                destination_type = destination_type->element();
-            }
-            auto destination_is_float =
-                destination_type->is_float16() ||
-                destination_type->is_float32() ||
-                destination_type->is_float64();
-            auto source_is_float = source_type->is_float16() ||
-                                   source_type->is_float32() ||
-                                   source_type->is_float64();
-            // LLVM floating-point-to-integer conversions produce poison for
-            // NaN and out-of-range operands. SIMD control flow still forms
-            // vector instructions for inactive lanes, so replace only those
-            // leaf operands before the conversion. Explicitly predicated
-            // regions pass their block mask; ordinary Schedule blocks use the
-            // current cohort mask. Masking the result afterwards would be too
-            // late because poison could already have escaped through a
-            // following comparison or address expression.
-            if (sanitization_mask != nullptr &&
-                source_is_float && !destination_is_float &&
-                !destination_type->is_bool() &&
-                scalar->getType()->isVectorTy()) {
-                scalar = _builder.CreateSelect(
-                    sanitization_mask, scalar,
-                    ::llvm::Constant::getNullValue(
-                        scalar->getType()));
-            }
-            auto *destination = scalar->getType()->isVectorTy() ?
-                                    static_cast<::llvm::Type *>(::llvm::FixedVectorType::get(
-                                        _data_type(destination_type, false), _width)) :
-                                    _data_type(destination_type, false);
-            if (destination_type->is_bool()) {
-                auto *zero = ::llvm::Constant::getNullValue(
-                    scalar->getType());
-                return source_is_float ?
-                           _builder.CreateFCmpUNE(scalar, zero) :
-                           _builder.CreateICmpNE(scalar, zero);
-            }
-            if (source_type->is_bool()) {
-                return destination_is_float ?
-                           _builder.CreateUIToFP(scalar, destination) :
-                           _builder.CreateZExtOrTrunc(scalar, destination);
-            }
-            if (source_is_float && destination_is_float) {
-                return _builder.CreateFPCast(scalar, destination);
-            }
-            if (source_is_float) {
-                return destination_type->is_int() ?
-                           _builder.CreateFPToSI(scalar, destination) :
-                           _builder.CreateFPToUI(scalar, destination);
-            }
-            if (destination_is_float) {
-                return source_type->is_int() ?
-                           _builder.CreateSIToFP(scalar, destination) :
-                           _builder.CreateUIToFP(scalar, destination);
-            }
-            return source_type->is_int() ?
-                       _builder.CreateSExtOrTrunc(scalar, destination) :
-                       _builder.CreateZExtOrTrunc(scalar, destination);
-        });
+          [&](::llvm::Value *scalar, const Type *source_type) {
+              auto *destination_type = result->type;
+              while (!_is_scalar_data(destination_type)) {
+                  destination_type = destination_type->element();
+              }
+              auto destination_is_float =
+                  destination_type->is_float16() ||
+                  destination_type->is_float32() ||
+                  destination_type->is_float64();
+              auto source_is_float = source_type->is_float16() ||
+                                     source_type->is_float32() ||
+                                     source_type->is_float64();
+              auto destination_is_bf16 = destination_type->is_bfloat16();
+              auto source_is_bf16 = source_type->is_bfloat16();
+              // LLVM floating-point-to-integer conversions produce poison for
+              // NaN and out-of-range operands. SIMD control flow still forms
+              // vector instructions for inactive lanes, so replace only those
+              // leaf operands before the conversion. Explicitly predicated
+              // regions pass their block mask; ordinary Schedule blocks use the
+              // current cohort mask. Masking the result afterwards would be too
+              // late because poison could already have escaped through a
+              // following comparison or address expression.
+              if (sanitization_mask != nullptr &&
+                  (source_is_float || source_is_bf16) &&
+                  !destination_is_float && !destination_is_bf16 &&
+                  !destination_type->is_bool() &&
+                  scalar->getType()->isVectorTy()) {
+                  scalar = _builder.CreateSelect(
+                      sanitization_mask, scalar,
+                      ::llvm::Constant::getNullValue(
+                          scalar->getType()));
+              }
+              auto *destination = scalar->getType()->isVectorTy() ?
+                                      static_cast<::llvm::Type *>(::llvm::FixedVectorType::get(
+                                          _data_type(destination_type, false), _width)) :
+                                      _data_type(destination_type, false);
+              auto is_vector = scalar->getType()->isVectorTy();
+              auto *f32_scalar_type = _builder.getFloatTy();
+              auto *f32_type = is_vector ?
+                                   static_cast<::llvm::Type *>(
+                                       ::llvm::FixedVectorType::get(
+                                           f32_scalar_type, _width)) :
+                                   static_cast<::llvm::Type *>(
+                                       f32_scalar_type);
+              auto splat_i32_like = [&](::llvm::Type *type,
+                                        uint32_t value) -> ::llvm::Value * {
+                  if (auto *vector =
+                          ::llvm::dyn_cast<::llvm::FixedVectorType>(type)) {
+                      return ::llvm::ConstantVector::getSplat(
+                          vector->getElementCount(),
+                          _builder.getInt32(value));
+                  }
+                  return _builder.getInt32(value);
+              };
+              auto widen_bf16 = [&](::llvm::Value *value) -> ::llvm::Value * {
+                  auto *i32_type = is_vector ?
+                                       static_cast<::llvm::Type *>(
+                                           ::llvm::FixedVectorType::get(
+                                               _builder.getInt32Ty(), _width)) :
+                                       static_cast<::llvm::Type *>(
+                                           _builder.getInt32Ty());
+                  auto *wide = _builder.CreateZExt(value, i32_type);
+                  wide = _builder.CreateShl(
+                      wide, splat_i32_like(i32_type, 16u));
+                  return _builder.CreateBitCast(wide, f32_type);
+              };
+              auto narrow_to_bf16 = [&](::llvm::Value *value) -> ::llvm::Value * {
+                  auto *i32_type = is_vector ?
+                                       static_cast<::llvm::Type *>(
+                                           ::llvm::FixedVectorType::get(
+                                               _builder.getInt32Ty(), _width)) :
+                                       static_cast<::llvm::Type *>(
+                                           _builder.getInt32Ty());
+                  auto *i16_type = is_vector ?
+                                       static_cast<::llvm::Type *>(
+                                           ::llvm::FixedVectorType::get(
+                                               _builder.getInt16Ty(), _width)) :
+                                       static_cast<::llvm::Type *>(
+                                           _builder.getInt16Ty());
+                  auto *bits = _builder.CreateBitCast(value, i32_type);
+                  auto *abs_bits = _builder.CreateAnd(
+                      bits, splat_i32_like(i32_type, 0x7fffffffu));
+                  auto *is_nan = _builder.CreateICmpUGT(
+                      abs_bits, splat_i32_like(i32_type, 0x7f800000u));
+                  auto *hi = _builder.CreateLShr(
+                      bits, splat_i32_like(i32_type, 16u));
+                  auto *nan_bits = _builder.CreateOr(
+                      hi, splat_i32_like(i32_type, 0x0040u));
+                  auto *lsb = _builder.CreateAnd(
+                      hi, splat_i32_like(i32_type, 1u));
+                  auto *biased = _builder.CreateAdd(
+                      bits, splat_i32_like(i32_type, 0x7fffu));
+                  auto *with_tie = _builder.CreateAdd(biased, lsb);
+                  auto *rounded = _builder.CreateLShr(
+                      with_tie, splat_i32_like(i32_type, 16u));
+                  auto *selected = _builder.CreateSelect(
+                      is_nan, nan_bits, rounded);
+                  return _builder.CreateTrunc(selected, i16_type);
+              };
+              if (destination_is_bf16) {
+                  if (source_is_bf16) { return scalar; }
+                  ::llvm::Value *wide = nullptr;
+                  if (source_type->is_bool()) {
+                      wide = _builder.CreateUIToFP(scalar, f32_type);
+                  } else if (source_is_float) {
+                      wide = scalar->getType() == f32_type ?
+                                 scalar :
+                                 _builder.CreateFPCast(scalar, f32_type);
+                  } else if (source_type->is_int()) {
+                      wide = _builder.CreateSIToFP(scalar, f32_type);
+                  } else if (source_type->is_uint()) {
+                      wide = _builder.CreateUIToFP(scalar, f32_type);
+                  } else {
+                      _fail("unsupported static cast to bfloat16");
+                      return static_cast<::llvm::Value *>(nullptr);
+                  }
+                  return narrow_to_bf16(wide);
+              }
+              if (source_is_bf16) {
+                  auto *wide = widen_bf16(scalar);
+                  if (destination_type->is_bool()) {
+                      return _builder.CreateFCmpUNE(
+                          wide, ::llvm::Constant::getNullValue(f32_type));
+                  }
+                  if (destination_is_float) {
+                      return wide->getType() == destination ?
+                                 wide :
+                                 _builder.CreateFPCast(wide, destination);
+                  }
+                  return destination_type->is_int() ?
+                             _builder.CreateFPToSI(wide, destination) :
+                             _builder.CreateFPToUI(wide, destination);
+              }
+              if (destination_type->is_bool()) {
+                  auto *zero = ::llvm::Constant::getNullValue(
+                      scalar->getType());
+                  return source_is_float ?
+                             _builder.CreateFCmpUNE(scalar, zero) :
+                             _builder.CreateICmpNE(scalar, zero);
+              }
+              if (source_type->is_bool()) {
+                  return destination_is_float ?
+                             _builder.CreateUIToFP(scalar, destination) :
+                             _builder.CreateZExtOrTrunc(scalar, destination);
+              }
+              if (source_is_float && destination_is_float) {
+                  return scalar->getType() == destination ?
+                             scalar :
+                             _builder.CreateFPCast(scalar, destination);
+              }
+              if (source_is_float) {
+                  return destination_type->is_int() ?
+                             _builder.CreateFPToSI(scalar, destination) :
+                             _builder.CreateFPToUI(scalar, destination);
+              }
+              if (destination_is_float) {
+                  return source_type->is_int() ?
+                             _builder.CreateSIToFP(scalar, destination) :
+                             _builder.CreateUIToFP(scalar, destination);
+              }
+              return source_type->is_int() ?
+                         _builder.CreateSExtOrTrunc(scalar, destination) :
+                         _builder.CreateZExtOrTrunc(scalar, destination);
+          });
 }
 
 }// namespace luisa::compute::simd::detail

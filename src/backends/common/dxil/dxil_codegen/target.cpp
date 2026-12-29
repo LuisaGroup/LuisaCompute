@@ -98,8 +98,21 @@ void hash_shader_model(uint64_t &state, luisa::dxil::ShaderModel model) noexcept
     }
     if (target.enable_wave_ops) {
         bits |= DxilTargetFeatureMask::WaveOps;
+        if (target.max_shader_model.at_least(6u, 5u)) {
+            bits |= DxilTargetFeatureMask::WaveMatch |
+                    DxilTargetFeatureMask::WaveMultiPrefix;
+        }
+        if (target.max_shader_model.at_least(6u, 7u)) {
+            bits |= DxilTargetFeatureMask::QuadVote;
+        }
+        if (target.max_shader_model.at_least(6u, 8u)) {
+            bits |= DxilTargetFeatureMask::WaveSizeRangeSM68;
+        }
+        if (target.max_shader_model.at_least(6u, 10u)) {
+            bits |= DxilTargetFeatureMask::GroupWaveId;
+        }
     }
-    if (target.default_wave_size.has_value()) {
+    if (target.default_wave_size.has_value() && target.max_shader_model.at_least(6u, 6u)) {
         bits |= DxilTargetFeatureMask::WaveSizeControl;
     }
     if (target.enable_bindless) {
@@ -141,14 +154,16 @@ luisa::string_view DxilTarget::validate_reason() const noexcept {
     if (validator_major != 1u) {
         return "validator_major must be 1 (the only DXIL validator major version)";
     }
-    if (!luisa::dxil::WaveSize::is_valid_lane_count(wave_lane_count_min)) {
-        return "wave_lane_count_min must be a power of two in [4, 128]";
-    }
-    if (!luisa::dxil::WaveSize::is_valid_lane_count(wave_lane_count_max)) {
-        return "wave_lane_count_max must be a power of two in [4, 128]";
-    }
-    if (wave_lane_count_min > wave_lane_count_max) {
-        return "wave_lane_count_min must not exceed wave_lane_count_max";
+    if (enable_wave_ops || wave_lane_count_min != 0u || wave_lane_count_max != 0u) {
+        if (!luisa::dxil::WaveSize::is_valid_lane_count(wave_lane_count_min)) {
+            return "wave_lane_count_min must be a power of two in [4, 128]";
+        }
+        if (!luisa::dxil::WaveSize::is_valid_lane_count(wave_lane_count_max)) {
+            return "wave_lane_count_max must be a power of two in [4, 128]";
+        }
+        if (wave_lane_count_min > wave_lane_count_max) {
+            return "wave_lane_count_min must not exceed wave_lane_count_max";
+        }
     }
     if (default_wave_size.has_value()) {
         auto wave_size = *default_wave_size;
@@ -163,9 +178,19 @@ luisa::string_view DxilTarget::validate_reason() const noexcept {
                 wave_size.lane_count > wave_lane_count_max) {
                 return "default_wave_size must be inside [wave_lane_count_min, wave_lane_count_max]";
             }
-        } else if (wave_size.min_lanes < wave_lane_count_min ||
-                   wave_size.max_lanes > wave_lane_count_max) {
-            return "the default_wave_size range must be inside [wave_lane_count_min, wave_lane_count_max]";
+        } else {
+            auto max_lanes = wave_size.max_lanes == 0u ? wave_size.min_lanes : wave_size.max_lanes;
+            if (wave_size.min_lanes < wave_lane_count_min ||
+                max_lanes > wave_lane_count_max) {
+                return "the default_wave_size range must be inside [wave_lane_count_min, wave_lane_count_max]";
+            }
+            if (wave_size.max_lanes > wave_size.min_lanes &&
+                !max_shader_model.at_least(6u, 8u)) {
+                return "a ranged default_wave_size requires a shader model >= 6.8";
+            }
+        }
+        if (!max_shader_model.at_least(6u, 6u)) {
+            return "default_wave_size requires a shader model >= 6.6";
         }
     }
     // Mandatory feature/model pairs. A feature the selected shader model cannot

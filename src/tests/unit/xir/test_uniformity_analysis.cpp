@@ -358,6 +358,44 @@ static void reg_seeds() {
             expect_uniform_both(analysis, value, false);
         }
     };
+
+    "uniformity_warp_control_divergence_and_ballot_helpers"_test = [] {
+        Module m;
+        auto *kernel = m.create_kernel();
+        auto *definition = kernel->definition();
+        auto *entry = kernel->create_body_block();
+        auto *then_bb = definition->create_basic_block();
+        auto *merge_bb = definition->create_basic_block();
+        auto *value_arg = kernel->create_value_argument(Type::of<uint32_t>());
+        auto *mask_arg = kernel->create_value_argument(Type::of<uint4>());
+        auto *zero = uint_const(m, 0u);
+        auto *lane = m.create_special_register(DerivedSpecialRegisterTag::WARP_LANE_ID);
+
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *cond = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {lane, uint_const(m, 16u)});
+        b.cond_br(cond, then_bb, merge_bb);
+
+        b.set_insertion_point(then_bb);
+        auto *div_sum = b.call(Type::of<uint32_t>(), ThreadGroupOp::WARP_ACTIVE_SUM, {value_arg});
+        auto *div_match = b.call(Type::of<uint4>(), ThreadGroupOp::WARP_MATCH_ANY, {value_arg});
+        auto *div_bcast = b.call(Type::of<uint32_t>(), ThreadGroupOp::WARP_BROADCAST, {value_arg, zero});
+        auto *div_msb = b.call(Type::of<uint32_t>(), ThreadGroupOp::WARP_BALLOT_FIND_MSB, {mask_arg});
+        auto *div_ext = b.call(Type::of<bool>(), ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT, {mask_arg, zero});
+        b.br(merge_bb);
+
+        b.set_insertion_point(merge_bb);
+        b.return_void();
+
+        UniformityAnalysis analysis;
+        analysis.analyze(kernel);
+
+        expect_uniform_at(analysis, div_sum, UniformityScope::SUBGROUP, false);
+        expect_uniform_at(analysis, div_match, UniformityScope::SUBGROUP, false);
+        expect_uniform_at(analysis, div_bcast, UniformityScope::SUBGROUP, false);
+        expect_uniform_at(analysis, div_msb, UniformityScope::SUBGROUP, true);
+        expect_uniform_at(analysis, div_ext, UniformityScope::SUBGROUP, true);
+    };
 }
 
 // ---------------------------------------------------------------------------

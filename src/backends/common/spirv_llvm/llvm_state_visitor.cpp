@@ -1256,7 +1256,26 @@ void LLVMStateVisitor::_codegen_builtin_call(CallOp op, const CallExpr *expr) {
             break;
         }
 
-        // --- WARP_* (wave intrinsics) ---
+        // --- SYNCHRONIZE_SUBGROUP ---
+        case CallOp::SYNCHRONIZE_SUBGROUP: {
+            // Standard SPIR-V control barrier: Subgroup execution scope and
+            // SubgroupMemory | AcquireRelease memory semantics (0x80 | 0x8).
+            auto *void_ty = _builder.getVoidTy();
+            auto *i32 = _builder.getInt32Ty();
+            auto *fty = llvm::FunctionType::get(void_ty, {i32, i32, i32}, false);
+            auto callee = _module.getOrInsertFunction("__spirv_ControlBarrier", fty);
+            if (auto *fn = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+                fn->setConvergent();
+            }
+            llvm::Value *barrier_args[] = {
+                _builder.getInt32(3), _builder.getInt32(3),
+                _builder.getInt32(0x80u | 0x8u)};
+            _builder.CreateCall(callee, barrier_args);
+            _last_value = nullptr;
+            break;
+        }
+
+        // --- WARP_* / subgroup operations (standard SPIR-V GroupNonUniform builtins) ---
         case CallOp::WARP_IS_FIRST_ACTIVE_LANE:
         case CallOp::WARP_FIRST_ACTIVE_LANE:
         case CallOp::WARP_ACTIVE_ALL_EQUAL:
@@ -1275,9 +1294,546 @@ void LLVMStateVisitor::_codegen_builtin_call(CallOp op, const CallExpr *expr) {
         case CallOp::WARP_PREFIX_SUM:
         case CallOp::WARP_PREFIX_PRODUCT:
         case CallOp::WARP_READ_LANE:
-        case CallOp::WARP_READ_FIRST_ACTIVE_LANE: {
-            LUISA_NOT_IMPLEMENTED();
-            _last_value = llvm::Constant::getNullValue(ToLLVMType(*ret_type));
+        case CallOp::WARP_READ_FIRST_ACTIVE_LANE:
+        case CallOp::WARP_BROADCAST:
+        case CallOp::WARP_SHUFFLE_XOR:
+        case CallOp::WARP_SHUFFLE_UP:
+        case CallOp::WARP_SHUFFLE_DOWN:
+        case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+        case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case CallOp::WARP_LAST_ACTIVE_LANE:
+        case CallOp::WARP_BALLOT_FIND_MSB:
+        case CallOp::WARP_BALLOT_BIT_EXTRACT:
+        case CallOp::WARP_INVERSE_BALLOT:
+        case CallOp::WARP_MATCH_ANY:
+        case CallOp::WARP_MULTI_PREFIX_SUM:
+        case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+        case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+        case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+        case CallOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case CallOp::WARP_MULTI_PREFIX_COUNT_BITS:
+        case CallOp::WARP_CLUSTERED_SUM:
+        case CallOp::WARP_CLUSTERED_PRODUCT:
+        case CallOp::WARP_CLUSTERED_MIN:
+        case CallOp::WARP_CLUSTERED_MAX:
+        case CallOp::WARP_CLUSTERED_BIT_AND:
+        case CallOp::WARP_CLUSTERED_BIT_OR:
+        case CallOp::WARP_CLUSTERED_BIT_XOR:
+        case CallOp::QUAD_READ_LANE_AT:
+        case CallOp::QUAD_SWAP_X:
+        case CallOp::QUAD_SWAP_Y:
+        case CallOp::QUAD_SWAP_DIAGONAL:
+        case CallOp::QUAD_ALL:
+        case CallOp::QUAD_ANY:
+        case CallOp::WARP_ROTATE: {
+            auto *i1 = _builder.getInt1Ty();
+            auto *i32 = _builder.getInt32Ty();
+            auto *vec4_i32 = llvm::FixedVectorType::get(i32, 4);
+            auto *scope = _builder.getInt32(3); // Scope::Subgroup
+            auto *group_op_reduce = _builder.getInt32(0);
+            auto *group_op_inclusive_scan = _builder.getInt32(1);
+            auto *group_op_exclusive_scan = _builder.getInt32(2);
+            auto *group_op_clustered_reduce = _builder.getInt32(3);
+            auto *group_op_partitioned_exclusive_scan = _builder.getInt32(8);
+
+            auto call_builtin = [&](const char *name, llvm::Type *ret,
+                                    std::initializer_list<llvm::Value *> call_args)
+                -> llvm::Value * {
+                std::vector<llvm::Type *> arg_types;
+                arg_types.reserve(call_args.size());
+                for (auto *arg : call_args) {
+                    arg_types.push_back(arg->getType());
+                }
+                auto *fty = llvm::FunctionType::get(ret, arg_types, false);
+                auto callee = _module.getOrInsertFunction(name, fty);
+                if (auto *fn = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+                    fn->setConvergent();
+                }
+                llvm::ArrayRef<llvm::Value *> arg_ref(
+                    call_args.begin(), call_args.size());
+                return _builder.CreateCall(callee, arg_ref);
+            };
+
+            // bfloat16 values are carried as their raw 16-bit payload. SPIR-V
+            // subgroup arithmetic has no portable bfloat16 form, so arithmetic
+            // and comparison operations widen to float32 and convert back;
+            // value-moving operations pass the i16 payload unchanged.
+            auto is_bfloat16_type = [](const Type *type) noexcept {
+                if (type == nullptr) { return false; }
+                if (type->is_vector()) {
+                    auto *element = type->element();
+                    return element != nullptr && element->is_bfloat16();
+                }
+                return type->is_bfloat16();
+            };
+            auto splat_i32 = [&](llvm::Type *type,
+                                 uint32_t value) -> llvm::Constant * {
+                if (auto *vector_type =
+                        llvm::dyn_cast<llvm::FixedVectorType>(type)) {
+                    return llvm::ConstantVector::getSplat(
+                        vector_type->getElementCount(),
+                        _builder.getInt32(value));
+                }
+                return _builder.getInt32(value);
+            };
+            auto widen_bf16_to_f32 = [&](llvm::Value *value) -> llvm::Value * {
+                auto *source_type = value->getType();
+                auto *vector_width =
+                    llvm::dyn_cast<llvm::FixedVectorType>(source_type);
+                auto *i32_type = static_cast<llvm::Type *>(i32);
+                auto *f32_type =
+                    static_cast<llvm::Type *>(_builder.getFloatTy());
+                if (vector_width != nullptr) {
+                    i32_type = llvm::FixedVectorType::get(
+                        i32, vector_width->getNumElements());
+                    f32_type = llvm::FixedVectorType::get(
+                        _builder.getFloatTy(),
+                        vector_width->getNumElements());
+                }
+                auto *extended = _builder.CreateZExt(value, i32_type);
+                auto *shifted =
+                    _builder.CreateShl(extended, splat_i32(i32_type, 16u));
+                return _builder.CreateBitCast(shifted, f32_type);
+            };
+            auto narrow_f32_to_bf16 =
+                [&](llvm::Value *value,
+                    const Type *target_type) -> llvm::Value * {
+                auto *source_type = value->getType();
+                auto *vector_width =
+                    llvm::dyn_cast<llvm::FixedVectorType>(source_type);
+                auto *i32_type = static_cast<llvm::Type *>(i32);
+                if (vector_width != nullptr) {
+                    i32_type = llvm::FixedVectorType::get(
+                        i32, vector_width->getNumElements());
+                }
+                auto *bits = _builder.CreateBitCast(value, i32_type);
+                auto *lsb = _builder.CreateAnd(
+                    _builder.CreateLShr(bits, splat_i32(i32_type, 16u)),
+                    splat_i32(i32_type, 1u));
+                // Round-to-nearest-even, then canonicalize NaN to a quiet
+                // bfloat16 payload instead of letting the rounding bias turn a
+                // signaling NaN into infinity.
+                auto *bias = _builder.CreateAdd(
+                    splat_i32(i32_type, 0x7FFFu), lsb);
+                auto *rounded = _builder.CreateAdd(bits, bias);
+                auto *shifted = _builder.CreateLShr(
+                    rounded, splat_i32(i32_type, 16u));
+                auto *is_nan = _builder.CreateFCmpUNO(value, value);
+                auto *canonical = _builder.CreateSelect(
+                    is_nan, splat_i32(i32_type, 0x7FC0u), shifted);
+                auto *narrow_type =
+                    static_cast<llvm::Type *>(ToLLVMType(*target_type));
+                return _builder.CreateTrunc(canonical, narrow_type);
+            };
+            auto widen_bf16 = [&](llvm::Value *value,
+                                  const Type *type) -> llvm::Value * {
+                return is_bfloat16_type(type) ?
+                           widen_bf16_to_f32(value) :
+                           value;
+            };
+            auto narrow_bf16 = [&](llvm::Value *value,
+                                   const Type *type) -> llvm::Value * {
+                return is_bfloat16_type(type) ?
+                           narrow_f32_to_bf16(value, type) :
+                           value;
+            };
+
+            // Applies a subgroup operation to every scalar/vector leaf of a
+            // value. Matrices are LLVM arrays of row vectors and must be
+            // decomposed because SPIR-V group instructions admit no aggregate
+            // result type.
+            auto map_wave_value =
+                [&](auto &&self, llvm::Value *value, const Type *type,
+                    const auto &leaf) -> llvm::Value * {
+                if (type->is_matrix()) {
+                    auto *arr_ty = llvm::dyn_cast<llvm::ArrayType>(value->getType());
+                    if (arr_ty == nullptr) { return leaf(value, type); }
+                    auto *row_type =
+                        Type::vector(type->element(), type->dimension());
+                    llvm::Value *result = llvm::UndefValue::get(value->getType());
+                    for (auto i = 0u; i < type->dimension(); ++i) {
+                        auto *row = _builder.CreateExtractValue(value, {i});
+                        auto *mapped = self(self, row, row_type, leaf);
+                        result = _builder.CreateInsertValue(result, mapped, {i});
+                    }
+                    return result;
+                }
+                return leaf(value, type);
+            };
+
+            auto scalar_of = [](const Type *type) noexcept -> const Type * {
+                return type->is_vector() ? type->element() : type;
+            };
+            auto wave_value_type = [&]() noexcept -> const Type * {
+                return args.empty() ? nullptr : args[0]->type();
+            };
+            auto wave_arith_name = [&](CallOp call_op) -> const char * {
+                auto *value_type = wave_value_type();
+                auto *elem = value_type == nullptr ? nullptr : scalar_of(value_type);
+                auto is_float = elem != nullptr && elem->is_float();
+                auto is_uint = elem != nullptr && elem->is_uint();
+                switch (call_op) {
+                    case CallOp::WARP_ACTIVE_SUM:
+                    case CallOp::WARP_PREFIX_SUM:
+                    case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+                    case CallOp::WARP_MULTI_PREFIX_SUM:
+                    case CallOp::WARP_CLUSTERED_SUM:
+                        return is_float ? "__spirv_GroupNonUniformFAdd" :
+                                          "__spirv_GroupNonUniformIAdd";
+                    case CallOp::WARP_ACTIVE_PRODUCT:
+                    case CallOp::WARP_PREFIX_PRODUCT:
+                    case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+                    case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+                    case CallOp::WARP_CLUSTERED_PRODUCT:
+                        return is_float ? "__spirv_GroupNonUniformFMul" :
+                                          "__spirv_GroupNonUniformIMul";
+                    case CallOp::WARP_ACTIVE_MIN:
+                    case CallOp::WARP_CLUSTERED_MIN:
+                        return is_float ? "__spirv_GroupNonUniformFMin" :
+                               is_uint  ? "__spirv_GroupNonUniformUMin" :
+                                          "__spirv_GroupNonUniformSMin";
+                    case CallOp::WARP_ACTIVE_MAX:
+                    case CallOp::WARP_CLUSTERED_MAX:
+                        return is_float ? "__spirv_GroupNonUniformFMax" :
+                               is_uint  ? "__spirv_GroupNonUniformUMax" :
+                                          "__spirv_GroupNonUniformSMax";
+                    case CallOp::WARP_ACTIVE_BIT_AND:
+                    case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+                    case CallOp::WARP_CLUSTERED_BIT_AND:
+                        return "__spirv_GroupNonUniformBitwiseAnd";
+                    case CallOp::WARP_ACTIVE_BIT_OR:
+                    case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+                    case CallOp::WARP_CLUSTERED_BIT_OR:
+                        return "__spirv_GroupNonUniformBitwiseOr";
+                    case CallOp::WARP_ACTIVE_BIT_XOR:
+                    case CallOp::WARP_MULTI_PREFIX_BIT_XOR:
+                    case CallOp::WARP_CLUSTERED_BIT_XOR:
+                        return "__spirv_GroupNonUniformBitwiseXor";
+                    default: return "__spirv_GroupNonUniformIAdd";
+                }
+            };
+            auto emit_ballot_bit_count = [&](llvm::Value *pred,
+                                             llvm::Value *group_op) -> llvm::Value * {
+                auto *ballot = call_builtin(
+                    "__spirv_GroupNonUniformBallot", vec4_i32,
+                    {scope, pred});
+                return call_builtin(
+                    "__spirv_GroupNonUniformBallotBitCount", i32,
+                    {scope, group_op, ballot});
+            };
+
+            switch (op) {
+                case CallOp::WARP_IS_FIRST_ACTIVE_LANE:
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformElect", i1, {scope});
+                    break;
+                case CallOp::WARP_FIRST_ACTIVE_LANE: {
+                    auto *ballot = call_builtin(
+                        "__spirv_GroupNonUniformBallot", vec4_i32,
+                        {scope, _builder.getTrue()});
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformBallotFindLSB", i32,
+                        {scope, ballot});
+                    break;
+                }
+                case CallOp::WARP_LAST_ACTIVE_LANE: {
+                    auto *ballot = call_builtin(
+                        "__spirv_GroupNonUniformBallot", vec4_i32,
+                        {scope, _builder.getTrue()});
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformBallotFindMSB", i32,
+                        {scope, ballot});
+                    break;
+                }
+                case CallOp::WARP_ACTIVE_ALL_EQUAL: {
+                    auto *val = EvalExpr(args[0]);
+                    auto *value_type = args[0]->type();
+                    if (value_type->is_vector()) {
+                        auto *bool_vec_type =
+                            llvm::cast<llvm::FixedVectorType>(ToLLVMType(*ret_type));
+                        llvm::Value *result =
+                            llvm::UndefValue::get(bool_vec_type);
+                        for (auto i = 0u; i < value_type->dimension(); ++i) {
+                            auto *component =
+                                _builder.CreateExtractElement(val, i);
+                            component = widen_bf16(
+                                component, value_type->element());
+                            auto *equal = call_builtin(
+                                "__spirv_GroupNonUniformAllEqual", i1,
+                                {scope, component});
+                            result = _builder.CreateInsertElement(
+                                result, equal, i);
+                        }
+                        _last_value = result;
+                    } else {
+                        val = widen_bf16(val, value_type);
+                        _last_value = call_builtin(
+                            "__spirv_GroupNonUniformAllEqual", i1,
+                            {scope, val});
+                    }
+                    break;
+                }
+                case CallOp::WARP_ACTIVE_BIT_AND:
+                case CallOp::WARP_ACTIVE_BIT_OR:
+                case CallOp::WARP_ACTIVE_BIT_XOR:
+                case CallOp::WARP_ACTIVE_MAX:
+                case CallOp::WARP_ACTIVE_MIN:
+                case CallOp::WARP_ACTIVE_PRODUCT:
+                case CallOp::WARP_ACTIVE_SUM: {
+                    auto *value_type = args[0]->type();
+                    auto *val = widen_bf16(EvalExpr(args[0]), value_type);
+                    auto *result = call_builtin(
+                        wave_arith_name(op), val->getType(),
+                        {scope, group_op_reduce, val});
+                    _last_value = narrow_bf16(result, value_type);
+                    break;
+                }
+                case CallOp::WARP_ACTIVE_COUNT_BITS: {
+                    auto *pred = EvalExpr(args[0]);
+                    _last_value = emit_ballot_bit_count(
+                        pred, group_op_reduce);
+                    break;
+                }
+                case CallOp::WARP_ACTIVE_ALL: {
+                    auto *pred = EvalExpr(args[0]);
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformAll", i1, {scope, pred});
+                    break;
+                }
+                case CallOp::WARP_ACTIVE_ANY: {
+                    auto *pred = EvalExpr(args[0]);
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformAny", i1, {scope, pred});
+                    break;
+                }
+                case CallOp::WARP_ACTIVE_BIT_MASK: {
+                    auto *pred = EvalExpr(args[0]);
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformBallot", ToLLVMType(*ret_type),
+                        {scope, pred});
+                    break;
+                }
+                case CallOp::WARP_PREFIX_COUNT_BITS:
+                case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE: {
+                    auto *pred = EvalExpr(args[0]);
+                    _last_value = emit_ballot_bit_count(
+                        pred,
+                        op == CallOp::WARP_PREFIX_COUNT_BITS ?
+                            group_op_exclusive_scan :
+                            group_op_inclusive_scan);
+                    break;
+                }
+                  case CallOp::WARP_PREFIX_SUM:
+                  case CallOp::WARP_PREFIX_PRODUCT:
+                  case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+                  case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE: {
+                      auto *value_type = args[0]->type();
+                      auto *val = widen_bf16(EvalExpr(args[0]), value_type);
+                      auto *group_op =
+                          (op == CallOp::WARP_PREFIX_SUM_INCLUSIVE ||
+                           op == CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE) ?
+                              group_op_inclusive_scan :
+                              group_op_exclusive_scan;
+                      auto *result = call_builtin(
+                          wave_arith_name(op), val->getType(),
+                          {scope, group_op, val});
+                      _last_value = narrow_bf16(result, value_type);
+                      break;
+                  }
+                case CallOp::WARP_BALLOT_FIND_MSB: {
+                    auto *mask = EvalExpr(args[0]);
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformBallotFindMSB", i32,
+                        {scope, mask});
+                    break;
+                }
+                case CallOp::WARP_BALLOT_BIT_EXTRACT: {
+                    auto *mask = EvalExpr(args[0]);
+                    auto *lane = EvalExpr(args[1]);
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformBallotBitExtract", i1,
+                        {scope, mask, lane});
+                    break;
+                }
+                case CallOp::WARP_INVERSE_BALLOT: {
+                    auto *mask = EvalExpr(args[0]);
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformInverseBallot", i1,
+                        {scope, mask});
+                    break;
+                }
+                case CallOp::WARP_READ_LANE:
+                case CallOp::WARP_BROADCAST: {
+                    auto *val = EvalExpr(args[0]);
+                    auto *index = EvalExpr(args[1]);
+                    auto *value_type = args[0]->type();
+                    _last_value = map_wave_value(
+                        map_wave_value, val, value_type,
+                        [&](llvm::Value *leaf, const Type *leaf_type) {
+                            auto *ret_ty = ToLLVMType(*leaf_type);
+                            return op == CallOp::WARP_READ_LANE ?
+                                       call_builtin(
+                                           "__spirv_GroupNonUniformShuffle",
+                                           ret_ty, {scope, leaf, index}) :
+                                       call_builtin(
+                                           "__spirv_GroupNonUniformBroadcast",
+                                           ret_ty, {scope, leaf, index});
+                        });
+                    break;
+                }
+                case CallOp::WARP_READ_FIRST_ACTIVE_LANE: {
+                    auto *val = EvalExpr(args[0]);
+                    auto *value_type = args[0]->type();
+                    _last_value = map_wave_value(
+                        map_wave_value, val, value_type,
+                        [&](llvm::Value *leaf, const Type *leaf_type) {
+                            return call_builtin(
+                                "__spirv_GroupNonUniformBroadcastFirst",
+                                ToLLVMType(*leaf_type), {scope, leaf});
+                        });
+                    break;
+                }
+                case CallOp::WARP_SHUFFLE_XOR:
+                case CallOp::WARP_SHUFFLE_UP:
+                case CallOp::WARP_SHUFFLE_DOWN: {
+                    auto *val = EvalExpr(args[0]);
+                    auto *operand = EvalExpr(args[1]);
+                    auto *value_type = args[0]->type();
+                    const char *name =
+                        op == CallOp::WARP_SHUFFLE_XOR ?
+                            "__spirv_GroupNonUniformShuffleXor" :
+                        op == CallOp::WARP_SHUFFLE_UP ?
+                            "__spirv_GroupNonUniformShuffleUp" :
+                            "__spirv_GroupNonUniformShuffleDown";
+                    _last_value = map_wave_value(
+                        map_wave_value, val, value_type,
+                        [&](llvm::Value *leaf, const Type *leaf_type) {
+                            return call_builtin(
+                                name, ToLLVMType(*leaf_type),
+                                {scope, leaf, operand});
+                        });
+                    break;
+                }
+                case CallOp::WARP_MATCH_ANY: {
+                    auto *val = EvalExpr(args[0]);
+                    // OpGroupNonUniformPartitionEXT has no scope operand.
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformPartitionEXT",
+                        ToLLVMType(*ret_type), {val});
+                    break;
+                }
+                case CallOp::WARP_MULTI_PREFIX_SUM:
+                case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+                case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+                case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+                case CallOp::WARP_MULTI_PREFIX_BIT_XOR: {
+                    auto *value_type = args[0]->type();
+                    auto *val = widen_bf16(EvalExpr(args[0]), value_type);
+                    auto *mask = EvalExpr(args[1]);
+                    auto *result = call_builtin(
+                        wave_arith_name(op), val->getType(),
+                        {scope, group_op_partitioned_exclusive_scan, val, mask});
+                    _last_value = narrow_bf16(result, value_type);
+                    break;
+                }
+                case CallOp::WARP_MULTI_PREFIX_COUNT_BITS: {
+                    auto *pred = EvalExpr(args[0]);
+                    auto *mask = EvalExpr(args[1]);
+                    auto *ballot = call_builtin(
+                        "__spirv_GroupNonUniformBallot", vec4_i32,
+                        {scope, pred});
+                    auto *filtered = _builder.CreateAnd(ballot, mask);
+                    _last_value = call_builtin(
+                        "__spirv_GroupNonUniformBallotBitCount", i32,
+                        {scope, group_op_exclusive_scan, filtered});
+                    break;
+                }
+                case CallOp::WARP_CLUSTERED_SUM:
+                case CallOp::WARP_CLUSTERED_PRODUCT:
+                case CallOp::WARP_CLUSTERED_MIN:
+                case CallOp::WARP_CLUSTERED_MAX:
+                case CallOp::WARP_CLUSTERED_BIT_AND:
+                case CallOp::WARP_CLUSTERED_BIT_OR:
+                case CallOp::WARP_CLUSTERED_BIT_XOR: {
+                    auto *value_type = args[0]->type();
+                    auto *val = widen_bf16(EvalExpr(args[0]), value_type);
+                    auto *cluster_size = EvalExpr(args[1]);
+                    auto *result = call_builtin(
+                        wave_arith_name(op), val->getType(),
+                        {scope, group_op_clustered_reduce, val, cluster_size});
+                    _last_value = narrow_bf16(result, value_type);
+                    break;
+                }
+                case CallOp::QUAD_READ_LANE_AT: {
+                    auto *val = EvalExpr(args[0]);
+                    auto *lane_in_quad = EvalExpr(args[1]);
+                    auto *value_type = args[0]->type();
+                    _last_value = map_wave_value(
+                        map_wave_value, val, value_type,
+                        [&](llvm::Value *leaf, const Type *leaf_type) {
+                            return call_builtin(
+                                "__spirv_GroupNonUniformQuadBroadcast",
+                                ToLLVMType(*leaf_type),
+                                {scope, leaf, lane_in_quad});
+                        });
+                    break;
+                }
+                case CallOp::QUAD_SWAP_X:
+                case CallOp::QUAD_SWAP_Y:
+                case CallOp::QUAD_SWAP_DIAGONAL: {
+                    auto *val = EvalExpr(args[0]);
+                    auto *value_type = args[0]->type();
+                    auto direction =
+                        op == CallOp::QUAD_SWAP_X ?
+                            0u :
+                            (op == CallOp::QUAD_SWAP_Y ? 1u : 2u);
+                    auto *direction_id = _builder.getInt32(direction);
+                    _last_value = map_wave_value(
+                        map_wave_value, val, value_type,
+                        [&](llvm::Value *leaf, const Type *leaf_type) {
+                            return call_builtin(
+                                "__spirv_GroupNonUniformQuadSwap",
+                                ToLLVMType(*leaf_type),
+                                {scope, leaf, direction_id});
+                        });
+                    break;
+                }
+                case CallOp::QUAD_ALL:
+                case CallOp::QUAD_ANY: {
+                    auto *pred = EvalExpr(args[0]);
+                    _last_value = call_builtin(
+                        op == CallOp::QUAD_ALL ?
+                            "__spirv_GroupNonUniformQuadAllKHR" :
+                            "__spirv_GroupNonUniformQuadAnyKHR",
+                        i1, {pred});
+                    break;
+                }
+                case CallOp::WARP_ROTATE: {
+                    auto *val = EvalExpr(args[0]);
+                    auto *delta = EvalExpr(args[1]);
+                    auto *cluster_size = args.size() >= 3u ?
+                                             EvalExpr(args[2]) :
+                                             nullptr;
+                    auto *value_type = args[0]->type();
+                    _last_value = map_wave_value(
+                        map_wave_value, val, value_type,
+                        [&](llvm::Value *leaf, const Type *leaf_type) {
+                            auto *ret_ty = ToLLVMType(*leaf_type);
+                            if (cluster_size != nullptr) {
+                                return call_builtin(
+                                    "__spirv_GroupNonUniformRotateKHR",
+                                    ret_ty,
+                                    {scope, leaf, delta, cluster_size});
+                            }
+                            return call_builtin(
+                                "__spirv_GroupNonUniformRotateKHR",
+                                ret_ty, {scope, leaf, delta});
+                        });
+                    break;
+                }
+                default: LUISA_ERROR_WITH_LOCATION("Unexpected subgroup operation.");
+            }
             break;
         }
 

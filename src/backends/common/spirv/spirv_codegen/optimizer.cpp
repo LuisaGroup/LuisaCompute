@@ -524,12 +524,50 @@ void register_post_convergence_fma_passes(spvtools::Optimizer &optimizer,
 // Int16 is also declared. SPIR-V permits storage-only 16-bit Uniform blocks
 // without either arithmetic capability, so trimming such a module would
 // remove a live capability and invalidate the result.
+[[nodiscard]] bool module_has_subgroup_barrier(
+    const uint32_t *words, size_t word_count) noexcept {
+    constexpr auto header_word_count = 5u;
+    if (words == nullptr || word_count < header_word_count) { return false; }
+    luisa::unordered_set<uint32_t> int32_types;
+    luisa::unordered_set<uint32_t> subgroup_scope_consts;
+    for (size_t offset = header_word_count; offset < word_count;) {
+        auto instruction = words[offset];
+        auto instruction_word_count =
+            static_cast<size_t>(instruction >> 16u);
+        auto opcode = static_cast<spv::Op>(instruction & 0xffffu);
+        if (instruction_word_count == 0u ||
+            instruction_word_count > word_count - offset) {
+            return false;
+        }
+        auto w = words + offset;
+        if (opcode == spv::Op::OpTypeInt && instruction_word_count == 4u && w[2] == 32u) {
+            int32_types.emplace(w[1]);
+        } else if (opcode == spv::Op::OpConstant && instruction_word_count == 4u &&
+                   int32_types.contains(w[1]) &&
+                   w[3] == static_cast<uint32_t>(spv::Scope::Subgroup)) {
+            subgroup_scope_consts.emplace(w[2]);
+        } else if (opcode == spv::Op::OpControlBarrier && instruction_word_count == 4u) {
+            if (subgroup_scope_consts.contains(w[1]) ||
+                subgroup_scope_consts.contains(w[2])) {
+                return true;
+            }
+        } else if (opcode == spv::Op::OpMemoryBarrier && instruction_word_count == 3u) {
+            if (subgroup_scope_consts.contains(w[1])) {
+                return true;
+            }
+        }
+        offset += instruction_word_count;
+    }
+    return false;
+}
+
 [[nodiscard]] bool can_safely_trim_capabilities(
     const uint32_t *words, size_t word_count) noexcept {
     constexpr auto header_word_count = 5u;
     if (words == nullptr || word_count < header_word_count) { return false; }
     auto has_uniform_storage_16 = false;
     auto has_16bit_arithmetic = false;
+    auto has_group_non_uniform = false;
     for (size_t offset = header_word_count; offset < word_count;) {
         auto instruction = words[offset];
         auto instruction_word_count =
@@ -548,13 +586,15 @@ void register_post_convergence_fma_passes(spvtools::Optimizer &optimizer,
                 case spv::Capability::Float64:
                 case spv::Capability::Int64:
                 case spv::Capability::MinLod:
-                case spv::Capability::GroupNonUniform:
                 case spv::Capability::GroupNonUniformVote:
                 case spv::Capability::GroupNonUniformArithmetic:
                 case spv::Capability::StorageBuffer16BitAccess:
                 case spv::Capability::StorageImageReadWithoutFormat:
                 case spv::Capability::StorageImageWriteWithoutFormat:
                 case spv::Capability::RayQueryKHR:
+                    break;
+                case spv::Capability::GroupNonUniform:
+                    has_group_non_uniform = true;
                     break;
                 case spv::Capability::Float16:
                 case spv::Capability::Int16:
@@ -572,6 +612,12 @@ void register_post_convergence_fma_passes(spvtools::Optimizer &optimizer,
             }
         }
         offset += instruction_word_count;
+    }
+    if (has_group_non_uniform && module_has_subgroup_barrier(words, word_count)) {
+        // OpControlBarrier/OpMemoryBarrier with Scope::Subgroup has no
+        // grammar-level GroupNonUniform dependency, so trim-capabilities would
+        // strip the sole capability backing target_feature::subgroup_basic.
+        return false;
     }
     return !has_uniform_storage_16 || has_16bit_arithmetic;
 }
@@ -643,6 +689,32 @@ constexpr auto capability_owned_target_features =
     // CooperativeMatrixKHR/CooperativeMatrixNV likewise own only their own
     // opcodes, and the trim allowlist excludes them as well.
     target_feature::cooperative_matrix;
+
+constexpr auto capability_owned_target_features2 =
+    target_feature_v2::subgroup_shuffle_relative |
+    target_feature_v2::subgroup_clustered |
+    target_feature_v2::subgroup_quad |
+    target_feature_v2::subgroup_rotate |
+    target_feature_v2::subgroup_quad_control |
+    target_feature_v2::subgroup_partitioned_ext;
+
+[[nodiscard]] constexpr SpirvTargetFeatureMask2
+target_feature2_from_capability(spv::Capability capability) noexcept {
+    switch (capability) {
+        case spv::Capability::GroupNonUniformShuffleRelative:
+            return target_feature_v2::subgroup_shuffle_relative;
+        case spv::Capability::GroupNonUniformClustered:
+            return target_feature_v2::subgroup_clustered;
+        case spv::Capability::GroupNonUniformQuad:
+            return target_feature_v2::subgroup_quad;
+        case spv::Capability::GroupNonUniformRotateKHR:
+            return target_feature_v2::subgroup_rotate;
+        case spv::Capability::QuadControlKHR:
+            return target_feature_v2::subgroup_quad_control;
+        default:
+            return 0u;
+    }
+}
 
 [[nodiscard]] constexpr SpirvTargetFeatureMask
 target_feature_from_capability(spv::Capability capability) noexcept {
@@ -1288,6 +1360,9 @@ SpirvTargetFeatureMask reconcile_spirv_target_features(
         }
         offset += instruction_word_count;
     }
+    if (module_has_subgroup_barrier(words, word_count)) {
+        declared_capability_features |= target_feature::subgroup_basic;
+    }
     return (emitted_requirements &
             ~capability_owned_target_features) |
            declared_capability_features;
@@ -1305,6 +1380,54 @@ SpirvTargetFeatureMask reconcile_spirv_target_features(
         reconciled |= reconcile_spirv_target_features(
             module.data(), module.size(), 0u, raster_requirements ? &stage : nullptr);
         if (raster_requirements) { *raster_requirements |= stage; }
+    }
+    return reconciled;
+}
+
+SpirvTargetFeatureMask2 reconcile_spirv_target_features2(
+    const uint32_t *words, size_t word_count,
+    SpirvTargetFeatureMask2 emitted_requirements2) noexcept {
+    constexpr auto header_word_count = 5u;
+    LUISA_ASSERT(words != nullptr && word_count >= header_word_count,
+                 "Validated SPIR-V module has no complete header.");
+    SpirvTargetFeatureMask2 declared_features2{};
+    for (size_t offset = header_word_count; offset < word_count;) {
+        auto instruction = words[offset];
+        auto instruction_word_count =
+            static_cast<size_t>(instruction >> 16u);
+        auto opcode = static_cast<spv::Op>(instruction & 0xffffu);
+        LUISA_ASSERT(
+            instruction_word_count != 0u &&
+                instruction_word_count <= word_count - offset,
+            "Validated SPIR-V module contains a malformed instruction at word {}.",
+            offset);
+        if (opcode == spv::Op::OpCapability) {
+            LUISA_ASSERT(
+                instruction_word_count == 2u,
+                "Malformed OpCapability at SPIR-V word {}.", offset);
+            declared_features2 |= target_feature2_from_capability(
+                static_cast<spv::Capability>(words[offset + 1u]));
+        } else if (opcode == spv::Op::OpExtension && instruction_word_count > 1u) {
+            auto max_bytes = (instruction_word_count - 1u) * sizeof(uint32_t);
+            auto raw = reinterpret_cast<const char *>(words + offset + 1u);
+            auto len = strnlen(raw, max_bytes);
+            luisa::string_view ext{raw, len};
+            if (ext == "SPV_EXT_shader_subgroup_partitioned") {
+                declared_features2 |= target_feature_v2::subgroup_partitioned_ext;
+            }
+        }
+        offset += instruction_word_count;
+    }
+    return (emitted_requirements2 & ~capability_owned_target_features2) |
+           declared_features2;
+}
+
+SpirvTargetFeatureMask2 reconcile_spirv_target_features2(
+    luisa::span<const luisa::span<const uint32_t>> modules,
+    SpirvTargetFeatureMask2 emitted_requirements2) noexcept {
+    auto reconciled = emitted_requirements2 & ~capability_owned_target_features2;
+    for (auto module : modules) {
+        reconciled |= reconcile_spirv_target_features2(module.data(), module.size(), 0u);
     }
     return reconciled;
 }

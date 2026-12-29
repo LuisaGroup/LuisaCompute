@@ -729,10 +729,46 @@ enum struct CallOp : uint32_t {
     // CUDA backend can lower must be named `CUDA_<NAME>`.
     CUDA_PREFETCH_L2,  // (uint64 device_addr) -> void ; inline PTX prefetch.global.L2
     CUDA_SET_MAX_NREG, // (uint count_imm, bool increase_imm) -> void ; sm_90+ setmaxnreg.inc/dec, count multiple of 8 in [24, 256]
+
+    // Appended subgroup / warp operations (Tier 1 / Tier 2). The tuple order
+    // matches ThreadGroupOp so AST/XIR/wire tables stay in sync.
+    WARP_BROADCAST, // (T value, uint lane): T
+    WARP_SHUFFLE_XOR, // (T value, uint lane_mask): T
+    WARP_SHUFFLE_UP, // (T value, uint delta): T
+    WARP_SHUFFLE_DOWN, // (T value, uint delta): T
+    WARP_PREFIX_COUNT_BITS_INCLUSIVE, // (bool pred): uint
+    WARP_PREFIX_SUM_INCLUSIVE, // (T value): T
+    WARP_PREFIX_PRODUCT_INCLUSIVE, // (T value): T
+    WARP_LAST_ACTIVE_LANE, // (): uint
+    WARP_BALLOT_FIND_MSB, // (uint4 mask): uint
+    WARP_BALLOT_BIT_EXTRACT, // (uint4 mask, uint lane): bool
+    WARP_INVERSE_BALLOT, // (uint4 mask): bool
+    SYNCHRONIZE_SUBGROUP, // (): void
+    WARP_MATCH_ANY, // (T value): uint4
+    WARP_MULTI_PREFIX_SUM, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_PRODUCT, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_BIT_AND, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_BIT_OR, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_BIT_XOR, // (T value, uint4 mask): T
+    WARP_MULTI_PREFIX_COUNT_BITS, // (bool pred, uint4 mask): uint
+    WARP_CLUSTERED_SUM, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_PRODUCT, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_MIN, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_MAX, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_BIT_AND, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_BIT_OR, // (T value, literal uint cluster_size): T
+    WARP_CLUSTERED_BIT_XOR, // (T value, literal uint cluster_size): T
+    QUAD_READ_LANE_AT, // (T value, uint lane_in_quad): T
+    QUAD_SWAP_X, // (T value): T
+    QUAD_SWAP_Y, // (T value): T
+    QUAD_SWAP_DIAGONAL, // (T value): T
+    QUAD_ALL, // (bool pred): bool
+    QUAD_ANY, // (bool pred): bool
+    WARP_ROTATE, // (T value, uint delta[, literal uint cluster_size]): T
 };
 
 static constexpr size_t call_op_count =
-    to_underlying(CallOp::CUDA_SET_MAX_NREG) + 1u;
+    to_underlying(CallOp::WARP_ROTATE) + 1u;
 
 [[nodiscard]] constexpr auto is_builtin_operation(CallOp op) noexcept {
     return op != CallOp::CUSTOM && op != CallOp::EXTERNAL;
@@ -1060,6 +1096,6 @@ public:
 
   };// namespace luisa::compute
 
-  LUISA_MAGIC_ENUM_RANGE(luisa::compute::CallOp, CUSTOM, CUDA_SET_MAX_NREG)
+  LUISA_MAGIC_ENUM_RANGE(luisa::compute::CallOp, CUSTOM, WARP_ROTATE)
 
 #endif// LUISA_AST_OP_H

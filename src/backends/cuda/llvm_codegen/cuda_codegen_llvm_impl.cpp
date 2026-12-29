@@ -78,6 +78,21 @@ CUDACodegenLLVMImpl::FunctionContext::FunctionContext(llvm::Function *f) noexcep
     b.CreateBr(llvm_entry_block);
 }
 
+bool CUDACodegenLLVMImpl::_target_supports_fp32_redux() const noexcept {
+    if (_config.output_format != CUDACodegenLLVMConfig::OutputFormat::PTX ||
+        _target_machine == nullptr) {
+        return false;
+    }
+    // LLVM's NVPTX instruction selector only accepts the f32 redux intrinsics
+    // for the architecture-specific `sm_100a` target feature; generic
+    // sm_100/sm_101/sm_120 targets abort with "Cannot select" instead of
+    // falling back. Require an explicit target CPU/feature opt-in.
+    auto cpu = _target_machine->getTargetCPU();
+    auto features = _target_machine->getTargetFeatureString();
+    return cpu == llvm::StringRef{"sm_100a"} ||
+           (cpu == llvm::StringRef{"sm_100"} && features.contains("+sm_100a"));
+}
+
 const llvm::Target *CUDACodegenLLVMImpl::_get_nvptx_target() noexcept {
     // initialize NVPTX target
     static std::once_flag once_flag;
@@ -154,8 +169,14 @@ inline void CUDACodegenLLVMImpl::_initialize() noexcept {
             case CUDACodegenLLVMConfig::OptLevel::LEVEL_AGGRESSIVE: opt_level = llvm::CodeGenOptLevel::Aggressive; break;
         }
         auto cpu_name = fmt::format("sm_{}", _config.cuda_arch);
+        auto target_features = llvm::StringRef{_config.target_features.data(), _config.target_features.size()};
+        if (_config.cuda_arch == 100u && target_features.contains("+sm_100a")) {
+            // The PTX printer writes the CPU name into `.target`; use the
+            // architecture-specific spelling so ptxas accepts f32 redux.
+            cpu_name = "sm_100a";
+        }
         return _get_nvptx_target()->createTargetMachine(
-            llvm::Triple{nvptx_target_triple}, llvm::StringRef{cpu_name}, {},
+            llvm::Triple{nvptx_target_triple}, llvm::StringRef{cpu_name}, target_features,
             options, llvm::Reloc::Static, llvm::CodeModel::Small, opt_level);
     }();
 

@@ -426,6 +426,39 @@ namespace detail {
         // CUDA-only thread-group hardware hints (inline PTX on CUDA).
         case ThreadGroupOp::PREFETCH_L2: return CallOp::CUDA_PREFETCH_L2;
         case ThreadGroupOp::SET_MAX_NREG: return CallOp::CUDA_SET_MAX_NREG;
+        case ThreadGroupOp::WARP_BROADCAST: return CallOp::WARP_BROADCAST;
+        case ThreadGroupOp::WARP_SHUFFLE_XOR: return CallOp::WARP_SHUFFLE_XOR;
+        case ThreadGroupOp::WARP_SHUFFLE_UP: return CallOp::WARP_SHUFFLE_UP;
+        case ThreadGroupOp::WARP_SHUFFLE_DOWN: return CallOp::WARP_SHUFFLE_DOWN;
+        case ThreadGroupOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE: return CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE;
+        case ThreadGroupOp::WARP_PREFIX_SUM_INCLUSIVE: return CallOp::WARP_PREFIX_SUM_INCLUSIVE;
+        case ThreadGroupOp::WARP_PREFIX_PRODUCT_INCLUSIVE: return CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE;
+        case ThreadGroupOp::WARP_LAST_ACTIVE_LANE: return CallOp::WARP_LAST_ACTIVE_LANE;
+        case ThreadGroupOp::WARP_BALLOT_FIND_MSB: return CallOp::WARP_BALLOT_FIND_MSB;
+        case ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT: return CallOp::WARP_BALLOT_BIT_EXTRACT;
+        case ThreadGroupOp::WARP_INVERSE_BALLOT: return CallOp::WARP_INVERSE_BALLOT;
+        case ThreadGroupOp::SYNCHRONIZE_SUBGROUP: return CallOp::SYNCHRONIZE_SUBGROUP;
+        case ThreadGroupOp::WARP_MATCH_ANY: return CallOp::WARP_MATCH_ANY;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_SUM: return CallOp::WARP_MULTI_PREFIX_SUM;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT: return CallOp::WARP_MULTI_PREFIX_PRODUCT;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND: return CallOp::WARP_MULTI_PREFIX_BIT_AND;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_OR: return CallOp::WARP_MULTI_PREFIX_BIT_OR;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_BIT_XOR: return CallOp::WARP_MULTI_PREFIX_BIT_XOR;
+        case ThreadGroupOp::WARP_MULTI_PREFIX_COUNT_BITS: return CallOp::WARP_MULTI_PREFIX_COUNT_BITS;
+        case ThreadGroupOp::WARP_CLUSTERED_SUM: return CallOp::WARP_CLUSTERED_SUM;
+        case ThreadGroupOp::WARP_CLUSTERED_PRODUCT: return CallOp::WARP_CLUSTERED_PRODUCT;
+        case ThreadGroupOp::WARP_CLUSTERED_MIN: return CallOp::WARP_CLUSTERED_MIN;
+        case ThreadGroupOp::WARP_CLUSTERED_MAX: return CallOp::WARP_CLUSTERED_MAX;
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_AND: return CallOp::WARP_CLUSTERED_BIT_AND;
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_OR: return CallOp::WARP_CLUSTERED_BIT_OR;
+        case ThreadGroupOp::WARP_CLUSTERED_BIT_XOR: return CallOp::WARP_CLUSTERED_BIT_XOR;
+        case ThreadGroupOp::QUAD_READ_LANE_AT: return CallOp::QUAD_READ_LANE_AT;
+        case ThreadGroupOp::QUAD_SWAP_X: return CallOp::QUAD_SWAP_X;
+        case ThreadGroupOp::QUAD_SWAP_Y: return CallOp::QUAD_SWAP_Y;
+        case ThreadGroupOp::QUAD_SWAP_DIAGONAL: return CallOp::QUAD_SWAP_DIAGONAL;
+        case ThreadGroupOp::QUAD_ALL: return CallOp::QUAD_ALL;
+        case ThreadGroupOp::QUAD_ANY: return CallOp::QUAD_ANY;
+        case ThreadGroupOp::WARP_ROTATE: return CallOp::WARP_ROTATE;
     }
     LUISA_ERROR_WITH_LOCATION("Unsupported thread-group operation {}.", xir::to_string(op));
 }
@@ -614,6 +647,13 @@ private:
             case DerivedSpecialRegisterTag::BLOCK_SIZE: LUISA_ERROR_WITH_LOCATION("XIR-to-AST does not support block_size special register.");
             case DerivedSpecialRegisterTag::WARP_SIZE: return b->warp_lane_count();
             case DerivedSpecialRegisterTag::DISPATCH_SIZE: return b->dispatch_size();
+            case DerivedSpecialRegisterTag::SUBGROUP_COUNT: return b->subgroup_count();
+            case DerivedSpecialRegisterTag::SUBGROUP_ID: return b->subgroup_id();
+            case DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ: return b->warp_lane_mask_eq();
+            case DerivedSpecialRegisterTag::WARP_LANE_MASK_GE: return b->warp_lane_mask_ge();
+            case DerivedSpecialRegisterTag::WARP_LANE_MASK_GT: return b->warp_lane_mask_gt();
+            case DerivedSpecialRegisterTag::WARP_LANE_MASK_LE: return b->warp_lane_mask_le();
+            case DerivedSpecialRegisterTag::WARP_LANE_MASK_LT: return b->warp_lane_mask_lt();
         }
         LUISA_ERROR_WITH_LOCATION("Unsupported special register {}.", xir::to_string(r->derived_special_register_tag()));
     }
@@ -2247,7 +2287,11 @@ private:
                 _current_builder()->mark_noinline();
             }
             _declare_arguments(f);
-            if (f.derived_function_tag() == DerivedFunctionTag::KERNEL) { _current_builder()->set_block_size(static_cast<const KernelFunction &>(f).block_size()); }
+                          if (f.derived_function_tag() == DerivedFunctionTag::KERNEL) {
+                  auto &&kernel = static_cast<const KernelFunction &>(f);
+                  _current_builder()->set_block_size(kernel.block_size());
+                  _current_builder()->set_subgroup_config(kernel.subgroup_config());
+              }
             {
                 luisa::unordered_set<const BasicBlock *> predeclared_blocks;
                 _predeclare_allocas(f.body_block(), predeclared_blocks);

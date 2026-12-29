@@ -163,10 +163,36 @@ void FallbackDevice::present_display_in_stream(uint64_t stream_handle,
     chain->present(stream, image);
 }
 
-uint FallbackDevice::compute_warp_size() const noexcept {
-    return 1;
-}
-size_t FallbackDevice::compute_max_shared_memory_size() const noexcept {
+  uint FallbackDevice::compute_warp_size() const noexcept {
+      return 1;
+  }
+    SubgroupCapabilities FallbackDevice::query_subgroup_capabilities() const noexcept {
+        return {
+            .features = SubgroupFeatureFlags::Basic |
+                        SubgroupFeatureFlags::Vote |
+                        SubgroupFeatureFlags::Arithmetic |
+                        SubgroupFeatureFlags::Ballot |
+                        SubgroupFeatureFlags::Shuffle |
+                        SubgroupFeatureFlags::ShuffleRelative |
+                        SubgroupFeatureFlags::Clustered |
+                        SubgroupFeatureFlags::Quad |
+                        SubgroupFeatureFlags::QuadVote |
+                        SubgroupFeatureFlags::Partitioned |
+                        SubgroupFeatureFlags::MultiPrefix |
+                        SubgroupFeatureFlags::Rotate |
+                        SubgroupFeatureFlags::SubgroupBarrier |
+                        SubgroupFeatureFlags::ExtendedTypesInt8 |
+                        SubgroupFeatureFlags::ExtendedTypesInt16 |
+                        SubgroupFeatureFlags::ExtendedTypesInt64 |
+                        SubgroupFeatureFlags::ExtendedTypesFloat16 |
+                        SubgroupFeatureFlags::ExtendedTypesFloat64 |
+                        SubgroupFeatureFlags::ExtendedTypesBFloat16,
+            .default_size = 1u,
+            .min_size = 1u,
+            .max_size = 1u,
+            .supported = true};
+    }
+  size_t FallbackDevice::compute_max_shared_memory_size() const noexcept {
     return max_shared_memory_size;
 }
 uint64_t FallbackDevice::memory_granularity() const noexcept {
@@ -248,11 +274,38 @@ SwapchainCreationInfo FallbackDevice::create_swapchain(const SwapchainOption &op
             (option.wants_hdr ? PixelStorage::FLOAT4 : PixelStorage::BYTE4)};
 }
 
-ShaderCreationInfo FallbackDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
-    if (kernel.allowed_warp_size().value_or(1) != 1) [[unlikely]] {
-        LUISA_ERROR("Fallback backend only support warp size 1.");
-    }
-    Clock clk;
+  ShaderCreationInfo FallbackDevice::create_shader(const ShaderOption &option, Function kernel) noexcept {
+      {
+          auto config = kernel.subgroup_config();
+          auto fits_lane_1 = [&config]() noexcept {
+              if (config.is_range()) {
+                  return 1u >= config.min_lanes && 1u <= config.max_lanes;
+              }
+              return (config.min_lanes == 0u || config.min_lanes == 1u) &&
+                     (config.max_lanes == 0u || config.max_lanes == 1u) &&
+                     (config.preferred_lanes == 0u || config.preferred_lanes == 1u);
+          }();
+          if (config.mode == SubgroupSizeMode::Required) {
+              if (!fits_lane_1) [[unlikely]] {
+                  LUISA_ERROR(
+                      "Fallback backend only supports subgroup size 1, but the kernel "
+                      "requires a subgroup configuration with min={}, max={}, preferred={}.",
+                      static_cast<uint32_t>(config.min_lanes),
+                      static_cast<uint32_t>(config.max_lanes),
+                      static_cast<uint32_t>(config.preferred_lanes));
+              }
+          } else if (config.mode == SubgroupSizeMode::Hint &&
+                     config.has_size_request() && !fits_lane_1) {
+              LUISA_WARNING(
+                  "Fallback backend only supports subgroup size 1; the kernel's "
+                  "requested subgroup configuration (min={}, max={}, preferred={}) "
+                  "is treated as a hint and runs at 1.",
+                  static_cast<uint32_t>(config.min_lanes),
+                  static_cast<uint32_t>(config.max_lanes),
+                  static_cast<uint32_t>(config.preferred_lanes));
+          }
+      }
+      Clock clk;
     auto shader = luisa::new_with_allocator<FallbackShader>(this, option, kernel);
     LUISA_VERBOSE("Shader compilation took {} ms.", clk.toc());
     if (option.compile_only) {

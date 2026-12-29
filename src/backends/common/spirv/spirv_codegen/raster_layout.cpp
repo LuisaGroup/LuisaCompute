@@ -262,11 +262,13 @@ SpirvRasterResult SpirvCodegenEntry::compile_raster(const raster::Plan &plan, co
     abi.printers = std::move(vs.result.printers);
     for (auto &printer : ps.result.printers) { abi.printers.emplace_back(std::move(printer)); }
     abi.constant_ubo_data = std::move(vs.result.constant_ubo_data);
-    abi.spv_bin = std::move(vs.result.spv_bin);
-    abi.required_target_features = vs.result.required_target_features | ps.result.required_target_features;
-    result._vertex = std::move(abi);
-    result._fragment.spv_bin = std::move(ps.result.spv_bin);
-    result._fragment.required_target_features = ps.result.required_target_features;
+      abi.spv_bin = std::move(vs.result.spv_bin);
+      abi.required_target_features = vs.result.required_target_features | ps.result.required_target_features;
+      abi.required_target_features2 = vs.result.required_target_features2 | ps.result.required_target_features2;
+      result._vertex = std::move(abi);
+      result._fragment.spv_bin = std::move(ps.result.spv_bin);
+      result._fragment.required_target_features = ps.result.required_target_features;
+      result._fragment.required_target_features2 = ps.result.required_target_features2;
     for (auto &property : ps.result.properties) {
         if (property.space_index != 0u) continue;
         switch (property.type) {

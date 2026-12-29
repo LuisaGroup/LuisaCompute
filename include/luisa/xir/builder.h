@@ -195,6 +195,41 @@ public:
     ThreadGroupInst *split_barrier_wait() noexcept;
     ThreadGroupInst *raster_quad_ddx(const Type *type, Value *value) noexcept;
     ThreadGroupInst *raster_quad_ddy(const Type *type, Value *value) noexcept;
+
+    ThreadGroupInst *synchronize_subgroup() noexcept;
+    ThreadGroupInst *warp_broadcast(Value *value, Value *lane) noexcept;
+    ThreadGroupInst *warp_shuffle_xor(Value *value, Value *lane_mask) noexcept;
+    ThreadGroupInst *warp_shuffle_up(Value *value, Value *delta) noexcept;
+    ThreadGroupInst *warp_shuffle_down(Value *value, Value *delta) noexcept;
+    ThreadGroupInst *warp_prefix_count_bits_inclusive(Value *pred) noexcept;
+    ThreadGroupInst *warp_prefix_sum_inclusive(Value *value) noexcept;
+    ThreadGroupInst *warp_prefix_product_inclusive(Value *value) noexcept;
+    ThreadGroupInst *warp_last_active_lane() noexcept;
+    ThreadGroupInst *warp_ballot_find_msb(Value *mask) noexcept;
+    ThreadGroupInst *warp_ballot_bit_extract(Value *mask, Value *lane) noexcept;
+    ThreadGroupInst *warp_inverse_ballot(Value *mask) noexcept;
+    ThreadGroupInst *warp_match_any(Value *value) noexcept;
+    ThreadGroupInst *warp_multi_prefix_sum(Value *value, Value *mask) noexcept;
+    ThreadGroupInst *warp_multi_prefix_product(Value *value, Value *mask) noexcept;
+    ThreadGroupInst *warp_multi_prefix_bit_and(Value *value, Value *mask) noexcept;
+    ThreadGroupInst *warp_multi_prefix_bit_or(Value *value, Value *mask) noexcept;
+    ThreadGroupInst *warp_multi_prefix_bit_xor(Value *value, Value *mask) noexcept;
+    ThreadGroupInst *warp_multi_prefix_count_bits(Value *pred, Value *mask) noexcept;
+    ThreadGroupInst *warp_clustered_sum(Value *value, Value *cluster_size) noexcept;
+    ThreadGroupInst *warp_clustered_product(Value *value, Value *cluster_size) noexcept;
+    ThreadGroupInst *warp_clustered_min(Value *value, Value *cluster_size) noexcept;
+    ThreadGroupInst *warp_clustered_max(Value *value, Value *cluster_size) noexcept;
+    ThreadGroupInst *warp_clustered_bit_and(Value *value, Value *cluster_size) noexcept;
+    ThreadGroupInst *warp_clustered_bit_or(Value *value, Value *cluster_size) noexcept;
+    ThreadGroupInst *warp_clustered_bit_xor(Value *value, Value *cluster_size) noexcept;
+    ThreadGroupInst *quad_read_lane_at(Value *value, Value *lane_in_quad) noexcept;
+    ThreadGroupInst *quad_swap_x(Value *value) noexcept;
+    ThreadGroupInst *quad_swap_y(Value *value) noexcept;
+    ThreadGroupInst *quad_swap_diagonal(Value *value) noexcept;
+    ThreadGroupInst *quad_all(Value *pred) noexcept;
+    ThreadGroupInst *quad_any(Value *pred) noexcept;
+    ThreadGroupInst *warp_rotate(Value *value, Value *delta) noexcept;
+    ThreadGroupInst *warp_rotate(Value *value, Value *delta, Value *cluster_size) noexcept;
 };
 
 }// namespace luisa::compute::xir

@@ -1,6 +1,7 @@
 #include "raster.h"
 #include "emit.h"
 #include <luisa/ast/type_registry.h>
+#include <luisa/core/stl/format.h>
 #include <luisa/xir/instructions/thread_group.h>
 
 namespace lc::dxil {
@@ -254,24 +255,81 @@ void DxilCodegenContext::emit_raster_discard() noexcept {
     }
 }
 
-luisa::dxil::ValueId DxilCodegenContext::emit_raster_op(const xir::Instruction *inst) noexcept {
-    using namespace luisa::dxil;
-    auto op = static_cast<const xir::ThreadGroupInst *>(inst)->op();
-    auto value = emit_value(inst->operand(0u));
-    if (raster::depth_mode(op) != raster::Depth::none) {
-        _builder.create_store(value, _raster->depth_address, 4u);
-        return {};
-    }
-    auto opcode = op == xir::ThreadGroupOp::RASTER_QUAD_DDX ?
-                      DxilOpCode::DerivFineX : DxilOpCode::DerivFineY;
-    auto type = inst->type();
-    auto scalar = _types.register_type(type->is_vector() ? type->element() : type);
-    std::array<ValueId, 4u> lanes{};
-    for (auto i = 0u; i < columns(type); ++i) {
-        auto lane = type->is_vector() ? _builder.create_extract_element(value, _builder.make_int_constant(32u, i)) : value;
-        lanes[i] = _builder.create_dxil_op(opcode, scalar, std::array{lane});
-    }
-    return assemble_lanes(type, luisa::span{lanes}.first(columns(type)));
-}
+  luisa::dxil::ValueId DxilCodegenContext::emit_raster_op(const xir::Instruction *inst) noexcept {
+      using namespace luisa::dxil;
+      auto op = static_cast<const xir::ThreadGroupInst *>(inst)->op();
+      if (raster::depth_mode(op) != raster::Depth::none) {
+          auto value = emit_value(inst->operand(0u));
+          _builder.create_store(value, _raster->depth_address, 4u);
+          return {};
+      }
+      if (op != xir::ThreadGroupOp::RASTER_QUAD_DDX &&
+          op != xir::ThreadGroupOp::RASTER_QUAD_DDY) {
+          // Every non-derivative thread-group instruction in a raster stage
+          // (the subgroup/warp collectives, quad lane ops, ballot/mask queries
+          // and the sync markers) uses the same DXIL wave/subgroup lowering as
+          // the compute profile; enforce the exact DXIL stage mask here as well
+          // as in the dialect validator:
+          //  * `dx.op.wave*` (WaveGetLaneIndex/Count, WaveActive*, WavePrefix*,
+          //    WaveReadLane*, WaveMatch/WaveMultiPrefix* on SM 6.5+) carry the
+          //    full VS/PS/CS stage mask and require `enable_wave_ops`.
+          //  * `dx.op.quadReadLaneAt`/`dx.op.quadOp` and SM 6.7 `dx.op.quadVote`
+          //    are Pixel/Compute-only, never valid in a vertex shader.
+          //  * `SYNCHRONIZE_BLOCK` needs a thread group/TGSM and is compute-only;
+          //    `SHADER_EXECUTION_REORDER` is a semantic no-op scheduling hint in
+          //    every stage (raster_stage.h accepts it as such).
+          //  * `SYNCHRONIZE_SUBGROUP` remains the documented wave-reconvergence
+          //    marker / no-op (wave.cpp) in both raster stages.
+          auto is_quad_op = [](xir::ThreadGroupOp op) noexcept {
+              switch (op) {
+                  case xir::ThreadGroupOp::QUAD_READ_LANE_AT:
+                  case xir::ThreadGroupOp::QUAD_SWAP_X:
+                  case xir::ThreadGroupOp::QUAD_SWAP_Y:
+                  case xir::ThreadGroupOp::QUAD_SWAP_DIAGONAL:
+                  case xir::ThreadGroupOp::QUAD_ALL:
+                  case xir::ThreadGroupOp::QUAD_ANY: return true;
+                  default: return false;
+              }
+          };
+          if (op == xir::ThreadGroupOp::SHADER_EXECUTION_REORDER) {
+              // Scheduling hint only: semantic no-op in every stage.
+              return emit_thread_group_op(inst);
+          }
+          if (op == xir::ThreadGroupOp::SYNCHRONIZE_BLOCK) {
+              add_error_at(inst, "the thread-group barrier (`SYNCHRONIZE_BLOCK`) is not "
+                                 "available in a raster stage: a vertex/pixel shader has no "
+                                 "thread group or TGSM");
+              return {};
+          }
+          if (is_quad_op(op) && _raster->info.vertex()) {
+              add_error_at(inst,
+                           luisa::format("quad operation '{}' is not valid in a DXIL vertex shader: "
+                                         "dx.op.quadReadLaneAt/quadOp/quadVote have a "
+                                         "pixel/compute-stage-only stage mask",
+                                         xir::to_string(op)));
+              return {};
+          }
+          if (!_target.enable_wave_ops) {
+              add_error_at(inst,
+                           luisa::format("thread-group operation '{}' is a wave/quad intrinsic in a "
+                                         "raster stage, but the native XIR-to-DXIL target has "
+                                         "enable_wave_ops == false",
+                                         xir::to_string(op)));
+              return {};
+          }
+          return emit_thread_group_op(inst);
+      }
+      auto value = emit_value(inst->operand(0u));
+      auto opcode = op == xir::ThreadGroupOp::RASTER_QUAD_DDX ?
+                        DxilOpCode::DerivFineX : DxilOpCode::DerivFineY;
+      auto type = inst->type();
+      auto scalar = _types.register_type(type->is_vector() ? type->element() : type);
+      std::array<ValueId, 4u> lanes{};
+      for (auto i = 0u; i < columns(type); ++i) {
+          auto lane = type->is_vector() ? _builder.create_extract_element(value, _builder.make_int_constant(32u, i)) : value;
+          lanes[i] = _builder.create_dxil_op(opcode, scalar, std::array{lane});
+      }
+      return assemble_lanes(type, luisa::span{lanes}.first(columns(type)));
+  }
 
 }// namespace lc::dxil

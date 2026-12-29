@@ -403,6 +403,20 @@ void MetalCodegenAST::_emit_variable_name(Variable v, bool sampled) noexcept {
         case Variable::Tag::KERNEL_ID: _scratch << "kid"; break;
         case Variable::Tag::WARP_LANE_COUNT: _scratch << "ws"; break;
         case Variable::Tag::WARP_LANE_ID: _scratch << "lid"; break;
+        case Variable::Tag::SUBGROUP_COUNT:
+            LUISA_NOT_IMPLEMENTED("Subgroup operation '{}' is not yet implemented on Metal (no macOS host available for verification).", "SUBGROUP_COUNT");
+        case Variable::Tag::SUBGROUP_ID:
+            LUISA_NOT_IMPLEMENTED("Subgroup operation '{}' is not yet implemented on Metal (no macOS host available for verification).", "SUBGROUP_ID");
+        case Variable::Tag::WARP_LANE_MASK_EQ:
+            LUISA_NOT_IMPLEMENTED("Subgroup operation '{}' is not yet implemented on Metal (no macOS host available for verification).", "WARP_LANE_MASK_EQ");
+        case Variable::Tag::WARP_LANE_MASK_GE:
+            LUISA_NOT_IMPLEMENTED("Subgroup operation '{}' is not yet implemented on Metal (no macOS host available for verification).", "WARP_LANE_MASK_GE");
+        case Variable::Tag::WARP_LANE_MASK_GT:
+            LUISA_NOT_IMPLEMENTED("Subgroup operation '{}' is not yet implemented on Metal (no macOS host available for verification).", "WARP_LANE_MASK_GT");
+        case Variable::Tag::WARP_LANE_MASK_LE:
+            LUISA_NOT_IMPLEMENTED("Subgroup operation '{}' is not yet implemented on Metal (no macOS host available for verification).", "WARP_LANE_MASK_LE");
+        case Variable::Tag::WARP_LANE_MASK_LT:
+            LUISA_NOT_IMPLEMENTED("Subgroup operation '{}' is not yet implemented on Metal (no macOS host available for verification).", "WARP_LANE_MASK_LT");
         case Variable::Tag::RASTER_BARYCENTRICS:
         case Variable::Tag::RASTER_OBJECT_ID:
         case Variable::Tag::RASTER_FRONT_FACING:
@@ -1657,6 +1671,44 @@ void MetalCodegenAST::visit(const CallExpr *expr) noexcept {
             LUISA_METAL_BINDLESS_VARIANTS(TEXTURE3D_SAMPLE_GRAD_SAMPLER): _scratch << "bindless_texture_sample3d_grad_sample"; break;
             LUISA_METAL_BINDLESS_VARIANTS(TEXTURE3D_SAMPLE_GRAD_LEVEL_SAMPLER): _scratch << "bindless_texture_sample3d_grad_level_sample"; break;
 #undef LUISA_METAL_BINDLESS_VARIANTS
+        // Appended subgroup/warp operations: fail closed in Metal AST codegen
+        // until a macOS host is available for verification.
+        case CallOp::WARP_BROADCAST:
+        case CallOp::WARP_SHUFFLE_XOR:
+        case CallOp::WARP_SHUFFLE_UP:
+        case CallOp::WARP_SHUFFLE_DOWN:
+        case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+        case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+        case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+        case CallOp::WARP_LAST_ACTIVE_LANE:
+        case CallOp::WARP_BALLOT_FIND_MSB:
+        case CallOp::WARP_BALLOT_BIT_EXTRACT:
+        case CallOp::WARP_INVERSE_BALLOT:
+        case CallOp::SYNCHRONIZE_SUBGROUP:
+        case CallOp::WARP_MATCH_ANY:
+        case CallOp::WARP_MULTI_PREFIX_SUM:
+        case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+        case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+        case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+        case CallOp::WARP_MULTI_PREFIX_BIT_XOR:
+        case CallOp::WARP_MULTI_PREFIX_COUNT_BITS:
+        case CallOp::WARP_CLUSTERED_SUM:
+        case CallOp::WARP_CLUSTERED_PRODUCT:
+        case CallOp::WARP_CLUSTERED_MIN:
+        case CallOp::WARP_CLUSTERED_MAX:
+        case CallOp::WARP_CLUSTERED_BIT_AND:
+        case CallOp::WARP_CLUSTERED_BIT_OR:
+        case CallOp::WARP_CLUSTERED_BIT_XOR:
+        case CallOp::QUAD_READ_LANE_AT:
+        case CallOp::QUAD_SWAP_X:
+        case CallOp::QUAD_SWAP_Y:
+        case CallOp::QUAD_SWAP_DIAGONAL:
+        case CallOp::QUAD_ALL:
+        case CallOp::QUAD_ANY:
+        case CallOp::WARP_ROTATE:
+            LUISA_NOT_IMPLEMENTED(
+                "Subgroup operation '{}' is not yet implemented on Metal (no macOS host available for verification).",
+                luisa::to_string(expr->op()));
         // CUDA-only operations: fail closed in the Metal AST codegen.
         case CallOp::CUDA_PREFETCH_L2:
         case CallOp::CUDA_SET_MAX_NREG:
@@ -2224,6 +2276,39 @@ void MetalCodegenAST::_analyze_ray_queries(
             case CallOp::WARP_PREFIX_PRODUCT:
             case CallOp::WARP_READ_LANE:
             case CallOp::WARP_READ_FIRST_ACTIVE_LANE:
+            case CallOp::WARP_BROADCAST:
+            case CallOp::WARP_SHUFFLE_XOR:
+            case CallOp::WARP_SHUFFLE_UP:
+            case CallOp::WARP_SHUFFLE_DOWN:
+            case CallOp::WARP_PREFIX_COUNT_BITS_INCLUSIVE:
+            case CallOp::WARP_PREFIX_SUM_INCLUSIVE:
+            case CallOp::WARP_PREFIX_PRODUCT_INCLUSIVE:
+            case CallOp::WARP_LAST_ACTIVE_LANE:
+            case CallOp::WARP_BALLOT_FIND_MSB:
+            case CallOp::WARP_BALLOT_BIT_EXTRACT:
+            case CallOp::WARP_INVERSE_BALLOT:
+            case CallOp::SYNCHRONIZE_SUBGROUP:
+            case CallOp::WARP_MATCH_ANY:
+            case CallOp::WARP_MULTI_PREFIX_SUM:
+            case CallOp::WARP_MULTI_PREFIX_PRODUCT:
+            case CallOp::WARP_MULTI_PREFIX_BIT_AND:
+            case CallOp::WARP_MULTI_PREFIX_BIT_OR:
+            case CallOp::WARP_MULTI_PREFIX_BIT_XOR:
+            case CallOp::WARP_MULTI_PREFIX_COUNT_BITS:
+            case CallOp::WARP_CLUSTERED_SUM:
+            case CallOp::WARP_CLUSTERED_PRODUCT:
+            case CallOp::WARP_CLUSTERED_MIN:
+            case CallOp::WARP_CLUSTERED_MAX:
+            case CallOp::WARP_CLUSTERED_BIT_AND:
+            case CallOp::WARP_CLUSTERED_BIT_OR:
+            case CallOp::WARP_CLUSTERED_BIT_XOR:
+            case CallOp::QUAD_READ_LANE_AT:
+            case CallOp::QUAD_SWAP_X:
+            case CallOp::QUAD_SWAP_Y:
+            case CallOp::QUAD_SWAP_DIAGONAL:
+            case CallOp::QUAD_ALL:
+            case CallOp::QUAD_ANY:
+            case CallOp::WARP_ROTATE:
             case CallOp::SHADER_EXECUTION_REORDER:
                 return true;
             default: {

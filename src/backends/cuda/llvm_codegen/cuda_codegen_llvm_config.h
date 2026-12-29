@@ -35,6 +35,10 @@ struct CUDACodegenLLVMConfig {
     luisa::span<const uint32_t> texture_sampler_masks{};
     std::array<uint32_t, 3> block_size{};// {0, 0, 0} if dynamic, must be constant for now
     uint32_t cuda_arch{};
+    // Optional NVPTX target feature string. Empty keeps the generic
+    // `sm_<cuda_arch>` target; architecture-specific features such as
+    // `+sm_100a` must be opted into explicitly.
+    luisa::string target_features{};
     OptLevel opt_level{OptLevel::LEVEL_AGGRESSIVE};
     bool enable_fast_math{true};
     bool enable_debug_info{false};

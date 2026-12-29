@@ -607,8 +607,16 @@ public:
     bool use_fallback_rtx_bit : 1 {false};
     mutable std::mutex _fallback_rtx_mutex;
     mutable luisa::unique_ptr<lc::fallback_rtx::FallbackRtxDevice> _fallback_rtx;
-    bool subgroup_size_control_enabled : 1 {false};
-    bool subgroup_extended_types_enabled : 1 {false};
+      bool subgroup_size_control_enabled : 1 {false};
+      bool subgroup_extended_types_enabled : 1 {false};
+      // Physical support (queried from the physical device) reported by
+      // VulkanExtensionStatusExt per-name queries even when the logical device
+      // did not enable the feature.
+      bool subgroup_size_control_supported : 1 {false};
+      bool subgroup_extended_types_supported : 1 {false};
+      bool compute_full_subgroups_enabled : 1 {false};
+      bool shader_subgroup_clock_enabled : 1 {false};
+      bool shader_subgroup_clock_supported : 1 {false};
     bool cooperative_vector_enabled : 1 {false};
     bool cooperative_vector_fp32_enabled : 1 {false};
     // VK_NV_cooperative_vector negotiation details. `cooperative_vector_enabled`
@@ -909,8 +917,14 @@ public:
 #endif
     static VkAllocationCallbacks *alloc_callbacks();
     [[nodiscard]] VkInstance instance() const noexcept;
-    uint compute_warp_size() const noexcept override;
-    size_t compute_max_shared_memory_size() const noexcept override;
+        uint compute_warp_size() const noexcept override;
+        [[nodiscard]] SubgroupCapabilities query_subgroup_capabilities() const noexcept override;
+        // VkPhysicalDeviceSubgroupProperties::quadOperationsInAllStages. When
+        // false, quad subgroup operations are only valid in fragment and
+        // compute stages; vertex-stage quad operations must stay fail-closed
+        // (or use a portable shuffle fallback).
+        [[nodiscard]] bool subgroup_quad_operations_in_all_stages() const noexcept;
+        size_t compute_max_shared_memory_size() const noexcept override;
     uint64_t memory_granularity() const noexcept override;
     auto &allocator() { return *_allocator; }
     [[nodiscard]] const UploadBuffer *indirect_dispatch_dummy() const noexcept {
@@ -996,26 +1010,20 @@ public:
                _subgroup_size_control_properties.minSubgroupSize == 32u &&
                _subgroup_size_control_properties.maxSubgroupSize > 32u;
     }
-    [[nodiscard]] luisa::optional<uint8_t> effective_required_subgroup_size(
-        Function kernel, bool compile_only) const noexcept {
-        if (auto requested = kernel.allowed_warp_size()) {
-            return requested;
-        }
-        if (!compile_only && prefers_default_wave32()) {
-            const auto block_size = kernel.block_size();
-            const uint64_t invocations =
-                static_cast<uint64_t>(block_size.x) *
-                static_cast<uint64_t>(block_size.y) *
-                static_cast<uint64_t>(block_size.z);
-            const uint64_t needed_subgroups = (invocations + 31u) / 32u;
-            if (needed_subgroups <=
-                _subgroup_size_control_properties.maxComputeWorkgroupSubgroups) {
-                return static_cast<uint8_t>(32u);
-            }
-        }
-        return luisa::nullopt;
-    }
-    bool is_pso_same(VkPipelineCacheHeaderVersionOne const &pso);
+      // True when subgroup-size control is enabled on the logical device and
+      // the requested subgroup width is legal for compute shaders.
+      [[nodiscard]] bool supports_required_subgroup_size(uint32_t size) const noexcept {
+          return subgroup_size_control_enabled &&
+                 (_subgroup_size_control_properties.requiredSubgroupSizeStages &
+                  VK_SHADER_STAGE_COMPUTE_BIT) != 0u &&
+                 size >= _subgroup_size_control_properties.minSubgroupSize &&
+                 size <= _subgroup_size_control_properties.maxSubgroupSize;
+      }
+        [[nodiscard]] luisa::optional<uint8_t> effective_required_subgroup_size(
+            Function kernel, bool compile_only) const noexcept;
+        [[nodiscard]] bool effective_require_full_subgroups(
+            Function kernel, bool compile_only) const noexcept;
+      bool is_pso_same(VkPipelineCacheHeaderVersionOne const &pso);
     auto const &properties() const { return _vk_device->properties; }
     auto const &features() const { return _vk_device->features; }
     auto const &enabled_features() const {

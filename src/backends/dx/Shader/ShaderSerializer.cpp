@@ -88,24 +88,47 @@ static constexpr uint64 kHeaderVersion = 7ull;// version 7: keep uniform t0/spac
 
 uint32_t native_device_max_shader_model(Device const &device) noexcept {
     auto &feature_check = const_cast<Device &>(device).feature_check;
-    if (feature_check.shader_model_6_9_supported()) {
-        return shader_model_to_header_value(6u, 9u);
-    }
-    if (feature_check.shader_model_6_6_supported()) {
-        return shader_model_to_header_value(6u, 6u);
-    }
-    return shader_model_to_header_value(6u, 5u);
+    // `D3D_SHADER_MODEL` is already encoded as `(major << 4) | minor`, the same
+    // representation as `shader_model_to_header_value`; keep the exact probe
+    // result (6.0..6.11) instead of rounding it to 6.5/6.6/6.9.
+    auto highest = static_cast<uint32_t>(feature_check.highest_shader_model());
+    return highest >= shader_model_to_header_value(6u, 0u) ?
+               highest :
+               shader_model_to_header_value(6u, 0u);
 }
 
 uint64_t native_device_supported_target_features(Device const &device) noexcept {
     using lc::dxil::DxilTargetFeatureMask;
     auto &feature_check = const_cast<Device &>(device).feature_check;
+    auto highest_shader_model = static_cast<uint32_t>(feature_check.highest_shader_model());
+    auto shader_model_at_least = [highest_shader_model](uint32_t major, uint32_t minor) noexcept {
+        return highest_shader_model >= shader_model_to_header_value(major, minor);
+    };
     uint64_t mask = 0ull;
     if (feature_check.wave_operation_supported()) {
         mask |= static_cast<uint64_t>(DxilTargetFeatureMask::WaveOps);
+        // SM 6.5 wave collectives (`WaveMatch`, `WaveMultiPrefix*`).
+        if (shader_model_at_least(6u, 5u)) {
+            mask |= static_cast<uint64_t>(DxilTargetFeatureMask::WaveMatch) |
+                    static_cast<uint64_t>(DxilTargetFeatureMask::WaveMultiPrefix);
+        }
+        // SM 6.7 quad vote (`dx.op.quadVote`).
+        if (shader_model_at_least(6u, 7u)) {
+            mask |= static_cast<uint64_t>(DxilTargetFeatureMask::QuadVote);
+        }
+        // SM 6.8 ranged `WaveSize(min, max, preferred)` metadata (tag 23).
+        if (shader_model_at_least(6u, 8u)) {
+            mask |= static_cast<uint64_t>(DxilTargetFeatureMask::WaveSizeRangeSM68);
+        }
+        // SM 6.10 group-relative wave index (`dx.op.getGroupWaveIndex`).
+        if (shader_model_at_least(6u, 10u)) {
+            mask |= static_cast<uint64_t>(DxilTargetFeatureMask::GroupWaveId);
+        }
     }
-    if (feature_check.shader_model_6_6_supported()) {
-        // `[WaveSize]`/wave-size metadata became valid in Shader Model 6.6.
+    if (feature_check.shader_model_6_6_supported() &&
+        feature_check.wave_operation_supported()) {
+        // `[WaveSize]`/wave-size metadata became valid in Shader Model 6.6 and
+        // still requires the device wave-operation capability.
         mask |= static_cast<uint64_t>(DxilTargetFeatureMask::WaveSizeControl);
     }
     if (feature_check.bindless_binding_supported()) {
@@ -193,6 +216,17 @@ ComputeShader *ShaderSerializer::DeSerializeNative(
     auto blob = binStream->read(binStream->length());
     ParsedNativeArtifact parsed;
     vstd::string parse_error;
+    auto &feature_check = device->feature_check;
+    auto wave_ops_supported = feature_check.wave_operation_supported();
+    auto wave_min = feature_check.wave_lane_count_min();
+    auto wave_max = feature_check.wave_lane_count_max();
+    if (wave_ops_supported) {
+        // Mirror the target snapshot normalization: some drivers leave one of
+        // the two bounds unset, and a reversed pair is treated as a fixed wave.
+        if (wave_min == 0u) { wave_min = wave_max; }
+        if (wave_max == 0u) { wave_max = wave_min; }
+        if (wave_min > wave_max) { wave_max = wave_min; }
+    }
     if (!ParseNativeArtifact(
             {reinterpret_cast<std::byte const *>(blob.data()), blob.size()},
             checkMD5,
@@ -200,7 +234,11 @@ ComputeShader *ShaderSerializer::DeSerializeNative(
             native_device_max_shader_model(*device),
             native_device_supported_target_features(*device),
             parsed,
-            &parse_error)) {
+            &parse_error,
+            NativeDeviceWaveSizeLimits{
+                .min_lanes = wave_min,
+                .max_lanes = wave_max,
+                .wave_ops_supported = wave_ops_supported})) {
         LUISA_VERBOSE("Native DXIL artifact '{}' rejected: {}", name, parse_error);
         if (profiler) [[unlikely]] {
             profiler->after_load_shader_bytecode(name, false);

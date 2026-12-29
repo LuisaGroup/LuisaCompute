@@ -211,6 +211,16 @@ void MetalCodegenLLVMImpl::_collect_ray_query_pipelines(
                                                     use_payload_field(
                                                         ray_query_payload_dispatch_size);
                                                     break;
+                                                case xir::DerivedSpecialRegisterTag::SUBGROUP_COUNT:
+                                                case xir::DerivedSpecialRegisterTag::SUBGROUP_ID:
+                                                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_EQ:
+                                                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GE:
+                                                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_GT:
+                                                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LE:
+                                                case xir::DerivedSpecialRegisterTag::WARP_LANE_MASK_LT:
+                                                    LUISA_NOT_IMPLEMENTED(
+                                                        "Subgroup special register '{}' is not yet implemented in Metal AIR ray-query handlers (no macOS verification host available for verification).",
+                                                        xir::to_string(tag));
                                                 case xir::DerivedSpecialRegisterTag::
                                                     RASTER_OBJECT_ID:
                                                 case xir::DerivedSpecialRegisterTag::
