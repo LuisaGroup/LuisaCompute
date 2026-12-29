@@ -38,23 +38,28 @@ struct WavefrontHintPlan {
         }
         plan.sort_by_node.resize(node_count, static_cast<size_t>(-1));
         for (auto &&name : config.hint_fields) {
-            auto *node = graph.node_by_name(name, 0u);
-            if (!node || node->index == 0u || node->index >= node_count) {
-                LUISA_WARNING("Missing root hint continuation '{}'.", name);
-                continue;
+            auto matched = false;
+            auto added = false;
+            for (auto *node : graph.nodes_by_name(name)) {
+                if (node->domain_id != 0u || node->index == 0u || node->index >= node_count) {
+                    continue;
+                }
+                matched = true;
+                if (plan.at(node->index)) { continue; }
+                auto field = graph.exported_field(node->index, "coro_hint", Type::of<uint>());
+                if (!field || *field >= frame.frame_field_count() ||
+                    frame.frame_field_type(*field) != Type::of<uint>()) {
+                    LUISA_WARNING("Continuation '{}' at node {} requires a uint 'coro_hint' "
+                                  "export on every incoming suspension.", name, node->index);
+                    continue;
+                }
+                auto found = std::find(plan.fields.begin(), plan.fields.end(), *field);
+                plan.sort_by_node[node->index] = static_cast<size_t>(found - plan.fields.begin());
+                if (found == plan.fields.end()) { plan.fields.emplace_back(*field); }
+                added = true;
             }
-            if (plan.at(node->index)) { continue; }
-            auto field = graph.exported_field(node->index, "coro_hint", Type::of<uint>());
-            if (!field || *field >= frame.frame_field_count() ||
-                frame.frame_field_type(*field) != Type::of<uint>()) {
-                LUISA_WARNING("Continuation '{}' requires a uint 'coro_hint' export "
-                              "on every incoming suspension.", name);
-                continue;
-            }
-            auto found = std::find(plan.fields.begin(), plan.fields.end(), *field);
-            plan.sort_by_node[node->index] = static_cast<size_t>(found - plan.fields.begin());
-            if (found == plan.fields.end()) { plan.fields.emplace_back(*field); }
-            plan.names.emplace_back(name);
+            if (added) { plan.names.emplace_back(name); }
+            if (!matched) { LUISA_WARNING("Missing root hint continuation '{}'.", name); }
         }
         if (!plan.enabled()) { return {}; }
         LUISA_ASSERT(config.hint_range > 0u, "Wavefront hint range must be positive.");

@@ -616,6 +616,79 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "queue_hints_check_all_root_sites_with_the_same_name"_test = [&] {
+        ScopedTempDir dir{"repeated_hints"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache_dir{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        auto record = [] {
+            Callable<uint(uint)> plain = [](UInt i) {
+                $suspend("shade");
+                return i + 1u;
+            };
+            Callable<uint(uint)> keyed = [](UInt v) {
+                $suspend("shade", coro_frame_export("coro_hint", v & 7u));
+                return v * 3u;
+            };
+            return Coroutine<void(Buffer<uint>)>{[&](BufferUInt out) {
+                UInt i = dispatch_x();
+                UInt a = plain(i);
+                UInt b = keyed(a);
+                $suspend("shade", coro_frame_export("coro_hint", (b + 2u) & 7u));
+                UInt x = 0u, y = 0u;
+                $await {
+                    $async("first") { x = b + i; };
+                    $async("child") {
+                        $suspend("shade", coro_frame_export("coro_hint", i & 7u));
+                        y = i + 5u;
+                    };
+                };
+                out.write(i, x + y);
+            }};
+        };
+        std::array<uint, 73u> result{};
+        auto out = device.create_buffer<uint>(result.size());
+        for (auto round = 0u; round < 2u; ++round) {
+            auto task = record();
+            auto &g = task.graph();
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 23u;
+            cfg.child_frame_capacity = 3u;
+            cfg.hint_range = 8u;
+            cfg.hint_fields = {"shade", "shade"};
+            cfg.report_stats = true;
+            using Wave = WavefrontCoroScheduler<Buffer<uint>>;
+            auto quote = Wave::quote_device_memory(device, task, cfg);
+            Wave wave{device, task, cfg};
+            expect(quote == wave.planned_device_memory_usage());
+            stream << wave(out).dispatch(static_cast<uint>(result.size()));
+            stream << out.copy_to(result.data()) << synchronize();
+            expect(quote == wave.device_memory_usage());
+            auto &stats = wave.last_dispatch_stats().continuations;
+            uint sorted = 0u, disabled = 0u, child = 0u;
+            for (auto *node : g.nodes_by_name("shade")) {
+                auto key = g.exported_field(node->index, "coro_hint", Type::of<uint>());
+                if (node->domain_id != 0u) {
+                    ++child;
+                    expect(key.has_value());
+                    expect(stats[node->index].hint_sort_count == 0u);
+                } else if (key) {
+                    ++sorted;
+                    expect(stats[node->index].hint_sort_count != 0u)
+                        << "unsorted same-name queue " << node->index;
+                } else {
+                    ++disabled;
+                    expect(stats[node->index].hint_sort_count == 0u);
+                }
+            }
+            expect(sorted == 2u && disabled == 1u && child == 1u);
+            expect(wave.config().hint_fields.size() == 1u);
+            for (uint i = 0u; i < result.size(); ++i) {
+                expect(result[i] == (i + 1u) * 3u + i + i + 5u) << i;
+            }
+        }
+    };
+
     "spawn_lcc_cold_and_warm_cache_roundtrip"_test = [&] {
         ScopedTempDir dir{"spawn_cache"};
         auto dir_str = dir.narrow();
