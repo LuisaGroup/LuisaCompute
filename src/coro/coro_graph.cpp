@@ -325,13 +325,11 @@ void CoroSlotAccess::_write(
         if (b.to_index != node_index) { continue; }
         auto it = std::find_if(b.exports.begin(), b.exports.end(),
                                [&](auto &&e) { return e.name == name; });
-        if (it == b.exports.end() || it->value.type() != type ||
-            it->value.pieces().size() != 1u) { return {}; }
+        if (it == b.exports.end()) { return {}; }
+        auto direct = it->value.direct_field(type);
+        if (!direct || (field && *field != *direct)) { return {}; }
         auto &&piece = it->value.pieces().front();
-        if (piece.logical_type != type || piece.physical_type != type ||
-            piece.bit_offset || !piece.access_chain.empty() ||
-            (field && *field != piece.field_index) ||
-            !contains(b.source_store.frame_values, piece.frame_value_index) ||
+        if (!contains(b.source_store.frame_values, piece.frame_value_index) ||
             !contains(b.source_store.slots, piece.field_index) ||
             !contains(_nodes[node_index].relocation_fields, piece.field_index)) { return {}; }
         field = piece.field_index;

@@ -1359,31 +1359,11 @@ private:
                 reg.is_blocking_async =
                     reg.execution == WavefrontCoroExtensionExecution::blocking_async;
                 if (reg.is_blocking_async) {
-                    luisa::string domain_name;
-                    if (!reg.handler->async_domain().empty()) {
-                        domain_name = luisa::string{reg.handler->async_domain()};
-                    } else if (reg.stage.dataflow != nullptr &&
-                               !reg.stage.dataflow->async_domain.empty()) {
-                        domain_name = reg.stage.dataflow->async_domain;
-                    } else {
-                        domain_name = luisa::format("__fused_stage_{}", active[k]);
-                    }
-                    auto it = std::find(_async_domain_names.begin(),
-                                        _async_domain_names.end(), domain_name);
-                    size_t dom_idx = 0u;
-                    if (it == _async_domain_names.end()) {
-                        dom_idx = _async_domain_names.size();
-                        _async_domain_names.emplace_back(std::move(domain_name));
-                        _domain_max_async_slots.emplace_back(
-                            std::max<uint>(1u, _global_async_max_slots));
-                    } else {
-                        dom_idx = static_cast<size_t>(it - _async_domain_names.begin());
-                    }
-                    const uint handler_max =
-                        std::max<uint>(1u, reg.handler->max_async_in_flight_batches());
-                    _domain_max_async_slots[dom_idx] =
-                        std::min(_domain_max_async_slots[dom_idx], handler_max);
-                    reg.async_domain_index = dom_idx;
+                    reg.async_domain_index = detail::coro_intern_async_domain(
+                        _async_domain_names, _domain_max_async_slots, reg.handler->async_domain(),
+                        reg.stage.dataflow ? reg.stage.dataflow->async_domain : luisa::string_view{},
+                        "fused_stage", active[k], _global_async_max_slots,
+                        reg.handler->max_async_in_flight_batches());
                 }
                 reg.next_queue_id = (k + 1u < active.size()) ?
                                         _ext_stages[active[k + 1u]].queue_id :
@@ -2345,7 +2325,8 @@ public:
         const Config &config = Config{},
         bool assume_extensions_active = true,
         bool assume_filtered_advance = true,
-        bool assume_blocking_async = false) noexcept {
+        bool assume_blocking_async = false,
+        const CoroExtensionMemoryBindings *bindings = nullptr) noexcept {
         const auto *disable_packed_env = std::getenv("LUISA_CORO_DISABLE_PACKED_SOA");
         const bool disable_packed =
             disable_packed_env != nullptr &&
@@ -2359,25 +2340,25 @@ public:
         luisa::vector<luisa::string> adom_names;
         luisa::vector<uint> adom_caps;
         luisa::vector<detail::CoroAsyncTransientStageInfo> async_stages;
+        bool any_filtered = false;
         for (size_t si = 0u; si < plan.ext_stages.size(); ++si) {
             const auto &sp = plan.ext_stages[si];
-            if (sp.domain_id < G) { domain_has_cut[sp.domain_id] = 1u; }
+            if (sp.domain_id >= G) { continue; }
             const auto &b = graph.boundary(sp.boundary_index);
             const auto &st = b.stages[sp.stage_index_in_boundary];
-            const bool is_async = assume_blocking_async || st.is_blocking_async();
-            if (is_async && sp.domain_id < G) {
-                luisa::string name = !st.async_domain.empty() ?
-                                         st.async_domain :
-                                         luisa::format("__fused_stage_{}", si);
-                auto it = std::find(adom_names.begin(), adom_names.end(), name);
-                size_t adom = 0u;
-                if (it == adom_names.end()) {
-                    adom = adom_names.size();
-                    adom_names.emplace_back(std::move(name));
-                    adom_caps.emplace_back(std::max<uint>(1u, global_async_slots));
-                } else {
-                    adom = static_cast<size_t>(it - adom_names.begin());
-                }
+            const auto *handler = bindings ?
+                                      bindings->find(b.extensions[st.extension_index]->schema()) :
+                                      nullptr;
+            if (bindings && !handler) { continue; }
+            domain_has_cut[sp.domain_id] = 1u;
+            any_filtered |= handler ? handler->filtered_advance : assume_filtered_advance;
+            const bool is_async = handler ? handler->blocking_async :
+                                            (assume_blocking_async || st.is_blocking_async());
+            if (is_async) {
+                const auto adom = detail::coro_intern_async_domain(
+                    adom_names, adom_caps, handler ? handler->async_domain : luisa::string_view{},
+                    st.async_domain, "fused_stage", si, global_async_slots,
+                    handler ? handler->max_in_flight : global_async_slots);
                 async_stages.push_back(detail::CoroAsyncTransientStageInfo{
                     .frame_domain_id = sp.domain_id,
                     .domain_buffer_bytes =
@@ -2391,7 +2372,7 @@ public:
             active_info.domain_active.begin(), active_info.domain_active.end(),
             [](uint8_t v) noexcept { return v != 0u; });
         return detail::build_fused_coro_buffer_spec(
-                   plan, active_info.domain_active, has_cut, assume_filtered_advance,
+                   plan, active_info.domain_active, has_cut, any_filtered,
                    async_stages, adom_caps, global_async_slots)
             .usage;
     }
@@ -2404,6 +2385,11 @@ public:
         return quote_device_memory(
             coro.graph(), coro.frame(), config,
             assume_extensions_active, assume_filtered_advance, assume_blocking_async);
+    }
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const Coro &coro, const Config &config, CoroExtensionMemoryBindings bindings) noexcept {
+        return quote_device_memory(coro.graph(), coro.frame(), config,
+                                   !bindings.handlers.empty(), false, false, &bindings);
     }
     [[nodiscard]] CoroSchedulerDeviceMemoryUsage
     planned_device_memory_usage() const noexcept override {
@@ -2429,26 +2415,11 @@ public:
             }
             if (exec == WavefrontCoroExtensionExecution::blocking_async &&
                 reg.domain_id < G) {
-                luisa::string domain_name;
-                if (!reg.handler->async_domain().empty()) {
-                    domain_name = luisa::string{reg.handler->async_domain()};
-                } else if (reg.stage.dataflow != nullptr &&
-                           !reg.stage.dataflow->async_domain.empty()) {
-                    domain_name = reg.stage.dataflow->async_domain;
-                } else {
-                    domain_name = luisa::format("__fused_stage_{}", si);
-                }
-                auto it = std::find(adom_names.begin(), adom_names.end(), domain_name);
-                size_t adom = 0u;
-                if (it == adom_names.end()) {
-                    adom = adom_names.size();
-                    adom_names.emplace_back(std::move(domain_name));
-                    adom_caps.emplace_back(std::max<uint>(1u, global_async_slots));
-                } else {
-                    adom = static_cast<size_t>(it - adom_names.begin());
-                }
-                const uint hmax = std::max<uint>(1u, reg.handler->max_async_in_flight_batches());
-                adom_caps[adom] = std::min(adom_caps[adom], hmax);
+                const auto adom = detail::coro_intern_async_domain(
+                    adom_names, adom_caps, reg.handler->async_domain(),
+                    reg.stage.dataflow ? reg.stage.dataflow->async_domain : luisa::string_view{},
+                    "fused_stage", si, global_async_slots,
+                    reg.handler->max_async_in_flight_batches());
                 async_stages.push_back(detail::CoroAsyncTransientStageInfo{
                     .frame_domain_id = reg.domain_id,
                     .domain_buffer_bytes =

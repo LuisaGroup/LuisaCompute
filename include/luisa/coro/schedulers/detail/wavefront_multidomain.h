@@ -220,7 +220,7 @@ struct WavefrontCoroBufferSpecInput {
     bool use_sort{false};
     uint sort_max_digit{0u};
     size_t compact_reloc_count{0u};
-    bool any_filtered_advance{false};
+    WavefrontAdvanceFilters advance_filters{};
     luisa::span<const CoroAsyncTransientStageInfo> side_async_stages{};
     luisa::span<const uint> side_async_domain_caps{};
     uint global_async_max_slots{0u};
@@ -238,7 +238,8 @@ quote_wavefront_coro_device_memory(
     const CoroFrameDesc &root_frame,
     const WavefrontCoroSchedulerConfig &config,
     bool assume_filtered_advance = false,
-    bool assume_side_blocking_async = false) noexcept;
+    bool assume_side_blocking_async = false,
+    const CoroExtensionMemoryBindings *bindings = nullptr) noexcept;
 
 [[nodiscard]] LUISA_CORO_API luisa::vector<size_t>
 wavefront_multidomain_filter_store_fields(

@@ -14,6 +14,8 @@
 #include <luisa/core/concepts.h>
 #include <luisa/core/stl/format.h>
 #include <luisa/core/stl/functional.h>
+#include <luisa/core/stl/memory.h>
+#include <luisa/core/stl/string.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/runtime/shader.h>
 #include <luisa/runtime/stream.h>
@@ -52,10 +54,52 @@ struct CoroSchedulerDeviceMemoryUsage {
         const CoroSchedulerDeviceMemoryUsage &) const noexcept = default;
 };
 
+/// Host-visible handler requirements for an allocation-free scheduler quote.
+/// Unlisted schemas have no active handler. An explicit synchronous binding
+/// overrides an asynchronous annotation (e.g. when no worker is available).
+/// Names are borrowed only for the duration of quote_device_memory().
+struct CoroExtensionMemoryBinding {
+    luisa::string_view schema;
+    bool filtered_advance{false};
+    bool blocking_async{false};
+    luisa::string_view async_domain{};
+    uint max_in_flight{std::numeric_limits<uint>::max()};
+};
+
+struct CoroExtensionMemoryBindings {
+    luisa::span<const CoroExtensionMemoryBinding> handlers;
+
+    [[nodiscard]] const CoroExtensionMemoryBinding *
+    find(luisa::string_view schema) const noexcept {
+        for (const auto &h : handlers) {
+            if (h.schema == schema) { return &h; }
+        }
+        return nullptr;
+    }
+};
+
 template<typename... Args>
 class CoroScheduler;
 
 namespace detail {
+
+/// Root and child stages can refer to the same async domain. The strictest
+/// bound applies to all users regardless of registration or traversal order.
+[[nodiscard]] inline size_t coro_intern_async_domain(
+    luisa::vector<luisa::string> &names, luisa::vector<uint> &limits,
+    luisa::string_view handler_name, luisa::string_view stage_name,
+    luisa::string_view prefix, size_t index, uint global_limit, uint handler_limit) noexcept {
+    const auto name = handler_name.empty() ? stage_name : handler_name;
+    auto key = name.empty() ? luisa::format("__{}_{}", prefix, index) : luisa::string{name};
+    const auto it = std::find(names.begin(), names.end(), key);
+    const auto domain = static_cast<size_t>(it - names.begin());
+    if (it == names.end()) {
+        names.emplace_back(std::move(key));
+        limits.emplace_back(std::max(1u, global_limit));
+    }
+    limits[domain] = std::min(limits[domain], std::max(1u, handler_limit));
+    return domain;
+}
 
 [[nodiscard]] constexpr uint64_t coro_saturating_add(uint64_t a, uint64_t b) noexcept {
     return b > std::numeric_limits<uint64_t>::max() - a ?

@@ -36,6 +36,7 @@ public:
         const Type *logical_type{nullptr};
         const Type *physical_type{nullptr};
         luisa::optional<uint32_t> bit_offset;
+        [[nodiscard]] bool operator==(const Piece &) const noexcept = default;
     };
 
 private:
@@ -96,6 +97,17 @@ public:
     [[nodiscard]] bool materialized() const noexcept {
         return !_pieces.empty() || (!_alternatives.empty() && _alternatives.front().materialized());
     }
+    // A packed bit at offset zero is still a projection. Only a complete
+    // scalar or vector field can bypass reconstruction and carrier selection.
+    [[nodiscard]] luisa::optional<size_t> direct_field(const Type *type) const noexcept {
+        if (!type || type != _type || !_alternatives.empty() || !_conditions.empty() ||
+            _pieces.size() != 1u) { return {}; }
+        auto &&p = _pieces.front();
+        if (p.logical_type != type || p.physical_type != type ||
+            p.bit_offset.has_value() || !p.access_chain.empty()) { return {}; }
+        return p.field_index;
+    }
+    [[nodiscard]] bool operator==(const CoroSlotAccess &) const noexcept = default;
     [[nodiscard]] auto pieces() const noexcept {
         return luisa::span<const Piece>{_pieces};
     }

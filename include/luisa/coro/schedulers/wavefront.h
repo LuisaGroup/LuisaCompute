@@ -1383,7 +1383,7 @@ private:
                 .sort_max_digit = sort_max_digit,
                 .compact_reloc_count =
                     reloc_table_plan.has_ops() ? reloc_table_plan.table.size() : 0u,
-                .any_filtered_advance = false});
+                .advance_filters = {}});
 
         _frame_buffer = device.create_byte_buffer(buf_spec.frame_buffer_bytes);
         if (has_spawn) {
@@ -2830,31 +2830,11 @@ private:
         size_t fallback_index,
         luisa::vector<luisa::string> &names,
         luisa::vector<uint> &limits) const noexcept {
-        luisa::string domain_name;
-        if (handler != nullptr && !handler->async_domain().empty()) {
-            domain_name = luisa::string{handler->async_domain()};
-        } else if (stage.dataflow != nullptr && !stage.dataflow->async_domain.empty()) {
-            domain_name = stage.dataflow->async_domain;
-        } else {
-            domain_name = luisa::format("__{}_{}", fallback_prefix, fallback_index);
-        }
-        auto it = std::find(names.begin(),
-                            names.end(), domain_name);
-        size_t dom_idx = 0u;
-        if (it == names.end()) {
-            dom_idx = names.size();
-            names.emplace_back(std::move(domain_name));
-            const uint global_cap = std::max<uint>(1u, _global_async_max_slots);
-            limits.emplace_back(global_cap);
-        } else {
-            dom_idx = static_cast<size_t>(it - names.begin());
-        }
-        if (handler != nullptr) {
-            const uint handler_max = std::max<uint>(1u, handler->max_async_in_flight_batches());
-            limits[dom_idx] =
-                std::min(limits[dom_idx], handler_max);
-        }
-        return dom_idx;
+        return detail::coro_intern_async_domain(
+            names, limits, handler ? handler->async_domain() : luisa::string_view{},
+            stage.dataflow ? stage.dataflow->async_domain : luisa::string_view{},
+            fallback_prefix, fallback_index, _global_async_max_slots,
+            handler ? handler->max_async_in_flight_batches() : _global_async_max_slots);
     }
 
     [[nodiscard]] size_t _intern_async_domain(
@@ -7301,8 +7281,21 @@ private:
 
 public:
     [[nodiscard]] const Config &config() const noexcept { return _config; }
-    [[nodiscard]] const CoroFrameIOPlan &frame_io_plan() const noexcept {
-        return _frame_io_plan;
+    /// Indexed by graph domain. Node and transition indices remain global.
+    [[nodiscard]] const CoroFrameIOPlan &frame_io_plan(size_t domain = 0u) const noexcept {
+        if (domain == 0u) { return _frame_io_plan; }
+        LUISA_ASSERT(domain < _md_plan.domains.size(), "Invalid frame domain {}.", domain);
+        return _md_plan.domains[domain].io_plan;
+    }
+    [[nodiscard]] uint domain_frame_capacity(size_t domain) const noexcept {
+        if (domain == 0u) { return _config.thread_count; }
+        LUISA_ASSERT(domain < _md_plan.domains.size(), "Invalid frame domain {}.", domain);
+        return _md_plan.domains[domain].capacity;
+    }
+    [[nodiscard]] uint64_t domain_frame_bytes(size_t domain) const noexcept {
+        if (domain == 0u) { return detail::coro_buffer_device_bytes(_frame_buffer); }
+        LUISA_ASSERT(domain < _side_frame_buffers.size(), "Invalid frame domain {}.", domain);
+        return detail::coro_buffer_device_bytes(_side_frame_buffers[domain]);
     }
     [[nodiscard]] const CoroFrameStorageLayout &domain_frame_layout(
         size_t domain_id) const noexcept;
@@ -7512,6 +7505,14 @@ public:
             device.backend_name(), device.compute_warp_size(),
             coro.graph(), coro.frame(), config,
             assume_filtered_advance, assume_side_blocking_async);
+    }
+
+    [[nodiscard]] static CoroSchedulerDeviceMemoryUsage quote_device_memory(
+        const Device &device, const Coro &coro, const Config &config,
+        CoroExtensionMemoryBindings bindings) noexcept {
+        return detail::quote_wavefront_coro_device_memory(
+            device.backend_name(), device.compute_warp_size(), coro.graph(), coro.frame(),
+            config, false, false, &bindings);
     }
 
     [[nodiscard]] CoroSchedulerDeviceMemoryUsage

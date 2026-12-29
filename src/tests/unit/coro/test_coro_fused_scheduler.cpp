@@ -2114,6 +2114,80 @@ int main(int argc, char *argv[]) {
             expect(live.dispatch_transient_peak_bytes == (48ull + 16ull) * sizeof(uint));
         }
 
+        // A disabled or synchronous handler must override the static stage
+        // hint. Exercise each domain individually alongside an unbound peer.
+        for (bool root : {true, false}) {
+            // Keep the active stage semantic. The other stage has no
+            // side effect and can legally be ignored without a handler.
+            Coroutine<void(Buffer<uint>)> partial = [root](BufferUInt out) {
+                auto stage = [](const char *name, bool enabled, UInt &value) {
+                    if (enabled) {
+                        $suspend("bound", coro_stage(name).read_write("val", value).blocking_async());
+                    } else {
+                        $suspend("optional", coro_annotation(name).read("val", value));
+                    }
+                };
+                const UInt tid = dispatch_id().x;
+                UInt parent = tid + 5u;
+                stage("luisa.test.quote.d0", root, parent);
+                UInt result = 0u;
+                $await {
+                    $async("quote_child") {
+                        UInt child = parent * 2u;
+                        stage("luisa.test.quote.child", !root, child);
+                        result = child + 1u;
+                    };
+                };
+                out.write(tid, parent + result);
+            };
+            const auto name = root ? "luisa.test.quote.d0" : "luisa.test.quote.child";
+            FusedCoroSchedulerConfig cfg;
+            cfg.thread_count = 48u;
+            cfg.child_frame_capacity = 16u;
+            cfg.execution_block_size = 32u;
+            using Fused = FusedCoroScheduler<Buffer<uint>>;
+            const CoroExtensionMemoryBinding sync[]{{name}};
+            const auto quote = Fused::quote_device_memory(
+                partial, cfg, CoroExtensionMemoryBindings{sync});
+            const auto disabled = Fused::quote_device_memory(
+                partial, cfg, CoroExtensionMemoryBindings{});
+            expect(disabled == CoroSchedulerDeviceMemoryUsage{});
+            expect(quote.dispatch_transient_peak_bytes == 0ull);
+            expect(quote.frame_bytes > 0ull);
+            Fused synchronous{device, partial, cfg};
+            auto visits = std::make_shared<uint>(0u);
+            synchronous.register_extension_handler(
+                stream, [&](WavefrontCoroExtensionPrepareContext &,
+                            const WavefrontCoroExtensionStage &stage)
+                            -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (!stage.extension || stage.extension->schema() != name) { return nullptr; }
+                    return luisa::make_unique<BeforeResumeObserveHandler>(visits);
+                });
+            expect(quote == synchronous.planned_device_memory_usage());
+            synchronous.finalize();
+            expect(quote == synchronous.device_memory_usage());
+            Fused fused{device, partial, cfg};
+            auto stats = std::make_shared<AsyncOpStats>();
+            fused.register_extension_handler(
+                stream, [&](WavefrontCoroExtensionPrepareContext &ctx,
+                            const WavefrontCoroExtensionStage &stage)
+                            -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (!stage.extension || stage.extension->schema() != name) { return nullptr; }
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        "q-partial", 1u, false, ctx, stage, stats);
+                });
+            const CoroExtensionMemoryBinding async[]{{name, false, true}};
+            const auto active = Fused::quote_device_memory(
+                partial, cfg, CoroExtensionMemoryBindings{async});
+            expect(active.frame_bytes == quote.frame_bytes);
+            expect(active.other_resident_bytes == quote.other_resident_bytes);
+            expect(active.dispatch_transient_peak_bytes ==
+                   static_cast<uint64_t>(root ? 48u : 16u) * sizeof(uint));
+            expect(active == fused.planned_device_memory_usage());
+            fused.finalize();
+            expect(active == fused.device_memory_usage());
+        }
+
         // Wavefront: static quote_device_memory() and pre-finalize planned_device_memory_usage()
         // match post-finalize device_memory_usage() to the exact byte (including _advance_ready_flags)!
         struct FilterCase {
@@ -2159,6 +2233,37 @@ int main(int argc, char *argv[]) {
                     static_cast<uint64_t>(capacity - wcfg.thread_count) * sizeof(uint);
             }
             expect(conservative == static_q);
+            const CoroExtensionMemoryBinding handlers[]{
+                {"luisa.test.quote.d0", root, true}, {"luisa.test.quote.child", child, true}};
+            const auto exact = WavefrontCoroScheduler<Buffer<uint>>::quote_device_memory(
+                device, spawn_ext_coro, wcfg, CoroExtensionMemoryBindings{handlers});
+            expect(exact == pre_planned);
+            uint64_t frames = 0u;
+            const auto &graph = spawn_ext_coro.graph();
+            expect(graph.frame_domain_count() > 1u);
+            for (const auto &domain : graph.frame_domains()) {
+                const auto id = domain.domain_id;
+                const auto &io = wf.frame_io_plan(id);
+                expect(wf.domain_frame_capacity(id) == (id == 0u ? wcfg.thread_count : capacity));
+                frames += wf.domain_frame_bytes(id);
+                for (const auto &node : graph.nodes()) {
+                    if (node.domain_id != id) { continue; }
+                    const auto &desc = id == 0u ? spawn_ext_coro.frame() : domain.frame_desc;
+                    for (auto field : io.input(node.index)) {
+                        expect(field < desc.frame_field_count());
+                    }
+                    for (auto field : io.relocation(node.index)) {
+                        expect(field < desc.frame_field_count());
+                    }
+                    for (auto target : node.targets) {
+                        if (graph.node(target).domain_id != id) { continue; }
+                        for (auto field : io.output(node.index, target)) {
+                            expect(field < desc.frame_field_count());
+                        }
+                    }
+                }
+            }
+            expect(frames == exact.frame_bytes);
             wf.finalize();
             const auto live = wf.device_memory_usage();
             expect(live == pre_planned);
@@ -2207,6 +2312,12 @@ int main(int argc, char *argv[]) {
             cfg.child_frame_capacity = 16u;
             cfg.execution_block_size = 32u;
             cfg.max_async_in_flight_batches = 2u;
+            const CoroExtensionMemoryBinding handlers[]{
+                {"test.quote.root", false, true, {}, root_limit},
+                {"test.quote.first", false, true, {}, 2u},
+                {"test.quote.second", false, true, {}, 2u}};
+            const auto quote = WavefrontCoroScheduler<Buffer<uint>>::quote_device_memory(
+                device, program, cfg, CoroExtensionMemoryBindings{handlers});
             WavefrontCoroScheduler wf{device, program, cfg};
             wf.register_extension_handler(
                 stream, [&](WavefrontCoroExtensionPrepareContext &ctx,
@@ -2221,6 +2332,7 @@ int main(int argc, char *argv[]) {
             wf.finalize();
             const auto live = wf.device_memory_usage();
             expect(planned == live);
+            expect(quote == live);
             expect(live.dispatch_transient_peak_bytes ==
                    static_cast<uint64_t>(root_limit) * cfg.child_frame_capacity * sizeof(uint));
         }

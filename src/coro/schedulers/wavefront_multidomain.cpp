@@ -641,11 +641,8 @@ WavefrontCoroBufferSpec build_wavefront_coro_buffer_spec(
         spec.sort_temp_max_digit = in.sort_max_digit;
     }
     spec.compact_reloc_count = in.compact_reloc_count;
-    if (in.any_filtered_advance) {
-        const WavefrontAdvanceFilters filters{in.has_d0_ext, in.has_side_ext};
-        spec.advance_ready_flags_count = filters.ready_count(
-            in.thread_count, in.md_plan.max_side_capacity);
-    }
+    spec.advance_ready_flags_count = in.advance_filters.ready_count(
+        in.thread_count, in.md_plan.max_side_capacity);
 
     const auto add_bytes = [&](uint64_t bytes) noexcept {
         spec.usage.other_resident_bytes =
@@ -694,7 +691,8 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
     const CoroFrameDesc &root_frame,
     const WavefrontCoroSchedulerConfig &config,
     bool assume_filtered_advance,
-    bool assume_side_blocking_async) noexcept {
+    bool assume_side_blocking_async,
+    const CoroExtensionMemoryBindings *bindings) noexcept {
     const auto *disable_packed_env = std::getenv("LUISA_CORO_DISABLE_PACKED_SOA");
     const bool disable_packed =
         disable_packed_env != nullptr &&
@@ -885,23 +883,26 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
     luisa::vector<luisa::string> adom_names;
     luisa::vector<uint> adom_caps;
     luisa::vector<CoroAsyncTransientStageInfo> side_async_stages;
-    if (has_side_ext && global_async_max_slots > 0u) {
+    WavefrontAdvanceFilters filters{};
+    const auto binding = [&](const CoroGraph::Boundary &b, const CoroGraph::Stage &st) noexcept {
+        if (bindings) { return bindings->find(b.extensions[st.extension_index]->schema()); }
+        return static_cast<const CoroExtensionMemoryBinding *>(nullptr);
+    };
+    if (has_side_ext) {
         for (size_t si = 0u; si < md_plan.side_ext_stages.size(); ++si) {
             const auto &sp = md_plan.side_ext_stages[si];
-            const auto &st = graph.boundary(sp.boundary_index).stages[sp.stage_index_in_boundary];
-            if (!assume_side_blocking_async && !st.is_blocking_async()) { continue; }
-            luisa::string name = !st.async_domain.empty() ?
-                                     st.async_domain :
-                                     luisa::format("__side_stage_{}", si);
-            auto it = std::find(adom_names.begin(), adom_names.end(), name);
-            size_t adom = 0u;
-            if (it == adom_names.end()) {
-                adom = adom_names.size();
-                adom_names.emplace_back(std::move(name));
-                adom_caps.emplace_back(std::max<uint>(1u, global_async_max_slots));
-            } else {
-                adom = static_cast<size_t>(it - adom_names.begin());
-            }
+            const auto &b = graph.boundary(sp.boundary_index);
+            const auto &st = b.stages[sp.stage_index_in_boundary];
+            const auto *handler = binding(b, st);
+            if (bindings && !handler) { continue; }
+            filters.side |= handler ? handler->filtered_advance : assume_filtered_advance;
+            const bool async = handler ? handler->blocking_async :
+                                         (assume_side_blocking_async || st.is_blocking_async());
+            if (!async) { continue; }
+            const auto adom = coro_intern_async_domain(
+                adom_names, adom_caps, handler ? handler->async_domain : luisa::string_view{},
+                st.async_domain, "side_stage", si, global_async_max_slots,
+                handler ? handler->max_in_flight : global_async_max_slots);
             side_async_stages.push_back(CoroAsyncTransientStageInfo{
                 .frame_domain_id = sp.domain_id,
                 .domain_buffer_bytes =
@@ -909,8 +910,24 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
                 .async_domain_index = adom});
         }
     }
-
-    const bool any_filtered = assume_filtered_advance && (has_d0_ext || has_side_ext);
+    // Root queues are resident. A shared async domain can nevertheless
+    // tighten the quota of a child that borrows temporary dispatch storage.
+    if (has_d0_ext) {
+        size_t stage_index = 0u;
+        for (const auto &b : graph.boundaries()) {
+            if (graph.node(b.from_index).domain_id != 0u) { continue; }
+            for (const auto &st : b.stages) {
+                const auto si = stage_index++;
+                const auto *handler = binding(b, st);
+                if (bindings && !handler) { continue; }
+                filters.root |= handler ? handler->filtered_advance : assume_filtered_advance;
+                if (!handler || !handler->blocking_async || side_async_stages.empty()) { continue; }
+                (void)coro_intern_async_domain(
+                    adom_names, adom_caps, handler->async_domain, st.async_domain, "stage", si,
+                    global_async_max_slots, std::min(handler->max_in_flight, async_slot_count));
+            }
+        }
+    }
     return build_wavefront_coro_buffer_spec(WavefrontCoroBufferSpecInput{
                .md_plan = md_plan,
                .d0_frame_bytes = frame_layout.size_bytes,
@@ -924,7 +941,7 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
                .use_sort = use_sort,
                .sort_max_digit = sort_max_digit,
                .compact_reloc_count = compact_reloc_count,
-               .any_filtered_advance = any_filtered,
+               .advance_filters = filters,
                .side_async_stages = side_async_stages,
                .side_async_domain_caps = adom_caps,
                .global_async_max_slots = global_async_max_slots})
