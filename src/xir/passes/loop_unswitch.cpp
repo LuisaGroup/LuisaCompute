@@ -136,22 +136,6 @@ enum class ConvergenceRequirement : uint8_t {
     return requirement;
 }
 
-[[nodiscard]] bool contains_coro_ops(FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return false; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 }// namespace loop_unswitch_detail
 
 namespace detail {
@@ -1305,7 +1289,7 @@ void run_on_definition(
             "destructure_cfg first. IR was left unchanged.");
         return;
     }
-    if (loop_unswitch_detail::contains_coro_ops(definition)) {
+    if (function_has_coro_ops(definition)) {
         info.coroutine_cfg_error_count++;
         LUISA_WARNING_WITH_LOCATION(
             "Loop unswitching rejected coroutine control flow; "
@@ -1370,7 +1354,7 @@ void run_on_definition(
         if (contains_structured_control_flow(definition)) {
             info.structured_cfg_error_count++;
         }
-        if (loop_unswitch_detail::contains_coro_ops(definition)) {
+        if (function_has_coro_ops(definition)) {
             info.coroutine_cfg_error_count++;
         }
     }

@@ -27,6 +27,11 @@ struct TestScheduler final : CoroScheduler<int, float> {
     }
 
     [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    planned_device_memory_usage() const noexcept override {
+        return {};
+    }
+
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
     device_memory_usage() const noexcept override {
         return {};
     }
@@ -34,6 +39,11 @@ struct TestScheduler final : CoroScheduler<int, float> {
 
 struct MissingMemoryScheduler : CoroScheduler<int, float> {
     void _dispatch(Stream &, uint3, const int &, const float &) noexcept override {}
+};
+
+struct MissingPlanScheduler : MissingMemoryScheduler {
+    [[nodiscard]] CoroSchedulerDeviceMemoryUsage
+    device_memory_usage() const noexcept override { return {}; }
 };
 
 Stream dummy_stream;
@@ -71,6 +81,7 @@ void reg_coro_scheduler_base() {
     "pure_virtual_prevents_instantiation"_test = [] {
         static_assert(std::is_abstract_v<CoroScheduler<int, float>>);
         static_assert(std::is_abstract_v<MissingMemoryScheduler>);
+        static_assert(std::is_abstract_v<MissingPlanScheduler>);
         static_assert(!std::is_abstract_v<TestScheduler>);
         expect(std::is_abstract_v<CoroScheduler<int, float>>);
         expect(std::is_abstract_v<MissingMemoryScheduler>);
@@ -81,6 +92,7 @@ void reg_coro_scheduler_base() {
         TestScheduler sched;
         CoroScheduler<int, float> &base = sched;
         expect(base.device_memory_usage() == CoroSchedulerDeviceMemoryUsage{});
+        expect(base.planned_device_memory_usage() == base.device_memory_usage());
         expect(base.device_memory_usage().resident_bytes() == 0ull);
         expect(base.device_memory_usage().peak_bytes() == 0ull);
         base.finalize();

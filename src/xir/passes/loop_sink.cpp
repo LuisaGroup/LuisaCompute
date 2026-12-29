@@ -27,22 +27,6 @@ namespace luisa::compute::xir {
 
 namespace loop_sink_detail {
 
-[[nodiscard]] bool contains_coro_ops(FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return false; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] bool has_only_location_metadata(
     const Instruction *inst) noexcept {
     if (inst == nullptr) { return false; }
@@ -275,7 +259,7 @@ void run_on_definition(
             "first. IR was left unchanged.");
         return;
     }
-    if (contains_coro_ops(definition)) {
+    if (function_has_coro_ops(definition)) {
         LUISA_WARNING_WITH_LOCATION(
             "Loop sinking rejected coroutine control flow; IR was left "
             "unchanged.");
@@ -411,7 +395,7 @@ void run_on_definition(
                 "the entire module was left unchanged.");
             return false;
         }
-        if (contains_coro_ops(definition)) {
+        if (function_has_coro_ops(definition)) {
             LUISA_WARNING_WITH_LOCATION(
                 "Loop sinking rejected a module containing coroutine control "
                 "flow; the entire module was left unchanged.");

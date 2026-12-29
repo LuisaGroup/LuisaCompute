@@ -24,7 +24,6 @@
 #include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
-#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/translators/xir_interchange.h>
 #include <luisa/xir/verifier.h>
 #include <luisa/core/stl/algorithm.h>
@@ -40,7 +39,7 @@ constexpr std::array<std::byte, 8u> bitcode_magic{
     std::byte{'L'}, std::byte{'X'}, std::byte{'I'}, std::byte{'R'},
     std::byte{'B'}, std::byte{'C'}, std::byte{0u}, std::byte{1u}};
 constexpr uint32_t interchange_version = 1u;
-constexpr uint32_t bitcode_version = 2u;
+constexpr uint32_t bitcode_version = 3u;
 constexpr size_t bitcode_header_size = 32u;
 // Explicit diagnostic opt-in for trusted large XIR compiler captures.
 // Keep the ordinary reader/writer resource limits for every normal invocation.
@@ -987,6 +986,10 @@ decode_switch_case_value(const Type *selector_type, int64_t value) noexcept {
 instruction_name(DerivedInstructionTag tag) noexcept {
     using namespace std::string_view_literals;
     switch (tag) {
+        case DerivedInstructionTag::AWAIT: return "await"sv;
+        case DerivedInstructionTag::ASYNC: return "async"sv;
+        case DerivedInstructionTag::SPAWN: return "spawn"sv;
+        case DerivedInstructionTag::JOIN: return "join"sv;
         case DerivedInstructionTag::IF: return "if"sv;
         case DerivedInstructionTag::SWITCH: return "switch"sv;
         case DerivedInstructionTag::INDEXED_BRANCH:
@@ -1035,6 +1038,10 @@ instruction_name(DerivedInstructionTag tag) noexcept {
 
 [[nodiscard]] luisa::optional<DerivedInstructionTag>
 parse_instruction_name(luisa::string_view name) noexcept {
+    if (name == "await") { return DerivedInstructionTag::AWAIT; }
+    if (name == "async") { return DerivedInstructionTag::ASYNC; }
+    if (name == "spawn") { return DerivedInstructionTag::SPAWN; }
+    if (name == "join") { return DerivedInstructionTag::JOIN; }
     if (name == "if") { return DerivedInstructionTag::IF; }
     if (name == "switch") { return DerivedInstructionTag::SWITCH; }
     if (name == "indexed_branch") {
@@ -1597,13 +1604,11 @@ struct MetadataRecord {
                        REG2MEM_SPILL,
                        NO_INLINE,
                        STRIDED_MMA,
-                       CONTIGUOUS_COPY,
-                       CORO_SPAWN } kind;
+                       CONTIGUOUS_COPY } kind;
     luisa::string text;
     int64_t number{0};
     StridedMmaDescriptor strided_mma;
     ContiguousCopyDescriptor contiguous_copy;
-    CoroSpawnDescriptor coro_spawn;
 };
 
 constexpr uint64_t reg2mem_spill_phi_wire_kind = 0u;
@@ -1725,29 +1730,6 @@ decode_strided_mma_vectorization(uint64_t value) noexcept {
             if (!is_valid_contiguous_copy_descriptor(d)) {
                 return parser.fail("Invalid XIR contiguous-copy descriptor.");
             }
-        } else if (kind == "coro_spawn") {
-            record.kind = MetadataRecord::Kind::CORO_SPAWN;
-            auto &d = record.coro_spawn;
-            luisa::string role_word;
-            if (!parser.word(role_word)) { return false; }
-            if (role_word == "site") {
-                d.role = CoroSpawnRole::SITE;
-                d.job_index = 0u;
-                d.name.clear();
-            } else if (role_word == "job") {
-                d.role = CoroSpawnRole::JOB;
-                uint64_t idx = 0u;
-                if (!parser.unsigned_integer(idx) || idx > std::numeric_limits<uint32_t>::max()) {
-                    return parser.fail("Invalid XIR coro-spawn job index.");
-                }
-                d.job_index = static_cast<uint32_t>(idx);
-                if (!parser.string(d.name)) { return false; }
-            } else {
-                return parser.fail("Unknown XIR coro-spawn metadata role.");
-            }
-            if (!is_valid_coro_spawn_descriptor(d)) {
-                return parser.fail("Invalid XIR coro-spawn descriptor.");
-            }
         } else if (kind == "strided_mma") {
             record.kind = MetadataRecord::Kind::STRIDED_MMA;
             auto &d = record.strided_mma;
@@ -1838,9 +1820,6 @@ void apply_metadata_records(
                 break;
             case MetadataRecord::Kind::CONTIGUOUS_COPY:
                 metadata = luisa::make_managed<ContiguousCopyMD>(iter->contiguous_copy);
-                break;
-            case MetadataRecord::Kind::CORO_SPAWN:
-                metadata = luisa::make_managed<CoroSpawnMD>(iter->coro_spawn);
                 break;
         }
         owner.metadata_list().push_front(std::move(metadata));
@@ -1937,20 +1916,6 @@ void apply_metadata_records(
                     return false;
                 }
                 luisa::format_to(std::back_inserter(text), "contiguous_copy {} {}", d.element_count, d.vector_width);
-                break;
-            }
-            case DerivedMetadataTag::CORO_SPAWN: {
-                auto &&d = static_cast<const CoroSpawnMD *>(metadata)->descriptor;
-                if (!is_valid_coro_spawn_descriptor(d)) {
-                    error = "XIR coro-spawn metadata has an invalid descriptor.";
-                    return false;
-                }
-                if (d.role == CoroSpawnRole::SITE) {
-                    text.append("coro_spawn site");
-                } else {
-                    luisa::format_to(std::back_inserter(text), "coro_spawn job {} ", d.job_index);
-                    append_quoted(text, d.name);
-                }
                 break;
             }
             default:
@@ -2503,7 +2468,11 @@ constexpr std::array binary_instruction_tags{
     DerivedInstructionTag::OUTLINE,
     // Appended to preserve the binary tag IDs of the existing interchange
     // schema.
-    DerivedInstructionTag::INDEXED_BRANCH};
+    DerivedInstructionTag::INDEXED_BRANCH,
+    DerivedInstructionTag::AWAIT,
+    DerivedInstructionTag::ASYNC,
+    DerivedInstructionTag::SPAWN,
+    DerivedInstructionTag::JOIN};
 
 [[nodiscard]] luisa::optional<uint64_t>
 binary_instruction_tag_id(DerivedInstructionTag tag) noexcept {
@@ -2537,11 +2506,6 @@ binary_instruction_tag(uint64_t id) noexcept {
                 case MetadataRecord::Kind::LOCATION:
                 case MetadataRecord::Kind::COMMENT:
                     if (!add(item.text)) { return false; }
-                    break;
-                case MetadataRecord::Kind::CORO_SPAWN:
-                    if (item.coro_spawn.role == CoroSpawnRole::JOB && !add(item.coro_spawn.name)) {
-                        return false;
-                    }
                     break;
                 case MetadataRecord::Kind::CURVE_BASIS:
                 case MetadataRecord::Kind::SIGNATURE_CONSTRAINT:
@@ -2719,20 +2683,6 @@ public:
                     integer(8u);
                     integer(d.element_count);
                     integer(d.vector_width);
-                    break;
-                }
-                case MetadataRecord::Kind::CORO_SPAWN: {
-                    auto &&d = record.coro_spawn;
-                    if (!is_valid_coro_spawn_descriptor(d)) {
-                        _error = "XIR binary coro-spawn metadata has an invalid descriptor.";
-                        return false;
-                    }
-                    integer(9u);
-                    integer(static_cast<uint64_t>(d.role));
-                    if (d.role == CoroSpawnRole::JOB) {
-                        integer(d.job_index);
-                        if (!string(d.name)) { return false; }
-                    }
                     break;
                 }
             }
@@ -3029,30 +2979,6 @@ public:
                     }
                     break;
                 }
-                case 9u: {
-                    record.kind = MetadataRecord::Kind::CORO_SPAWN;
-                    auto &d = record.coro_spawn;
-                    uint64_t raw_role = 0u;
-                    if (!integer(raw_role)) { return false; }
-                    if (raw_role > static_cast<uint64_t>(CoroSpawnRole::JOB)) {
-                        return _reader.fail("Invalid XIR binary coro-spawn role.");
-                    }
-                    d.role = static_cast<CoroSpawnRole>(raw_role);
-                    d.job_index = 0u;
-                    d.name.clear();
-                    if (d.role == CoroSpawnRole::JOB) {
-                        uint64_t raw_idx = 0u;
-                        if (!integer(raw_idx) || !string(d.name)) { return false; }
-                        if (raw_idx > std::numeric_limits<uint32_t>::max()) {
-                            return _reader.fail("Invalid XIR binary coro-spawn job index.");
-                        }
-                        d.job_index = static_cast<uint32_t>(raw_idx);
-                    }
-                    if (!is_valid_coro_spawn_descriptor(d)) {
-                        return _reader.fail("Invalid XIR binary coro-spawn descriptor.");
-                    }
-                    break;
-                }
                 default: return _reader.fail("Unknown XIR binary metadata kind.");
             }
             records.emplace_back(std::move(record));
@@ -3344,6 +3270,12 @@ public:
     DerivedInstructionTag tag, size_t operand_count,
     size_t auxiliary_count, size_t payload_count) noexcept {
     switch (tag) {
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::SPAWN:
+            return operand_count != 0u && operand_count == payload_count && auxiliary_count == 1u;
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::JOIN:
+            return operand_count == 1u && auxiliary_count == 0u && payload_count == 0u;
         case DerivedInstructionTag::IF: return operand_count == 3u && auxiliary_count == 1u && payload_count == 0u;
         case DerivedInstructionTag::SWITCH: return operand_count >= 2u && auxiliary_count + 1u == operand_count && payload_count == 0u;
         case DerivedInstructionTag::INDEXED_BRANCH:
@@ -4703,6 +4635,14 @@ template<typename OperandSpan>
         return value != nullptr && value->template isa<T>();
     };
     switch (tag) {
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::JOIN:
+            for (auto block : operands) {
+                if (!value_is.template operator()<BasicBlock>(block)) { return false; }
+            }
+            return type == nullptr;
         case DerivedInstructionTag::IF:
         case DerivedInstructionTag::CONDITIONAL_BRANCH:
             return type == nullptr && data_operand_valid(operands[0]) &&
@@ -5130,6 +5070,12 @@ template<typename OperandSpan>
                     record.auxiliary[1] > 0 &&
                     record.auxiliary[1] <= static_cast<int64_t>(CoroDedicatedSlotKind::SHARED_READ));
 
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::SPAWN:
+            for (auto &&name : record.payloads) {
+                if (name.empty()) { return false; }
+            }
+            return all_nonnegative();
         case DerivedInstructionTag::IF:
             return !record.auxiliary.empty() && record.auxiliary.front() >= -1;
         case DerivedInstructionTag::LOOP:
@@ -5173,6 +5119,23 @@ template<typename OperandSpan>
     auto null_operands = luisa::vector<Value *>(record.operands.size(), nullptr);
     ManagedPtr<Instruction> instruction;
     switch (record.tag) {
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::SPAWN: {
+            if (record.tag == DerivedInstructionTag::AWAIT) {
+                instruction = luisa::make_managed<AwaitInst>(block);
+            } else {
+                instruction = luisa::make_managed<SpawnInst>(block);
+            }
+            auto *group = static_cast<TaskGroupTerminator *>(instruction.get());
+            for (auto &&name : record.payloads) { group->add_task(name, nullptr); }
+            break;
+        }
+        case DerivedInstructionTag::ASYNC:
+            instruction = luisa::make_managed<AsyncInst>(block);
+            break;
+        case DerivedInstructionTag::JOIN:
+            instruction = luisa::make_managed<JoinInst>(block);
+            break;
         case DerivedInstructionTag::IF:
             instruction = luisa::make_managed<IfInst>(block, nullptr);
             break;
@@ -5646,6 +5609,16 @@ template<typename OperandSpan>
                 return iter == blocks.end() || iter->second->parent_function() != function ? nullptr : iter->second;
             };
             switch (instruction_record.tag) {
+                case DerivedInstructionTag::AWAIT:
+                case DerivedInstructionTag::SPAWN: {
+                    auto *merge = resolve_block(instruction_record.auxiliary[0]);
+                    if (merge == nullptr) {
+                        fail("XIR task group has an invalid continuation.");
+                        return result;
+                    }
+                    static_cast<TaskGroupTerminator *>(instruction)->set_merge_block(merge);
+                    break;
+                }
                 case DerivedInstructionTag::IF: {
                     auto merge_id = instruction_record.auxiliary[0u];
                     auto merge = resolve_block(merge_id);
@@ -6042,6 +6015,19 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
                                           ->bindless_access();
                         if (!access.is_default()) {
                             auxiliary.emplace_back(access.encoded());
+                        }
+                        break;
+                    }
+                    case DerivedInstructionTag::AWAIT:
+                    case DerivedInstructionTag::SPAWN: {
+                        auto *group = static_cast<const TaskGroupTerminator *>(instruction);
+                        if (!group->merge_block() || !id(group->merge_block())) {
+                            fail("XIR task group has an unowned continuation.");
+                            return result;
+                        }
+                        auxiliary.emplace_back(static_cast<int64_t>(*id(group->merge_block())));
+                        for (auto i = 0u; i < group->task_count(); ++i) {
+                            payloads.emplace_back(group->task_name(i));
                         }
                         break;
                     }

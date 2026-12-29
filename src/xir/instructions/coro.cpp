@@ -2,7 +2,52 @@
 #include <luisa/xir/instructions/coro.h>
 #include <luisa/core/logging.h>
 
+#include <luisa/xir/basic_block.h>
+
 namespace luisa::compute::xir {
+
+BasicBlock *TaskGroupTerminator::task_block(size_t i) noexcept {
+    return static_cast<BasicBlock *>(operand(i));
+}
+
+const BasicBlock *TaskGroupTerminator::task_block(size_t i) const noexcept {
+    return static_cast<const BasicBlock *>(operand(i));
+}
+
+void TaskGroupTerminator::add_task(luisa::string name, BasicBlock *entry) noexcept {
+    _names.emplace_back(std::move(name));
+    add_operand(entry);
+}
+
+void TaskGroupTerminator::copy_tasks_from(const TaskGroupTerminator &other, InstructionCloneValueResolver *resolver) noexcept {
+    auto block = [resolver](const BasicBlock *src) noexcept {
+        return resolver ? static_cast<BasicBlock *>(resolver->resolve(src)) : const_cast<BasicBlock *>(src);
+    };
+    set_merge_block(block(other.merge_block()));
+    for (auto i = 0u; i < other.task_count(); ++i) {
+        add_task(other.task_name(i), block(other.task_block(i)));
+    }
+}
+
+AwaitInst *AwaitInst::clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept {
+    auto *inst = b.await_();
+    inst->copy_tasks_from(*this, &resolver);
+    return inst;
+}
+
+AsyncInst *AsyncInst::clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept {
+    return b.async_(static_cast<BasicBlock *>(resolver.resolve(target_block())));
+}
+
+SpawnInst *SpawnInst::clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept {
+    auto *inst = b.spawn();
+    inst->copy_tasks_from(*this, &resolver);
+    return inst;
+}
+
+JoinInst *JoinInst::clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept {
+    return b.join(static_cast<BasicBlock *>(resolver.resolve(target_block())));
+}
 
 CoroSuspendInst::CoroSuspendInst(BasicBlock *parent_block, uint32_t token, luisa::string name, Value *frame) noexcept
     : CoroSuspendInst{parent_block, token, std::move(name), frame,

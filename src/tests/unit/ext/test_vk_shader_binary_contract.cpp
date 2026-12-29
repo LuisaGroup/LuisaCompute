@@ -563,7 +563,7 @@ int main(int argc, char *argv[]) {
         auto header = make_compute_semantic_header();
         expect(valid_shader_semantic_header(header));
         expect(header.semantic_header_md5.to_string(false) ==
-               "6b5de2299fbcbf4929c2f93d6acbc69b"sv)
+               "467e4bcfc88a0119830f797286217a21"sv)
             << "the compute semantic header must retain its canonical "
                "little-endian field order";
         expect(eq(shader_semantic_header_byte_size, 228u));
@@ -620,7 +620,7 @@ int main(int argc, char *argv[]) {
         auto header = make_raster_semantic_header();
         expect(valid_raster_semantic_header(header));
         expect(header.semantic_header_md5.to_string(false) ==
-               "dc78606ff10f030f1170ee099c32c06f"sv)
+               "2af9895de11a2a96645d77fe9c4a8b8b"sv)
             << "the raster semantic header must retain its canonical "
                "little-endian field order";
         expect(eq(raster_semantic_header_byte_size, 184u));
@@ -1329,6 +1329,18 @@ int main(int argc, char *argv[]) {
              .block_size = {1u, 1u, 1u},
              .spirv = spirv,
              .codegen_dialect = ShaderCodegenDialect::HLSL_SPIRV});
+
+        // A self-consistent artifact from the preceding XIR pipeline
+        // must miss, independently of its checksums and source identity.
+        auto stale = bytes;
+        auto old_header = compute_header(stale);
+        expect(old_header.pipeline_ver == luisa::compute::xir::pipeline_revision);
+        --old_header.pipeline_ver;
+        old_header.semantic_header_md5 = shader_semantic_header_md5(old_header);
+        replace_compute_header(stale, old_header);
+        MemoryBinaryStream old_stream{stale};
+        auto old = decode_compute_shader_artifact(old_stream, shader_md5, type_md5);
+        expect(old.error == ShaderArtifactCodecError::INVALID_HEADER);
 
         MemoryBinaryStream truncated{
             luisa::span<const std::byte>{bytes.data(), bytes.size() - 1u}};

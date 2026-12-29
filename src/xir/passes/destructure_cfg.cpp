@@ -3,6 +3,7 @@
 #include <luisa/core/stl/vector.h>
 #include <luisa/xir/basic_block.h>
 #include <luisa/xir/builder.h>
+#include "task_control_flow.h"
 #include <luisa/xir/function.h>
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/branch.h>
@@ -54,6 +55,11 @@ namespace detail {
         }
         auto *term = block->terminator();
         switch (term->derived_instruction_tag()) {
+            case DerivedInstructionTag::AWAIT:
+            case DerivedInstructionTag::ASYNC:
+                // Region ownership and all completion edges are checked by
+                // the common verifier before any edge is rewritten.
+                break;
             case DerivedInstructionTag::IF: {
                 auto *if_inst = static_cast<IfInst *>(term);
                 auto malformed = if_inst->condition() == nullptr ||
@@ -116,6 +122,8 @@ namespace detail {
             case DerivedInstructionTag::BRANCH:
             case DerivedInstructionTag::CONDITIONAL_BRANCH:
             case DerivedInstructionTag::INDEXED_BRANCH:
+            case DerivedInstructionTag::SPAWN:
+            case DerivedInstructionTag::JOIN:
             case DerivedInstructionTag::AUTODIFF_SCOPE:
             case DerivedInstructionTag::UNREACHABLE:
             case DerivedInstructionTag::RASTER_DISCARD:
@@ -220,6 +228,8 @@ static size_t verify_terminators(Function *function) noexcept {
             case DerivedInstructionTag::BRANCH:
             case DerivedInstructionTag::CONDITIONAL_BRANCH:
             case DerivedInstructionTag::INDEXED_BRANCH:
+            case DerivedInstructionTag::SPAWN:
+            case DerivedInstructionTag::JOIN:
             case DerivedInstructionTag::AUTODIFF_SCOPE:
             case DerivedInstructionTag::UNREACHABLE:
             case DerivedInstructionTag::RASTER_DISCARD:
@@ -251,6 +261,7 @@ static void destructure_in_function(Function *function, DestructureCFGInfo &info
     if (function == nullptr) { return; }
     auto def = function->definition();
     if (def == nullptr) { return; }
+    info.destructured_await_count += convert_task_control_flow<false>(def);
     for (;;) {
         luisa::vector<IfInst *> if_insts;
         luisa::vector<SwitchInst *> switch_insts;
@@ -445,6 +456,7 @@ DestructureCFGInfo destructure_cfg_pass_run_on_module(Module *module, PassReport
     DestructureCFGInfo info;
     auto set_report = [&]() noexcept {
         if (report == nullptr) { return; }
+        report->set("destructured_await", info.destructured_await_count);
         report->set("destructured_if", info.destructured_if_count);
         report->set("destructured_switch",
                     info.destructured_switch_count);

@@ -406,6 +406,59 @@ int main(int argc, char *argv[]) {
         verify(pt);
     };
 
+    "await_reenters_callable_with_independent_sibling_activations"_test = [&] {
+        Callable<uint(uint)> step = [](UInt x) {
+            UInt before = x * 3u;
+            $suspend("inside_step");
+            return before + 2u;
+        };
+        Callable<void(uint &, uint &)> update = [&](UInt &left, UInt &right) {
+            $await {
+                $async("advance_left") { left = step(left); };
+                $async("advance_right") { right = step(right + 1u); };
+            };
+        };
+        Coroutine<void(Buffer<uint>)> task = [&](BufferUInt out) {
+            const UInt i = dispatch_x();
+            UInt a = i;
+            UInt b = 2u * i + 1u;
+            $for (iteration, 0u, 3u) {
+                update(a, b);
+                // Observe both results before the next dynamic group starts.
+                out.write(3u * i + iteration, a * 65537u + b);
+            };
+        };
+        constexpr uint count = 37u;
+        const auto &graph = task.graph();
+        expect(graph.spawn_edge_count() == 1u) << fatal;
+        auto out = device.create_buffer<uint>(3u * count);
+        auto check = [&](auto &scheduler) {
+            luisa::vector<uint> values(3u * count, ~0u);
+            stream << out.copy_from(values.data());
+            stream << scheduler(out).dispatch(count);
+            stream << out.copy_to(values.data()) << synchronize();
+            for (uint i = 0u; i < count; ++i) {
+                uint a = i, b = 2u * i + 1u;
+                for (uint j = 0u; j < 3u; ++j) {
+                    a = a * 3u + 2u;
+                    b = (b + 1u) * 3u + 2u;
+                    expect(values[3u * i + j] == a * 65537u + b) << i << j;
+                }
+            }
+        };
+        WavefrontCoroScheduler wf{
+            device, task, WavefrontCoroSchedulerConfig{
+                              .thread_count = 7u,
+                              .execution_block_size = 64u,
+                              .child_frame_capacity = 1u}};
+        check(wf);
+        StateMachineCoroScheduler sm{device, task};
+        check(sm);
+        PersistentThreadsCoroScheduler pt{
+            device, task, PersistentThreadsCoroSchedulerConfig{.thread_count = 64u, .block_size = 64u}};
+        check(pt);
+    };
+
     "spawn_reserves_ids_assigned_by_shared_callable_lowering"_test = [&] {
         ScopedEnvVar disable_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
         // The input module contains token 1 in two helpers. When lowered

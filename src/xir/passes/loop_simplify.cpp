@@ -85,21 +85,6 @@ namespace loop_simplify_detail {
     }
 }
 
-[[nodiscard]] bool contains_coro_control_flow(FunctionDefinition *def) noexcept {
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] luisa::vector<BasicBlock *> unique_predecessors(BasicBlock *block) noexcept {
     luisa::vector<BasicBlock *> predecessors;
     if (block == nullptr) { return predecessors; }
@@ -326,7 +311,7 @@ void split_block_phis(BasicBlock *target_block,
     LoopSimplifyInfo info;
     if (def == nullptr || def->body_block() == nullptr) { return info; }
     if (contains_structured_control_flow(def)) { return info; }
-    if (contains_coro_control_flow(def)) { return info; }
+    if (function_has_coro_ops(def)) { return info; }
     if (!function_may_have_loops(def)) { return info; }
     auto max_steps = size_t{1024u};
     for (auto *block : def->basic_blocks()) {

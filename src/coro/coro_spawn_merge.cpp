@@ -58,24 +58,18 @@ xir::Value *LocalCloneResolver::resolve(const xir::Value *value) noexcept {
         static_cast<uint32_t>(value->derived_value_tag()));
 }
 
-void clone_block_instructions_with_remap(
+static void clone_blocks(
     XIRModuleCloneContext &ctx,
     LocalCloneResolver &resolver,
     xir::FunctionDefinition *dst_fn,
-    const xir::FunctionDefinition *src_fn,
+    luisa::span<xir::BasicBlock *const> blocks,
+    xir::BasicBlock *src_entry_bb,
     xir::BasicBlock *dst_entry_bb,
-    xir::BasicBlock *return_target_bb,
-    luisa::span<xir::Value *const> arg_replacements,
-    bool clone_allocas_to_body_head) noexcept {
-    size_t ai = 0u;
-    for (auto *arg : src_fn->arguments()) {
-        LUISA_ASSERT(ai < arg_replacements.size(), "Argument replacement count mismatch.");
-        resolver.value_map.emplace(arg, arg_replacements[ai++]);
-    }
-
-    auto blocks = collect_all_blocks_rpo(const_cast<xir::FunctionDefinition *>(src_fn));
-    for (auto *bb : src_fn->basic_blocks()) {
-        if (bb == src_fn->body_block()) {
+    xir::BasicBlock *continuation = nullptr,
+    xir::BasicBlock *exit = nullptr) noexcept {
+    auto clone_allocas_to_body_head = continuation != nullptr;
+    for (auto *bb : blocks) {
+        if (bb == src_entry_bb) {
             resolver.value_map.emplace(bb, dst_entry_bb);
         } else {
             auto *nbb = dst_fn->create_basic_block();
@@ -122,13 +116,11 @@ void clone_block_instructions_with_remap(
                 }
                 continue;
             }
-            if (inst->isa<xir::ReturnInst>()) {
-                if (return_target_bb != nullptr) {
-                    b.br(return_target_bb);
-                } else {
-                    auto *cloned = inst->clone_with_metadata(b, resolver);
-                    resolver.value_map.emplace(inst, cloned);
-                }
+            // This group's arrivals leave the outlined region. Nested
+            // spawn/join pairs are ordinary native instructions here.
+            if (continuation && inst->isa<xir::JoinInst>() &&
+                static_cast<xir::JoinInst *>(inst)->target_block() == continuation) {
+                b.br(exit);
                 continue;
             }
             if (inst->isa<xir::CoroSuspendInst>() && !local_token_remap.empty()) {
@@ -176,6 +168,22 @@ void clone_block_instructions_with_remap(
     }
 }
 
+void clone_task_region(
+    XIRModuleCloneContext &ctx,
+    LocalCloneResolver &resolver,
+    xir::FunctionDefinition *dst_fn,
+    const SpawnJobDesc &job,
+    xir::BasicBlock *continuation,
+    xir::BasicBlock *entry,
+    xir::BasicBlock *exit) noexcept {
+    xir::XIRBuilder prologue;
+    prologue.set_insertion_point(dst_fn->body_block()->instructions().head_sentinel());
+    for (auto *local : job.locals) {
+        resolver.value_map.emplace(local, local->clone_with_metadata(prologue, resolver));
+    }
+    clone_blocks(ctx, resolver, dst_fn, job.blocks, job.entry, entry, continuation, exit);
+}
+
 xir::Function *XIRModuleCloneContext::get_or_clone_function(const xir::Function *src_fn) noexcept {
     if (src_fn == nullptr) { return nullptr; }
     if (dst_module == src_module) { return const_cast<xir::Function *>(src_fn); }
@@ -183,10 +191,9 @@ xir::Function *XIRModuleCloneContext::get_or_clone_function(const xir::Function 
 
     if (src_fn->isa<xir::ExternalFunction>()) {
         auto *ext = dst_module->create_external_function(src_fn->type());
-        if (auto n = src_fn->name()) { ext->set_name(*n); }
         for (auto *arg : src_fn->arguments()) {
             auto *na = ext->create_argument(arg->type(), arg->is_reference());
-            if (auto an = arg->name()) { na->set_name(*an); }
+            for (auto *md : arg->metadata_list()) { na->metadata_list().push_front(md->clone()); }
         }
         for (auto *md : src_fn->metadata_list()) { ext->metadata_list().push_front(md->clone()); }
         func_map.emplace(src_fn, ext);
@@ -196,24 +203,21 @@ xir::Function *XIRModuleCloneContext::get_or_clone_function(const xir::Function 
     auto *src_def = src_fn->definition();
     auto *dst_fn = dst_module->create_callable(src_fn->type());
     func_map.emplace(src_fn, dst_fn);
-    if (auto n = src_fn->name()) { dst_fn->set_name(*n); }
     for (auto *md : src_fn->metadata_list()) {
         dst_fn->metadata_list().push_front(md->clone());
     }
-    luisa::vector<xir::Value *> arg_vals;
-    arg_vals.reserve(src_fn->arguments().count_size());
+    LocalCloneResolver resolver;
+    resolver.ctx = this;
     for (auto *arg : src_fn->arguments()) {
         auto *na = dst_fn->create_argument(arg->type(), arg->is_reference());
-        if (auto an = arg->name()) { na->set_name(*an); }
         for (auto *md : arg->metadata_list()) { na->metadata_list().push_front(md->clone()); }
-        arg_vals.emplace_back(na);
+        resolver.value_map.emplace(arg, na);
     }
     if (src_def != nullptr && src_def->body_block() != nullptr) {
         auto *dst_body = dst_fn->create_body_block();
-        LocalCloneResolver r;
-        r.ctx = this;
-        clone_block_instructions_with_remap(
-            *this, r, dst_fn, src_def, dst_body, nullptr, arg_vals, false);
+        auto blocks = collect_all_blocks_rpo(const_cast<xir::FunctionDefinition *>(src_def));
+        clone_blocks(*this, resolver, dst_fn, blocks,
+                     const_cast<xir::BasicBlock *>(src_def->body_block()), dst_body);
     }
     return dst_fn;
 }
@@ -263,34 +267,9 @@ xir::CoroResumeInst *clone_resume_with_token(
     return nr;
 }
 
-void erase_spawn_helpers_and_dead_callables(
+void erase_dead_callables(
     xir::Module *module,
     xir::Function *root_func) noexcept {
-    luisa::unordered_set<xir::Function *> helpers;
-    for (auto *f : module->function_list()) {
-        if (is_spawn_helper_function(f)) {
-            helpers.emplace(f);
-        }
-    }
-    if (helpers.empty()) { return; }
-
-    for (auto *h : helpers) {
-        if (auto *def = h->definition()) {
-            for (auto *bb : def->basic_blocks()) {
-                for (auto *inst : bb->instructions()) {
-                    inst->set_operands({});
-                }
-            }
-        }
-    }
-    luisa::vector<xir::Function *> helper_list{helpers.begin(), helpers.end()};
-    for (auto *h : helper_list) {
-        LUISA_ASSERT(h->use_list().empty(),
-                     "Spawn helper '{}' still has remaining uses after lowering.",
-                     h->name().value_or(""));
-        h->remove_self();
-    }
-
     luisa::unordered_set<xir::Function *> reachable;
     luisa::vector<xir::Function *> work{root_func};
     while (!work.empty()) {

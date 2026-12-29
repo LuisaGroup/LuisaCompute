@@ -1378,26 +1378,6 @@ public:
     }
 };
 
-[[nodiscard]] static bool function_has_coro_instructions(
-    FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            if (inst == nullptr) { continue; }
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE:
-                    return true;
-                default:
-                    break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] static ConstraintEliminationInfo
 constraint_elimination_pass_on_function(
     FunctionDefinition *def,
@@ -1408,7 +1388,7 @@ constraint_elimination_pass_on_function(
         return info;
     }
     if (contains_structured_control_flow(def)) { return info; }
-    if (function_has_coro_instructions(def)) { return info; }
+    if (function_has_coro_ops(def)) { return info; }
     auto *module = def->parent_module();
     if (module == nullptr) { return info; }
     auto dom_tree = compute_dom_tree(def);

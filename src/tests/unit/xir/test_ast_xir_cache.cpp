@@ -7,7 +7,6 @@
 #include <luisa/ast/function_builder.h>
 #include <luisa/dsl/sugar.h>
 #include <luisa/xir/builder.h>
-#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/metadata/no_inline.h>
 #include <luisa/xir/metadata/signature_constraint.h>
 #include <luisa/xir/passes/inline.h>
@@ -192,16 +191,50 @@ int main(int argc, char *argv[]) {
         expect(sr_hash != ded_hash);
         static_cast<void>(function->create_metadata<xir::NoInlineMD>());
         static_cast<void>(function->create_metadata<xir::SignatureConstraintMD>());
-        auto base_spawn_hash = hash(true);
-        auto *spawn_md = function->create_metadata<xir::CoroSpawnMD>();
-        spawn_md->descriptor = xir::CoroSpawnDescriptor{
-            .role = xir::CoroSpawnRole::JOB,
-            .job_index = 2u,
-            .name = "worker"};
-        auto spawn_hash = hash(true);
-        expect(spawn_hash != base_spawn_hash);
-        spawn_md->descriptor.name = "worker_renamed";
-        expect(hash(true) != spawn_hash);
+        expect(hash(true) != sr_hash);
+    };
+    "await_stays_in_the_owning_function_and_preserves_task_names"_test = [] {
+        auto translate = [](const char *second) {
+            Callable<void(uint &)> arithmetic = [second](UInt &result) {
+                UInt a = 2u;
+                UInt b = 5u;
+                $await {
+                    $async("increment") { a += 1u; };
+                    $async(second) { b *= 2u; };
+                };
+                result = a + b;
+            };
+            auto ir = xir::ast_to_xir_translate(arithmetic.function(), {});
+            expect(xir::xir_verify_module(ir.get()).succeeded()) << fatal;
+            expect(ir->function_list().count_size() == 1u) << fatal;
+            auto *owner = ir->function_list().front()->definition();
+            expect(owner != nullptr) << fatal;
+            expect(owner->find_metadata<xir::NoInlineMD>() == nullptr);
+            expect(owner->find_metadata<xir::SignatureConstraintMD>() == nullptr);
+            auto *term = owner->body_block()->terminator();
+            expect(term->isa<xir::AwaitInst>()) << fatal;
+            auto *group = static_cast<const xir::AwaitInst *>(term);
+            expect(group->task_count() == 2u) << fatal;
+            expect(group->task_name(0u) == "increment");
+            expect(group->task_name(1u) == second);
+            size_t entries = 0u;
+            owner->body_block()->traverse_successors(true, [&](auto *block) {
+                expect(block != group->merge_block());
+                ++entries;
+            });
+            expect(entries == 2u);
+            for (auto *block : owner->basic_blocks()) {
+                for (auto *inst : block->instructions()) { expect(!inst->isa<xir::CallInst>()); }
+            }
+            auto ast = xir::xir_to_ast_translate(*owner, {.cache_transformed_functions = true});
+            expect(ast->may_spawn());
+            auto copy = xir::ast_to_xir_translate(ast->function(), {});
+            expect(copy->function_list().count_size() == 1u);
+            expect(xir::xir_verify_module(copy.get()).succeeded());
+            return ast->hash();
+        };
+        expect(translate("double") == translate("double"));
+        expect(translate("double") != translate("twice"));
     };
     "bound_argument_sorting_uses_ast_fallback"_test = [] {
         xir::Module module;

@@ -14,6 +14,7 @@
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/vector.h>
 #include <luisa/vstl/md5.h>
+#include <luisa/xir/revision.h>
 
 // The binding metadata is target-neutral: it lives in `common/shader_abi`,
 // not in the legacy HLSL codegen module.
@@ -27,7 +28,7 @@ namespace lc::vk::detail {
 // raw struct: padding is deliberately excluded by appending every semantic
 // field to a canonical little-endian byte sequence.
 inline constexpr uint32_t kShaderSerVersion = 11u;
-inline constexpr uint32_t kXIRPipelineVersion = 7u;
+inline constexpr uint32_t kXIRPipelineVersion = luisa::compute::xir::pipeline_revision;
 
 struct ShaderSerHeader {
     uint64_t header_ver;

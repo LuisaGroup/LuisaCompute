@@ -16,6 +16,7 @@
 #include <luisa/core/stl/hash.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/version.h>
+#include <luisa/xir/revision.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/translators/xir_interchange.h>
@@ -436,6 +437,7 @@ public:
     const FunctionBuilder &source, uint64_t &out_hi, uint64_t &out_lo) noexcept {
     KeyHasher hasher;
     hasher.add_u64(kCacheFormatVersion);
+    hasher.add_u64(xir::pipeline_revision);
     hasher.add_u64(kCoroLoweringRevision);
     hasher.add_u64(static_cast<uint64_t>(LUISA_COMPUTE_VERSION));
     hasher.add_u64(static_cast<uint64_t>(sizeof(size_t)));

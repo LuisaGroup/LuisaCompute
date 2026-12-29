@@ -599,27 +599,11 @@ void cleanup_dead_arithmetic(luisa::vector<Value *> &worklist) noexcept {
     return current->members()[member_index];
 }
 
-[[nodiscard]] bool contains_coro_control_flow(FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 void process_function(Function *function, SeparateConstOffsetFromGEPInfo &info) noexcept {
     if (function == nullptr || !function->is_definition()) { return; }
     auto *definition = function->definition();
     if (definition == nullptr || definition->body_block() == nullptr) { return; }
-    if (contains_coro_control_flow(definition)) { return; }
+    if (function_has_coro_ops(definition)) { return; }
     auto *module = definition->parent_module();
     if (module == nullptr) { return; }
     XIRBuilder builder;

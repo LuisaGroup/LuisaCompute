@@ -391,12 +391,7 @@ bool function_has_coro_ops(const FunctionDefinition *def) noexcept {
     for (auto *block : def->basic_blocks()) {
         if (block == nullptr) { continue; }
         for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
+            if (is_coro_control_flow(inst->derived_instruction_tag())) { return true; }
         }
     }
     return false;

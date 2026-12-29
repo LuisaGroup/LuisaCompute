@@ -17,7 +17,7 @@
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/instructions/switch.h>
 #include <luisa/xir/instructions/unreachable.h>
-#include <luisa/xir/metadata/coro_spawn.h>
+#include <luisa/xir/passes/task_regions.h>
 #include <luisa/core/stl/unordered_map.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/algorithm.h>
@@ -119,19 +119,33 @@ class Lowering {
         return token;
     }
 
-    static bool _is_spawn_helper(const Function *f) noexcept {
-        return f != nullptr && f->find_metadata<CoroSpawnMD>() != nullptr;
+    // Sibling tasks have distinct activations. Sharing a call region across
+    // them would turn its return dispatch into a control-flow edge between
+    // siblings. Only lower calls in this domain. A child (or the first
+    // task taken by the parent) lowers its own calls after extraction.
+    static auto _child_blocks(FunctionDefinition *def) {
+        luisa::unordered_set<const BasicBlock *> children;
+        auto regions = collect_task_regions(def);
+        LUISA_ASSERT(regions.succeeded(), "Invalid coroutine task group: {}", regions.error);
+        for (auto &&region : regions.groups) {
+            for (auto &&task : region.tasks) {
+                for (auto *bb : task) { children.emplace(bb); }
+            }
+        }
+        return children;
     }
 
     bool _visit(Function *f) {
-        if (_is_spawn_helper(f)) { return true; }
         auto &state = _state[f];
         LUISA_ASSERT(state != 1u, "Recursive coroutine calls are unsupported.");
         if (state == 2u) { return _suspending.at(f); }
         state = 1u;
         bool suspends = false;
         if (auto *def = f->definition()) {
+            auto children = _child_blocks(def);
+            suspends = !children.empty();
             for (auto *bb : def->basic_blocks()) {
+                if (children.contains(bb)) { continue; }
                 for (auto *inst : bb->instructions()) {
                     suspends |= inst->isa<CoroSuspendInst>();
                     if (inst->isa<CallInst>()) {
@@ -303,7 +317,9 @@ public:
             }
         }
         luisa::vector<CallInst *> calls;
+        auto children = _child_blocks(_root->definition());
         for (auto *bb : _root->definition()->basic_blocks()) {
+            if (children.contains(bb)) { continue; }
             for (auto *inst : bb->instructions()) {
                 if (inst->isa<CallInst>() && _regions.contains(static_cast<CallInst *>(inst)->callee())) {
                     calls.emplace_back(static_cast<CallInst *>(inst));
@@ -395,8 +411,8 @@ public:
         aliases.lower_uses(prologue);
         // The original definitions are private to this compilation module;
         // erase only after every shared region and call operand was resolved,
-        // keeping any definition still reachable from surviving spawn helpers
-        // or other non-root module functions alive for later child extraction.
+        // keeping definitions referenced by unextracted task regions or
+        // other functions alive until their own domains are compiled.
         luisa::unordered_set<Function *> order_set;
         order_set.reserve(_order.size());
         for (auto *f : _order) { order_set.emplace(f); }
@@ -404,7 +420,7 @@ public:
         if (auto *module = _root->parent_module()) {
             luisa::vector<Function *> worklist;
             for (auto *fn : module->function_list()) {
-                if (fn != _root && !order_set.contains(fn)) {
+                if (!order_set.contains(fn)) {
                     worklist.emplace_back(fn);
                 }
             }

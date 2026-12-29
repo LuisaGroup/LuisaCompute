@@ -1,3 +1,4 @@
+#include <luisa/xir/instructions/coro.h>
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/format.h>
 #include <luisa/ast/type.h>
@@ -12,7 +13,6 @@
 #include <luisa/xir/metadata/reg2mem_spill.h>
 #include <luisa/xir/metadata/strided_mma.h>
 #include <luisa/xir/metadata/contiguous_copy.h>
-#include <luisa/xir/metadata/coro_spawn.h>
 #include <luisa/xir/debug_printer.h>
 
 namespace luisa::compute::xir {
@@ -304,13 +304,19 @@ void XIRDebugPrinter::emit_instruction(luisa::string &s, const Instruction *inst
     }
     luisa::format_to(std::back_inserter(s), "{}",
                      instruction->intrinsic_identifier());
-    for (auto op_use : instruction->operand_uses()) {
-        if (op_use == instruction->operand_uses().front()) {
-            s.append(" "sv);
-        } else {
-            s.append(", "sv);
+    if (instruction->isa<AwaitInst>() || instruction->isa<SpawnInst>()) {
+        auto *group = static_cast<const TaskGroupTerminator *>(instruction);
+        for (auto i = 0u; i < group->task_count(); ++i) {
+            luisa::format_to(std::back_inserter(s), " {} -> ", group->task_name(i));
+            emit_operand(s, group->task_block(i));
         }
-        emit_operand(s, op_use->value());
+        s.append(" merge "sv);
+        emit_operand(s, group->merge_block());
+    } else {
+        for (auto op_use : instruction->operand_uses()) {
+            s.append(op_use == instruction->operand_uses().front() ? " "sv : ", "sv);
+            emit_operand(s, op_use->value());
+        }
     }
     emit_value_debug_info(s, instruction);
 }
@@ -515,16 +521,6 @@ void XIRDebugPrinter::emit_metadata_list(luisa::string &s, const MetadataList &m
                     auto &&d = static_cast<const ContiguousCopyMD *>(md)->descriptor;
                     luisa::format_to(std::back_inserter(s), "contiguous_copy = (count = {}, width = {}), ",
                                      d.element_count, d.vector_width);
-                    break;
-                }
-                case DerivedMetadataTag::CORO_SPAWN: {
-                    auto &&d = static_cast<const CoroSpawnMD *>(md)->descriptor;
-                    if (d.role == CoroSpawnRole::SITE) {
-                        s.append("coro_spawn = (role = site), "sv);
-                    } else {
-                        luisa::format_to(std::back_inserter(s), "coro_spawn = (role = job, job_index = {}, name = \"{}\"), ",
-                                         d.job_index, d.name);
-                    }
                     break;
                 }
             }

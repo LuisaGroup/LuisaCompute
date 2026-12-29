@@ -18,7 +18,6 @@ enum struct DerivedMetadataTag {
     NO_INLINE,
     STRIDED_MMA,
     CONTIGUOUS_COPY,
-    CORO_SPAWN,
 };
 
 class LUISA_XIR_API Metadata : public ManagedIntrusiveForwardNode<Metadata> {

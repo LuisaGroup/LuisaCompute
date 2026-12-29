@@ -1107,6 +1107,10 @@ private:
                     case DerivedInstructionTag::RAY_QUERY_DISPATCH:
                     case DerivedInstructionTag::RAY_QUERY_PIPELINE:
                     case DerivedInstructionTag::RASTER_DISCARD:
+                    case DerivedInstructionTag::AWAIT:
+                    case DerivedInstructionTag::ASYNC:
+                    case DerivedInstructionTag::SPAWN:
+                    case DerivedInstructionTag::JOIN:
                     case DerivedInstructionTag::CORO_SUSPEND:
                     case DerivedInstructionTag::CORO_RESUME:
                     case DerivedInstructionTag::CORO_TERMINATE:

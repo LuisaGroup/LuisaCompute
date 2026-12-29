@@ -1659,6 +1659,14 @@ private:
                     _predeclare_allocas(cbr->false_block(), visited);
                     break;
                 }
+                case DerivedInstructionTag::AWAIT: {
+                    auto *group = static_cast<const AwaitInst *>(inst);
+                    for (auto i = 0u; i < group->task_count(); ++i) {
+                        _predeclare_allocas(group->task_block(i), visited);
+                    }
+                    _predeclare_allocas(group->merge_block(), visited);
+                    break;
+                }
                 case DerivedInstructionTag::IF: {
                     auto if_inst = static_cast<const IfInst *>(inst);
                     _predeclare_allocas(if_inst->true_block(), visited);
@@ -1992,6 +2000,24 @@ private:
                         });
                     }
                     if (merge_block != stop) { _emit_block(merge_block, stop); }
+                    return;
+                }
+                case DerivedInstructionTag::ASYNC: return;
+                case DerivedInstructionTag::AWAIT: {
+                    auto *group = static_cast<const AwaitInst *>(inst);
+                    auto *builder = _current_builder();
+                    auto *scope = builder->spawn_();
+                    builder->push_spawn_scope(scope);
+                    for (auto i = 0u; i < group->task_count(); ++i) {
+                        auto *body = builder->spawn_job_(group->task_name(i));
+                        builder->with(body, [&] {
+                            _with_value_map_checkpoint([&] {
+                                _emit_block(group->task_block(i), group->merge_block());
+                            });
+                        });
+                    }
+                    builder->pop_spawn_scope(scope);
+                    _emit_block(group->merge_block(), stop);
                     return;
                 }
                 case DerivedInstructionTag::IF: {

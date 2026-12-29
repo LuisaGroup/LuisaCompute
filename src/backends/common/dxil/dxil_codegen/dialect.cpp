@@ -1055,6 +1055,10 @@ case xir::DerivedInstructionTag::PRINT:
                                "DXIL handoff");
         case xir::DerivedInstructionTag::RASTER_DISCARD:
             return unsupported(k_reason_raster);
+        case xir::DerivedInstructionTag::AWAIT:
+        case xir::DerivedInstructionTag::ASYNC:
+        case xir::DerivedInstructionTag::SPAWN:
+        case xir::DerivedInstructionTag::JOIN:
         case xir::DerivedInstructionTag::CORO_SUSPEND:
         case xir::DerivedInstructionTag::CORO_RESUME:
         case xir::DerivedInstructionTag::CORO_TERMINATE:

@@ -20,7 +20,7 @@
 #include <luisa/xir/instructions/ray_query.h>
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/store.h>
-#include <luisa/xir/metadata/coro_spawn.h>
+#include <luisa/xir/passes/task_regions.h>
 
 namespace luisa::compute::detail {
 namespace {
@@ -104,59 +104,83 @@ void mark_matching_leaves(
 
 }// namespace
 
-bool is_spawn_helper_function(const xir::Function *f) noexcept {
-    return f != nullptr && f->find_metadata<xir::CoroSpawnMD>() != nullptr;
-}
+SpawnSiteDesc find_spawn_site(xir::FunctionDefinition *def) noexcept {
+    auto groups = xir::collect_task_regions(def);
+    LUISA_ASSERT(groups.succeeded(), "Invalid coroutine task graph: {}", groups.error);
+    if (groups.groups.empty()) { return {}; }
 
-SpawnSiteDesc inspect_spawn_site_callable(xir::Function *site_fn) noexcept {
-    LUISA_ASSERT(site_fn != nullptr && site_fn->definition() != nullptr,
-                 "Invalid coroutine $await site callable.");
-    auto *site_md = site_fn->find_metadata<xir::CoroSpawnMD>();
-    LUISA_ASSERT(site_md != nullptr && site_md->descriptor.role == xir::CoroSpawnRole::SITE,
-                 "Expected callable with CoroSpawnRole::SITE metadata.");
-    SpawnSiteDesc desc;
-    desc.site_callable = site_fn;
-
-    luisa::unordered_map<const xir::Value *, uint32_t> arg_to_cap;
-    uint32_t cap_i = 0u;
-    for (auto *a : site_fn->arguments()) {
-        const auto *t = a->type();
-        const bool is_res = a->is_resource() || (t != nullptr && (t->is_resource() || t->is_custom()));
-        const bool is_lv = !is_res && a->is_reference();
-        luisa::string cname = a->name().has_value() ?
-                                  luisa::string{*a->name()} :
-                                  luisa::format("cap_{}", cap_i);
-        desc.captures.emplace_back(SpawnCaptureDesc{
-            .name = std::move(cname),
-            .type = t,
-            .is_lvalue = is_lv,
-            .is_resource = is_res});
-        arg_to_cap.emplace(a, cap_i++);
-    }
-
-    auto *bb = site_fn->definition()->body_block();
-    LUISA_ASSERT(bb != nullptr, "Coro-spawn site callable missing body block.");
-    for (auto *inst : bb->instructions()) {
-        if (!inst->isa<xir::CallInst>()) { continue; }
-        auto *call = static_cast<xir::CallInst *>(inst);
-        auto *job_fn = call->callee();
-        auto *job_md = job_fn != nullptr ? job_fn->find_metadata<xir::CoroSpawnMD>() : nullptr;
-        LUISA_ASSERT(job_md != nullptr && job_md->descriptor.role == xir::CoroSpawnRole::JOB,
-                     "Coro-spawn site callable invokes non-job callee.");
-        SpawnJobDesc jdesc;
-        jdesc.name = job_md->descriptor.name;
-        jdesc.job_callable = job_fn;
-        jdesc.job_index = job_md->descriptor.job_index;
-        jdesc.capture_indices.reserve(call->argument_count());
-        for (size_t ai = 0u; ai < call->argument_count(); ++ai) {
-            auto it = arg_to_cap.find(call->argument(ai));
-            LUISA_ASSERT(it != arg_to_cap.end(),
-                         "Coro-spawn site job argument does not map to a site argument.");
-            jdesc.capture_indices.emplace_back(it->second);
+    // Extract an outermost group. Nested groups travel with their owning
+    // region and are compiled only after its parent bindings are established.
+    luisa::unordered_set<const xir::BasicBlock *> children;
+    for (auto &&region : groups.groups) {
+        for (auto &&blocks : region.tasks) {
+            for (auto *bb : blocks) { children.emplace(bb); }
         }
-        desc.jobs.emplace_back(std::move(jdesc));
     }
-    return desc;
+    auto order = collect_all_blocks_rpo(def);
+    for (auto &&region : groups.groups) {
+        if (children.contains(region.group->parent_block())) { continue; }
+        LUISA_ASSERT(region.group->isa<xir::SpawnInst>(), "Expected a destructured task group.");
+        SpawnSiteDesc desc;
+        desc.group = static_cast<xir::SpawnInst *>(const_cast<xir::TaskGroupTerminator *>(region.group));
+        luisa::unordered_map<xir::Value *, uint32_t> indices;
+        for (auto i = 0u; i < region.tasks.size(); ++i) {
+            auto &job = desc.jobs.emplace_back();
+            job.name = desc.group->task_name(i);
+            job.entry = desc.group->task_block(i);
+            for (auto *bb : region.tasks[i]) { job.members.emplace(bb); }
+            for (auto *bb : order) {
+                if (job.members.contains(bb)) { job.blocks.emplace_back(bb); }
+            }
+
+            // An entry alloca used only within this region belongs entirely
+            // to the child. In particular it must never seed a parent spill.
+            auto local_to_job = [&](xir::AllocaInst *a) noexcept {
+                if (!a->is_local()) { return false; }
+                for (auto *use : a->use_list()) {
+                    auto *user = use->user();
+                    if (!user->isa<xir::Instruction>() ||
+                        !job.members.contains(static_cast<xir::Instruction *>(user)->parent_block())) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            luisa::unordered_set<xir::Value *> seen;
+            for (auto *bb : job.blocks) {
+                for (auto *inst : bb->instructions()) {
+                    for (auto *use : inst->operand_uses()) {
+                        auto *v = use->value();
+                        if (v == nullptr || !seen.emplace(v).second) { continue; }
+                        if (v->isa<xir::Instruction>()) {
+                            if (job.members.contains(static_cast<xir::Instruction *>(v)->parent_block())) { continue; }
+                            if (v->isa<xir::AllocaInst>() && local_to_job(static_cast<xir::AllocaInst *>(v))) {
+                                job.locals.emplace_back(static_cast<xir::AllocaInst *>(v));
+                                continue;
+                            }
+                        } else if (!v->isa<xir::Argument>() && !v->isa<xir::SpecialRegister>()) {
+                            continue;
+                        }
+                        auto [it, inserted] = indices.try_emplace(v, static_cast<uint32_t>(desc.captures.size()));
+                        if (inserted) {
+                            const auto *type = v->type();
+                            LUISA_ASSERT(type != nullptr, "Untyped task capture.");
+                            auto resource = type->is_resource() || type->is_custom();
+                            desc.captures.emplace_back(SpawnCaptureDesc{
+                                .value = v,
+                                .name = luisa::format("capture_{}", it->second),
+                                .type = type,
+                                .is_lvalue = !resource && v->is_lvalue(),
+                                .is_resource = resource});
+                        }
+                        job.capture_indices.emplace_back(it->second);
+                    }
+                }
+            }
+        }
+        return desc;
+    }
+    LUISA_ERROR_WITH_LOCATION("No outermost task group.");
 }
 
 luisa::vector<ScalarLeafDesc> flatten_type_leaves(const Type *type) noexcept {
@@ -318,9 +342,8 @@ ResolvedLvalueTarget resolve_lvalue_target(xir::Value *val) noexcept {
 }
 
 void analyze_job_capture_accesses(
-    xir::Function *job_fn,
+    const SpawnJobDesc &job,
     luisa::span<const SpawnCaptureDesc> site_captures,
-    luisa::span<const uint32_t> job_capture_indices,
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves,
     luisa::vector<CaptureLeafAccess> &out_access_by_capture) noexcept {
     out_access_by_capture.assign(site_captures.size(), CaptureLeafAccess{});
@@ -329,8 +352,7 @@ void analyze_job_capture_accesses(
         out_access_by_capture[c].write_leaves.assign(capture_leaves[c].size(), 0u);
     }
 
-    auto *def = job_fn->definition();
-    if (def == nullptr) { return; }
+    auto *job_fn = job.entry->parent_function();
 
     struct PointerTrack {
         xir::Function *fn{nullptr};
@@ -374,11 +396,8 @@ void analyze_job_capture_accesses(
         }
     };
 
-    luisa::vector<xir::Argument *> args;
-    for (auto *a : job_fn->arguments()) { args.emplace_back(a); }
-    for (size_t j = 0u; j < job_capture_indices.size(); ++j) {
-        const size_t cap_idx = job_capture_indices[j];
-        auto *arg = args[j];
+    for (auto cap_idx : job.capture_indices) {
+        auto *arg = site_captures[cap_idx].value;
         const auto &cap = site_captures[cap_idx];
         // Resources are bound by the kernel. The task group always joins, so
         // scalar liveness is the only access information needed here.
@@ -403,6 +422,7 @@ void analyze_job_capture_accesses(
             auto *user = use == nullptr ? nullptr : use->user();
             if (user == nullptr || !user->isa<xir::Instruction>()) { continue; }
             auto *inst = static_cast<xir::Instruction *>(user);
+            if (item.fn == job_fn && !job.members.contains(inst->parent_block())) { continue; }
             if (inst->isa<xir::GEPInst>() &&
                 static_cast<xir::GEPInst *>(inst)->base() == item.val) {
                 auto *gep = static_cast<xir::GEPInst *>(inst);
@@ -461,17 +481,17 @@ void analyze_job_capture_accesses(
 
 PostSpawnUsage analyze_post_spawn_usage(
     xir::FunctionDefinition *parent_def,
-    xir::CallInst *site_call,
+    xir::BasicBlock *continuation,
     luisa::span<const SpawnCaptureDesc> captures,
     luisa::span<xir::Value *const> parent_operands,
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves) noexcept {
     PostSpawnUsage usage;
-    if (parent_def == nullptr || site_call == nullptr) { return usage; }
+    if (parent_def == nullptr || continuation == nullptr) { return usage; }
 
     luisa::unordered_map<const xir::AllocaInst *, luisa::span<const ScalarLeafDesc>> watched_allocas;
     for (size_t c = 0u; c < captures.size(); ++c) {
         if (captures[c].is_lvalue && parent_operands[c] != nullptr) {
-            if (auto *alloca = resolve_lvalue_target(parent_operands[c]).alloca) {
+            if (auto *alloca = resolve_lvalue_target(parent_operands[c]).alloca; alloca && alloca == parent_operands[c]) {
                 watched_allocas.emplace(alloca, luisa::span{capture_leaves[c]});
                 usage.leaf_used_after[alloca].assign(capture_leaves[c].size(), 0u);
             }
@@ -505,8 +525,8 @@ PostSpawnUsage analyze_post_spawn_usage(
             }
         }
     };
-    auto *call_bb = site_call->parent_block();
-    enqueue_block_succs(call_bb);
+    reachable_blocks.emplace(continuation);
+    work.emplace_back(continuation);
     while (!work.empty()) {
         auto *bb = work.front();
         work.pop_front();
@@ -557,11 +577,6 @@ PostSpawnUsage analyze_post_spawn_usage(
         }
     };
 
-    if (!reachable_blocks.contains(call_bb)) {
-        for (auto *inst = site_call->next(); !inst->is_sentinel(); inst = inst->next()) {
-            scan_instruction(inst);
-        }
-    }
     for (auto *bb : reachable_blocks) {
         for (auto *inst : bb->instructions()) {
             scan_instruction(inst);

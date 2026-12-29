@@ -470,6 +470,28 @@ dsl::await_() % [&] {
 };
 ```
 
+#### Task groups in XIR
+
+The AST translator places each named async region in its enclosing function.
+An **await** has one executable successor per task and a separate continuation.
+Each region ends with an **async** completion edge, including local returns.
+The raw CFG spells these operations **spawn** and **join**. Every successor
+runs. Every arrival belongs to the parent lane and the current iteration of
+its group. The last arrival releases the continuation once. Store results in
+separate enclosing variables so the continuation can consume all of them.
+An ordinary selection phi cannot represent this operation.
+
+Coroutine lowering discovers captures from region operands and follows real
+calls when computing the scalar read and write sets. It can run the first
+region in the parent and outline the remaining regions into independently
+scheduled domains. The same callable in two siblings has separate activations.
+
+Bump `xir::pipeline_revision` in `include/luisa/xir/revision.h` before reusing
+cached code after changes to XIR semantics. Both the coroutine compilation
+key and the Vulkan artifact header include this revision. Changes confined
+to coroutine lowering also have a dedicated lowering revision. Changes to
+serialized layouts require updating the corresponding file format version.
+
 ### Backends, Context, Devices and Resources<a name="devices-and-resources"/>
 
 LuisaCompute currently supports these backends:

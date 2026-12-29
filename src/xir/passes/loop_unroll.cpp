@@ -49,21 +49,6 @@ namespace loop_unroll_detail {
 // Small helpers
 // ---------------------------------------------------------------------------
 
-[[nodiscard]] bool contains_coro_control_flow(FunctionDefinition *def) noexcept {
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] bool is_implicit_lod_sample_op(ResourceQueryOp op) noexcept {
     switch (op) {
         case ResourceQueryOp::TEXTURE2D_SAMPLE:
@@ -91,6 +76,10 @@ namespace loop_unroll_detail {
         case DerivedInstructionTag::RAY_QUERY_OBJECT_READ:
         case DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE:
         case DerivedInstructionTag::ALLOCA:
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE: return true;
@@ -2285,7 +2274,7 @@ void peel_first_iteration(FunctionDefinition *def, const LoopPlan &plan,
     LoopUnrollInfo info;
     if (def == nullptr || def->body_block() == nullptr) { return info; }
     if (contains_structured_control_flow(def) ||
-        contains_coro_control_flow(def)) {
+        function_has_coro_ops(def)) {
         return info;
     }
     if (!function_may_have_loops(def)) { return info; }

@@ -664,22 +664,6 @@ static bool merge_straight_line_blocks(
 
 namespace simplify_cfg_detail {
 
-[[nodiscard]] bool contains_coro_control_flow(FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 void clone_metadata_to(const Instruction *source,
                        Instruction *replacement) noexcept {
     if (source == nullptr || replacement == nullptr) { return; }
@@ -859,6 +843,10 @@ void clone_metadata_to(const Instruction *source,
         case DerivedInstructionTag::AUTODIFF_SCOPE:
         case DerivedInstructionTag::AUTODIFF_INTRINSIC:
         case DerivedInstructionTag::OUTLINE:
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN:
         case DerivedInstructionTag::CORO_SUSPEND:
         case DerivedInstructionTag::CORO_RESUME:
         case DerivedInstructionTag::CORO_TERMINATE:
@@ -2021,7 +2009,7 @@ SimplifyCFGInfo simplify_cfg_pass_run_on_function(Function *function) noexcept {
     auto def = static_cast<FunctionDefinition *>(function);
     if (def->body_block() == nullptr) return info;
     auto plain_cfg = !contains_structured_control_flow(def) &&
-                     !simplify_cfg_detail::contains_coro_control_flow(def);
+                     !function_has_coro_ops(def);
     luisa::unordered_map<BasicBlock *, size_t> hoisted_by_header;
     auto max_iterations = size_t{64u} +
                           4u * def->basic_blocks().count_size();

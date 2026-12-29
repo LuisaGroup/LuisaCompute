@@ -18,22 +18,6 @@ namespace luisa::compute::xir {
 
 namespace break_critical_edges_detail {
 
-[[nodiscard]] bool contains_coro_control_flow(FunctionDefinition *def) noexcept {
-    if (def == nullptr) { return true; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        for (auto *inst : block->instructions()) {
-            switch (inst->derived_instruction_tag()) {
-                case DerivedInstructionTag::CORO_SUSPEND:
-                case DerivedInstructionTag::CORO_RESUME:
-                case DerivedInstructionTag::CORO_TERMINATE: return true;
-                default: break;
-            }
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] bool is_unreachable_only_sink(BasicBlock *block) noexcept {
     if (block == nullptr || !block->is_terminated()) { return false; }
     auto *term = block->terminator();
@@ -183,7 +167,7 @@ BasicBlock *split_critical_edge(
     }
     auto *def = static_cast<FunctionDefinition *>(function);
     if (contains_structured_control_flow(def) ||
-        break_critical_edges_detail::contains_coro_control_flow(def)) {
+        function_has_coro_ops(def)) {
         return nullptr;
     }
     return break_critical_edges_detail::split_critical_edge_impl(
@@ -197,7 +181,7 @@ BreakCriticalEdgesInfo break_critical_edges_pass_run_on_function(
     auto *def = static_cast<FunctionDefinition *>(function);
     if (def->body_block() == nullptr) { return info; }
     if (contains_structured_control_flow(def) ||
-        break_critical_edges_detail::contains_coro_control_flow(def)) {
+        function_has_coro_ops(def)) {
         return info;
     }
 
