@@ -15,6 +15,7 @@
 #include <vector>
 
 #include <luisa/luisa-compute.h>
+#include <luisa/coro/schedulers/detail/queue_layout.h>
 #include <luisa/coro/schedulers/fused.h>
 #include <luisa/coro/schedulers/graph_wavefront.h>
 #include <luisa/coro/schedulers/persistent_threads.h>
@@ -552,6 +553,105 @@ int main(int argc, char *argv[]) {
             const uint exp_v = ((t + 2u) + (t + 3u) + 7u) + ((t + 1u) + (t + 50u) + (t * 3u + 1u + 200u));
             expect(fu_out[t] == exp_v);
             expect(wf_out[t] == exp_v);
+        }
+    };
+
+    "fused_last_arrival_requeues_into_a_full_resume_ring"_test = [&] {
+        constexpr uint capacity = 1024u;
+        constexpr uint n = capacity * 2u + 37u;
+        Coroutine<void(Buffer<uint>, Buffer<uint>, uint)> group =
+            [](BufferUInt out, BufferUInt visits, UInt misses) {
+                UInt id = dispatch_id().x;
+                UInt a = 0u;
+                UInt b = 0u;
+                $await {
+                    $async("parent") {
+                        $suspend("parent_mid");
+                        a = id * 5u + 13u;
+                    };
+                    $async("child") {
+                        UInt value = id * 3u + 7u;
+                        $if(id < misses) {
+                            $suspend("optional_miss", coro_stage("luisa.test.fused.optional_miss")
+                                                            .read_write("val", value)
+                                                            .blocking_async());
+                        };
+                        b = value;
+                    };
+                };
+                visits.atomic(id).fetch_add(1u);
+                out.write(id, a + b);
+            };
+
+        // Model the worst legal workgroup order: publish a whole new
+        // generation in reverse before reading any old slot. Cross UINT_MAX
+        // without billions of enqueues and verify both concrete planners.
+        namespace plan = luisa::compute::coro::detail;
+        auto check_ring = [](const auto &q, bool refill) {
+            constexpr uint base = ~3u;
+            const auto n = q.capacity;
+            const auto count = refill ? n * 2u : n;
+            expect(std::has_single_bit(q.ring_cap));
+            expect(q.ring_cap >= count) << fatal;
+            std::vector<uint> slots(q.ring_cap, ~0u);
+            for (uint i = count; i-- > 0u;) {
+                slots[(base + i) % q.ring_cap] = i;
+            }
+            for (uint i = 0u; i < count; ++i) {
+                if (slots[(base + i) % q.ring_cap] != i) {
+                    expect(false) << "aliased ticket" << i << q.ring_cap;
+                    break;
+                }
+            }
+        };
+        for (uint c : {6u, 1024u, 393216u}) {
+            const auto &g = group.graph();
+            auto fused = plan::build_fused_coro_plan(
+                g, group.frame_desc(), {.thread_count = c, .child_frame_capacity = c}, false);
+            for (const auto &q : fused.queues) {
+                check_ring(q, q.kind == plan::FusedQueueInfo::Kind::resume);
+            }
+            auto wave = plan::build_wavefront_multidomain_plan(
+                g, group.frame_desc(), {.thread_count = c, .child_frame_capacity = c}, false, 0u);
+            for (const auto &q : wave.side_queues) {
+                check_ring(q, q.kind == plan::WavefrontSideQueueInfo::Kind::node);
+            }
+        }
+
+        // The cut is present in the graph even when all rays hit. In that
+        // case the child can finish before its parent reads the resume ring.
+        auto stats = std::make_shared<AsyncOpStats>();
+        FusedCoroScheduler scheduler{
+            device, group, FusedCoroSchedulerConfig{
+                               .thread_count = capacity,
+                               .child_frame_capacity = capacity,
+                               .execution_block_size = 64u}};
+        scheduler.register_extension_handler(
+            stream, [&](WavefrontCoroExtensionPrepareContext &ctx,
+                        const WavefrontCoroExtensionStage &stage)
+                -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                if (stage.extension && stage.extension->schema() == "luisa.test.fused.optional_miss") {
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        "optional-miss", 200u, false, ctx, stage, stats);
+                }
+                return nullptr;
+            });
+        scheduler.finalize();
+        expect(scheduler.uses_cut_runtime());
+        expect(scheduler.device_memory_usage() == scheduler.planned_device_memory_usage());
+        auto out = device.create_buffer<uint>(n);
+        auto visits = device.create_buffer<uint>(n);
+        for (uint misses : {0u, 37u}) {
+            std::vector<uint> counts(n, 0u);
+            std::vector<uint> values(n, ~0u);
+            stream << visits.copy_from(counts.data()) << out.copy_from(values.data());
+            stream << scheduler(out, visits, misses).dispatch(n)
+                   << visits.copy_to(counts.data()) << out.copy_to(values.data()) << synchronize();
+            expect(stats->submit_visits == misses && stats->publish_visits == misses);
+            for (uint i = 0u; i < n; ++i) {
+                expect(counts[i] == 1u) << i;
+                expect(values[i] == i * 8u + 20u + (i < misses ? 200u : 0u)) << i;
+            }
         }
     };
 
@@ -1105,7 +1205,13 @@ int main(int argc, char *argv[]) {
                 $suspend("ext_cut", coro_stage("luisa.test.mem.ext").read_write("val", v).blocking_async());
                 out.write(tid, v);
             };
-            // (a) Sync-only (no filtered advance, no blocking_async) -> 0 transient, other = 16*cap + 36.
+            // Free and resume rings can publish a new generation while
+            // consuming the previous one. Extension indices have a separate
+            // scratch copy. Four tails, a join slot and a child head remain.
+            const auto ring_words = 2ull * std::bit_ceil(2u * fcfg.thread_count) +
+                                    std::bit_ceil(fcfg.thread_count);
+            const auto sync_bytes = (ring_words + fcfg.thread_count + 6ull) * sizeof(uint);
+            // (a) No filtered advance or asynchronous storage.
             {
                 auto visits = std::make_shared<uint>(0u);
                 auto fused = std::make_unique<FusedCoroScheduler<Buffer<uint>>>(device, single_ext, fcfg);
@@ -1123,10 +1229,10 @@ int main(int argc, char *argv[]) {
                 base.finalize();
                 const auto m = base.device_memory_usage();
                 expect(m.frame_bytes == std::max<uint64_t>(fused->domain_frame_layout(0u).size_bytes, 16ull));
-                expect(m.other_resident_bytes == 16ull * fcfg.thread_count + 36ull);
+                expect(m.other_resident_bytes == sync_bytes);
                 expect(m.dispatch_transient_peak_bytes == 0ull);
             }
-            // (b) Filtered blocking_async (VT-like 1-cut) -> other = 20*cap + 36, transient = cap * 4.
+            // (b) The filtered cut adds one ready flag per frame.
             {
                 auto stats = std::make_shared<AsyncOpStats>();
                 auto fused = std::make_unique<FusedCoroScheduler<Buffer<uint>>>(device, single_ext, fcfg);
@@ -1145,7 +1251,7 @@ int main(int argc, char *argv[]) {
                 base.finalize();
                 const auto m = base.device_memory_usage();
                 expect(m.frame_bytes == std::max<uint64_t>(fused->domain_frame_layout(0u).size_bytes, 16ull));
-                expect(m.other_resident_bytes == 20ull * fcfg.thread_count + 36ull);
+                expect(m.other_resident_bytes == sync_bytes + fcfg.thread_count * sizeof(uint));
                 expect(m.dispatch_transient_peak_bytes == fcfg.thread_count * sizeof(uint));
             }
         }

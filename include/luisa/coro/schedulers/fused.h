@@ -2124,9 +2124,9 @@ private:
                 sync_cmds();
                 tails_dirty = false;
                 const uint32_t cur_d0_free_head = tails[_plan.d0_free_head_tail_index];
-                if (cur_d0_free_head >= prev_d0_free_head) {
-                    cut_spills += cur_d0_free_head - prev_d0_free_head;
-                }
+                // The head is a uint32_t ticket. Use modular subtraction
+                // before accumulating the count into the wider statistic.
+                cut_spills += cur_d0_free_head - prev_d0_free_head;
                 prev_d0_free_head = cur_d0_free_head;
                 if (!pending_filtered_checks.empty()) {
                     for (const auto &chk : pending_filtered_checks) {

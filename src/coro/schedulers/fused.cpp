@@ -6,6 +6,8 @@
 #include <luisa/coro/schedulers/fused.h>
 #include <luisa/runtime/buffer.h>
 
+#include <luisa/coro/schedulers/detail/queue_layout.h>
+
 #include <algorithm>
 
 namespace luisa::compute::coro::detail {
@@ -29,18 +31,22 @@ const FusedQueueInfo &fused_add_queue(
     uint32_t domain_id,
     size_t owner_index) noexcept {
     const uint32_t cap = plan.domains[domain_id].capacity;
-    const uint32_t ring_cap = cap + 1u;
+    // The takeover task can be the last arrival. It then enqueues
+    // its own parent in the same resume dispatch. Domain 0 also
+    // manages free slots from device code.
+    const bool self_enqueue = kind == FusedQueueInfo::Kind::resume ||
+                              (kind == FusedQueueInfo::Kind::free_pool && domain_id == 0u);
+    const auto ring_cap = coro_ring_slots(cap, self_enqueue);
     const uint32_t qid = static_cast<uint32_t>(plan.queues.size());
     FusedQueueInfo qi;
     qi.kind = kind;
     qi.domain_id = domain_id;
     qi.depth = plan.domains[domain_id].depth;
     qi.capacity = cap;
-    qi.ring_base = plan.ring_size;
+    qi.ring_base = coro_reserve_slots(plan.ring_size, ring_cap);
     qi.ring_cap = ring_cap;
     qi.tail_index = qid;
     qi.owner_index = owner_index;
-    plan.ring_size += ring_cap;
     plan.queues.emplace_back(qi);
     return plan.queues.back();
 }
@@ -334,10 +340,9 @@ FusedCoroPlan build_fused_coro_plan(
         site.spawn_token = static_cast<uint32_t>(se.spawn_token);
         site.join_token = se.join_token ? static_cast<uint32_t>(*se.join_token) : 0u;
         site.has_stolen_job = se.has_stolen_job;
-        site.join_counter_offset = jc_offset;
-        jc_offset += plan.domains[site.parent_domain_id].capacity;
-        site.child_heads_offset = ch_offset;
-        ch_offset += static_cast<uint32_t>(se.jobs.size());
+        site.join_counter_offset = coro_reserve_slots(
+            jc_offset, plan.domains[site.parent_domain_id].capacity);
+        site.child_heads_offset = coro_reserve_slots(ch_offset, se.jobs.size());
         site.child_domains.reserve(se.jobs.size());
         for (const auto &jg : se.jobs) {
             site.child_domains.emplace_back(static_cast<uint32_t>(jg.child_domain_id));
@@ -381,6 +386,8 @@ FusedCoroPlan build_fused_coro_plan(
     }
 
     // Reserve one extra tail slot for domain-0's on-demand GPU free-slot pop head.
+    LUISA_ASSERT(plan.queues.size() < std::numeric_limits<uint32_t>::max(),
+                 "Fused queue tail count exceeds the device index range.");
     plan.d0_free_head_tail_index = static_cast<uint32_t>(plan.queues.size());
     plan.total_tail_slots = plan.d0_free_head_tail_index + 1u;
 

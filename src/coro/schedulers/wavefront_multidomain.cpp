@@ -1,6 +1,8 @@
 #include <luisa/coro/schedulers/detail/wavefront_multidomain.h>
 #include <luisa/coro/schedulers/wavefront.h>
 
+#include <luisa/coro/schedulers/detail/queue_layout.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <luisa/core/logging.h>
@@ -28,20 +30,19 @@ WavefrontSideQueueInfo &md_add_side_queue(
     size_t owner_index) noexcept {
     const auto &dom = plan.domains[dom_id];
     const uint32_t cap = dom.capacity;
-    const uint32_t rcap = 2u * cap;
+    // Only a running continuation reads and directly re-enqueues
+    // its own slots. Extensions first gather a separate index list.
+    const auto rcap = coro_ring_slots(cap, kind == WavefrontSideQueueInfo::Kind::node);
     const uint32_t qid = static_cast<uint32_t>(plan.side_queues.size());
     auto &q = plan.side_queues.emplace_back(WavefrontSideQueueInfo{
         .kind = kind,
         .domain_id = dom_id,
         .depth = dom.depth,
         .capacity = cap,
-        .ring_base = plan.side_ring_size,
+        .ring_base = coro_reserve_slots(plan.side_ring_size, rcap),
         .ring_cap = rcap,
         .tail_index = qid,
         .owner_index = owner_index});
-    LUISA_ASSERT(plan.side_ring_size <= std::numeric_limits<uint32_t>::max() - rcap,
-                 "Wavefront multi-domain side ring buffer capacity overflow.");
-    plan.side_ring_size += rcap;
     return q;
 }
 
@@ -492,10 +493,9 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
         site.join_token = se.join_token ? static_cast<uint32_t>(*se.join_token) : 0u;
         site.has_stolen_job = se.has_stolen_job;
 
-        site.join_counter_offset = jc_offset;
-        jc_offset += plan.domains[site.parent_domain_id].capacity;
-        site.child_heads_offset = ch_offset;
-        ch_offset += static_cast<uint32_t>(se.jobs.size());
+        site.join_counter_offset = coro_reserve_slots(
+            jc_offset, plan.domains[site.parent_domain_id].capacity);
+        site.child_heads_offset = coro_reserve_slots(ch_offset, se.jobs.size());
         site.child_domains.reserve(se.jobs.size());
         for (const auto &jg : se.jobs) {
             site.child_domains.emplace_back(static_cast<uint32_t>(jg.child_domain_id));
