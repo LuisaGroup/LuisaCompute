@@ -15,6 +15,69 @@ using namespace boost::ut;
 using namespace boost::ut::literals;
 
 void test_join_pressure(Device &device, Stream &stream) {
+    "unified_wavefront_batches_without_child_domains"_test = [&] {
+        const auto caps = device.query<DeviceExecutionInfo>();
+        constexpr uint capacity = 1024u;
+        constexpr uint lanes = 3u * capacity + 37u;
+        auto out = device.create_buffer<uint>(lanes);
+        auto visits = device.create_buffer<uint>(lanes);
+        luisa::vector<uint> got(lanes), observed(lanes), zero(lanes);
+        // The three independent routes share a producer and later converge.
+        // No task domain or side ring is needed for the snapshot.
+        Coroutine<void(Buffer<uint>, Buffer<uint>)> paths =
+            [](BufferUInt dst, BufferUInt seen) {
+                UInt id = dispatch_x();
+                UInt value = id;
+                UInt turn = 0u;
+                $while (turn < 1u + id % 3u) {
+                    $switch ((id + turn) % 3u) {
+                        $case (0u) { $suspend("first"); value += 1u; };
+                        $case (1u) { $suspend("second"); value += 2u; };
+                        $default { $suspend("third"); value += 3u; };
+                    };
+                    seen.atomic(id).fetch_add(1u);
+                    $suspend("common");
+                    turn += 1u;
+                };
+                dst.write(id, value);
+            };
+        expect(paths.graph().spawn_edges().empty()) << fatal;
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = capacity;
+        cfg.report_stats = true;
+        cfg.largest_continuation_first = true;
+        cfg.incremental_continuation_counts = true;
+        cfg.fused_continuation_counts = true;
+        cfg.frame_buffer_compaction = true;
+        WavefrontCoroScheduler scheduler{device, paths, cfg};
+        expect(scheduler.planned_device_memory_usage() == scheduler.device_memory_usage());
+        for (bool enabled : {false, true}) {
+            luisa::test::coro_test::ScopedEnvVar batching{
+                "LUISA_CORO_WAVEFRONT_BATCH_QUEUES", enabled ? "1" : "0"};
+            luisa::test::coro_test::ScopedEnvVar verify{
+                "LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", nullptr};
+            stream << out.copy_from(zero.data()) << visits.copy_from(zero.data());
+            stream << scheduler(out, visits).dispatch(lanes);
+            stream << out.copy_to(got.data()) << visits.copy_to(observed.data()) << synchronize();
+            for (uint id = 0u; id < lanes; ++id) {
+                uint expected = id;
+                const uint rounds = 1u + id % 3u;
+                for (uint turn = 0u; turn < rounds; ++turn) {
+                    expected += 1u + (id + turn) % 3u;
+                }
+                expect(got[id] == expected) << id;
+                expect(observed[id] == rounds) << id;
+            }
+            const auto &stats = scheduler.last_dispatch_stats();
+            expect(stats.generated_count == lanes);
+            expect((stats.shared_gather_count != 0u) == enabled);
+            expect(stats.merged_gather_count >= stats.shared_gather_count);
+            expect(stats.merged_admission_count == 0u);
+            expect((stats.count_readback_batches != 0u) ==
+                   (enabled && caps && caps->stream_signal_event_cmd));
+        }
+    };
+
     "wavefront_join_pressure_across_sites"_test = [&] {
         luisa::test::coro_test::ScopedEnvVar batch_enabled{
             "LUISA_CORO_WAVEFRONT_BATCH_QUEUES", "1"};

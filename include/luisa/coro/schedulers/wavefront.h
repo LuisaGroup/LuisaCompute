@@ -2173,7 +2173,7 @@ private:
         if (_config.incremental_continuation_counts) {
             if (device.compute_warp_size() == 32u) {
                 _gather_selected_4x = true;
-                if (_md_plan.has_spawn && _config.largest_continuation_first &&
+                if (nc >= 3u && _config.largest_continuation_first &&
                     _config.fused_continuation_counts) {
                     // Each warp reads its frame tokens once. A zero token in
                     // the selector is unused, never a request for free slots.
@@ -3721,7 +3721,10 @@ private:
         // host callback dependencies and for the diagnostic reference paths.
         TimelineEvent counts_ready;
         uint64_t count_epoch = 0u;
-        if (_md_plan.has_spawn && side_rt.batch_group_entries && _auxiliary_work.empty()) {
+        // Domain extraction may fold all children into the parent. The
+        // same count snapshot and completion event still cover root work.
+        const bool batch_snapshot = side_rt.batch_group_entries && _auxiliary_work.empty();
+        if (batch_snapshot) {
             auto caps = _device->query<DeviceExecutionInfo>();
             if (caps && caps->stream_signal_event_cmd) {
                 counts_ready = _device->create_timeline_event();
@@ -6534,7 +6537,7 @@ private:
                     // Sorted and extension queues own their own ordering or
                     // gather, so keep the original policy for mixed batches.
                     const bool shared_scan =
-                        _md_plan.has_spawn && side_rt.batch_group_entries &&
+                        batch_snapshot &&
                         batch.size() >= 2u && batch.size() <= gather_width &&
                         std::all_of(batch.begin(), batch.end(), [&](size_t q) noexcept {
                             return q < nc && (!_has_block_local_sort || !_block_local_sort_at[q]);
@@ -7487,6 +7490,9 @@ private:
                            _last_dispatch_stats.grouped_parent_count,
                            _last_dispatch_stats.grouped_entry_dispatches,
                            _last_dispatch_stats.scheduler_sync_count);
+            }
+            if (_md_plan.has_spawn || _last_dispatch_stats.count_readback_batches != 0u ||
+                _last_dispatch_stats.shared_gather_count != 0u) {
                 LUISA_INFO("Wavefront batches: readbacks={} ready={} gathers={} "
                            "merged_queues={} merged_admissions={}",
                            _last_dispatch_stats.count_readback_batches,
