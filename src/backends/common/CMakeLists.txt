@@ -411,7 +411,7 @@ if (LUISA_COMPUTE_ENABLE_CUDA OR
     add_subdirectory(rtx)
 endif ()
 
-if (LUISA_COMPUTE_ENABLE_VULKAN)
+if (LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN)
     add_subdirectory(spirv)
 endif ()
 if (LUISA_COMPUTE_ENABLE_VULKAN AND

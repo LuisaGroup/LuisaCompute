@@ -646,6 +646,7 @@ target_link_libraries(luisa-compute-ext INTERFACE luisa-compute-ext-stb-interfac
           stb/stb/stb_image_write.h
           HEADER_DESTINATION stb)
 
+if (LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN)
 # glslang
 # Vulkan's backend-private compute kernels are compiled to SPIR-V during the
 # build. Use the bundled, version-pinned glslang executable so those artifacts
@@ -668,11 +669,10 @@ add_subdirectory(glslang)
 set(BUILD_SHARED_LIBS ${_luisa_glslang_build_shared_libs})
 unset(_luisa_glslang_build_shared_libs)
 set_target_properties(glslang PROPERTIES POSITION_INDEPENDENT_CODE ON)
-# glslang's package payload.
-# `glslang` must be part of the export set because the static luisa-compute-spirv
-# library links it with a PUBLIC (interface) dependency. Its private sibling
-# libraries are static too, so their code is included in the Vulkan module and
-# standalone executables rather than installed as separate runtime libraries.
+# glslang's package payload (exported only when LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN
+# is ON). Its private sibling libraries are static too, so their code is linked
+# into consumers rather than installed as separate runtime libraries.
+# Note: luisa-compute-spirv itself is currently a build-tree static library.
 install(TARGETS glslang EXPORT LuisaComputeTargets
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
@@ -702,12 +702,13 @@ if (TARGET glslang AND LUISA_VSTL)
         endif ()
         set_property(TARGET glslang PROPERTY CXX_STANDARD 20)
 endif ()
+endif ()
 
 if (SKBUILD OR LUISA_COMPUTE_FORCE_PYTHON_BINDINGS)
     add_subdirectory(pybind11)
 endif ()
 
-if (LUISA_COMPUTE_ENABLE_VULKAN)
+if (LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN)
 # SPIRV-Tools
 #
 # NOTE: src/ext/spirv-headers and src/ext/SPIRV-Tools are a pinned PAIR.

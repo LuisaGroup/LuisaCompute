@@ -483,10 +483,14 @@ if (TARGET luisa-compute-ext-llvm-downgrade)
         set_tests_properties(${_target} PROPERTIES LABELS "unit;unit_ext;unit_llvm")
     endforeach ()
 endif ()
-luisa_compute_add_test(test_glslang_spirv unit/ext/test_glslang_spirv.cpp LABELS "unit;unit_ext")
-# glslang is linked explicitly: the old luisa-compute-ext INTERFACE edge that
-# leaked it into every compute consumer is gone (see src/ext/CMakeLists.txt).
-target_link_libraries(test_glslang_spirv PRIVATE glslang glslang-default-resource-limits)
+if (LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN
+        AND TARGET glslang
+        AND TARGET glslang-default-resource-limits)
+    luisa_compute_add_test(test_glslang_spirv unit/ext/test_glslang_spirv.cpp LABELS "unit;unit_ext")
+    # glslang is linked explicitly: the old luisa-compute-ext INTERFACE edge that
+    # leaked it into every compute consumer is gone (see src/ext/CMakeLists.txt).
+    target_link_libraries(test_glslang_spirv PRIVATE glslang glslang-default-resource-limits)
+endif ()
 if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
     luisa_compute_add_test(test_dxil_builder unit/ext/test_dxil_builder.cpp LABELS "unit;unit_ext")
     target_link_libraries(test_dxil_builder PRIVATE luisa-compute-ext-dxil-builder)
@@ -495,9 +499,13 @@ if (LUISA_COMPUTE_ENABLE_DXIL_BUILDER)
         target_link_libraries(test_dxil_xir_dialect PRIVATE luisa-compute-dxil-codegen)
     endif ()
 endif ()
-luisa_compute_add_test(test_native_shader_reflection unit/ext/test_native_shader_reflection.cpp LABELS "unit;unit_ext")
-target_include_directories(test_native_shader_reflection PRIVATE ../backends/common)
-target_link_libraries(test_native_shader_reflection PRIVATE glslang glslang-default-resource-limits)
+if (LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN
+        AND TARGET glslang
+        AND TARGET glslang-default-resource-limits)
+    luisa_compute_add_test(test_native_shader_reflection unit/ext/test_native_shader_reflection.cpp LABELS "unit;unit_ext")
+    target_include_directories(test_native_shader_reflection PRIVATE ../backends/common)
+    target_link_libraries(test_native_shader_reflection PRIVATE glslang glslang-default-resource-limits)
+endif ()
 luisa_compute_add_test(test_native_shader_command unit/ext/test_native_shader_command.cpp LABELS "unit;unit_ext")
 luisa_compute_add_test(test_native_shader_cuda_reflection unit/ext/test_native_shader_cuda_reflection.cpp LABELS "unit;unit_ext")
 target_include_directories(test_native_shader_cuda_reflection PRIVATE ../backends/cuda)
@@ -568,7 +576,9 @@ luisa_compute_add_test(benchmark_command_reorder_host benchmark/benchmark_comman
 # Plan P2.2: the benchmark includes VulkanDeviceConfigExt for its
 # `--descriptor-update-template` A/B switch, so it needs the vendored Vulkan
 # headers from Volk (no system SDK).
-  target_link_libraries(benchmark_command_reorder_host PRIVATE luisa-compute-ext-volk)
+if (TARGET luisa-compute-ext-volk)
+    target_link_libraries(benchmark_command_reorder_host PRIVATE luisa-compute-ext-volk)
+endif ()
   # Host/device synchronization benchmark: handoff, back-to-back submit and
   # long-kernel waits, reported as wall time plus process CPU time so the
   # timeline-semaphore spin budgets (LUISA_VK_WAIT_SPIN_US,
@@ -1097,7 +1107,7 @@ if (TARGET luisa-compute-spirv)
     target_link_libraries(test_spirv_ray_culling PRIVATE luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_xir_dialect unit/ext/test_spirv_xir_dialect.cpp LABELS "unit;unit_ext;spirv")
     target_link_libraries(test_spirv_xir_dialect PRIVATE luisa-compute-spirv)
-    if (LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV AND TARGET luisa-compute-shader-abi)
+    if (TARGET luisa-compute-shader-abi)
     luisa_compute_add_test(test_spirv_xir_raster unit/ext/test_spirv_xir_raster.cpp LABELS "unit;unit_ext;spirv;xir;raster")
     target_link_libraries(test_spirv_xir_raster PRIVATE luisa-compute-spirv luisa-compute-shader-abi)
     add_test(NAME test_spirv_xir_raster_o0 COMMAND test_spirv_xir_raster)
@@ -1150,10 +1160,8 @@ if (TARGET luisa-compute-spirv)
     target_link_libraries(test_spirv_raw_float_constants PRIVATE luisa-compute-spirv)
     luisa_compute_add_test(test_spirv_integer_numeric_boundaries unit/ext/test_spirv_integer_numeric_boundaries.cpp LABELS "unit;unit_ext;spirv")
     target_link_libraries(test_spirv_integer_numeric_boundaries PRIVATE luisa-compute-spirv)
-    if (LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV)
-        luisa_compute_add_test(test_spirv_bindless_xir_usage unit/ext/test_spirv_bindless_xir_usage.cpp LABELS "unit;unit_ext;spirv")
-        target_link_libraries(test_spirv_bindless_xir_usage PRIVATE luisa-compute-spirv)
-    endif ()
+    luisa_compute_add_test(test_spirv_bindless_xir_usage unit/ext/test_spirv_bindless_xir_usage.cpp LABELS "unit;unit_ext;spirv")
+    target_link_libraries(test_spirv_bindless_xir_usage PRIVATE luisa-compute-spirv)
 endif ()
 if (TARGET luisa-compute-spirv-llvm)
     luisa_compute_add_test(test_spirv_llvm_facade unit/ext/test_spirv_llvm_facade.cpp LABELS "unit;unit_ext;spirv;spirv_llvm")
@@ -2953,8 +2961,10 @@ target_include_directories(test_cuda_kernel_entry_name PRIVATE ../backends/cuda)
 luisa_compute_add_test(test_shader_artifact_manifest unit/ext/test_shader_artifact_manifest.cpp LABELS "unit;unit_ext")
 target_include_directories(test_shader_artifact_manifest PRIVATE ../backends/common)
 luisa_compute_add_test(test_debug_capture_contract unit/ext/test_debug_capture_contract.cpp LABELS "unit;unit_ext")
-luisa_compute_add_test(test_vk_debug_labels unit/ext/test_vk_debug_labels.cpp LABELS "unit;unit_ext")
-target_include_directories(test_vk_debug_labels PRIVATE ../backends/vk)
-target_link_libraries(test_vk_debug_labels PRIVATE luisa-compute-ext-volk)
+if (TARGET luisa-compute-ext-volk)
+    luisa_compute_add_test(test_vk_debug_labels unit/ext/test_vk_debug_labels.cpp LABELS "unit;unit_ext")
+    target_include_directories(test_vk_debug_labels PRIVATE ../backends/vk)
+    target_link_libraries(test_vk_debug_labels PRIVATE luisa-compute-ext-volk)
+endif ()
 # benchmark_kernel_profile is a GPU harness, not CTest-registered.
 luisa_compute_add_test(benchmark_kernel_profile benchmark/benchmark_kernel_profile.cpp)

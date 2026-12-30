@@ -1,6 +1,14 @@
 table.insert(_config_rules, "lc-rename-ext")
 local rename_rule_idx = table.getn(_config_rules)
-includes("volk", "stb")
+includes("stb")
+
+local need_volk = has_config("lc_vk_backend") or
+                  has_config("lc_cuda_backend") or
+                  has_config("lc_fallback_backend")
+
+if need_volk then
+    includes("volk")
+end
 target("btree")
 set_kind("headeronly")
 add_includedirs("BTree/include", {public = true})
@@ -12,13 +20,22 @@ includes("EASTL")
 -- Every Vulkan build compiles its backend-private kernels to SPIR-V at build
 -- time. Native user-shader codegen is optional, but glslang and SPIRV-Tools
 -- are not: the builtins must never fall back to runtime DXC compilation.
-local need_vulkan_spirv_tools = has_config("lc_vk_backend")
-if need_vulkan_spirv_tools then
+local need_spirv_codegen =
+    has_config("lc_enable_spirv_codegen") and
+    has_config("lc_enable_xir")
+
+local need_vulkan_spirv_tools =
+    has_config("lc_vk_backend")
+
+if need_vulkan_spirv_tools or need_spirv_codegen then
     includes("glslang")
-    target("lc-glslang")
-    add_defines("ENABLE_HLSL", {public = true})
-    add_files("glslang/glslang/HLSL/*.cpp")
-    target_end()
+
+    if need_vulkan_spirv_tools then
+        target("lc-glslang")
+        add_defines("ENABLE_HLSL", {public = true})
+        add_files("glslang/glslang/HLSL/*.cpp")
+        target_end()
+    end
 end
 
 if not has_config("lc_spdlog_use_xrepo") then
@@ -53,10 +70,16 @@ end
 -- The HLSL validation test compiles DXC output to SPIR-V and validates it with
 -- SPIRV-Tools even when neither of the optional Vulkan SPIR-V code generators
 -- is enabled. Keep that test dependency aligned with src/tests/xmake.lua.
-local need_spv_tools = need_vulkan_spirv_tools or
-                       (has_config("lc_enable_tests") and
-                        (has_config("lc_vk_backend") or
-                         has_config("lc_dx_backend")))
+local need_legacy_hlsl_tests =
+    has_config("lc_enable_tests") and
+    not has_config("lc_enable_xir") and
+    (has_config("lc_vk_backend") or
+     has_config("lc_dx_backend"))
+
+local need_spv_tools =
+    need_vulkan_spirv_tools or
+    need_spirv_codegen or
+    need_legacy_hlsl_tests
 if need_spv_tools then
     -- NOTE: spirv-headers and SPIRV-Tools are a pinned pair: SPIRV-Tools turns
     -- every operand kind in spirv.core.grammar.json into an SPV_OPERAND_TYPE_*
