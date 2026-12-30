@@ -2092,7 +2092,13 @@ endif()
 luisa_compute_add_test(test_coro_spawn_lowering unit/coro/test_coro_spawn_lowering.cpp)
 target_sources(test_coro_spawn_lowering PRIVATE
         unit/coro/test_coro_spawn_desugar.cpp
-        unit/coro/test_coro_await_lvalues.cpp)
+        unit/coro/test_coro_await_lvalues.cpp
+        unit/coro/test_coro_await_projections.cpp
+        # Exercise the internal projection planner on native XIR without
+        # adding implementation-only symbols to the coroutine DLL API.
+        ../coro/coro_spawn_analysis.cpp)
+target_include_directories(test_coro_spawn_lowering PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../coro)
 target_compile_options(test_coro_spawn_lowering PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(_spawn_lower_backend IN ITEMS fallback vk)

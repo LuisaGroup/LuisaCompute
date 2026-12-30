@@ -33,8 +33,114 @@ static bool continuation_reads_lane(Function fn) {
     return false;
 }
 
+void test_await_projections();
+
 void test_await_lvalues(Device &device, Stream &stream) {
+    test_await_projections();
     using luisa::test::coro_test::ScopedEnvVar;
+
+    "await_capture_only_spills_values_live_across_the_group"_test = [&] {
+        constexpr uint count = 73u;
+        for (uint mode = 0u; mode < 7u; ++mode) {
+            const bool after = mode != 0u && mode != 5u;
+            const bool needs_old = mode == 2u || mode == 3u || mode == 5u;
+            Coroutine<void(Buffer<uint>)> task = [=](BufferUInt out) {
+                UInt lane = dispatch_id().x;
+                UInt result = 0u;
+                $for (i, 0u, 3u) {
+                    // The next loop resets this local before any use. A load
+                    // inside the next activation cannot keep this one live.
+                    result = 11u + i;
+                    $await {
+                        $async("peer") { $suspend("peer_step"); };
+                        $async("writer") {
+                            $suspend("before_set");
+                            if (mode == 2u || mode == 5u) {
+                                $if ((lane & 1u) != 0u) { result = lane + i; };
+                            } else if (mode == 3u) {
+                                result += lane;
+                            } else if (mode == 4u) {
+                                $if ((lane & 1u) != 0u) { result = lane + i; }
+                                $else { result = i + 5u; };
+                            } else {
+                                result = lane + i;
+                            }
+                            $suspend("after_set");
+                            if (mode != 2u) { out.atomic(lane).fetch_add(result); }
+                        };
+                    };
+                    if (after) {
+                        if (mode == 6u) {
+                            $if ((lane & 1u) != 0u) { result = 1u; };
+                        }
+                        out.atomic(lane).fetch_add(result);
+                    }
+                };
+            };
+            const auto &graph = task.graph();
+            expect(graph.spawn_edge_count() == 1u) << fatal;
+            const auto &child = graph.spawn_edge(0u).jobs.front();
+            expect(child.seed_mappings.size() == size_t(needs_old)) << mode;
+            expect(graph.join_edge(0u).writeback_mappings.size() == size_t(after)) << mode;
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 11u;
+            cfg.child_frame_capacity = 3u;
+            WavefrontCoroScheduler wave{device, task, cfg};
+            auto out = device.create_buffer<uint>(count);
+            luisa::vector<uint> values(count, 0u);
+            stream << out.copy_from(values.data());
+            stream << wave(out).dispatch(count);
+            stream << out.copy_to(values.data()) << synchronize();
+            for (uint lane = 0; lane < count; ++lane) {
+                auto expected = 0u;
+                for (uint i = 0; i < 3; ++i) {
+                    auto value = lane + i;
+                    if ((mode == 2u || mode == 5u) && !(lane & 1u)) { value = 11u + i; }
+                    if (mode == 3u) { value += 11u; }
+                    if (mode == 4u && !(lane & 1u)) { value = 5u + i; }
+                    if (mode != 2u) { expected += value; }
+                    if (after) { expected += mode == 6u && (lane & 1u) ? 1u : value; }
+                }
+                expect(values[lane] == expected) << mode << lane;
+            }
+        }
+    };
+
+    "await_single_task_preserves_the_storage_of_an_aliased_projection"_test = [&] {
+        constexpr uint count = 47u;
+        for (auto suspend : {false, true}) {
+            Callable<void(uint2 &, uint &, uint &, uint)> update =
+                [suspend](UInt2 &value, UInt &element, UInt &result, UInt lane) {
+                    $await {
+                        $async("update_projection") {
+                            value = make_uint2(lane + 10u, lane + 20u);
+                            if (suspend) { $suspend("read_projection"); }
+                            result = element;
+                        };
+                    };
+                };
+            Coroutine<void(Buffer<uint>)> task = [&](BufferUInt output) {
+                UInt lane = dispatch_x();
+                UInt2 pair = make_uint2(lane + 1u, lane + 2u);
+                UInt seen = 0u;
+                update(pair, pair[lane & 1u], seen, lane);
+                output.write(lane, pair.x + 128u * pair.y + 16384u * seen);
+            };
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 11u;
+            cfg.child_frame_capacity = 3u;
+            WavefrontCoroScheduler wave{device, task, cfg};
+            auto out = device.create_buffer<uint>(count);
+            luisa::vector<uint> values(count, 0u);
+            stream << wave(out).dispatch(count);
+            stream << out.copy_to(values.data()) << synchronize();
+            for (uint i = 0u; i < count; ++i) {
+                auto expected = (i + 10u) + 128u * (i + 20u) +
+                                16384u * (i + ((i & 1u) ? 20u : 10u));
+                expect(values[i] == expected) << i;
+            }
+        }
+    };
 
     "await_shared_alloca_serializes_only_overlapping_components"_test = [&] {
         ScopedEnvVar verify{"LUISA_CORO_VERIFY_DENSE_DATAFLOW", "1"};

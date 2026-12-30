@@ -88,17 +88,20 @@ struct SpawnSiteDesc {
 struct ResolvedLvalueTarget {
     xir::AllocaInst *alloca{nullptr};
     luisa::vector<uint32_t> path;
+    bool exact{true};
 };
 
 [[nodiscard]] ResolvedLvalueTarget resolve_lvalue_target(xir::Value *val) noexcept;
 
 struct CaptureLeafAccess {
-    // Any nonzero bit requires a seed. Only matching bits indicate the
+    // Nonzero bits indicate possible reads. Only matching bits indicate the
     // same kind of materialization in different tasks.
     static constexpr uint8_t projected = 1u;
     static constexpr uint8_t indexed = 2u;
     luisa::vector<uint8_t> read_leaves;
     luisa::vector<uint8_t> write_leaves;
+    luisa::vector<uint8_t> seed;
+    luisa::vector<uint8_t> publish;
 };
 
 void analyze_job_capture_accesses(
@@ -113,16 +116,12 @@ void analyze_job_capture_accesses(
     luisa::span<const luisa::vector<CaptureLeafAccess>> access,
     bool fuse_tasks) noexcept;
 
-struct PostSpawnUsage {
-    luisa::unordered_map<const xir::AllocaInst *, luisa::vector<uint8_t>> leaf_used_after;
-};
-
-[[nodiscard]] PostSpawnUsage analyze_post_spawn_usage(
-    xir::FunctionDefinition *parent_def,
-    xir::BasicBlock *continuation,
-    luisa::span<const SpawnCaptureDesc> captures,
-    luisa::span<xir::Value *const> parent_operands,
-    luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves) noexcept;
+// Compute initial values and live-out values only after conflicting
+// accesses have been grouped. Preserve the unpruned hazard masks above.
+void plan_task_transfers(
+    xir::FunctionDefinition *parent_def, const SpawnSiteDesc &site,
+    size_t first_child, luisa::span<const luisa::vector<ScalarLeafDesc>> leaves,
+    luisa::span<luisa::vector<CaptureLeafAccess>> accesses) noexcept;
 
 struct XIRModuleCloneContext {
     xir::Module *src_module{nullptr};

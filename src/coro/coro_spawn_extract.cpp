@@ -288,9 +288,6 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         const size_t site_idx = next_site_global_id++;
         auto &site_out = result.sites.emplace_back();
         site_out.site_index = site_idx;
-        auto post_usage = analyze_post_spawn_usage(
-            def, after_spawn_bb, site_desc.captures, parent_ops, capture_leaves);
-
         // Every launched task arrives at this parent lane's join. Post-group
         // liveness only prunes unused scalar writebacks. In particular, two
         // different XIR resources may be overlapping views of the same buffer.
@@ -316,6 +313,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         }
 
         const size_t first_child_idx = steal_first ? 1u : 0u;
+        plan_task_transfers(def, site_desc, first_child_idx, capture_leaves, job_accesses);
         const luisa::string site_label = luisa::format("spawn{}", site_idx);
         auto make_job_label = [&](size_t raw_idx, luisa::string_view job_name) noexcept -> luisa::string {
             if (!job_name.empty()) {
@@ -363,34 +361,25 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                         logical_name.append(luisa::format(".{}", ch));
                     }
 
-                    bool used_after = false;
-                    if (w) {
-                        used_after = true;
-                        if (auto *alloca = resolve_lvalue_target(parent_ops[cap_idx]).alloca;
-                            alloca && alloca == parent_ops[cap_idx]) {
-                            auto it = post_usage.leaf_used_after.find(alloca);
-                            used_after = (it != post_usage.leaf_used_after.end() && it->second[li] != 0u);
-                        }
-                        if (used_after) {
-                            pls.needed_as_writeback = true;
-                            LUISA_ASSERT(pls.wb_alloca == nullptr,
-                                         "Uncoalesced shared task result '{}'.", logical_name);
-                            pls.wb_alloca = create_dedicated_alloca(
-                                def, leaf.carrier_type,
-                                luisa::format("__spawn_{}_wb_{}_{}", site_idx, cap_idx, li));
-                            jp.writeback_bindings.emplace_back(LoweredFieldBinding{
-                                .capture_index = cap_idx,
-                                .leaf_index = li,
-                                .parent_alloca = pls.wb_alloca,
-                                .logical_name = logical_name,
-                                .logical_type = leaf.logical_type,
-                                .carrier_type = leaf.carrier_type,
-                                .widened_bool = leaf.widened_bool,
-                                .access_chain = leaf.access_chain});
-                        }
+                    if (w && acc.publish[li]) {
+                        pls.needed_as_writeback = true;
+                        LUISA_ASSERT(pls.wb_alloca == nullptr,
+                                     "Uncoalesced shared task result '{}'.", logical_name);
+                        pls.wb_alloca = create_dedicated_alloca(
+                            def, leaf.carrier_type,
+                            luisa::format("__spawn_{}_wb_{}_{}", site_idx, cap_idx, li));
+                        jp.writeback_bindings.emplace_back(LoweredFieldBinding{
+                            .capture_index = cap_idx,
+                            .leaf_index = li,
+                            .parent_alloca = pls.wb_alloca,
+                            .logical_name = logical_name,
+                            .logical_type = leaf.logical_type,
+                            .carrier_type = leaf.carrier_type,
+                            .widened_bool = leaf.widened_bool,
+                            .access_chain = leaf.access_chain});
                     }
 
-                    if (r || used_after) {
+                    if (w ? acc.seed[li] != 0u : r) {
                         pls.needed_as_input = true;
                         if (pls.in_alloca == nullptr) {
                             pls.in_alloca = create_dedicated_alloca(

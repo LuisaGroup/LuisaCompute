@@ -256,21 +256,45 @@ xir::Value *decode_carrier_to_leaf(
     return b.call(Type::of<bool>(), xir::ArithmeticOp::BINARY_NOT_EQUAL, {carrier_val, zero});
 }
 
+namespace {
+
+// A value can survive a suspension even though the resume block is not
+// an operand of the suspend terminator. Use the same edges for the region
+// traversal and for demand on the values entering each task.
+class TaskControlFlow {
+private:
+    luisa::unordered_map<uint32_t, xir::BasicBlock *> _resume;
+
+public:
+    explicit TaskControlFlow(xir::FunctionDefinition *def) noexcept {
+        for (auto *bb : def->basic_blocks()) {
+            for (auto *inst : bb->instructions()) {
+                if (inst->isa<xir::CoroResumeInst>()) {
+                    _resume.emplace(static_cast<xir::CoroResumeInst *>(inst)->token(), bb);
+                }
+            }
+        }
+    }
+
+    template<typename Visit>
+    void successors(xir::BasicBlock *bb, Visit &&visit) const noexcept {
+        if (!bb->is_terminated()) { return; }
+        bb->traverse_successors(true, [&](xir::BasicBlock *next) { visit(next); });
+        if (bb->terminator()->isa<xir::CoroSuspendInst>()) {
+            auto token = static_cast<xir::CoroSuspendInst *>(bb->terminator())->token();
+            if (auto it = _resume.find(token); it != _resume.end()) { visit(it->second); }
+        }
+    }
+};
+
+}// namespace
+
 luisa::vector<xir::BasicBlock *> collect_all_blocks_rpo(
     xir::FunctionDefinition *def) noexcept {
     luisa::vector<xir::BasicBlock *> post_order;
     if (def == nullptr || def->body_block() == nullptr) { return post_order; }
 
-    luisa::unordered_map<uint32_t, xir::BasicBlock *> resume_blocks;
-    for (auto *bb : def->basic_blocks()) {
-        for (auto *inst : bb->instructions()) {
-            if (inst->isa<xir::CoroResumeInst>()) {
-                resume_blocks.emplace(static_cast<xir::CoroResumeInst *>(inst)->token(), bb);
-                break;
-            }
-        }
-    }
-
+    TaskControlFlow cfg{def};
     luisa::unordered_set<xir::BasicBlock *> visited;
     struct Frame {
         xir::BasicBlock *bb{nullptr};
@@ -282,15 +306,7 @@ luisa::vector<xir::BasicBlock *> collect_all_blocks_rpo(
         luisa::vector<Frame> stack;
         auto gather_succs = [&](xir::BasicBlock *bb) noexcept {
             luisa::vector<xir::BasicBlock *> succs;
-            bb->traverse_successors(true, [&](xir::BasicBlock *s) noexcept {
-                if (s != nullptr) { succs.emplace_back(s); }
-            });
-            if (bb->is_terminated() && bb->terminator()->isa<xir::CoroSuspendInst>()) {
-                auto tok = static_cast<xir::CoroSuspendInst *>(bb->terminator())->token();
-                if (auto it = resume_blocks.find(tok); it != resume_blocks.end()) {
-                    succs.emplace_back(it->second);
-                }
-            }
+            cfg.successors(bb, [&](xir::BasicBlock *s) { succs.emplace_back(s); });
             return succs;
         };
         stack.emplace_back(Frame{start, gather_succs(start), 0u});
@@ -333,7 +349,10 @@ ResolvedLvalueTarget resolve_lvalue_target(xir::Value *val) noexcept {
         for (size_t i = 0u; i < gep->index_count(); ++i) {
             uint64_t idx = 0u;
             if (!xir::try_decode_constant_nonnegative_integer(gep->index(i), idx) ||
-                idx > std::numeric_limits<uint32_t>::max()) { return res; }
+                idx > std::numeric_limits<uint32_t>::max()) {
+                res.exact = false;
+                return res;
+            }
             res.path.emplace_back(static_cast<uint32_t>(idx));
         }
     }
@@ -591,7 +610,9 @@ bool coalesce_tasks(
     luisa::span<const luisa::vector<CaptureLeafAccess>> access,
     bool fuse_tasks) noexcept {
     const auto n = site.jobs.size();
-    if (n < 2u) { return false; }
+    // Even one child can capture a local and a second view of it.
+    // Independent child slots would break their aliasing relationship.
+    if (n == 0u) { return false; }
     luisa::vector<size_t> groups(n);
     for (size_t i = 0; i < n; ++i) { groups[i] = i; }
     auto combine = [&](size_t a, size_t b) noexcept {
@@ -649,7 +670,7 @@ bool coalesce_tasks(
         if (keep_in_parent) { break; }
         peers.emplace_back(Projection{std::move(target), writes});
     }
-    if (keep_in_parent || (fuse_tasks && share_wide_inputs(site, leaves, access))) {
+    if (keep_in_parent || (n > 1u && fuse_tasks && share_wide_inputs(site, leaves, access))) {
         std::fill(groups.begin(), groups.end(), 0u);
     }
 
@@ -664,7 +685,7 @@ bool coalesce_tasks(
         next[i] = head;
         head = i;
     }
-    if (components == n) { return false; }
+    if (components == n && !keep_in_parent) { return false; }
     auto *group = site.group;
     auto *merge = group->merge_block();
     xir::XIRBuilder b;
@@ -695,110 +716,132 @@ bool coalesce_tasks(
     return true;
 }
 
-PostSpawnUsage analyze_post_spawn_usage(
-    xir::FunctionDefinition *parent_def,
-    xir::BasicBlock *continuation,
-    luisa::span<const SpawnCaptureDesc> captures,
-    luisa::span<xir::Value *const> parent_operands,
-    luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves) noexcept {
-    PostSpawnUsage usage;
-    if (parent_def == nullptr || continuation == nullptr) { return usage; }
-
-    luisa::unordered_map<const xir::AllocaInst *, luisa::span<const ScalarLeafDesc>> watched_allocas;
-    for (size_t c = 0u; c < captures.size(); ++c) {
-        if (captures[c].is_lvalue && parent_operands[c] != nullptr) {
-            if (auto *alloca = resolve_lvalue_target(parent_operands[c]).alloca; alloca && alloca == parent_operands[c]) {
-                watched_allocas.emplace(alloca, luisa::span{capture_leaves[c]});
-                usage.leaf_used_after[alloca].assign(capture_leaves[c].size(), 0u);
-            }
-        }
-    }
-
-    luisa::unordered_map<uint32_t, xir::BasicBlock *> resume_blocks;
-    for (auto *bb : parent_def->basic_blocks()) {
-        for (auto *inst : bb->instructions()) {
-            if (inst->isa<xir::CoroResumeInst>()) {
-                resume_blocks.emplace(static_cast<xir::CoroResumeInst *>(inst)->token(), bb);
-                break;
-            }
-        }
-    }
-
-    luisa::unordered_set<xir::BasicBlock *> reachable_blocks;
-    luisa::deque<xir::BasicBlock *> work;
-    auto enqueue_block_succs = [&](xir::BasicBlock *bb) noexcept {
-        if (bb == nullptr) { return; }
-        bb->traverse_successors(true, [&](xir::BasicBlock *succ) noexcept {
-            if (succ != nullptr && reachable_blocks.emplace(succ).second) {
-                work.emplace_back(succ);
-            }
-        });
-        if (bb->is_terminated() && bb->terminator()->isa<xir::CoroSuspendInst>()) {
-            auto tok = static_cast<xir::CoroSuspendInst *>(bb->terminator())->token();
-            if (auto it = resume_blocks.find(tok);
-                it != resume_blocks.end() && reachable_blocks.emplace(it->second).second) {
-                work.emplace_back(it->second);
-            }
-        }
+void plan_task_transfers(
+    xir::FunctionDefinition *parent_def, const SpawnSiteDesc &site,
+    size_t first_child, luisa::span<const luisa::vector<ScalarLeafDesc>> leaves,
+    luisa::span<luisa::vector<CaptureLeafAccess>> accesses) noexcept {
+    // Only writable captures can lose their input or their result. A
+    // projected root may alias another view. Keep both transfers unless
+    // the complete local and each store address are known.
+    struct Leaf {
+        size_t capture;
+        size_t field;
     };
-    reachable_blocks.emplace(continuation);
-    work.emplace_back(continuation);
-    while (!work.empty()) {
-        auto *bb = work.front();
-        work.pop_front();
-        enqueue_block_succs(bb);
-    }
-
-    auto scan_instruction = [&](xir::Instruction *inst) noexcept {
-        if (inst == nullptr) { return; }
-        auto mark_alloca_read = [&](xir::Value *ptr) noexcept {
-            auto target = resolve_lvalue_target(ptr);
-            if (target.alloca == nullptr) { return; }
-            auto it = watched_allocas.find(target.alloca);
-            if (it == watched_allocas.end()) { return; }
-            mark_matching_leaves(it->second, target.path, usage.leaf_used_after[target.alloca]);
-        };
-
-        switch (inst->derived_instruction_tag()) {
-            case xir::DerivedInstructionTag::LOAD:
-                mark_alloca_read(static_cast<xir::LoadInst *>(inst)->variable());
-                break;
-            case xir::DerivedInstructionTag::STORE:
-                break;
-            case xir::DerivedInstructionTag::ATOMIC: {
-                auto *at = static_cast<xir::AtomicInst *>(inst);
-                mark_alloca_read(at->base());
-                break;
+    luisa::vector<Leaf> watched;
+    luisa::unordered_map<const xir::AllocaInst *, luisa::vector<size_t>> indices;
+    for (size_t j = first_child; j < site.jobs.size(); ++j) {
+        for (auto c : site.jobs[j].capture_indices) {
+            auto &access = accesses[j][c];
+            access.seed = access.write_leaves;
+            access.publish = access.write_leaves;
+            auto *p = site.captures[c].value;
+            if (!p->isa<xir::AllocaInst>() || !static_cast<xir::AllocaInst *>(p)->is_local()) { continue; }
+            for (size_t i = 0; i < access.write_leaves.size(); ++i) {
+                if (!access.write_leaves[i]) { continue; }
+                indices[static_cast<xir::AllocaInst *>(p)].emplace_back(watched.size());
+                watched.emplace_back(Leaf{c, i});
             }
-            case xir::DerivedInstructionTag::CALL: {
-                auto *call = static_cast<xir::CallInst *>(inst);
-                for (size_t ai = 0u; ai < call->argument_count(); ++ai) {
-                    if (auto *arg = call->argument(ai); arg && arg->is_lvalue()) {
-                        mark_alloca_read(arg);
+        }
+    }
+    if (watched.empty()) { return; }
+
+    // Forward may-reach analysis. Each bit represents one incoming value
+    // that has not yet been read or overwritten. Union at a merge keeps
+    // the old value when a store can be skipped. A constant store removes
+    // only its own subtree. Unknown indices never prove a kill.
+    using Mask = luisa::vector<uint64_t>;
+    auto bit = [](size_t k) noexcept { return uint64_t{1u} << (k % 64u); };
+    auto mask = [&] { return Mask((watched.size() + 63u) / 64u, 0u); };
+    auto *merge = site.group->merge_block();
+    TaskControlFlow cfg{parent_def};
+    auto demand = [&](xir::BasicBlock *entry, Mask initial, const Mask *live_out) noexcept {
+        auto read = mask();
+        luisa::unordered_map<xir::BasicBlock *, Mask> seen;
+        luisa::deque<xir::BasicBlock *> work;
+        seen.emplace(entry, std::move(initial));
+        work.emplace_back(entry);
+        while (!work.empty()) {
+            auto *bb = work.front();
+            work.pop_front();
+            auto pending = seen.at(bb);
+            auto visit = [&](xir::Value *ptr, bool store) noexcept {
+                auto target = resolve_lvalue_target(ptr);
+                auto it = indices.find(target.alloca);
+                if (it == indices.end() || (store && !target.exact)) { return; }
+                for (auto k : it->second) {
+                    auto &word = pending[k / 64u];
+                    if ((word & bit(k)) == 0u) { continue; }
+                    auto [c, f] = watched[k];
+                    auto &&path = leaves[c][f].access_chain;
+                    if (target.path.size() <= path.size() &&
+                        std::equal(target.path.begin(), target.path.end(), path.begin())) {
+                        if (!store) { read[k / 64u] |= bit(k); }
+                        word &= ~bit(k);
                     }
                 }
-                break;
+            };
+            for (auto *inst : bb->instructions()) {
+                if (inst->isa<xir::GEPInst>()) { continue; }
+                if (inst->isa<xir::StoreInst>()) {
+                    visit(static_cast<xir::StoreInst *>(inst)->variable(), true);
+                    continue;
+                }
+                // An atomic, call or extension may observe the previous
+                // contents. Do not infer total assignment through a reference.
+                for (auto *use : inst->operand_uses()) {
+                    if (auto *p = use->value(); p && p->is_lvalue()) { visit(p, false); }
+                }
             }
-            case xir::DerivedInstructionTag::CORO_SUSPEND: {
-                auto *sp = static_cast<xir::CoroSuspendInst *>(inst);
-                for (auto *u : sp->operand_uses()) {
-                    if (auto *v = u->value(); v != nullptr && v->is_lvalue()) {
-                        mark_alloca_read(v);
+            bool any = false;
+            for (size_t i = 0; i < pending.size(); ++i) {
+                pending[i] &= ~read[i];
+                any |= pending[i] != 0u;
+            }
+            if (!any) { continue; }
+            cfg.successors(bb, [&](xir::BasicBlock *next) noexcept {
+                if (live_out && next == merge) {
+                    // A normal exit with no assignment must publish the
+                    // incoming value if the parent will consume it.
+                    for (size_t i = 0; i < read.size(); ++i) { read[i] |= pending[i] & (*live_out)[i]; }
+                    return;
+                }
+                auto [it, added] = seen.try_emplace(next, pending);
+                if (!added) {
+                    for (size_t i = 0; i < pending.size(); ++i) {
+                        added |= (pending[i] & ~it->second[i]) != 0u;
+                        it->second[i] |= pending[i];
                     }
                 }
-                break;
-            }
-            default:
-                break;
+                if (added) { work.emplace_back(next); }
+            });
         }
+        return read;
     };
 
-    for (auto *bb : reachable_blocks) {
-        for (auto *inst : bb->instructions()) {
-            scan_instruction(inst);
+    auto all = mask();
+    for (size_t k = 0; k < watched.size(); ++k) { all[k / 64u] |= bit(k); }
+    auto live = demand(merge, std::move(all), nullptr);
+    for (size_t j = first_child; j < site.jobs.size(); ++j) {
+        auto writes = mask();
+        bool any = false;
+        for (size_t k = 0; k < watched.size(); ++k) {
+            auto [c, f] = watched[k];
+            if (accesses[j][c].write_leaves[f]) {
+                writes[k / 64u] |= bit(k);
+                any = true;
+            }
+        }
+        if (!any) { continue; }
+        auto inputs = demand(site.jobs[j].entry, std::move(writes), &live);
+        for (size_t k = 0; k < watched.size(); ++k) {
+            auto [c, f] = watched[k];
+            auto &access = accesses[j][c];
+            if (access.write_leaves[f]) {
+                access.publish[f] = (live[k / 64u] & bit(k)) != 0u;
+                access.seed[f] = (inputs[k / 64u] & bit(k)) != 0u;
+            }
         }
     }
-    return usage;
 }
 
 void coro_spawn_rematerialize_cross_block_shared_reads(
