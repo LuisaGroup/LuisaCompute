@@ -284,6 +284,12 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                 capture_leaves, job_accesses[m]);
         }
 
+        // A final child has no sibling to overlap. Price the fields that
+        // actually survive to its entry, including private read-modify-write
+        // state, before deciding whether to allocate its own domain.
+        if (num_jobs == 1u) {
+            plan_task_transfers(def, site_desc, 0u, capture_leaves, job_accesses);
+        }
         // Recollect regions after coalescing: formerly shared temporaries
         // may now be local to one component. Do not allocate a site ID yet.
         if (coalesce_tasks(site_desc, capture_leaves, job_accesses, fuse_tasks)) {
@@ -342,7 +348,9 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         }
 
         const size_t first_child_idx = steal_first ? 1u : 0u;
-        plan_task_transfers(def, site_desc, first_child_idx, capture_leaves, job_accesses);
+        if (num_jobs != 1u) {
+            plan_task_transfers(def, site_desc, first_child_idx, capture_leaves, job_accesses);
+        }
         const luisa::string site_label = luisa::format("spawn{}", site_idx);
         auto make_job_label = [&](size_t raw_idx, luisa::string_view job_name) noexcept -> luisa::string {
             if (!job_name.empty()) {
@@ -408,7 +416,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                             .access_chain = leaf.access_chain});
                     }
 
-                    if (w ? acc.seed[li] != 0u : r) {
+                    if (acc.needs_input(li)) {
                         pls.needed_as_input = true;
                         if (pls.in_alloca == nullptr) {
                             pls.in_alloca = input_slot(leaf.carrier_type, cap_idx, li);

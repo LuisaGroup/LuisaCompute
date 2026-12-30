@@ -102,6 +102,10 @@ struct CaptureLeafAccess {
     luisa::vector<uint8_t> write_leaves;
     luisa::vector<uint8_t> seed;
     luisa::vector<uint8_t> publish;
+
+    [[nodiscard]] bool needs_input(size_t leaf) const noexcept {
+        return write_leaves[leaf] ? seed[leaf] != 0u : read_leaves[leaf] != 0u;
+    }
 };
 
 void analyze_job_capture_accesses(

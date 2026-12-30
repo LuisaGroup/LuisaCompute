@@ -862,6 +862,61 @@ void test_await_lvalues(Device &device, Stream &stream) {
         }
     };
 
+    "await_prices_live_mutable_inputs_after_an_inline_prefix"_test = [&] {
+        using Packet = std::array<uint, 36u>;
+        constexpr uint lanes = 23u;
+        auto input = device.create_buffer<Packet>(lanes);
+        auto output = device.create_buffer<uint>(lanes);
+        luisa::vector<Packet> packets(lanes);
+        for (uint i = 0u; i < lanes; ++i) {
+            for (uint k = 0u; k < 36u; ++k) { packets[i][k] = i * 73u + k + 1u; }
+        }
+        stream << input.copy_from(packets.data()) << synchronize();
+        for (uint live : {8u, 36u}) {
+            for (bool separate : {true, false, false}) {
+                ScopedEnvVar mode{"LUISA_CORO_DISABLE_TASK_FUSION", separate ? "1" : "0"};
+                Coroutine<void(Buffer<Packet>, Buffer<uint>)> worker =
+                    [live](BufferVar<Packet> source, BufferUInt out) {
+                        UInt lane = dispatch_x();
+                        auto values = source.read(lane);
+                        UInt first = 0u;
+                        UInt sum = 0u;
+                        $await {
+                            $async_inline("commit") { first = 3u * lane; };
+                            $async("update") {
+                                for (uint k = 0u; k < 36u; ++k) {
+                                    if (k < live) {
+                                        values[k] += lane;
+                                    } else {
+                                        values[k] = lane;
+                                    }
+                                }
+                                $suspend("after_update");
+                                for (uint k = 0u; k < 36u; ++k) { sum += values[k]; }
+                                out.atomic(lane).fetch_add(5u);
+                            };
+                        };
+                        out.write(lane, first + sum + out.read(lane));
+                    };
+                const auto &graph = worker.graph();
+                expect(graph.spawn_edge_count() == size_t(separate || live == 8u)) << live << separate;
+                expect(!graph.nodes_by_name("after_update").empty());
+                WavefrontCoroScheduler wave{
+                    device, worker,
+                    WavefrontCoroSchedulerConfig{.thread_count = 7u, .child_frame_capacity = 2u}};
+                expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+                luisa::vector<uint> data(lanes, 0u);
+                stream << output.copy_from(data.data());
+                stream << wave(input, output).dispatch(lanes);
+                stream << output.copy_to(data.data()) << synchronize();
+                for (uint i = 0u; i < lanes; ++i) {
+                    const uint sum = live * i * 73u + live * (live + 1u) / 2u;
+                    expect(data[i] == sum + 39u * i + 5u) << i << live << separate;
+                }
+            }
+        }
+    };
+
     "await_uses_shared_projections_to_estimate_fusion"_test = [&] {
         using Packet = std::array<uint, 72u>;
         constexpr uint count = 13u;

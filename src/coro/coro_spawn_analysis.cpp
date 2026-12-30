@@ -586,8 +586,15 @@ void mark_snapshot_reads(
             for (size_t i = 0; i < shared.size(); ++i) {
                 // A dynamic lookup materializes a table. It does not
                 // prove reuse of all another task's constant projections.
-                shared[i] &= mask.read_leaves[i];
-                if (mask.write_leaves[i] || (projected && !use[i])) { shared[i] = 0u; }
+                if (site.jobs.size() == 1u) {
+                    // A private update still consumes its old value. A
+                    // definite overwrite before any read costs no input.
+                    shared[i] = mask.needs_input(i);
+                } else {
+                    shared[i] &= mask.read_leaves[i];
+                    if (mask.write_leaves[i]) { shared[i] = 0u; }
+                }
+                if (projected && !use[i]) { shared[i] = 0u; }
             }
         }
         for (size_t i = 0; i < shared.size(); ++i) {
