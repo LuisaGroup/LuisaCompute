@@ -407,7 +407,10 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                             .carrier_type = leaf.carrier_type,
                             .widened_bool = leaf.widened_bool,
                             .access_chain = leaf.access_chain};
-                        if (!w) {
+                        // With the parent parked, the input carrier is immutable
+                        // until join. Unpacking gives the child a private local,
+                        // so a mutation with no live output needs no seed copy.
+                        if (!w || (!steal_first && !acc.publish[li])) {
                             jp.shared_read_bindings.emplace_back(std::move(fb));
                         } else {
                             jp.seed_bindings.emplace_back(std::move(fb));

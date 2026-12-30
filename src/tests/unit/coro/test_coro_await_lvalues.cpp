@@ -913,6 +913,59 @@ void test_await_lvalues(Device &device, Stream &stream) {
         }
     };
 
+    "await_parked_task_mutates_a_private_copy_of_its_inputs"_test = [&] {
+        constexpr uint lanes = 79u;
+        luisa::vector<uint> initial(lanes), actual(lanes);
+        for (uint i = 0; i < lanes; ++i) { initial[i] = 13u * i + 29u; }
+        auto buffer = device.create_buffer<uint>(lanes);
+        for (bool publish : {false, true}) {
+            Coroutine<void(Buffer<uint>)> group = [publish](BufferUInt out) {
+                UInt id = dispatch_x();
+                UInt state = out.read(id);
+                $await {
+                    $async("worker") {
+                        $if ((id & 1u) == 0u) {
+                            state += id + 17u;
+                            $suspend("after_change");
+                        };
+                        $suspend("consume");
+                        if (!publish) { out.write(id, state); }
+                    };
+                };
+                if (publish) { out.write(id, state); }
+            };
+            auto &graph = group.graph();
+            expect(graph.spawn_edge_count() == 1u) << fatal;
+            auto &site = graph.spawn_edge(0u);
+            expect(!site.has_stolen_job && site.jobs.size() == 1u) << fatal;
+            auto &child = site.jobs.front();
+            expect(child.seed_mappings.size() == size_t(publish));
+            expect(graph.join_edge(0u).writeback_mappings.size() == size_t(publish));
+            if (!publish) { expect(!child.shared_read_mappings.empty()); }
+            for (bool soa : {true, false}) {
+                WavefrontCoroSchedulerConfig config;
+                config.thread_count = 11u;
+                config.child_frame_capacity = 3u;
+                config.global_memory_soa = soa;
+                config.frame_buffer_compaction = true;
+                WavefrontCoroScheduler wave{device, group, config};
+                expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+                auto &layout = wave.domain_frame_layout(child.child_domain_id);
+                if (soa) {
+                    for (auto &m : child.shared_read_mappings) {
+                        expect(layout.is_field_omitted(m.child_field_index));
+                    }
+                }
+                stream << buffer.copy_from(initial.data());
+                stream << wave(buffer).dispatch(lanes);
+                stream << buffer.copy_to(actual.data()) << synchronize();
+                for (uint i = 0; i < lanes; ++i) {
+                    expect(actual[i] == initial[i] + ((i & 1u) == 0u ? i + 17u : 0u)) << i << publish << soa;
+                }
+            }
+        }
+    };
+
     "await_admission_shares_readonly_leaves_with_the_parent_task"_test = [&] {
         constexpr uint count = 79u;
         constexpr uint width = 19u;
