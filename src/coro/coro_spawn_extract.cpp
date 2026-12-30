@@ -247,6 +247,11 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                      "Destructuring adopted $async task inside coroutine failed.");
     };
 
+    // A parked parent cannot enter any other group until this one has
+    // joined. Reuse its input slots by carrier type across parked sites
+    // in the same domain. A stolen continuation can launch nested work
+    // while its children still read those inputs, so it stays private.
+    luisa::unordered_map<const Type *, luisa::vector<xir::AllocaInst *>> parked_inputs;
     bool adopted = false;
     for (;;) {
         auto site_desc = find_spawn_site(def);
@@ -306,6 +311,18 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         // No other component writes a scalar observed by the first task.
         const bool steal_first = num_jobs >= 2u;
         site_out.has_stolen_job = steal_first;
+        luisa::unordered_map<const Type *, size_t> input_counts;
+        auto input_slot = [&](const Type *carrier, size_t capture, size_t leaf) {
+            auto allocate = [&] {
+                return create_dedicated_alloca(
+                    def, carrier, luisa::format("__spawn_{}_in_{}_{}", site_idx, capture, leaf));
+            };
+            if (steal_first) { return allocate(); }
+            auto &pool = parked_inputs[carrier];
+            auto pos = input_counts[carrier]++;
+            if (pos == pool.size()) { pool.emplace_back(allocate()); }
+            return pool[pos];
+        };
 
         xir::XIRBuilder pre_b;
         pre_b.set_insertion_point(spawn->prev());
@@ -394,9 +411,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                     if (w ? acc.seed[li] != 0u : r) {
                         pls.needed_as_input = true;
                         if (pls.in_alloca == nullptr) {
-                            pls.in_alloca = create_dedicated_alloca(
-                                def, leaf.carrier_type,
-                                luisa::format("__spawn_{}_in_{}_{}", site_idx, cap_idx, li));
+                            pls.in_alloca = input_slot(leaf.carrier_type, cap_idx, li);
                         }
                         LoweredFieldBinding fb{
                             .capture_index = cap_idx,

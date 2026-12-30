@@ -966,6 +966,88 @@ void test_await_lvalues(Device &device, Stream &stream) {
         }
     };
 
+    "await_parked_sites_reuse_inputs_only_after_their_own_join"_test = [&] {
+        constexpr uint count = 83u;
+        constexpr uint sites = 4u;
+        Coroutine<void(Buffer<uint>)> compute = [](BufferUInt out) {
+            UInt id = dispatch_id().x;
+            UInt total = out.read(id);
+            // This child can still be reading its parent's inputs when the
+            // adopted task reaches any of the four inner await sites.
+            UInt borrowed = out.read(id) + 23u;
+            UInt check = 0u;
+            $await {
+                $async_inline("owner") {
+                    $suspend("begin");
+                    $for (round, 0u, 3u) {
+                        for (uint i = 0u; i < sites; ++i) {
+                            $if (((id + round + i) & 1u) == 0u) {
+                                UInt scale = total * 3u + i + 7u;
+                                UInt offset = total + i + round;
+                                $await {
+                                    $async("update") {
+                                        $suspend("update.pause");
+                                        total += scale ^ offset;
+                                    };
+                                };
+                            };
+                        }
+                    };
+                };
+                $async("observer") {
+                    $suspend("observer.pause");
+                    check = borrowed;
+                };
+            };
+            out.write(id, total + check);
+        };
+        auto &graph = compute.graph();
+        expect(graph.spawn_edge_count() == sites + 1u) << fatal;
+        luisa::vector<size_t> reference, live;
+        for (auto &site : graph.spawn_edges()) {
+            expect(site.parent_domain_id == 0u && site.jobs.size() == 1u) << fatal;
+            auto &child = site.jobs.front();
+            expect(!child.shared_read_mappings.empty()) << fatal;
+            if (site.has_stolen_job) {
+                expect(live.empty());
+                for (auto &x : child.shared_read_mappings) { live.emplace_back(x.parent_field_index); }
+                continue;
+            }
+            expect(!child.seed_mappings.empty()) << fatal;
+            luisa::vector<size_t> inputs;
+            for (auto &x : child.shared_read_mappings) { inputs.emplace_back(x.parent_field_index); }
+            for (auto &x : child.seed_mappings) { inputs.emplace_back(x.parent_field_index); }
+            std::sort(inputs.begin(), inputs.end());
+            expect(std::adjacent_find(inputs.begin(), inputs.end()) == inputs.end());
+            if (reference.empty()) { reference = inputs; }
+            expect(inputs == reference);
+        }
+        expect(!live.empty() && !reference.empty()) << fatal;
+        for (auto slot : live) {
+            expect(std::find(reference.begin(), reference.end(), slot) == reference.end());
+        }
+        WavefrontCoroScheduler wave{
+            device, compute,
+            WavefrontCoroSchedulerConfig{.thread_count = 17u, .child_frame_capacity = 3u}};
+        expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+        auto out = device.create_buffer<uint>(count);
+        luisa::vector<uint> data(count);
+        for (uint i = 0; i < count; ++i) { data[i] = 31u + i; }
+        stream << out.copy_from(data.data());
+        stream << wave(out).dispatch(count);
+        stream << out.copy_to(data.data()) << synchronize();
+        for (uint lane = 0; lane < count; ++lane) {
+            auto total = 31u + lane;
+            for (uint round = 0; round < 3u; ++round) {
+                for (uint i = 0; i < sites; ++i) {
+                    if ((lane + round + i) & 1u) { continue; }
+                    total += (total * 3u + i + 7u) ^ (total + i + round);
+                }
+            }
+            expect(data[lane] == total + 54u + lane) << lane;
+        }
+    };
+
     "await_admission_shares_readonly_leaves_with_the_parent_task"_test = [&] {
         constexpr uint count = 79u;
         constexpr uint width = 19u;
