@@ -4906,12 +4906,13 @@ private:
                 }
                 return completed;
             };
+            WavefrontCoroSchedulerSnapshot early_snapshot{};
             if (in_flight_async_count > 0u || (_md_plan.has_spawn && !side_rt.in_flight_async.empty())) {
                 const auto early_refill_threshold =
                     _config.refill_threshold == 0u ?
                         _active_frame_capacity / 2u :
                         std::min(_config.refill_threshold, _active_frame_capacity);
-                const WavefrontCoroSchedulerSnapshot early_snapshot{
+                early_snapshot = WavefrontCoroSchedulerSnapshot{
                     .iteration = iteration_count,
                     .active_frames = active_count,
                     .deferred_frames = deferred_count,
@@ -4936,9 +4937,6 @@ private:
                     .max_async_batch_slots = _global_async_max_slots};
                 if (in_flight_async_count > 0u) {
                     notify_active_async_handlers(early_snapshot, false);
-                    if (poll_all_ready_async(scan_count, early_snapshot)) {
-                        continue;
-                    }
                 }
                 if (_md_plan.has_spawn && !side_rt.in_flight_async.empty()) {
                     if (_poll_side_async(stream, pending_commands, side_rt,
@@ -5337,6 +5335,13 @@ private:
                 } else {
                     select_queue(false);
                 }
+            }
+            // A fast worker may finish during queue readback. Give an
+            // independent, already eligible submission its slot first. At
+            // saturation or under backpressure, poll before any other work.
+            if (in_flight_async_count != 0u && !proactive_async_launch &&
+                poll_all_ready_async(scan_count, early_snapshot)) {
+                continue;
             }
             auto time_budget_aux_winner = _auxiliary_work.size();
             auto time_budget_aux_stage = 0u;

@@ -5,8 +5,10 @@
 //   4. before_resume handler & parallel shader compilation parity with WavefrontCoroScheduler
 #include "ut/ut.hpp"
 #include "coro_test_utils.h"
+#include "coro_test_env.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
@@ -33,6 +35,8 @@ struct AsyncOpStats {
     uint submit_visits{0u};
     uint publish_visits{0u};
     uint filter_visits{0u};
+    uint pending_batches{0u};
+    uint peak_batches{0u};
 };
 
 class DeferredFilteredAsyncAddHandler final : public WavefrontCoroSchedulerExtensionHandler {
@@ -40,6 +44,7 @@ class DeferredFilteredAsyncAddHandler final : public WavefrontCoroSchedulerExten
     uint _delta;
     bool _use_filter;
     uint _max_batches;
+    uint _poll_delay;
     std::shared_ptr<AsyncOpStats> _stats;
     Shader1D<ByteBuffer, Buffer<uint>, uint, uint> _add_shader;
     Shader1D<Buffer<uint>, uint, uint> _filter_shader;
@@ -54,9 +59,9 @@ public:
     DeferredFilteredAsyncAddHandler(luisa::string name, uint delta, bool use_filter,
                                     WavefrontCoroExtensionPrepareContext &ctx,
                                     const WavefrontCoroExtensionStage &stage,
-                                    std::shared_ptr<AsyncOpStats> stats, uint max_batches = 2u)
+                                    std::shared_ptr<AsyncOpStats> stats, uint max_batches = 2u, uint poll_delay = 1u)
         : _name{std::move(name)}, _delta{delta}, _use_filter{use_filter},
-          _max_batches{max_batches}, _stats{std::move(stats)} {
+          _max_batches{max_batches}, _poll_delay{poll_delay}, _stats{std::move(stats)} {
         auto *desc = &ctx.frame_desc;
         auto *val = &stage.binding("val");
         auto fields = stage.dataflow->reconstruct_slots;
@@ -100,7 +105,9 @@ public:
 
     [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
         _stats->submit_visits += ctx.frame_count;
-        _pending.push_back(Pending{.ticket = ctx.async_ticket, .polls_remaining = 1u});
+        ++_stats->pending_batches;
+        _stats->peak_batches = std::max(_stats->peak_batches, _stats->pending_batches);
+        _pending.push_back(Pending{.ticket = ctx.async_ticket, .polls_remaining = _poll_delay});
         return true;
     }
     [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &out_ticket) noexcept override {
@@ -122,6 +129,7 @@ public:
     }
     void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
         _stats->publish_visits += ctx.frame_count;
+        --_stats->pending_batches;
         ctx.command_list << _add_shader(ctx.frame_buffer, ctx.frame_indices,
                                         ctx.frame_capacity, ctx.frame_count)
                                 .dispatch(ctx.frame_count);
@@ -262,6 +270,54 @@ int main(int argc, char *argv[]) {
                << synchronize();
         for (uint t = 0u; t < N; ++t) {
             expect(ann_out[t] == (t + 7u) * 2u);
+        }
+    };
+
+    "wavefront_admits_independent_misses_before_polling_an_immediate_ticket"_test = [&] {
+        luisa::test::coro_test::ScopedEnvVar proactive{"LUISA_CORO_ASYNC_PROACTIVE_PCT", "25"};
+        constexpr auto n = 61u;
+        auto out = device.create_buffer<uint>(n);
+        Coroutine<void(Buffer<uint>)> work = [](BufferUInt result) {
+            auto tid = dispatch_id().x;
+            UInt v = tid * 13u;
+            $if ((tid & 1u) == 0u) {
+                $suspend("miss_a", coro_stage("luisa.test.fast_a").read_write("val", v).blocking_async());
+            }
+            $else {
+                $suspend("miss_b", coro_stage("luisa.test.fast_b").read_write("val", v).blocking_async());
+            };
+            result.write(tid, v);
+        };
+
+        for (auto slots : {1u, 2u}) {
+            auto stats = std::make_shared<AsyncOpStats>();
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 64u;
+            cfg.execution_block_size = 32u;
+            cfg.largest_continuation_first = true;
+            cfg.max_async_in_flight_batches = slots;
+            WavefrontCoroScheduler wf{device, work, cfg};
+            wf.register_extension_handler(
+                stream, [&](WavefrontCoroExtensionPrepareContext &ctx,
+                            const WavefrontCoroExtensionStage &stage)
+                            -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (!stage.extension) { return nullptr; }
+                    const auto name = stage.extension->schema();
+                    const auto delta = name == "luisa.test.fast_a" ? 1u : 3u;
+                    return luisa::make_unique<DeferredFilteredAsyncAddHandler>(
+                        luisa::string{name}, delta, false, ctx, stage, stats, slots, 0u);
+                });
+            wf.finalize();
+            std::array<uint, n> observed{};
+            stream << wf(out).dispatch(n)
+                   << out.copy_to(observed.data()) << synchronize();
+            expect(stats->peak_batches == slots) << "eligible ready batches share the configured capacity";
+            expect(stats->pending_batches == 0u);
+            expect(stats->submit_visits == n);
+            expect(stats->publish_visits == n);
+            for (uint i = 0u; i < n; ++i) {
+                expect(observed[i] == i * 13u + ((i & 1u) ? 3u : 1u));
+            }
         }
     };
 
