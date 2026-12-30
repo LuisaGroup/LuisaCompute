@@ -934,7 +934,7 @@ coro_rematerialize_local_state_pass_run_on_function(
             if (std::any_of(candidate.stores.begin(), candidate.stores.end(),
                             [&](auto *store) noexcept {
                                 auto *value = store->value();
-                                return value->isa<SpecialRegister>() && !replayable.detect(value);
+                                return value->template isa<SpecialRegister>() && !replayable.detect(value);
                             })) { continue; }
             auto crosses_suspend = std::any_of(
                 candidate.loads.begin(), candidate.loads.end(),
