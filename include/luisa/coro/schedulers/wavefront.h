@@ -1214,16 +1214,10 @@ private:
         auto queue_relocation_fields = _frame_io_plan.relocation_fields;
         queue_relocation_fields.resize(nc);
         queue_relocation_fields.reserve(_queue_count);
+        const detail::WavefrontExtensionRelocation parked{coro.graph()};
         for (auto &&registered : _extension_stages) {
-            auto fields = registered.stage.dataflow->live_in.slots;
-            auto target = registered.stage.boundary->to_index;
-            for (auto field : _frame_io_plan.relocation_fields[target]) {
-                if (field < CoroFrameDesc::reserved_field_count - 1u) {
-                    coro_frame_append_unique(fields, field);
-                }
-            }
-            coro_frame_append_unique(fields, 6u);
-            luisa::sort(fields.begin(), fields.end());
+            auto fields = parked.fields(_frame_io_plan, registered.stage.boundary->to_index,
+                                        *registered.stage.dataflow);
             queue_relocation_fields.emplace_back(std::move(fields));
         }
         if (has_spawn) {

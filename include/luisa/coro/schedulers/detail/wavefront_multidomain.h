@@ -28,6 +28,55 @@ namespace detail {
 
 inline constexpr uint32_t kWavefrontInvalidQueue = std::numeric_limits<uint32_t>::max();
 
+// An extension parks the parent at the stage, before its target resumes.
+// Its dataflow covers the current task only. A sibling may still read the
+// admission snapshot or have already committed its result. Neither kind of
+// field is a handler operand, but both must move with a compacted parent.
+class WavefrontExtensionRelocation {
+private:
+    luisa::vector<luisa::vector<size_t>> _borrowed;
+
+public:
+    explicit WavefrontExtensionRelocation(const CoroGraph &graph) noexcept {
+        if (graph.spawn_edges().empty()) { return; }
+        _borrowed.resize(graph.node_count());
+        for (auto &site : graph.spawn_edges()) {
+            if (site.parent_domain_id != 0u || !site.has_stolen_job) { continue; }
+            luisa::vector<size_t> fields;
+            for (auto &job : site.jobs) {
+                for (auto &m : job.shared_read_mappings) {
+                    coro_frame_append_unique(fields, m.parent_field_index);
+                }
+            }
+            for (auto &edge : graph.join_edges()) {
+                if (edge.parent_domain_id != 0u || edge.site_index != site.site_index) { continue; }
+                for (auto &m : edge.writeback_mappings) {
+                    coro_frame_append_unique(fields, m.parent_field_index);
+                }
+            }
+            site.visit_stolen_continuations(graph.nodes(), [&](size_t node) noexcept {
+                for (auto f : fields) { coro_frame_append_unique(_borrowed[node], f); }
+            });
+        }
+    }
+
+    [[nodiscard]] auto fields(const CoroFrameIOPlan &io, size_t target,
+                              const CoroGraph::Stage &stage) const noexcept {
+        auto fields = stage.live_in.slots;
+        for (auto f : io.relocation_fields[target]) {
+            if (f < CoroFrameDesc::reserved_field_count - 1u) {
+                coro_frame_append_unique(fields, f);
+            }
+        }
+        if (!_borrowed.empty()) {
+            for (auto f : _borrowed[target]) { coro_frame_append_unique(fields, f); }
+        }
+        coro_frame_append_unique(fields, 6u);
+        luisa::sort(fields.begin(), fields.end());
+        return fields;
+    }
+};
+
 struct WavefrontResolvedField {
     size_t domain_id{0u};
     size_t field_index{0u};

@@ -1581,6 +1581,65 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "spawn_parent_extension_retains_borrowed_and_return_fields_only_until_join"_test = [] {
+        Coroutine<void(Buffer<uint>)> coro = [](BufferUInt output) {
+            UInt tid = dispatch_x();
+            UInt shared = output.read(tid);
+            UInt lhs = 0u;
+            UInt rhs = 0u;
+            $await {
+                $async("left") {
+                    UInt page = tid + 1u;
+                    $suspend("primary_wait", coro_stage("luisa.test.parent.page")
+                                                 .read("page", page)
+                                                 .blocking_async());
+                    lhs = page;
+                };
+                $async("right") {
+                    $suspend("side_wait");
+                    rhs = shared + 3u;
+                };
+            };
+            UInt answer = lhs + rhs;
+            $suspend("following", coro_stage("luisa.test.following").read("answer", answer));
+            output.write(tid, answer);
+        };
+        const auto &graph = coro.graph();
+        const auto &site = graph.spawn_edge(0u);
+        expect(site.has_stolen_job && site.jobs.size() == 1u) << fatal;
+        const auto &reads = site.jobs.front().shared_read_mappings;
+        const auto &writes = graph.join_edge(0u).writeback_mappings;
+        expect(!reads.empty() && !writes.empty()) << fatal;
+
+        const auto io = coro_frame_make_io_plan(
+            graph, graph.frame_domain(0u).frame_desc.frame_field_count());
+        const luisa::compute::coro::detail::WavefrontExtensionRelocation parked{graph};
+        auto has = [](const auto &v, size_t f) {
+            return std::find(v.begin(), v.end(), f) != v.end();
+        };
+        bool inside = false;
+        bool outside = false;
+        for (const auto &boundary : graph.boundaries()) {
+            if (boundary.stages.empty()) { continue; }
+            const auto &stage = boundary.stages.front();
+            const auto fields = parked.fields(io, boundary.to_index, stage);
+            const bool active = graph.node(boundary.to_index).name == "primary_wait";
+            inside |= active;
+            outside |= !active;
+            auto check = [&](const auto &mappings) {
+                for (auto &m : mappings) {
+                    const auto f = m.parent_field_index;
+                    expect(!has(stage.reconstruct_slots, f));
+                    expect(has(fields, f) == (active || has(stage.live_in.slots, f)));
+                }
+            };
+            check(reads);
+            check(writes);
+            expect(has(fields, 6u));
+        }
+        expect(inside && outside);
+    };
+
     "spawn_wavefront_deferred_and_blocking_async_both_domains"_test = [&] {
         constexpr uint N = 128u;
         auto out_buf = device.create_buffer<uint>(N);

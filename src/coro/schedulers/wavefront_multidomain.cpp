@@ -719,6 +719,7 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
     }
 
     luisa::vector<luisa::vector<luisa::vector<size_t>>> route_source_stores(nc);
+    const WavefrontExtensionRelocation parked{graph};
     luisa::vector<luisa::vector<size_t>> queue_relocation_fields = frame_io_plan.relocation_fields;
     queue_relocation_fields.resize(nc);
     const uint d0_ext_queue_end = static_cast<uint>(nc + d0_ext_stage_count);
@@ -741,14 +742,7 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
         luisa::sort(src_store.begin(), src_store.end());
         route_source_stores[boundary.from_index].emplace_back(std::move(src_store));
         for (const auto &stage : boundary.stages) {
-            auto fields = stage.live_in.slots;
-            for (auto f : frame_io_plan.relocation_fields[boundary.to_index]) {
-                if (f < CoroFrameDesc::reserved_field_count - 1u) {
-                    coro_frame_append_unique(fields, f);
-                }
-            }
-            coro_frame_append_unique(fields, 6u);
-            luisa::sort(fields.begin(), fields.end());
+            auto fields = parked.fields(frame_io_plan, boundary.to_index, stage);
             queue_relocation_fields.emplace_back(std::move(fields));
         }
     }
