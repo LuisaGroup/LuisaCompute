@@ -1161,6 +1161,7 @@ private:
             a.reserve(stmt->job_count());
             for (auto &&job : stmt->jobs()) {
                 JSON entry;
+                if (job->inline_task) { entry["inline"] = true; }
                 if (!job->name.empty()) {
                     entry["name"] = job->name;
                 }

@@ -245,9 +245,10 @@ uint64_t AutoDiffStmt::_compute_hash() const noexcept {
     return _body.hash();
 }
 
-ScopeStmt *SpawnStmt::append_job(luisa::string name) noexcept {
+ScopeStmt *SpawnStmt::append_job(luisa::string name, bool inline_task) noexcept {
     auto job = luisa::make_unique<Job>();
     job->name = std::move(name);
+    job->inline_task = inline_task;
     auto *ptr = &job->body;
     _jobs.emplace_back(std::move(job));
     return ptr;
@@ -257,6 +258,7 @@ uint64_t SpawnStmt::_compute_hash() const noexcept {
     auto h = luisa::hash_value(static_cast<uint64_t>(_jobs.size()));
     for (auto &&job : _jobs) {
         h = luisa::hash_value(job->name, h);
+        h = luisa::hash_value(job->inline_task, h);
         h = hash_value(job->body.hash(), h);
     }
     return h;

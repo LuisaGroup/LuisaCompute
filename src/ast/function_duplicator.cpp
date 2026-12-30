@@ -584,7 +584,7 @@ private:
                 auto sp = fb->spawn_();
                 fb->push_spawn_scope(sp);
                 for (auto &&job : s->jobs()) {
-                    _dup_scope(&job->body, fb->spawn_job_(luisa::string{job->name}));
+                    _dup_scope(&job->body, fb->spawn_job_(luisa::string{job->name}, job->inline_task));
                 }
                 fb->pop_spawn_scope(sp);
                 break;

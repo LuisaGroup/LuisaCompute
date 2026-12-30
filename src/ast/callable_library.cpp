@@ -714,6 +714,7 @@ void CallableLibrary::ser_value(SpawnStmt const &t, luisa::vector<std::byte> &ve
     ser_value(t._jobs.size(), vec);
     for (auto const &job : t._jobs) {
         ser_value(job->name, vec);
+        ser_value(job->inline_task, vec);
         ser_value<Statement>(job->body, vec);
     }
 }
@@ -724,6 +725,7 @@ void CallableLibrary::deser_ptr(SpawnStmt *obj, std::byte const *&ptr, DeserPack
     for (size_t i = 0u; i < n; ++i) {
         auto job = luisa::make_unique<SpawnStmt::Job>();
         job->name = deser_value<luisa::string>(ptr, pack);
+        job->inline_task = deser_value<bool>(ptr, pack);
         deser_ptr<Statement *>(&job->body, ptr, pack);
         obj->_jobs.emplace_back(std::move(job));
     }
@@ -1196,7 +1198,7 @@ namespace callable_graph_codec_detail {
 constexpr std::array<std::byte, 8u> kGraphMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'A'}, std::byte{'S'},
     std::byte{'T'}, std::byte{'G'}, std::byte{0u}, std::byte{1u}};
-  constexpr uint32_t kGraphVersion = 4u;
+  constexpr uint32_t kGraphVersion = 5u;
 constexpr uint32_t kMaxTableCount = 1u << 24u;
 constexpr size_t kMaxAstDepth = 4096u;
 
@@ -1984,6 +1986,7 @@ bool CallableLibrary::_fg_write_stmt(Statement const &stmt, detail::FunctionBuil
                     break;
                 }
                 w.write_string(job->name);
+                w.write<uint8_t>(job->inline_task ? 1u : 0u);
                 if (!_fg_write_stmt(job->body, owner, ctx)) {
                     ok = false;
                     break;
@@ -2423,12 +2426,15 @@ bool CallableLibrary::_fg_read_stmt_payload(Statement &stmt, Statement::Tag tag,
             sp._jobs.reserve(job_count);
             for (uint32_t i = 0u; i < job_count; ++i) {
                 auto job = luisa::make_unique<SpawnStmt::Job>();
+                uint8_t inline_task = 0u;
                 if (!r.read_string(job->name) ||
+                    (ctx.version >= 5u && (!r.read(inline_task) || inline_task > 1u)) ||
                     !_fg_read_stmt_into(job->body, fb, ctx) ||
                     job->body._tag != Statement::Tag::SCOPE) {
                     ok = false;
                     break;
                 }
+                job->inline_task = inline_task != 0u;
                 sp._jobs.emplace_back(std::move(job));
             }
             break;

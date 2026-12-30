@@ -3434,8 +3434,10 @@ public:
     switch (tag) {
         case DerivedInstructionTag::AWAIT:
         case DerivedInstructionTag::SPAWN:
-            return operand_count != 0u && operand_count == payload_count && auxiliary_count == 1u;
+            return operand_count != 0u && operand_count == payload_count &&
+                   (auxiliary_count == 1u || (auxiliary_count > 1u && auxiliary_count - 1u == operand_count));
         case DerivedInstructionTag::ASYNC:
+            return operand_count == 1u && auxiliary_count <= 1u && payload_count == 0u;
         case DerivedInstructionTag::JOIN:
             return operand_count == 1u && auxiliary_count == 0u && payload_count == 0u;
         case DerivedInstructionTag::IF: return operand_count == 3u && auxiliary_count == 1u && payload_count == 0u;
@@ -5361,7 +5363,11 @@ template<typename OperandSpan>
             for (auto &&name : record.payloads) {
                 if (name.empty()) { return false; }
             }
-            return all_nonnegative();
+            return !record.auxiliary.empty() && record.auxiliary.front() >= 0 &&
+                   std::all_of(record.auxiliary.begin() + 1, record.auxiliary.end(),
+                               [](int64_t flag) noexcept { return flag == 0 || flag == 1; });
+        case DerivedInstructionTag::ASYNC:
+            return record.auxiliary.empty() || record.auxiliary.front() == 1;
         case DerivedInstructionTag::IF:
             return !record.auxiliary.empty() && record.auxiliary.front() >= -1;
         case DerivedInstructionTag::LOOP:
@@ -5413,11 +5419,15 @@ template<typename OperandSpan>
                 instruction = luisa::make_managed<SpawnInst>(block);
             }
             auto *group = static_cast<TaskGroupTerminator *>(instruction.get());
-            for (auto &&name : record.payloads) { group->add_task(name, nullptr); }
+            for (auto i = 0u; i < record.payloads.size(); ++i) {
+                group->add_task(record.payloads[i], nullptr,
+                                record.auxiliary.size() > 1u && record.auxiliary[i + 1u] != 0);
+            }
             break;
         }
         case DerivedInstructionTag::ASYNC:
             instruction = luisa::make_managed<AsyncInst>(block);
+            static_cast<AsyncInst *>(instruction.get())->set_inline(!record.auxiliary.empty());
             break;
         case DerivedInstructionTag::JOIN:
             instruction = luisa::make_managed<JoinInst>(block);
@@ -6356,11 +6366,23 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
                             return result;
                         }
                         auxiliary.emplace_back(static_cast<int64_t>(*id(group->merge_block())));
+                        bool has_inline = false;
                         for (auto i = 0u; i < group->task_count(); ++i) {
                             payloads.emplace_back(group->task_name(i));
+                            has_inline |= group->task_is_inline(i);
+                        }
+                        if (has_inline) {
+                            for (auto i = 0u; i < group->task_count(); ++i) {
+                                auxiliary.emplace_back(group->task_is_inline(i) ? 1 : 0);
+                            }
                         }
                         break;
                     }
+                    case DerivedInstructionTag::ASYNC:
+                        if (static_cast<const AsyncInst *>(instruction)->is_inline()) {
+                            auxiliary.emplace_back(1);
+                        }
+                        break;
                     case DerivedInstructionTag::IF: {
                         auto merge = static_cast<const IfInst *>(instruction)->merge_block();
                         if (merge != nullptr && !id(merge)) {

@@ -182,6 +182,17 @@ public:
 
     template<typename Body>
     auto async(luisa::string_view name, Body &&task_body) && noexcept {
+        return _append(name, false, std::forward<Body>(task_body));
+    }
+
+    template<typename Body>
+    auto async_inline(luisa::string_view name, Body &&task_body) && noexcept {
+        return _append(name, true, std::forward<Body>(task_body));
+    }
+
+private:
+    template<typename Body>
+    AwaitStmtBuilder _append(luisa::string_view name, bool inline_task, Body &&task_body) noexcept {
         auto *f = FunctionBuilder::current();
         f->push_spawn_scope(_stmt);
         struct PopGuard {
@@ -189,11 +200,12 @@ public:
             SpawnStmt *stmt;
             ~PopGuard() noexcept { fb->pop_spawn_scope(stmt); }
         } guard{f, _stmt};
-        auto *body_scope = f->spawn_job_(luisa::string{name});
+        auto *body_scope = f->spawn_job_(luisa::string{name}, inline_task);
         f->with(body_scope, std::forward<Body>(task_body));
         return *this;
     }
 
+public:
     template<typename Body>
     void operator%(Body &&body) && noexcept {
         auto *f = FunctionBuilder::current();
@@ -214,14 +226,14 @@ private:
     ScopeStmt *_body;
 
 public:
-    explicit AsyncStmtBuilder(luisa::string_view name) noexcept
-        : _body{FunctionBuilder::current()->spawn_job_(luisa::string{name})} {}
+    explicit AsyncStmtBuilder(luisa::string_view name, bool inline_task = false) noexcept
+        : _body{FunctionBuilder::current()->spawn_job_(luisa::string{name}, inline_task)} {}
 
     template<typename S>
     [[nodiscard]] static auto create_with_comment(
-        luisa::string_view name, S &&s) noexcept {
+        luisa::string_view name, S &&s, bool inline_task = false) noexcept {
         luisa::compute::detail::comment(std::forward<S>(s));
-        return AsyncStmtBuilder{name};
+        return AsyncStmtBuilder{name, inline_task};
     }
 
     template<typename Body>
@@ -609,6 +621,12 @@ inline void device_log(FMT &&fmt, Args &&...args) noexcept {
 template<typename Body>
 inline void async_(luisa::string_view name, Body &&body) noexcept {
     detail::AsyncStmtBuilder{name} % std::forward<Body>(body);
+}
+
+/// Run this task in its parent's frame, retaining suspension and group join.
+template<typename Body>
+inline void async_inline_(luisa::string_view name, Body &&body) noexcept {
+    detail::AsyncStmtBuilder{name, true} % std::forward<Body>(body);
 }
 
 }// namespace dsl

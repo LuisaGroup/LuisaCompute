@@ -307,7 +307,7 @@ void XIRDebugPrinter::emit_instruction(luisa::string &s, const Instruction *inst
     if (instruction->isa<AwaitInst>() || instruction->isa<SpawnInst>()) {
         auto *group = static_cast<const TaskGroupTerminator *>(instruction);
         for (auto i = 0u; i < group->task_count(); ++i) {
-            luisa::format_to(std::back_inserter(s), " {} -> ", group->task_name(i));
+            luisa::format_to(std::back_inserter(s), " {}{} -> ", group->task_is_inline(i) ? "inline " : "", group->task_name(i));
             emit_operand(s, group->task_block(i));
         }
         s.append(" merge "sv);

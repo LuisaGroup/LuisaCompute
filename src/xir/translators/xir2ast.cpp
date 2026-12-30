@@ -2049,7 +2049,7 @@ private:
                     auto *scope = builder->spawn_();
                     builder->push_spawn_scope(scope);
                     for (auto i = 0u; i < group->task_count(); ++i) {
-                        auto *body = builder->spawn_job_(group->task_name(i));
+                        auto *body = builder->spawn_job_(group->task_name(i), group->task_is_inline(i));
                         builder->with(body, [&] {
                             _with_value_map_checkpoint([&] {
                                 _emit_block(group->task_block(i), group->merge_block());

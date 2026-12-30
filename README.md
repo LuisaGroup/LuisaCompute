@@ -468,13 +468,30 @@ overlapping accesses to a local. A read and a write separated by a suspension
 are separate operations. Sharing a local within a group gives no protection
 against concurrent updates to a buffer by other lanes.
 
+Use `$async_inline("name")` to keep a task in its parent frame. Multiple
+marked tasks run in source order in that frame. Unmarked independent
+siblings may still run in child frames. An overlapping local access can
+bring a dependent sibling into the same ordered chain. If every task is
+inline, the group needs no child frame. Each `$suspend`, including one
+inside a callable or nested group, retains its usual meaning.
+
+```cpp
+$await {
+    $async("visibility") { visible = test_segment(segment); };
+    $async_inline("scatter") { direction = sample_direction(vertex); };
+    $async_inline("weight") { beta *= weight(direction); };
+};
+```
+
 At the end of the group the parent lane waits for every task it started,
 including nested work and tasks that only write buffers. When the parent
 resumes, all writebacks are visible. Other parent lanes can continue
 independently. A recording-time loop can generate names with
 `luisa::format("shift_{}", i)`.
 
-With `LUISA_COMPUTE_DESUGAR`, the same group has two equivalent spellings.
+Without macros, use `.async_inline(name, body)` on the chained builder or
+`dsl::async_inline_(name, body)` inside the group. The initial two-task
+example has the following equivalent spellings with `LUISA_COMPUTE_DESUGAR`.
 
 ```cpp
 dsl::await_()
@@ -492,7 +509,9 @@ dsl::await_() % [&] {
 The AST translator places each named async region in its enclosing function.
 An **await** has one executable successor per task and a separate continuation.
 Each region ends with an **async** completion edge, including local returns.
-The raw CFG spells these operations **spawn** and **join**. Every successor
+An inline marker belongs to one task and all its structured completion
+edges. The raw CFG preserves that placement on the corresponding **spawn**
+successor. The matching **join** still waits for the entire group. Every successor
 runs. Every arrival belongs to the parent lane and the current iteration of
 its group. The last arrival releases the continuation once. Store results in
 separate enclosing variables so the continuation can consume all of them.

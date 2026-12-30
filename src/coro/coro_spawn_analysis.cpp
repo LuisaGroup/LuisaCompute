@@ -635,7 +635,17 @@ bool coalesce_tasks(
         bool writes;
     };
     luisa::unordered_map<xir::AllocaInst *, luisa::vector<Projection>> views;
-    bool keep_in_parent = false;
+    // A parent has one continuation. Chain all pinned tasks, along with
+    // any dependent siblings, in source order. Unrelated components can
+    // still run independently while the parent is suspended.
+    auto pinned = n;
+    for (size_t i = 0u; i < n; ++i) {
+        if (site.group->task_is_inline(i)) {
+            if (pinned == n) { pinned = i; }
+            else { combine(pinned, i); }
+        }
+    }
+    bool keep_in_parent = n == 1u && pinned != n;
     for (size_t c = 0u; c < site.captures.size(); ++c) {
         const auto &capture = site.captures[c];
         if (!capture.is_lvalue) { continue; }
@@ -670,7 +680,8 @@ bool coalesce_tasks(
         if (keep_in_parent) { break; }
         peers.emplace_back(Projection{std::move(target), writes});
     }
-    if (keep_in_parent || (n > 1u && fuse_tasks && share_wide_inputs(site, leaves, access))) {
+    if (keep_in_parent || (pinned == n && n > 1u && fuse_tasks &&
+                           share_wide_inputs(site, leaves, access))) {
         std::fill(groups.begin(), groups.end(), 0u);
     }
 
@@ -709,7 +720,10 @@ bool coalesce_tasks(
         auto *replacement = b.spawn();
         replacement->set_merge_block(merge);
         for (auto i : heads) {
-            if (i != n) { replacement->add_task(site.jobs[i].name, site.jobs[i].entry); }
+            if (i != n) {
+                const bool inline_task = pinned != n && groups[i] == groups[pinned];
+                replacement->add_task(site.jobs[i].name, site.jobs[i].entry, inline_task);
+            }
         }
     }
     group->remove_self();

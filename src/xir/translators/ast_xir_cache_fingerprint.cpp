@@ -120,10 +120,11 @@ public:
                 add(group->task_count());
                 for (auto i = 0u; i < group->task_count(); ++i) {
                     add(hash_value(group->task_name(i)));
+                    add(group->task_is_inline(i));
                 }
                 break;
             }
-            case ASYNC:
+            case ASYNC: add(static_cast<const AsyncInst *>(inst)->is_inline()); break;
             case JOIN: break;
             case SWITCH:
             case INDEXED_BRANCH: array(static_cast<const IndexedBranchTerminatorInstruction *>(inst)->case_values()); break;

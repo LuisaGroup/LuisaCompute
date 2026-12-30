@@ -623,6 +623,7 @@ class LUISA_AST_API SpawnStmt : public Statement {
 public:
     struct Job : public concepts::Noncopyable {
         luisa::string name;
+        bool inline_task{false};
         ScopeStmt body;
     };
 
@@ -640,7 +641,7 @@ public:
     [[nodiscard]] Job &job(size_t i) noexcept { return *_jobs[i]; }
     [[nodiscard]] luisa::string_view job_name(size_t i) const noexcept { return _jobs[i]->name; }
     [[nodiscard]] auto jobs() const noexcept { return luisa::span<const luisa::unique_ptr<Job>>{_jobs}; }
-    ScopeStmt *append_job(luisa::string name = {}) noexcept;
+    ScopeStmt *append_job(luisa::string name = {}, bool inline_task = false) noexcept;
     LUISA_STATEMENT_COMMON()
 };
 

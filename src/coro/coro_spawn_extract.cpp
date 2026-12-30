@@ -1,5 +1,6 @@
 #include "coro_spawn_internal.h"
 
+#include <algorithm>
 #include <utility>
 
 #include <luisa/ast/coro_suspend.h>
@@ -284,6 +285,17 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             lower_adopted_tasks();
             adopted = true;
             continue;
+        }
+        // Conflicting tasks are already a single ordered component. Move
+        // only its descriptor, never instructions or the group's CFG edges.
+        for (size_t i = 1u; i < num_jobs; ++i) {
+            if (!spawn->task_is_inline(i)) { continue; }
+            auto keep_in_parent = [i](auto &items) noexcept {
+                std::rotate(items.begin(), items.begin() + i, items.begin() + i + 1u);
+            };
+            keep_in_parent(site_desc.jobs);
+            keep_in_parent(job_accesses);
+            break;
         }
         const size_t site_idx = next_site_global_id++;
         auto &site_out = result.sites.emplace_back();

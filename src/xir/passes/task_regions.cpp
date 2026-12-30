@@ -83,6 +83,9 @@ TaskRegions collect_task_regions(const FunctionDefinition *def) noexcept {
                         if (structured != term->isa<AsyncInst>()) {
                             return {.error = "Task completion does not match its group."};
                         }
+                        if (structured && static_cast<const AsyncInst *>(term)->is_inline() != group->task_is_inline(i)) {
+                            return {.error = "Async completion disagrees with its task placement."};
+                        }
                         completed.emplace(bb);
                         continue;
                     }

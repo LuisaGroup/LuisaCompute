@@ -100,6 +100,7 @@ public:
         const Statement *rq{nullptr};
         BreakContinueTarget break_continue_target;
         BasicBlock *async_exit{nullptr};
+        bool async_inline{false};
         VariableBindings variables;
         luisa::vector<const CommentStmt *> comments;
         detail::InlineRayQueryASTLoopMap inline_ray_query_loops;
@@ -2071,16 +2072,19 @@ private:
         auto *await = _commented(b.await_());
         auto *merge = await->create_merge_block();
         auto *saved_exit = std::exchange(_current.async_exit, merge);
+        const auto saved_inline = _current.async_inline;
         for (auto &&task : group->jobs()) {
             auto *entry = _current.f->create_basic_block();
-            await->add_task(task->name, entry);
+            _current.async_inline = task->inline_task;
+            await->add_task(task->name, entry, task->inline_task);
             b.set_insertion_point(entry);
             _translate_async_body(b, &task->body);
             if (!b.is_insertion_point_terminator()) {
-                b.async_(merge);
+                b.async_(merge, task->inline_task);
             }
         }
         _current.async_exit = saved_exit;
+        _current.async_inline = saved_inline;
         b.set_insertion_point(merge);
         _translate_statements(b, cdr);
     }
@@ -2155,7 +2159,7 @@ private:
                     if (_current.async_exit != nullptr) {
                         LUISA_ASSERT(static_cast<const ReturnStmt *>(car)->expression() == nullptr,
                                      "$async does not return a value. Assign a result to an enclosing variable.");
-                        return static_cast<void>(_commented(b.async_(_current.async_exit)));
+                        return static_cast<void>(_commented(b.async_(_current.async_exit, _current.async_inline)));
                     }
                     if (auto ast_expr = static_cast<const ReturnStmt *>(car)->expression()) {
                         auto value = _translate_expression(b, ast_expr, true);

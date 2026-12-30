@@ -661,7 +661,11 @@ private:
                 _main << (inst->isa<AwaitInst>() ? "await {" : "spawn {");
                 for (auto i = 0u; i < group->task_count(); ++i) {
                     if (i != 0u) { _main << ", "; }
-                    if (inst->isa<AwaitInst>()) { _main << "async "; }
+                    if (inst->isa<AwaitInst>()) {
+                        _main << (group->task_is_inline(i) ? "async_inline " : "async ");
+                    } else if (group->task_is_inline(i)) {
+                        _main << "inline ";
+                    }
                     _emit_string_escaped(_main, group->task_name(i));
                     _main << " ";
                     _flat_blocks ? _emit_basic_block_ref(group->task_block(i)) : _emit_basic_block(group->task_block(i), indent);
@@ -672,7 +676,11 @@ private:
             }
             case DerivedInstructionTag::ASYNC:
             case DerivedInstructionTag::JOIN: {
-                _main << (inst->isa<AsyncInst>() ? "async_end " : "join ");
+                if (inst->isa<AsyncInst>()) {
+                    _main << (static_cast<const AsyncInst *>(inst)->is_inline() ? "async_inline_end " : "async_end ");
+                } else {
+                    _main << "join ";
+                }
                 _emit_basic_block_ref(static_cast<const BranchTerminatorInstruction *>(inst)->target_block());
                 break;
             }

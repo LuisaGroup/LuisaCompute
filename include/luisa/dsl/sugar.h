@@ -667,6 +667,11 @@ inline void suspend_impl(uint32_t token, const char *name,
         (job_name),                                                               \
         ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \
         [&]() noexcept -> void
+#define $async_inline(job_name)                                                   \
+    ::luisa::compute::detail::AsyncStmtBuilder::create_with_comment(              \
+        (job_name),                                                               \
+        ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__), true) % \
+        [&]() noexcept -> void
 
 #define $clc_work_stealing_1d(body) \
     ::luisa::compute::cluster_launch_control_work_stealing_1d([&](auto bx) noexcept -> void body)

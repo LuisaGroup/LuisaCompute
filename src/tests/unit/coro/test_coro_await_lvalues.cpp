@@ -39,6 +39,123 @@ void test_await_lvalues(Device &device, Stream &stream) {
     test_await_projections();
     using luisa::test::coro_test::ScopedEnvVar;
 
+    "await_inline_placement_distinguishes_cached_graphs"_test = [&] {
+        // Same source site, names and instructions. Only the placement changes.
+        auto build = [](uint mask) {
+            return Coroutine<void(Buffer<uint>)>{[mask](BufferUInt out) {
+                UInt lane = dispatch_id().x;
+                UInt left = 0u, right = 0u;
+                auto a = [&] { $suspend("a_wait"); left = lane + 1u; };
+                auto b = [&] { $suspend("b_wait"); right = lane + 2u; };
+                dsl::await_() % [&] {
+                    if (mask & 1u) { dsl::async_inline_("a", a); }
+                    else { dsl::async_("a", a); }
+                    if (mask & 2u) { dsl::async_inline_("b", b); }
+                    else { dsl::async_("b", b); }
+                };
+                out.write(lane, left + right);
+            }};
+        };
+        for (auto mask : {1u, 2u, 3u, 2u, 1u}) {
+            auto task = build(mask);
+            const auto &graph = task.graph();
+            expect(graph.spawn_edge_count() == (mask == 3u ? 0u : 1u)) << fatal;
+            expect((graph.node_by_name("a_wait", 0u) != nullptr) == bool(mask & 1u));
+            expect((graph.node_by_name("b_wait", 0u) != nullptr) == bool(mask & 2u));
+        }
+    };
+
+    "await_inline_keeps_marked_components_in_the_parent"_test = [&] {
+        // The unmarked task is first. The two pinned tasks have disjoint
+        // outputs. Neither source order nor a data dependency pins them.
+        Coroutine<void(Buffer<uint>, Buffer<uint>)> task = [](BufferUInt out, BufferUInt counts) {
+            UInt lane = dispatch_id().x;
+            UInt x = 2u, y = 3u;
+            $await {
+                $async("observer") {
+                    $suspend("observe");
+                    counts.atomic(lane).fetch_add(1u);
+                };
+                $async_inline("a") {
+                    $suspend("inline_a");
+                    x = lane + 7u;
+                };
+                $async_inline("b") {
+                    $await {
+                        $async_inline("nested") {
+                            $suspend("inline_b");
+                            y = 2u * lane + 3u;
+                        };
+                    };
+                };
+            };
+            out.write(lane, x + y + counts.read(lane));
+        };
+        const auto &graph = task.graph();
+        expect(graph.spawn_edge_count() == 1u) << fatal;
+        const auto &edge = graph.spawn_edge(0u);
+        expect(edge.has_stolen_job);
+        expect(edge.jobs.size() == 1u) << fatal;
+        expect(edge.jobs.front().name == "observer");
+        expect(graph.node_by_name("observe", edge.jobs.front().child_domain_id) != nullptr);
+        expect(graph.node_by_name("inline_a", 0u) != nullptr);
+        expect(graph.node_by_name("inline_b", 0u) != nullptr);
+        constexpr uint count = 47u;
+        auto out = device.create_buffer<uint>(count);
+        auto counts = device.create_buffer<uint>(count);
+        luisa::vector<uint> hits(count, 0u), values(count, ~0u);
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = 7u;
+        cfg.child_frame_capacity = 2u;
+        WavefrontCoroScheduler wave{device, task, cfg};
+        stream << counts.copy_from(hits.data()) << out.copy_from(values.data());
+        stream << wave(out, counts).dispatch(count);
+        stream << counts.copy_to(hits.data()) << out.copy_to(values.data()) << synchronize();
+        for (uint i = 0u; i < count; ++i) {
+            expect(values[i] == 3u * i + 11u) << i;
+            expect(hits[i] == 1u) << i;
+        }
+    };
+
+    "await_inline_preserves_dependency_order_and_real_suspension"_test = [&] {
+        Coroutine<void(Buffer<uint>)> task = [](BufferUInt out) {
+            UInt lane = dispatch_id().x;
+            UInt value = lane + 1u;
+            $await {
+                $async("dependent") { value *= 3u; };
+                $async_inline("add") {
+                    $suspend("mid_add");
+                    value += 7u;
+                };
+            };
+            dsl::await_() % [&] {
+                dsl::async_inline_("scale", [&] { value *= 2u; });
+                dsl::async_inline_("finish", [&] {
+                    $suspend("mid_finish");
+                    value += 1u;
+                });
+            };
+            out.write(lane, value);
+        };
+        const auto &graph = task.graph();
+        expect(graph.spawn_edge_count() == 0u);
+        expect(graph.join_edge_count() == 0u);
+        expect(graph.node_by_name("mid_add", 0u) != nullptr);
+        expect(graph.node_by_name("mid_finish", 0u) != nullptr);
+        constexpr uint count = 29u;
+        auto out = device.create_buffer<uint>(count);
+        luisa::vector<uint> values(count, ~0u);
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = 5u;
+        WavefrontCoroScheduler wave{device, task, cfg};
+        stream << out.copy_from(values.data());
+        stream << wave(out).dispatch(count);
+        stream << out.copy_to(values.data()) << synchronize();
+        for (uint i = 0u; i < count; ++i) {
+            expect(values[i] == 6u * i + 21u) << i;
+        }
+    };
+
     "await_capture_only_spills_values_live_across_the_group"_test = [&] {
         constexpr uint count = 73u;
         for (uint mode = 0u; mode < 7u; ++mode) {

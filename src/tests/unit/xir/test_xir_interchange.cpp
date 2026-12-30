@@ -1415,9 +1415,10 @@ void reg_remaining_misc_instruction_round_trip() {
             auto *merge = group->create_merge_block();
             for (auto name : {"first", "second"}) {
                 auto *child = root->create_basic_block();
-                group->add_task(name, child);
+                const bool inline_task = group->task_count() == 1u;
+                group->add_task(name, child, inline_task);
                 rb.set_insertion_point(child);
-                rb.async_(merge);
+                rb.async_(merge, inline_task);
             }
             rb.set_insertion_point(merge);
             const std::array bridge_acc{
@@ -1449,7 +1450,11 @@ void reg_remaining_misc_instruction_round_trip() {
                             expect(group->task_block(0u) != group->task_block(1u));
                             for (auto i = 0u; i < 2u; ++i) {
                                 auto *arrival = group->task_block(i)->terminator();
-                                expect(arrival->isa<AsyncInst>() == structured);
+                                expect(group->task_is_inline(i) == (i == 1u));
+                                expect(arrival->isa<AsyncInst>() == structured) << fatal;
+                                if (structured) {
+                                    expect(static_cast<const AsyncInst *>(arrival)->is_inline() == (i == 1u));
+                                }
                                 expect(arrival->isa<JoinInst>() != structured);
                                 expect(arrival->operand(0u) == group->merge_block());
                             }
@@ -1533,7 +1538,7 @@ void reg_remaining_misc_instruction_round_trip() {
             b.coro_suspend(1u, "bad_bridge", nullptr, {}, {}, {}, {}, acc, vals);
             expect(!xir_verify_module(&bad).succeeded());
         }
-        for (auto fault : {0, 1, 2, 3, 4, 5}) {
+        for (auto fault : {0, 1, 2, 3, 4, 5, 6}) {
             Module bad;
             auto *f = bad.create_callable(nullptr);
             XIRBuilder b;
@@ -1548,7 +1553,7 @@ void reg_remaining_misc_instruction_round_trip() {
             if (fault == 2) { b.br(right); }
             else if (fault == 3) { b.join(merge); }
             else if (fault == 4) { b.br(merge); }
-            else { b.async_(merge); }
+            else { b.async_(merge, fault == 6); }
             b.set_insertion_point(right);
             b.async_(merge);
             b.set_insertion_point(merge);

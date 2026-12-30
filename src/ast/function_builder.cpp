@@ -302,19 +302,19 @@ void FunctionBuilder::pop_spawn_scope(SpawnStmt *stmt) noexcept {
     _active_spawn_stack.pop_back();
     for (auto *s : stmt->_staging_scope.statements()) {
         LUISA_ASSERT(s != nullptr && s->tag() == Statement::Tag::COMMENT,
-                     "Only $async blocks are permitted directly inside $await.");
+                     "Only $async and $async_inline blocks are permitted directly inside $await.");
     }
     while (!stmt->_staging_scope.statements().empty()) {
         (void)stmt->_staging_scope.pop();
     }
 }
 
-ScopeStmt *FunctionBuilder::spawn_job_(luisa::string name) noexcept {
-    LUISA_ASSERT(!name.empty(), "$async name must be non-empty.");
+ScopeStmt *FunctionBuilder::spawn_job_(luisa::string name, bool inline_task) noexcept {
+    LUISA_ASSERT(!name.empty(), "{} name must be non-empty.", inline_task ? "$async_inline" : "$async");
     LUISA_ASSERT(!_active_spawn_stack.empty() && !_scope_stack.empty() &&
                      _scope_stack.back() == &_active_spawn_stack.back()->_staging_scope,
-                 "$async must appear directly inside a $await block.");
-    auto *body = _active_spawn_stack.back()->append_job(std::move(name));
+                 "{} must appear directly inside an $await block.", inline_task ? "$async_inline" : "$async");
+    auto *body = _active_spawn_stack.back()->append_job(std::move(name), inline_task);
     _spawn_job_scopes.emplace_back(body);
     return body;
 }

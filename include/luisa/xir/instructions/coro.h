@@ -11,15 +11,20 @@ namespace luisa::compute::xir {
 // together on completion, never through a phi selecting one sibling.
 class LUISA_XIR_API TaskGroupTerminator : public ControlFlowMergeMixin<TerminatorInstruction> {
 private:
-    luisa::vector<luisa::string> _names;
+    struct Task {
+        luisa::string name;
+        bool inline_task;
+    };
+    luisa::vector<Task> _tasks;
 
 public:
     using Super::Super;
-    [[nodiscard]] auto task_count() const noexcept { return _names.size(); }
-    [[nodiscard]] const auto &task_name(size_t i) const noexcept { return _names[i]; }
+    [[nodiscard]] auto task_count() const noexcept { return _tasks.size(); }
+    [[nodiscard]] const auto &task_name(size_t i) const noexcept { return _tasks[i].name; }
+    [[nodiscard]] bool task_is_inline(size_t i) const noexcept { return _tasks[i].inline_task; }
     [[nodiscard]] BasicBlock *task_block(size_t i) noexcept;
     [[nodiscard]] const BasicBlock *task_block(size_t i) const noexcept;
-    void add_task(luisa::string name, BasicBlock *entry) noexcept;
+    void add_task(luisa::string name, BasicBlock *entry, bool inline_task = false) noexcept;
     void copy_tasks_from(const TaskGroupTerminator &other, InstructionCloneValueResolver *resolver = nullptr) noexcept;
 };
 
@@ -32,8 +37,13 @@ public:
 };
 
 class LUISA_XIR_API AsyncInst final : public DerivedBranchInstruction<AsyncInst, DerivedInstructionTag::ASYNC> {
+private:
+    bool _inline_task{false};
+
 public:
     using Super::Super;
+    [[nodiscard]] bool is_inline() const noexcept { return _inline_task; }
+    void set_inline(bool value) noexcept { _inline_task = value; }
     [[nodiscard]] AsyncInst *clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept override;
 };
 

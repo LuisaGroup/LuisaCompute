@@ -98,7 +98,7 @@ int main(int argc, char *argv[]) {
             UInt tid = dispatch_id().x;
             UInt x = tid + 1u;
             dsl::await_() % [&] {
-                $async("worker_0") {
+                $async_inline("worker_0") {
                     $if (x > 10u) { $break; };
                     out.write(tid, x * 2u);
                 };
@@ -126,7 +126,9 @@ int main(int argc, char *argv[]) {
         auto *sp = find_first_stmt(fb->body(), Statement::Tag::SPAWN);
         expect(sp != nullptr) << fatal;
         auto *spawn_stmt = static_cast<const SpawnStmt *>(sp);
-        expect(spawn_stmt->job_count() == 4u);
+        expect(spawn_stmt->job_count() == 4u) << fatal;
+        expect(spawn_stmt->jobs()[0]->inline_task);
+        expect(!spawn_stmt->jobs()[1]->inline_task);
         expect(spawn_stmt->job_name(0u) == "worker_0");
         expect(spawn_stmt->job_name(1u) == "unroll_0");
         expect(spawn_stmt->job_name(2u) == "unroll_1");
@@ -738,7 +740,11 @@ int main(int argc, char *argv[]) {
         ScopedEnvVar cache_enable{"LUISA_CORO_COMPILE_CACHE", "1"};
         ScopedEnvVar cache_dir{"LUISA_CORO_COMPILE_CACHE_DIR", dir_str.c_str()};
 
-        auto make_cached_coro = []() {
+        // Dense verification deliberately bypasses both cache reads and writes.
+        // Exercise both modes independently, including under a diagnostic runner.
+        auto make_cached_coro = [](bool dense) {
+            ScopedEnvVar dataflow{"LUISA_CORO_VERIFY_DENSE_DATAFLOW", dense ? "1" : "0"};
+            ScopedEnvVar reaching{"LUISA_CORO_VERIFY_DENSE_REACHING_VALUES", dense ? "1" : "0"};
             return Coroutine<void(Buffer<uint>, uint)>{[](BufferUInt out, UInt n) {
                 UInt tid = dispatch_id().x;
                 UInt s1 = 0u;
@@ -764,14 +770,15 @@ int main(int argc, char *argv[]) {
 
         constexpr uint N = 64u;
         auto out_buf = device.create_buffer<uint>(N);
-        auto cold = make_cached_coro();
+        auto cold = make_cached_coro(false);
         size_t lcc_count = 0u;
         for (auto &entry : luisa::filesystem::directory_iterator(dir.path())) {
             if (entry.path().extension() == ".lcc") { ++lcc_count; }
         }
         expect(lcc_count >= 1u);
 
-        auto warm = make_cached_coro();
+        auto warm = make_cached_coro(false);
+        auto verified = make_cached_coro(true);
         expect(warm.graph().node_count() == cold.graph().node_count());
         expect(warm.graph().frame_domain_count() == cold.graph().frame_domain_count());
         expect(warm.graph().spawn_edge_count() == cold.graph().spawn_edge_count());
@@ -780,7 +787,7 @@ int main(int argc, char *argv[]) {
             expect(warm.graph().frame_domain(di).name == cold.graph().frame_domain(di).name);
         }
         expect(warm.subroutine_count() == cold.subroutine_count());
-        for (auto *graph : {&cold.graph(), &warm.graph()}) {
+        for (auto *graph : {&cold.graph(), &warm.graph(), &verified.graph()}) {
             expect(graph->spawn_edge_count() == 1u) << fatal;
             const auto &site = graph->spawn_edge(0u);
             expect(site.has_stolen_job && site.jobs.size() == 1u) << fatal;
@@ -860,6 +867,7 @@ int main(int argc, char *argv[]) {
         };
         run_once(cold, 4u);
         run_once(warm, 4u);
+        run_once(verified, 4u);
     };
 
     "spawn_state_machine_and_persistent_threads_execution_parity"_test = [&] {

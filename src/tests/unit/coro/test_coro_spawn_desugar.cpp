@@ -11,6 +11,9 @@
 #ifdef $await
 #error "$await must not be defined when LUISA_COMPUTE_DESUGAR is set"
 #endif
+#ifdef $async_inline
+#error "$async_inline must not be defined when LUISA_COMPUTE_DESUGAR is set"
+#endif
 #ifdef $async
 #error "$async must not be defined when LUISA_COMPUTE_DESUGAR is set"
 #endif
@@ -35,7 +38,7 @@ make_desugared_spawn_coro() {
         };
 
         await_()
-            .async("stolen", [&] {
+            .async_inline("stolen", [&] {
                 suspend_step("desugar_stolen_step");
                 v0 = tid + 10u;
             })

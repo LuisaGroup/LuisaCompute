@@ -23,8 +23,9 @@ AwaitInst *XIRBuilder::await_() noexcept {
     return _create_and_append_instruction<AwaitInst>(_insertion_point->parent_block());
 }
 
-AsyncInst *XIRBuilder::async_(BasicBlock *continuation) noexcept {
+AsyncInst *XIRBuilder::async_(BasicBlock *continuation, bool inline_task) noexcept {
     auto *inst = _create_and_append_instruction<AsyncInst>(_insertion_point->parent_block());
+    inst->set_inline(inline_task);
     inst->set_target_block(continuation);
     return inst;
 }

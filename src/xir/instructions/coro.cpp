@@ -14,8 +14,8 @@ const BasicBlock *TaskGroupTerminator::task_block(size_t i) const noexcept {
     return static_cast<const BasicBlock *>(operand(i));
 }
 
-void TaskGroupTerminator::add_task(luisa::string name, BasicBlock *entry) noexcept {
-    _names.emplace_back(std::move(name));
+void TaskGroupTerminator::add_task(luisa::string name, BasicBlock *entry, bool inline_task) noexcept {
+    _tasks.emplace_back(Task{std::move(name), inline_task});
     add_operand(entry);
 }
 
@@ -25,7 +25,7 @@ void TaskGroupTerminator::copy_tasks_from(const TaskGroupTerminator &other, Inst
     };
     set_merge_block(block(other.merge_block()));
     for (auto i = 0u; i < other.task_count(); ++i) {
-        add_task(other.task_name(i), block(other.task_block(i)));
+        add_task(other.task_name(i), block(other.task_block(i)), other.task_is_inline(i));
     }
 }
 
@@ -36,7 +36,7 @@ AwaitInst *AwaitInst::clone(XIRBuilder &b, InstructionCloneValueResolver &resolv
 }
 
 AsyncInst *AsyncInst::clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept {
-    return b.async_(static_cast<BasicBlock *>(resolver.resolve(target_block())));
+    return b.async_(static_cast<BasicBlock *>(resolver.resolve(target_block())), is_inline());
 }
 
 SpawnInst *SpawnInst::clone(XIRBuilder &b, InstructionCloneValueResolver &resolver) const noexcept {

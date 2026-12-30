@@ -61,7 +61,7 @@ public:
     Instruction *append(ManagedPtr<Instruction> inst) noexcept;
 
     AwaitInst *await_() noexcept;
-    AsyncInst *async_(BasicBlock *continuation) noexcept;
+    AsyncInst *async_(BasicBlock *continuation, bool inline_task = false) noexcept;
     SpawnInst *spawn() noexcept;
     JoinInst *join(BasicBlock *continuation) noexcept;
     IfInst *if_(Value *cond) noexcept;
