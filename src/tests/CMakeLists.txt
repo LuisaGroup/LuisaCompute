@@ -1887,6 +1887,8 @@ luisa_compute_add_test(benchmark_simd_gemm      unit/simd/benchmark_simd_gemm.cp
 luisa_compute_add_test(test_hip_codegen_arithmetic unit/runtime/test_hip_codegen_arithmetic.cpp)
 luisa_compute_add_test(test_hip_fmod unit/runtime/test_hip_fmod.cpp)
 luisa_compute_add_test(test_switch_case_group_runtime unit/runtime/test_switch_case_group_runtime.cpp)
+target_compile_options(test_switch_case_group_runtime PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(switch_backend IN ITEMS HIP FALLBACK VULKAN)
     if (LUISA_COMPUTE_ENABLE_${switch_backend})
         string(TOLOWER "${switch_backend}" switch_backend_name)

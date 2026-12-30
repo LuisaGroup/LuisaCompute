@@ -107,7 +107,7 @@ public:
             p.bit_offset.has_value() || !p.access_chain.empty()) { return {}; }
         return p.field_index;
     }
-    [[nodiscard]] bool operator==(const CoroSlotAccess &) const noexcept = default;
+    [[nodiscard]] bool operator==(const CoroSlotAccess &) const noexcept;
     [[nodiscard]] auto pieces() const noexcept {
         return luisa::span<const Piece>{_pieces};
     }

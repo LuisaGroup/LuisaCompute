@@ -1152,9 +1152,9 @@ private:
                             }
                         } else if (!entry_loads.empty()) {
                             auto sw = switch_(start_tok);
-                            for (const auto &[tok, fields] : entry_loads) {
-                                if (fields.empty()) { continue; }
-                                sw = std::move(sw).case_(tok, [&, fields = fields] {
+                            for (const auto &entry : entry_loads) {
+                                if (entry.second.empty()) { continue; }
+                                sw = std::move(sw).case_(entry.first, [&, fields = entry.second] {
                                     coro_frame_load_into(
                                         frame, dom_buf, slot, dom_ref.capacity, dom_ref.layout, soa,
                                         luisa::span{fields}, false, false);
@@ -1253,9 +1253,9 @@ private:
                         }
                     } else if (!entry_loads.empty()) {
                         auto sw = switch_(start_tok);
-                        for (const auto &[tok, fields] : entry_loads) {
-                            if (fields.empty()) { continue; }
-                            sw = std::move(sw).case_(tok, [&, fields = fields] {
+                        for (const auto &entry : entry_loads) {
+                            if (entry.second.empty()) { continue; }
+                            sw = std::move(sw).case_(entry.first, [&, fields = entry.second] {
                                 coro_frame_load_into(
                                     frame, dom_buf, slot, dom_ref.capacity, dom_ref.layout, soa,
                                     luisa::span{fields}, false, false);

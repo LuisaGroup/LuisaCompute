@@ -1889,8 +1889,8 @@ void test_extended_scalar_types(Device &device, const SubgroupCapabilities &caps
         test_integral_scalar_extended<slong>(
             device, cfg, "slong",
             static_cast<slong>(-9000000000ll), static_cast<slong>(9000000000ll));
-        test_integral_scalar_extended<ulong>(
-            device, cfg, "ulong", static_cast<ulong>(3ull), static_cast<ulong>(9000000000ull));
+        test_integral_scalar_extended<luisa::ulong>(
+            device, cfg, "ulong", static_cast<luisa::ulong>(3ull), static_cast<luisa::ulong>(9000000000ull));
     } else {
         LUISA_INFO("[extended_scalar_int64] skipped: capability not reported");
     }
@@ -2049,8 +2049,8 @@ void test_vec64_ops(Device &device, const SubgroupCapabilities &caps,
         auto slot = subgroup_id() * static_cast<uint>(warp_size) + lane;
         auto li = cast<slong>(lane);
         auto sv = make_slong2(li + static_cast<slong>(1), -li - static_cast<slong>(2));
-        auto uv = make_ulong2(cast<ulong>(lane * 3u + 5u),
-                              cast<ulong>(lane * 7u + 1u));
+        auto uv = make_ulong2(cast<luisa::ulong>(lane * 3u + 5u),
+                              cast<luisa::ulong>(lane * 7u + 1u));
         auto sbase = slot * 6u;
         s_out.write(sbase + 0u, warp_active_sum(sv));
         s_out.write(sbase + 1u, warp_active_min(sv));
@@ -2078,9 +2078,9 @@ void test_vec64_ops(Device &device, const SubgroupCapabilities &caps,
         return std::array<slong, 2u>{l + 1, -l - 2};
     };
     auto ulong_value = [](uint32_t lane) noexcept {
-        return std::array<ulong, 2u>{
-            static_cast<ulong>(lane * 3u + 5u),
-            static_cast<ulong>(lane * 7u + 1u)};
+        return std::array<luisa::ulong, 2u>{
+            static_cast<luisa::ulong>(lane * 3u + 5u),
+            static_cast<luisa::ulong>(lane * 7u + 1u)};
     };
     uint32_t mismatches = 0u;
     for (auto s = 0u; s < cfg.subgroups_per_block; ++s) {
@@ -2091,10 +2091,10 @@ void test_vec64_ops(Device &device, const SubgroupCapabilities &caps,
             slong s_sum[2]{0, 0};
             slong s_min[2]{std::numeric_limits<slong>::max(), std::numeric_limits<slong>::max()};
             slong s_max[2]{std::numeric_limits<slong>::min(), std::numeric_limits<slong>::min()};
-            ulong u_sum[2]{0, 0};
-            ulong u_and[2]{~0ull, ~0ull};
-            ulong u_or[2]{0, 0};
-            ulong u_xor[2]{0, 0};
+            luisa::ulong u_sum[2]{0, 0};
+            luisa::ulong u_and[2]{~0ull, ~0ull};
+            luisa::ulong u_or[2]{0, 0};
+            luisa::ulong u_xor[2]{0, 0};
             for (auto j = 0u; j < warp_size; ++j) {
                 auto sv = slong_value(j);
                 auto uv = ulong_value(j);

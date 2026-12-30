@@ -190,6 +190,7 @@ CoroSlotAccess::CoroSlotAccess(const CoroSlotAccess &) noexcept = default;
 CoroSlotAccess::CoroSlotAccess(CoroSlotAccess &&) noexcept = default;
 CoroSlotAccess &CoroSlotAccess::operator=(const CoroSlotAccess &) = default;
 CoroSlotAccess &CoroSlotAccess::operator=(CoroSlotAccess &&) noexcept = default;
+bool CoroSlotAccess::operator==(const CoroSlotAccess &) const noexcept = default;
 
 const Expression *CoroSlotAccess::_read(CoroFrame &frame) const noexcept {
     LUISA_ASSERT(materialized(),

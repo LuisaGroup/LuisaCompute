@@ -910,6 +910,7 @@ test_proj("test_native_window_events", "unit/runtime/test_native_window_events.c
 if has_config("lc_enable_xir") then
     test_proj("test_switch_case_group_runtime", "unit/runtime/test_switch_case_group_runtime.cpp", false, function()
         add_deps("lc-coro")
+        add_cxxflags("/bigobj", {tools = "cl"})
     end)
 end
 test_proj("test_xir_restructure_shared_switch", "unit/xir/test_xir_restructure_shared_switch.cpp")
