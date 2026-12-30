@@ -24,6 +24,7 @@
 #include <luisa/xir/translators/xir2text.h>
 #include <luisa/xir/verifier.h>
 #include <luisa/xir/instructions/alloca.h>
+#include <luisa/xir/instructions/call.h>
 
 namespace luisa::compute::metal {
 
@@ -348,6 +349,52 @@ void verify_xir_or_error(
     return result.inlined_call_count > 0u;
 }
 
+[[nodiscard]] bool legalize_texture_calls(
+    xir::Module *module, xir::PassReport &report) noexcept {
+    constexpr size_t max_rounds = 32u;
+    size_t total_inlined = 0u;
+    const xir::InlineOptions options{
+        .consume_call_site_diagnostic_metadata = true,
+        .override_noinline = true};
+    for (size_t round = 0u; round < max_rounds; ++round) {
+        luisa::vector<xir::CallInst *> sites;
+        for (auto *function : module->function_list()) {
+            auto *definition = function->definition();
+            if (definition == nullptr) { continue; }
+            definition->traverse_instructions([&](xir::Instruction *instruction) noexcept {
+                if (!instruction->isa<xir::CallInst>()) { return; }
+                auto *call = static_cast<xir::CallInst *>(instruction);
+                auto *callee = call->callee();
+                if (callee == nullptr ||
+                    callee->derived_function_tag() != xir::DerivedFunctionTag::CALLABLE ||
+                    callee->definition() == nullptr) {
+                    return;
+                }
+                for (size_t i = 0u; i < call->argument_count(); ++i) {
+                    auto *arg = call->argument(i);
+                    if (arg != nullptr && arg->type() != nullptr && arg->type()->is_texture()) {
+                        sites.emplace_back(call);
+                        return;
+                    }
+                }
+            });
+        }
+        if (sites.empty()) { break; }
+        auto result = xir::inline_call_sites_pass_run_on_module(
+            module, luisa::span<xir::CallInst *const>{sites.data(), sites.size()},
+            options, &report);
+        if (result.rejected_malformed_call_count != 0u) {
+            LUISA_ERROR_WITH_LOCATION(
+                "Metal XIR texture-call legalization rejected {} malformed call(s).",
+                result.rejected_malformed_call_count);
+        }
+        total_inlined += result.inlined_call_count;
+        if (result.inlined_call_count == 0u) { break; }
+    }
+    report.set("legalized_texture_call", total_inlined);
+    return total_inlined > 0u;
+}
+
 [[nodiscard]] bool hoist_allocas_after_inlining(
     xir::Module *module, xir::PassReport &report) noexcept {
     auto hoisted_count = 0u;
@@ -425,7 +472,9 @@ void optimize_xir_for_air(
         pre_autodiff.add("inline-all-autodiff-callables", [](xir::Module *m, xir::PassReport &report) {
             return inline_all(
                 m, report,
-                {.allow_autodiff_scope_in_caller = true});
+                {.allow_autodiff_scope_in_caller = true,
+                 .consume_call_site_diagnostic_metadata = true,
+                 .override_noinline = true});
         });
         pre_autodiff.add("deduplicate-ray-query-handlers",
                          deduplicate_ray_query_pipeline_handlers);
@@ -484,8 +533,11 @@ void optimize_xir_for_air(
     lowering.add("lower-ray-query-to-loop", lower_ray_query_loops);
     lowering.add("destructure-cfg", destructure_cfg);
     lowering.add("inline-all", [](xir::Module *m, xir::PassReport &report) {
-        return inline_all(m, report);
+        return inline_all(
+            m, report,
+            {.consume_call_site_diagnostic_metadata = true});
     });
+    lowering.add("legalize-texture-calls", legalize_texture_calls);
     lowering.add("deduplicate-ray-query-handlers",
                  deduplicate_ray_query_pipeline_handlers);
     // Multi-block callable inlining clones its function-local allocations into
