@@ -27,7 +27,7 @@ the downloaded vendor/community documentation corpus (`optimize_content/OPTIMIZA
 
 ### DSL / Harness Gotchas Discovered While Verifying
 
-1. **`.dispatch(n)` takes total threads, not block count.** CUDA AST inserts `if (lc_any(did >= ls)) return;` on partial blocks. Any kernel using `Shared<T>` or `sync_block()` must launch whole-block multiples (`make_grid_split(n, block)` rounds dim-x up to whole blocks; use a 2D grid to stay under DX's 65,535 blocks/dim limit) and guard `if (i < n)` inside.
+1. **`.dispatch(n)` takes total threads, not block count.** CUDA AST inserts `if (lc_any(did >= ls)) return;` on partial blocks. Any kernel using `Shared<T>` or `sync_block()` must launch whole-block multiples (`make_grid_split(n, block)` rounds dim-x up to whole blocks; use a 2D grid to stay under DX's 65,535 blocks/dim limit) and guard `$if (i < n)` inside.
 2. **`warp_active_sum` on CUDA is not a free 5-shuffle butterfly.** It lowers to a general active-mask reduction (`__activemask()` + `fns.b32` + `shfl.sync` + selects, ~24–28 registers). Wrapping it around a 1-element/thread DRAM-bound block reduction **regressed 36%** (10-reg, 9-barrier shared tree was faster). It wins big when it eliminates block barriers/shared staging entirely (warp-per-row reduction: **3.13× CUDA / 2.66× VK / 3.13× DX** on 16,391×256 rows).
 3. **Runtime uniforms vs host `constexpr`:** to test runtime div/mod or bounds, pass dimensions as kernel parameters (`UInt w, UInt h`). Capturing a host `constexpr` bakes an immediate literal into generated CUDA/HLSL and lets the compiler strength-reduce it away.
 4. **Identical-arm null control:** on CUDA the noise floor is ~±1%; on VK/DX identical binaries can show ±3% per-arm bias on sub-100 µs kernels. Keep the default 5% threshold + interleaved pairing.
@@ -42,7 +42,7 @@ Full 21-iteration paired runs (`benchmark_results/doc_opt_{cuda,vk,dx}.json`; in
 |---|---|---|---|---|---|
 | `reg_tile_gemm` (4×4 register tile) | **3.52×** (+71.6%) | **3.66×** | **3.99×** | IMPROVED | 2.69 → 9.46 TFLOPS on CUDA |
 | `warp_aggregated_atomics` | **29.36×** (+96.6%) | 1.00× (NEUTRAL) | **25.79×** (+96.1%) | IMPROVED | VK driver auto-aggregates same-address warp atomics |
-| `fused_elementwise_chain` (3→1 kernels) | **2.13×** (+53.1%) | **2.10×** | **2.11×** | IMPROVED | 8→4 B/element; also removes 2 launches |
+| `fused_elementwise_chain` (3→1 kernels) | **2.13×** (+53.1%) | **2.10×** | **2.11×** | IMPROVED | 32→16 B/element (8→4 accesses); also removes 2 launches |
 | `branchless_select` (SFU-heavy symmetry) | **1.74×** (+42.4%) | **1.39×** | **1.54×** | IMPROVED | Only when SFU-bound; plain `ite` with costly arms still runs both |
 | `soa_vs_float3_aos` | **1.33×** (+24.6%) | **1.31×** | **1.33×** | IMPROVED | `luisa::float3` is 16 B (`alignas(16)`), not 12 B: 48→36 B/particle |
 | `runtime_div_mod_elimination` (`Kernel3D`) | **1.22×** (+18.0%) | **1.09×** | **1.10×** | IMPROVED | DXC already magic-multiplies; larger on L2-resident/index-bound work |
@@ -108,17 +108,17 @@ $if (warp_active_all_equal(bin)) {
     auto warp_total = warp_active_sum(v);
     $if (warp_is_first_active_lane()) {
         out.atomic(bin).fetch_add(warp_total);
-    }
+    };
 } $else {
     out.atomic(bin).fetch_add(v); // divergent-bin fallback
-}
+};
 ```
 
 ### 3.3 Elementwise Chain Fusion (`fused_elementwise_chain`)
 
 - **Sources**: `optimize_content/docs/nvidia_blog/cutlass-3-x-abstractions-gemm.md` (Epilogue), `optimize_content/docs/community_tutorials/digitalocean-cuda-performance-tuning-workflow.md`.
 - **Tested code**: `src/tests/benchmark/doc_opt_memory.cpp:910` (`case_fused_elementwise_chain`).
-- **Mechanism**: Fuse `bias → tanh → scale+residual` into one kernel, keeping intermediates in registers. Cuts global traffic from 8 B/element (3 reads + 3 writes across 3 kernels) to 4 B/element (3 reads + 1 write over 16M elements: 512 MB → 256 MB) and removes 2 launches.
+- **Mechanism**: Fuse `bias → tanh → scale+residual` into one kernel, keeping intermediates in registers. Cuts global traffic from 32 B/element (5 reads + 3 writes = 8 FP32 accesses across 3 kernels) to 16 B/element (3 reads + 1 write = 4 FP32 accesses; ~512→256 MiB over 16M+1337 elements) and removes 2 launches.
 - **Boundary**: Pure register intermediates only (no cross-thread halo). Keep identical operation order for near-bitwise parity (measured max abs diff ~1.4e-5 vs FP64 `tanh` oracle). Profile end-to-end, not just the isolated op (§25.4).
 
 ```cpp
@@ -127,15 +127,16 @@ $if (warp_active_all_equal(bin)) {
 //   k2: t2[i] = tanh(t1[i]);
 //   k3: y[i]  = t2[i] * scale + residual[i];
 
-// Optimized: 1 dispatch, intermediates stay in registers.
-Kernel1D fused = [](BufferFloat x, BufferFloat bias, BufferFloat residual,
-                    BufferFloat y, UInt n) noexcept {
+// Optimized: 1 dispatch, intermediates stay in registers (Kernel2D + grid split for >65,535 blocks).
+constexpr float scale = 1.75f;
+Kernel2D fused = [&](BufferFloat x, BufferFloat bias, BufferFloat residual,
+                     BufferFloat y, UInt n) noexcept {
     set_block_size(256u, 1u, 1u);
-    auto i = dispatch_id().x;
+    auto i = linear_dispatch_id();
     $if (i < n) {
         auto t = tanh(x.read(i) + bias.read(i));
         y.write(i, t * scale + residual.read(i));
-    }
+    };
 };
 ```
 
@@ -148,6 +149,7 @@ Kernel1D fused = [](BufferFloat x, BufferFloat bias, BufferFloat residual,
 
 ```cpp
 // Baseline: alternating per-lane sign -> warp executes BOTH 4-term SFU arms.
+Float y = 0.0f;
 $if (x > 0.0f) {
     for (uint32_t k = 0u; k < 4u; ++k) {
         auto v = x + float(k);
@@ -158,14 +160,14 @@ $if (x > 0.0f) {
         auto v = -x + float(k);
         y = y + (0.5f * sin(2.0f * v) + rsqrt(v + 1.0f));
     }
-}
+};
 
 // Optimized: single straight-line SFU path (no divergence, half the MUFU ops).
 auto ax = abs(x);
-Float y = 0.0f;
+Float y_opt = 0.0f;
 for (uint32_t k = 0u; k < 4u; ++k) {
     auto v = ax + float(k);
-    y = y + (0.5f * sin(2.0f * v) + rsqrt(v + 1.0f));
+    y_opt = y_opt + (0.5f * sin(2.0f * v) + rsqrt(v + 1.0f));
 }
 ```
 
@@ -196,7 +198,7 @@ pz.write(i, pz.read(i) + vz.read(i) * dt);
 - **Boundary**: Gains shrink when DRAM-bound or when the compiler already strength-reduces (DXC emits magic multiplies). Never capture host `constexpr` extents in the baseline if you want to measure the runtime-div cost.
 
 ```cpp
-// Baseline: Kernel1D with runtime UInt w, h -> hardware integer division.
+// Baseline: Kernel2D with linear_dispatch_id() and runtime UInt w, h -> hardware integer division.
 auto x = i % w;
 auto t = i / w;
 auto y = t % h;
@@ -207,7 +209,7 @@ auto p = dispatch_id();
 $if (p.x < w & p.y < h & p.z < d) {
     auto i = (p.z * h + p.y) * w + p.x;
     // ... use p.x, p.y, p.z directly ...
-}
+};
 ```
 
 ### 3.7 Shared-Memory Bank-Conflict Padding (`smem_bank_padding`)
@@ -215,7 +217,7 @@ $if (p.x < w & p.y < h & p.z < d) {
 - **Sources**: `optimize_content/docs/nvidia_docs/cuda-c-best-practices-guide.md` (§10.2.3.1), `optimize_content/docs/community_tutorials/cloudrift-gpu-matmul-optimization.md` ("Shared-Memory Padding", "Swizzle Modes").
 - **Tested code**: `src/tests/benchmark/doc_opt_memory.cpp:416` (`case_smem_bank_padding`).
 - **Mechanism**: 32×32 FP32 tile with stride 32 maps column accesses `tile[tx * 32 + ty]` to a single 4-byte bank (32-way conflict). Stride **33** (`+1` float) spreads lanes across all 32 banks; XOR swizzle (`col ^ row`) achieves the same without extra storage.
-- **NCU (4096² transpose)**: shared-load bank conflicts **16,291,499 → 99,489 (164× fewer)**, load wavefronts 16.82M → 0.62M, memory SOL 60.4% → 76.6%, duration 240.1 → 188.8 µs (+9.9% to +14% end-to-end across CUDA/VK/DX; DRAM roof caps the win at 104 MB moved).
+- **NCU (4096² transpose)**: shared-load bank conflicts **16,291,499 → 99,489 (164× fewer)**, load wavefronts 16.82M → 0.62M, memory SOL 60.4% → 76.6%, duration 240.1 → 188.8 µs (+9.9% to +14% end-to-end across CUDA/VK/DX; DRAM roof caps the win at 128 MiB (134.2 MB) of read+write traffic: `2 * 4096² * 4 B`).
 - **Boundary**: Costs `32 * 4 = 128 B` extra shared memory per 32×32 tile (4,096 → 4,224 B) — re-check occupancy if near a shared-memory limit. Use XOR swizzle when staging via `cp.async`/TMA-like fixed strides.
 
 ```cpp
@@ -247,8 +249,8 @@ dst.write(out_r * h + out_c, tile.read(tx * 33u + ty)); // lanes span all 32 ban
 
 - **Source**: `optimize_content/docs/nvidia_docs/cuda-c-best-practices-guide.md` (§12.1.9). Tested at `doc_opt_compute.cpp:482`.
 - **Result**: NEUTRAL on all three backends (CUDA ±0.2%, DX +1.2%, VK +0.2%), bit-exact on −128/127 extremes and ragged `K_words=257`.
-- **Why**: NVVM recognizes the manual `(as<int>(w << 24) >> 24)` byte-unpack dot idiom and emits `dp4a.s32.s32` automatically. Also, a streaming INT8 dot (8 B per 4 MACs, AI ≈ 0.5 FLOP/B) is bandwidth/request-bound.
-- **Rule**: Prefer `dot4x8(a, b, acc)` for clarity and cross-backend `OpSDot`/`dot4add_i8packed` lowering, but expect wins only in compute-bound register-blocked INT8 GEMM/GEMV inner loops.
+- **Why**: NVVM recognizes the manual `(as<int>(w << 24) >> 24)` byte-unpack dot idiom and emits `dp4a.s32.s32` automatically. Also, a streaming INT8 dot (8 B of inputs per 4 MACs = 8 FLOPs, AI ≈ 1.0 FLOP/B; ~0.998 with output write amortized) is bandwidth/request-bound.
+- **Rule**: Prefer `dot4x8(a, b, acc)` for clarity, lowering to `__dp4a` on CUDA sm_61+ (MAC fallback below), `dx.op.dot4AddI8Packed` on native DXIL with SM 6.4+/`Dot4AddPacked`, `OpSDot` on Vulkan with `VK_KHR_shader_integer_dot_product` (MAC fallback otherwise), and explicit shift/unpack MACs in HLSL source; expect wins only in compute-bound register-blocked INT8 GEMM/GEMV inner loops.
 
 ### 4.3 `Constant<T>` Lookup Tables (`constant_lut_vs_global`) — NEUTRAL on DRAM-Bound; 2–3× REGRESSION on L2-Resident Divergent Indices
 
@@ -260,7 +262,7 @@ dst.write(out_r * h + out_c, tile.read(tx * 33u + ty)); // lanes span all 32 ban
 ### 4.4 Explicit `prefetch_l2` (`l2_prefetch_stream`, CUDA-only) — NEUTRAL / Small Overhead
 
 - **Source**: `optimize_content/docs/nvidia_docs/parallel-thread-execution.md` (§9.7.10.16). Tested at `doc_opt_control.cpp:466`.
-- **Result**: 256 MB grid-stride 3-point stencil at ~527 GB/s: −1.5% to −2.2% (NEUTRAL, consistent small issue-slot overhead). Lookahead sweep: +0.6% at 2 strides, −2.0% at 8, **−16.9% REGRESSED** at 32 strides (~21 MB ahead evicts useful L2 lines).
+- **Result**: `N = 64M + 1337` floats (~256 MiB input + ~256 MiB output, `bytes_moved ≈ 512 MiB`) 3-point stencil at ~527 GB/s combined traffic: −1.5% to −2.2% (NEUTRAL, consistent small issue-slot overhead). Lookahead sweep: +0.6% at 2 strides, −2.0% at 8, **−16.9% REGRESSED** at 32 strides (~21 MB ahead evicts useful L2 lines).
 - **Rule**: On Ada (sm_89) hardware prefetchers + high warp occupancy already hide DRAM latency. Try `prefetch_l2` only for low-occupancy or exposed-latency loops, with short lookahead (≤ a few strides). CUDA-only AST op; rejected on VK/DX.
 
 ---
@@ -276,7 +278,7 @@ using namespace luisa::compute;
 using namespace luisa::test::ab;
 
 void my_case(CaseContext &ctx, ArmResult &base, ArmResult &opt) {
-    auto base_shader = ctx.compile("baseline", base_kernel); // sets lc_ab_<case>_<arm> + stats_file_path
+    auto base_shader = ctx.compile("baseline", base_kernel); // sets ShaderOption.name = lc_ab_<case>_<arm> (+ stats_file_path when --stats-dir is given)
     auto opt_shader  = ctx.compile("optimized", opt_kernel);
     // 1. Allocate separate outputs (Canary<T>), upload identical deterministic inputs.
     // 2. Verify BOTH arms vs independent oracle + guards (pre-timing). Set base/opt.verified.
@@ -295,6 +297,6 @@ Multi-kernel host-side arms (e.g., 3-kernel unfused chain vs 1 fused kernel) sim
 
 ## 6. Deferred / Hardware-Gated Techniques
 
-- **Warp Tensor Core `mma.sync.aligned.m16n8k16` (`native_mma_fp16_gemm`)**: No SIMT DSL MMA builtin exists. Route via `NativeShaderExt` (`CUDA_NVRTC`) with inline PTX `mma.sync` + `ldmatrix` + swizzled shared tiles, or Tile DSL. Deferred rather than landed half-verified (see §26.5 / §27.3 of `SKILL.md`).
+- **Warp Tensor Core `mma.sync.aligned.m16n8k16` (`native_mma_fp16_gemm`)**: No SIMT DSL MMA builtin exists. Route via `NativeShaderExt` (`NativeShaderLanguage::CUDA_NVRTC`, `include/luisa/backends/ext/native_shader_ext.h`) with inline PTX `mma.sync` + `ldmatrix` + swizzled shared tiles (note: CUDA Tile `tile::mma` is reference multiply/add, not hardware `mma.sync`; opt-in CUDA LLVM `cooperative_mat_mul` can emit `mma.sync` on sm_80+ FP16). Deferred rather than landed half-verified (see §26.5 of `SKILL.md`).
 - **Hopper/Blackwell-only**: TMA (`cp.async.bulk.tensor`), WGMMA, `tcgen05`, `setmaxnreg`, thread-block clusters/DSMEM, PDL (`grid_dependency_synchronize`, sm_90+), and Blackwell CLC are hardware-gated beyond sm_89 (see `SKILL.md` §16–§17, §27.6–§27.8).
-- **CUDA-only `Constant` / `async_copy` / `dot2add` caveats**: See `SKILL.md` §27.3–§27.5 for backend rounding/lowering boundaries.
+- **`async_copy` and `dot2add` caveats**: See `SKILL.md` §27.5 and §27.4 respectively. `Constant<T>` is cross-backend (not CUDA-only); see §4.3 above for its per-backend lowering and divergent-index behavior.

@@ -9,25 +9,25 @@ Tests are standalone executables using [Boost.UT](https://github.com/boost-ext/u
 
 ## Layout
 
-All test source files live in `src/tests/` under one of the directories below. Nothing else belongs at the root of `src/tests/` (only `CMakeLists.txt`, `xmake.lua`, and the shared data assets). The assets are addressed relative to the repo root or embedded at build time: `examples/gui/win_hdr.cpp` loads `genshin_start.jpg` from CWD, `swapchain_static.cpp`/`swapchain_wx.cpp` load `src/tests/logo.png`, `unit/runtime/test_texture_compress.cpp` resolves `logo.png` through `__FILE__`, and `SRGBToFourierEvenPacked.dat` is compiled into `example_path_tracing_spectrum` / `test_path_tracing_spectrum` (`examples/CMakeLists.txt:36-45`).
+All test source files live in `src/tests/` under one of the directories below. Nothing else belongs at the root of `src/tests/` (only `CMakeLists.txt`, `xmake.lua`, and the shared data assets). Assets include `src/tests/logo.png` (resolved through `__FILE__` in `unit/runtime/test_texture_compress.cpp`) and `SRGBToFourierEvenPacked.dat` (examples moved to `LuisaComputeGallery`).
 
 | Directory | Content | Needs Device |
 |---|---|---|
 | `unit/core/` | core library units: types/traits, math, IO, containers, hash, logging, platform utilities, fiber, dynamic module, pool, spin mutex, etc. | No (CTest-registered) |
 | `unit/ext/` | external integrations (e.g. glslang/SPIR-V) | No (CTest-registered) |
-| `unit/ast/` | AST construction, builtin kernels, manual AST | Mixed (`test_ast`, `test_ast_basic`, `test_builtin_kernel`, `test_manual_ast`, `test_cooperative_vector` need a device; `test_ast_json_serde`, `test_async_copy_ast`, `test_bindless_write_usage`, `test_function_builder_dag` are CTest-registered) |
+| `unit/ast/` | AST construction, builtin kernels, manual AST | Mixed (`test_ast`, `test_ast_basic`, `test_builtin_kernel`, `test_manual_ast`, `test_cooperative_vector` need a device; `test_ast_json_serde`, `test_async_copy_ast`, `test_bindless_write_usage`, `test_builtin_call_propagation`, `test_function_builder_dag` are CTest-registered) |
 | `unit/dsl/` | DSL syntax/sugar, structs, callables, SoA, polymorphic, autodiff, device math, variables, matrices, 8-bit/quantization, normal encoding, coroutine front-end tests, etc. | Mostly yes |
 | `unit/runtime/` | buffers, textures, streams, copy, atomics, warp operations, printer, sampler, pinned memory, mipmap, bindless, matrix multiply, softmax, buffer/byte IO, external buffers, FP4/FP8 quantization, plus per-backend (`test_hip_*`, `test_vk_*`, `test_remote_*`, `test_metal*`) suites | Mostly yes |
 | `unit/coro/` | device coroutine tests via `coro_test_utils.h` (`state_machine`, `wavefront`, `persistent`, pipelines, radix sort) plus 9 host-only CFG/graph tests | Mixed — the host-only ones are CTest-registered under `unit;unit_coro` |
 | `unit/xir/` | XIR builder, module, translators, and pass tests (early-cse, licm, simplify-cfg, restructure-cfg, etc.) | No (CTest-registered) |
-| `unit/tile/` | Tile IR/DSL/layout/memory/values tests plus `bridge/` (XIR↔Tile, TIRx) | Mostly no (CTest-registered `unit_tile`); the device ones are `test_tile_cuda_ptx` (`ARGS cuda`), `test_tile_native_runtime` (`ARGS metal`), and the `bridge/` GPU tests `test_tile_xir_ranking` / `_llm` / `_metal` / `_runtime` / `_runtime_gpu_dx` / `_runtime_gpu_vk` |
+| `unit/tile/` | Tile IR/DSL/layout/memory/values tests plus `bridge/` (XIR↔Tile, TIRx) | Mostly no (CTest-registered `unit_tile`); device CTest runs include `test_tile_cuda_ptx` (`ARGS cuda`), `test_tile_native_runtime` (`ARGS metal`) / `_dx` (`ARGS dx`), `test_tile_migrated_{simd,metal}`, `test_tile_types_{simd,metal}`, plus manual CUDA executables (`test_tile_cuda_{ir,graph,alignment,streaming_scan,cub_scan,program_partition}`). In `bridge/`: CTest names `test_tile_ranking_{simd,metal4}` (target `test_tile_xir_ranking`), `test_tile_xir_runtime` / `_llm` (`ARGS simd`, CPU SIMD backend), `test_tile_xir_metal` (`ARGS metal4`), and `_runtime_gpu_{dx,vk}` |
 | `unit/fallback/` | Fallback-backend host tests: command queue, coro arena, LLVM ABI/native math | No (CTest-registered; CMake-only — `src/tests/xmake.lua` has no `unit/fallback` target) |
-| `unit/simd/` | SIMD CPU backend: Schedule IR / scheduler-model / reference collectives (no device) plus `simd`-backend runtime tests (`test_simd_*`, benchmarks) | Mixed; runtime tests create the `simd` device internally. CMake registers all of them; xmake builds only `benchmark_simd_gemm` |
+| `unit/simd/` | SIMD CPU backend: Schedule IR / scheduler-model / reference collectives (no device) plus `simd`-backend runtime tests (`test_simd_*`, benchmarks) | Mixed; runtime tests create the `simd` device internally. CMake registers all `test_*` targets (the `benchmark_*` targets are not CTest-registered); xmake builds only `benchmark_simd_gemm` |
 | `integration/runtime/` | bindless, curves, RTX, motion blur, AOT, indirect, denoiser, dstorage (`test_dstorage` upload/API, `test_dstorage_download` download + fail-closed child matrix), present/swapchain, select device, runtime, texture3d, native include, procedural callable, device debugger, mesh tests, transient resource, plus backend-specific tests (CUDA graph, DX raster, memory compact, Metal4 AIR / `test_metal_xir_air*`) | Yes |
 | `integration/xir/` | XIR↔AST roundtrip integration coverage (`test_xir2ast_roundtrip.cpp`) | No (CTest-registered under `unit;unit_xir`) |
-| `benchmark/` | `benchmark_*` executables (command reorder, tile migrated/native/xir/tirx/system/mpp/manual, metal4) — none are CTest-registered | Yes |
+| `benchmark/` | `benchmark_*` executables (command reorder, tile migrated/native/xir/tirx/system/mpp/manual, metal4) plus `codegen_cost_harness` — none are CTest-registered | Mostly yes (`benchmark_refcount_pool` and `benchmark_binary_file_stream` are host-only) |
 | `cuda/` | `test_cuda_tensor_dispatch.cpp` — raw CUDA driver/NVRTC host probe (xmake-only target; not in `src/tests/CMakeLists.txt`) | No (needs the CUDA SDK) |
-| `ios/` | Shared Metal4 device conformance, iOS path-tracing kernel, signed test bundle, and host-AOT oracle | Physical iPhone for acceptance |
+| `integration/runtime/ios/` | Unsigned Metal/Metal4 static-link smoke bundles (`test_ios_metal_link`, `test_ios_metal4_link`, `luisa-ios-link-tests` behind `LUISA_COMPUTE_BUILD_IOS_LINK_TESTS`) | Cross-compile/link closure only (physical-device conformance apps moved to `LuisaComputeGallery`) |
 | `ut/` | vendored Boost.UT single header (`ut/ut.hpp`) — included as `"ut/ut.hpp"` | — |
 | `common/` | shared headers: `test_device.h`, `reference_image.h`, `coro_test_utils.h`, `xir_cfg_test_utils.h`, `cornell_box.h`, `tinyexr.h`, `tiny_obj_loader.h`, `projection.hpp`, `spectrum_data.h`, `tile_*_test_utils.h`, plus `metal*_benchmark.h` | — |
 | `python/` | Python frontend tests, hyphen-named (`test-helloworld.py`, `test-aot.py`, `test-bindless.py`, …); plain scripts, not registered by either build system — run them directly: `python src/tests/python/test-helloworld.py [backend]` (backend is `sys.argv[1]`) | — |
@@ -129,7 +129,9 @@ void test_edge_case() {
     expect(condition) << "message on failure";
 }
 
-// Static registration + main for CLI filtering
+// Static registration executes BEFORE main(), so parse_arg_with_fallback in main()
+// cannot filter or list tests registered at static-init time (put registrations in a
+// helper called from main() after parse_arg_with_fallback for CLI filtering/listing).
 static auto test_<name>_registration = [] {
     "<scenario_name>"_test = [] { test_basic_construction(); };
     "<scenario_name2>"_test = [] { test_edge_case(); };
@@ -201,7 +203,7 @@ The vendored `src/tests/ut/ut.hpp` defines **no** `main()`; every test *executab
 
 For tests in `unit/ast/`, `unit/dsl/`, `unit/runtime/`, `unit/coro/`, and `integration/runtime/` — GPU backend required.
 
-The shape below (static `"name"_test` registration + `create_device_from_ut()` with no arguments + `int main() {}`) is used by exactly one device test, `unit/runtime/test_cluster_launch_control.cpp`; `int main() {}` also appears in the no-device `unit/ext/test_command_reorder_ranges.cpp` (where the static registration runs without any device). Prefer the explicit-`main` shape shown after it.
+WARNING: Do **not** use the static `"name"_test` + no-arg `create_device_from_ut()` + `int main() {}` pattern for device tests: on Windows `largc`/`largv` stay `0`/`nullptr` until `parse_arg_with_fallback`, so static tests run before `main()` and silently skip with exit 0 / zero asserts. (`unit/runtime/test_cluster_launch_control.cpp` now uses explicit `int main(int argc, char *argv[])` with `create_device_from_ut(argc, argv)`, and `unit/ext/test_command_reorder_ranges.cpp` registers tests inside `main()`.) Always use the explicit-`main` shape shown after it.
 
 ```cpp
 // Test for <feature>.
@@ -540,23 +542,19 @@ Use the repository scripts rather than copying a desktop toolchain:
 ```bash
 scripts/build_ios_llvm.sh \
   --host-llvm-prefix "$(brew --prefix llvm@22)"
-scripts/build_ios_metal4.sh \
-  --llvm-dir cmake-build-llvm22-ios/lib/cmake/llvm \
-  --team <team-id> --mode tests
+scripts/build_ios_library.sh --backend metal4 \
+  --llvm-dir cmake-build-llvm22-ios/lib/cmake/llvm
+scripts/build_ios_library.sh --backend metal
 ```
 
-`src/tests/ios/metal4_device_conformance.cpp` is also compiled into the macOS
-`test_metal4_device_conformance` preflight and the interactive
-`examples/ios` path tracer. Keep that body portable and preserve exact numeric
-checks for ABI, logging, native include, unsigned timelines, bindless,
-indirect dispatch, raster/base-instance/stencil, motion, AS build, and RTX.
-
-An unsigned `luisa-ios-device-tests` build plus
-`scripts/audit_ios_bundles.sh` proves cross-compilation/link/package closure
-only. A pass requires a signed physical-device launch, visible progressive
-Window/Swapchain output, `success: true`, every supported feature marked
-`passed`, and retrieved nondegenerate JSON/PNG evidence. Do not infer device
-execution from installation, bundle names, GPU-family queries, or CI success.
+Application examples and device-conformance bundles (`metal4_device_conformance.{h,cpp}`,
+`luisa-ios-device-tests`) moved to `LuisaComputeGallery` (`tests/ios/`); the legacy
+`scripts/build_ios_metal4.sh` / `scripts/audit_ios_bundles.sh` scripts require Gallery
+sources and are no longer used by this repository's CI. In-repo CMake builds only the
+unsigned static-link smoke tests (`LUISA_COMPUTE_BUILD_IOS_LINK_TESTS=ON`, target
+`luisa-ios-link-tests`, verified by `scripts/audit_ios_link_test.sh`); the macOS
+`test_metal4_device_conformance` target is created only when
+`LUISA_METAL4_IOS_HARNESS_DIR` points to `<gallery>/tests/ios`.
 
 CMake build (the `cmake-build-*` / `build-cmake-ninja-*` names below are local build-dir conventions — `.gitignore` covers `cmake-build-*/`, `/build-*`, `/build`; CI configures a plain `build`):
 ```bash

@@ -26,7 +26,7 @@ All backends inherit from `DeviceInterface`:
 | Stream | `create_stream(StreamTag)` | `destroy_stream(uint64_t)` | Graphics/compute/copy queues |
 | Event | `create_event()` | `destroy_event(uint64_t)` | Timeline events |
 | Shader | `create_shader(ShaderOption, Function)` | `destroy_shader(uint64_t)` | Also `load_shader(name, arg_types)` and `shader_argument_usage(handle, index)` |
-| Tile Kernel | `create_tile_kernel(ShaderOption, const tile::Function &, const tile::CompileOptions &, tile::KernelMetadata &)` | (shares `destroy_shader`) | Optional native Tile compiler; base impl returns invalid `ShaderCreationInfo`. Backends without one route TileIR → XIR → AST through `src/backends/common/tile_xir_kernel.h` and reuse `create_shader` |
+| Tile Kernel | `create_tile_kernel(ShaderOption, const tile::Function &, const tile::CompileOptions &, tile::KernelMetadata &)` | (shares `destroy_shader`) | Optional native Tile compiler; base impl returns invalid `ShaderCreationInfo`. DX and VK (without a native Tile compiler) route TileIR → XIR → AST through `src/backends/common/tile_xir_kernel.h` (after trying the HLSL shortcut where enabled) and reuse `create_shader`; SIMD uses its own XIR→SIMD JIT route; backends without an override (e.g., HIP, Fallback, Remote) inherit the invalid default |
 | Mesh | `create_mesh(AccelOption)` | `destroy_mesh(uint64_t)` | |
 | Curve | `create_curve(AccelOption)` | `destroy_curve(uint64_t)` | Optional; base impl hits `LUISA_NOT_IMPLEMENTED()` and returns `{}` |
 | Procedural Primitive | `create_procedural_primitive(AccelOption)` | `destroy_procedural_primitive(uint64_t)` | |
@@ -70,7 +70,7 @@ All backends inherit from `DeviceInterface`:
 
 **File**: `src/runtime/context.cpp`
 
-`Context` scans the runtime directory for libraries matching `luisa-backend-*.{so|dll|dylib}` (and `libluisa-backend-*` for MinGW). Names are lower-cased, sorted, and de-duplicated.
+`Context` scans the runtime directory for libraries matching prefixes `luisa-backend-` or `libluisa-backend-` with `.so`/`.dll`/`.dylib` extensions. Names are lower-cased, sorted, and de-duplicated.
 
 ```cpp
 const BackendModule &load_backend(const luisa::string &backend_name) {
@@ -106,7 +106,7 @@ Validation can also be enabled via the `LUISA_ENABLE_VALIDATION=1` environment v
 
 ## Backend Registration
 
-Every backend must export **three C functions** with `LUISA_EXPORT_API` (signatures fixed by `Device::Creator` / `Device::Deleter` / `Context::StaticBackendDeviceNames` in `include/luisa/runtime/device.h:102-103` and `include/luisa/runtime/context.h:33-34`):
+Every backend must export **three C functions** with `LUISA_EXPORT_API` (signatures fixed by `Device::Creator` / `Device::Deleter` / `Context::StaticBackendDeviceNames` in `include/luisa/runtime/device.h:124-125` and `include/luisa/runtime/context.h:34-35`):
 
 ```cpp
 // src/backends/<name>/<name>_device.cpp
@@ -126,7 +126,7 @@ LUISA_EXPORT_API void backend_device_names(luisa::vector<luisa::string> &names) 
 }
 ```
 
-Plus version export (`src/backends/common/export_version.inl.h`, `#include`d at the bottom of every `<name>_device.cpp`):
+Plus version export (`src/backends/common/export_version.inl.h`, `#include`d at the bottom of every backend device TU):
 ```cpp
 LUISA_EXPORT_API int backend_version() { return LUISA_COMPUTE_VERSION; }
 ```
@@ -143,11 +143,13 @@ sibling `src/backends/metal/metal_static_backend.h` /
 headers declare the entry point only under `LUISA_PLATFORM_IOS`. Each bridge
 registers the normal create/destroy/device-name functions through
 `Context::register_static_backend("metal4", create, destroy,
-backend_device_names)`; `Context::init_backends()` seeds `installed_backends`
-from that registry and `load_backend()` prefers a registry hit over dynamic
-loading. Names are lower-cased before lookup, so registration is
-case-insensitive, and re-registering different entry points under the same name
-asserts. Keep
+backend_device_names)`; `ContextImpl` constructors populate `installed_backends`
+via `Context::discover_backends()`, which seeds names from the static registry
+plus on-disk plugins, and `load_backend()` prefers a static-registry hit over
+dynamic loading. Names are lower-cased at registration and discovery, not before
+lookup: `create_device()` / `load_backend()` require the lowercase name (pass
+`"metal4"`, not `"Metal4"`), and re-registering different entry points under
+the same name asserts. Keep
 `create_device("metal4")`, ordinary `DeviceInterface` ownership, and the
 validation-layer path intact instead of constructing a backend directly in a
 UIKit host.
@@ -186,7 +188,7 @@ class MyCommandEncoder : public MutableCommandVisitor {
 
 Architecture: each backend has a `*Stream` class owning the native stream/queue. `stream->dispatch(CommandList)` visits all commands via an encoder. User callbacks are executed after GPU work completes.
 
-Both visitor flavours exist: `CommandVisitor` (`void visit(const CMD *)`) for read-only passes such as reordering, `MutableCommandVisitor` (`void visit(CMD *)`) for encoders. Extension commands reach backends through the single `CustomCommand` hook: `CustomCommand::custom_cmd_uuid()` identifies them against `CustomCommandUUID` (`include/luisa/backends/ext/registry.h`). Dispatch-style commands derive from `CustomDispatchCommand : public CustomCommand` (`VKCustomCmd`, `DXCustomCmd`, `NativeShaderDispatchCommand`, `CudaKernelLaunchCommand`); the raster commands (`DrawRasterSceneCommand`, `ClearDepthCommand`, `ClearRenderTargetCommand`) and `DStorageReadCommand` derive from `CustomCommand` directly.
+Both visitor flavours exist: `CommandVisitor` (`void visit(const CMD *)`) for read-only passes such as reordering, `MutableCommandVisitor` (`void visit(CMD *)`) for encoders. Extension commands reach backends through the single `CustomCommand` hook: `CustomCommand::custom_cmd_uuid()` identifies them against `CustomCommandUUID` (`include/luisa/backends/ext/registry.h`). Dispatch-style commands derive from `CustomDispatchCommand : public CustomCommand` (`VKCustomCmd`, `DXCustomCmd`, `NativeShaderDispatchCommand`, `CudaKernelLaunchCommand`); the raster commands (`DrawRasterSceneCommand`, `ClearDepthCommand`, `ClearRenderTargetCommand`) derive from `CustomCommand` directly. (`DStorageReadCommand` is not a `Command`/`CustomCommand`; it is submitted through `DStorageCommandList` and `DeviceInterface::dispatch_dstorage`.)
 
 ### Metal4 acceleration capability boundary
 
@@ -195,12 +197,12 @@ MTL4 encoder feature is executable. Address-driven acceleration-structure
 builds and component motion require Apple9 — reported by the
 `metal4_address_driven_acceleration_structures` / `metal4_component_motion`
 query properties and gated by `supportsFamily(MTL::GPUFamilyApple9)`
-(`src/backends/metal4/metal_device.cpp:878-882`). Query the concrete device
+(`src/backends/metal4/metal_device.cpp:1465-1470`). Query the concrete device
 family (`metal4_gpu_family`): Apple9+ uses MTL4 primitive/instance descriptors
 and its compute encoder; Apple7/Apple8 synchronize only AS build/refit/compact
 through an isolated legacy `MTL::CommandQueue` opened per stream
 (`_acceleration_structure_compatibility_queue`,
-`src/backends/metal4/metal_stream.cpp:213-225`, and
+`src/backends/metal4/metal_stream.cpp:243-255`, and
 `build_acceleration_structure_compatibility` /
 `refit_acceleration_structure_compatibility` in
 `src/backends/metal4/metal_acceleration_structure_build.h`). User shaders, PSOs, argument tables, command
@@ -213,7 +215,7 @@ packing occurs later in `AccelBuildCommand`. Preserve the shader-visible
 records and a transform buffer for the build descriptor. The ABIs are
 static_asserted against `MTL::IndirectAccelerationStructureInstanceDescriptor`
 and `MTL::IndirectAccelerationStructureMotionInstanceDescriptor` in
-`src/backends/metal4/metal_accel.h:28-68`; the transform buffer is
+`src/backends/metal4/metal_accel.h:45-76`; the transform buffer is
 `MetalAccel::_motion_transform_buffer`. Matrix motion is available where
 primitive motion blur is reported (`metal_motion_blur` →
 `supportsPrimitiveMotionBlur()`); component/SRT motion must be rejected before
@@ -299,13 +301,13 @@ BLAS contents). Two generic consequences:
   both `modifications` and the pending-refresh slots empty, so the TLAS update
   build races the BLAS build and picks up stale geometry (or device-lost).
   Iterate the full instance table and record a read on every live child BLAS
-  buffer at every TLAS build (`src/backends/vk/tlas.cpp:583-595`).
+  buffer at every TLAS build (`src/backends/vk/tlas.cpp:604-614`).
 - **BLAS destruction must unlink the BLAS from every referencing TLAS's
   pending refresh bookkeeping** (the refresh queued by a BLAS recreate to
   rewrite its device address, which now lives in the TLAS's dense
   array slot — `Instance::refresh_blas` in
-  `src/backends/vk/tlas.h:39-47`, `BottomAccel *refresh` in
-  `src/backends/dx/Resource/TopAccel.h:35-43` — replacing the former per-TLAS
+  `src/backends/vk/tlas.h:61`, `BottomAccel *refresh` in
+  `src/backends/dx/Resource/TopAccel.h:44` — replacing the former per-TLAS
   hash map). Store the stable BLAS, never the pooled handle, and drop the
   entry from the destructor. Only clearing the live-instance slot leaves a
   dangling pooled handle the next TLAS build dereferences — a UAF
@@ -485,7 +487,7 @@ contradictory native metadata.
 Resources are created as backend-specific classes and returned as opaque `uint64_t` handles (allocation/deallocation wrapped in the device's `with_handle(...)` so the native context is current). Buffer creation returns extra stride/size info, computed by the device rather than read back from the buffer:
 
 ```cpp
-// CUDADevice::create_buffer (src/backends/cuda/cuda_device.cpp:548)
+// CUDADevice::create_buffer (src/backends/cuda/cuda_device.cpp:1001-1037, simplified)
 BufferCreationInfo info{};
 info.element_stride = CUDACompiler::type_size(element);      // 1 for Type::of<void>()
 info.total_size_bytes = info.element_stride * elem_count;
@@ -531,7 +533,7 @@ void destroy_buffer(uint64_t handle) noexcept {
 | `CMakeLists.txt` / `xmake.lua` | Build config |
 
 ### Common Helpers
-`<backend>_command_encoder.h/cpp` (command visitor), `<backend>_accel.h/cpp` (ray tracing), `<backend>_mesh.h/cpp`, `<backend>_curve.h/cpp`, `<backend>_procedural_primitive.h/cpp` (fallback: `fallback_proc_prim.*`), `<backend>_motion_instance.h/cpp`, `<backend>_bindless_array.h/cpp`, `<backend>_swapchain.h/cpp`, sparse resources (only `cuda_sparse_heap.*` and `vk sparse_heap.*`/`sparse_buffer.h` exist; everything else inherits the invalid `DeviceInterface` default).
+`<backend>_command_encoder.h/cpp` (command visitor), `<backend>_accel.h/cpp` (ray tracing), `<backend>_mesh.h/cpp`, `<backend>_curve.h/cpp`, `<backend>_procedural_primitive.h/cpp` (fallback: `fallback_proc_prim.*`), `<backend>_motion_instance.h/cpp`, `<backend>_bindless_array.h/cpp`, `<backend>_swapchain.h/cpp`, sparse resources (CUDA: `cuda_sparse_heap.*`; VK: `sparse_heap.*`, `sparse_buffer.h`, `sparse_residency_registry.*`, `sparse_binding_plan.h`, and sparse textures in `texture.cpp`; DX: `dx/Resource/Sparse*.{h,cpp}` via `LCDevice` overrides; HIP overrides them with `LUISA_NOT_IMPLEMENTED()`; Metal/Metal4/Fallback/Remote fall back to the `DeviceInterface` invalid/no-op defaults).
 
 Naming is a convention, not a rule — match the backend you are editing:
 
@@ -618,7 +620,7 @@ The project also supports XMake builds. Backend `xmake.lua` files create shared 
 ## Codegen Pipeline
 
 ```
-DSL Function (an ast::Function) / xir::Module / tile::Function
+DSL Function (`luisa::compute::Function` from `<luisa/ast/function.h>`) / xir::Module / tile::Function
 │
 ▼
 ┌─────────────────────────────────┐
@@ -655,4 +657,4 @@ xmake counterparts: `lc_vk_backend_use_xir_spirv`, `lc_vk_backend_use_ast_llvm_s
 4. **Version Checking** — Strict match between runtime and backend prevents ABI mismatches
 5. **Validation Layer** — Optional wrap-around validation at device creation (or via `LUISA_ENABLE_VALIDATION`), loaded as the separate `luisa-validation-layer` module and wrapping the backend `Device::Handle`
 6. **BinaryIO** — Pluggable shader caching through `DeviceConfig::binary_io`; backends fall back to `DefaultBinaryIO` (`src/backends/common/default_binary_io.h`)
-7. **Tile kernels are opt-in** — `create_tile_kernel` defaults to an invalid `ShaderCreationInfo`; backends either implement a native Tile compiler or reuse `src/backends/common/tile_xir_kernel.h`
+7. **Tile kernels are opt-in** — `create_tile_kernel` defaults to an invalid `ShaderCreationInfo`; backends either implement a native Tile compiler, reuse `src/backends/common/tile_xir_kernel.h` (DX/VK), or leave `create_tile_kernel` un-overridden (inheriting the invalid default)

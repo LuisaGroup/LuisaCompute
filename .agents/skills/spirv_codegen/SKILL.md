@@ -49,9 +49,9 @@ AST -> LLVM -> SPIR-V implementation in `spirv_llvm/`.
 | `target_feature_mask.h` | Persisted required-feature bit contract |
 | `target_features.h` | Logical-device feature snapshot and pure lowering decisions |
 | `runtime_target_plan.h/.cpp` | Pre-binding descriptor, ray-query, subgroup, and bindless runtime contract |
-| `kernel_argument_role.h` | Stable per-argument native runtime role bits (accel traversal/instance, buffer/bindless device-address, texture base mip only) |
+| `kernel_argument_role.h` | Stable per-argument native runtime role bits (accel traversal/instance, buffer/bindless device-address, `buffer_push_bias_elements`, texture base mip only) |
 | `src/backends/vk/shader_artifact_codec.h/.cpp` | Canonical Vulkan shader-artifact writer/parser, integrity checks, SPIR-V validation and feature reconciliation |
-| `property.h` | `hlsl::ShaderVariableType`/`hlsl::Property` aliases used by the descriptor ABI |
+| `property.h` | `lc::shader_abi::ShaderVariableType`/`lc::shader_abi::Property` aliases (re-exported in `lc::spirv`) used by the descriptor ABI |
 | `bind.cpp` | Descriptor properties, argument buffer, bindless heaps, constant UBO |
 | `type.cpp` | Logical and storage-layout type conversion |
 | `emit.cpp` | Module/function/block emission, prologues, native Phi emission |
@@ -65,19 +65,22 @@ does the same for `lc-spirv`.
 
 ## Compilation contract
 
-There are two supported entries:
+There are three compute entries (plus `compile_raster` for raster stages) as static methods on `SpirvCodegenEntry` (`entry.h:589-616`):
 
 ```cpp
-SpirvResult compile_spirv(Function kernel, const ShaderOption &,
-                          SpirvTargetFeatures);
-SpirvResult compile_spirv_xir(Function kernel, const xir::Module *,
-                              const ShaderOption &,
-                              SpirvTargetFeatures);
+static SpirvResult compile_spirv(
+    Function kernel, const ShaderOption &, SpirvTargetFeatures target_features = {},
+    bool write_stats_file = true, bool allow_indirect_dispatch = true);
+static SpirvDispatchVariantPair compile_spirv_dispatch_variants(
+    Function kernel, const ShaderOption &, SpirvTargetFeatures target_features = {},
+    bool write_stats_file = true);
+static SpirvResult compile_spirv_xir(
+    Function kernel, const xir::Module *, const ShaderOption &,
+    SpirvTargetFeatures target_features = {}, bool write_stats_file = true,
+    bool allow_indirect_dispatch = true);
 ```
 
-`compile_spirv` translates and legalizes AST input. `compile_spirv_xir` is for
-an already legalized module and is used by exact-XIR backend tests. The AST
-`Function` remains the external descriptor/argument ABI in both cases.
+Production native Vulkan compute JIT calls `compile_spirv_dispatch_variants` (one AST→XIR lowering producing direct-only and indirect-capable variants sharing argument bindings). `compile_spirv` is used by tests/benchmarks, and `compile_spirv_xir` is for an already legalized module. The AST `Function` remains the external descriptor/argument ABI in all cases.
 
 The compile sequence is:
 
@@ -136,16 +139,18 @@ when optional optimization is disabled:
 1. Lower ray-query loops to ordinary loop form.
 2. Promote safe read-only reference arguments.
 3. Optionally optimize still-structured XIR.
-4. Run `destructure_cfg`.
-5. Run SPIR-V pointer/resource-call specialization.
-6. Optionally run ordinary inlining and scalar/SSA cleanup.
-7. Temporarily run `reg2mem` because `restructure_cfg` currently requires
+4. Optionally run LICM (when optimizing and not protecting quad ops), then unconditionally run `eliminate-pointer-callable-early-returns` on pointer/resource/indirect-dispatch callables.
+5. Run `destructure_cfg` (and `inline-raster-discard` for raster).
+6. Run SPIR-V pointer/resource-call specialization.
+7. Optionally run ordinary inlining and scalar/SSA cleanup.
+8. Temporarily run `reg2mem` because `restructure_cfg` currently requires
    Phi-free raw CFG.
-8. Run `restructure_cfg`.
-9. Clear payload only from blocks outside ordinary all-edge reachability and
-   immediately run `mem2reg`, then audit that no typed reg2mem spill provenance
-   remains; retain every block identity.
-10. Fix self-referential values and validate the dialect.
+9. Run `restructure_cfg`.
+10. Post-restructure (`make_post_restructure_pipeline`): canonicalize one-shot loops,
+    clear payload outside ordinary all-edge reachability, run `dead-arg-elim-post-restructure`,
+    `mem2reg-post-restructure`, `recover-aggregate-spills` (SROA/mem2reg loop),
+    `audit-reg2mem-spills`, and `dead-store-elimination`; retain every block identity.
+11. Fix self-referential values (`run_spirv_legalization` ends here; dialect validation runs at the entry handoff / `_prepare_stage` when `validate_handoff` is true).
 
 The temporary `reg2mem` is a boundary adapter for restructuring, not the
 codegen representation. Do not add a final blanket Phi elimination. Native
@@ -183,7 +188,7 @@ reached directly or transitively in the caller would then execute with a
 partially active scope. Both `inline_all` and `inline_call_sites_pass_run_on_module`
 keep such calls intact and report `skipped_convergence_call`. The option is a
 backend policy passed explicitly by this pipeline, not a change to the generic
-inliner default, and `test_xir_passes` plus `test_fp4_quantization vk` pin it.
+inliner default, and `test_xir_passes` plus `test_spirv_pointer_legalization` directly pin it (`test_fp4_quantization vk` is an optional end-to-end warp-collective canary).
 
 ## Dialect boundary
 
@@ -274,8 +279,10 @@ Current rules:
   from the SPIR-V function ABI;
 - otherwise, used buffer and bindless resource formals are specialized into
   the call site;
-- without a unique kernel-resource origin, a writable acceleration structure
-  or a texture used for both read and write is specialized;
+- without a unique kernel-resource origin, a writable acceleration structure,
+  a read-only acceleration structure requiring instance-buffer access
+  (`RAY_TRACING_INSTANCE_*`, `ACCEL_SIZE`), or a texture used for both read and
+  write is specialized;
 - a genuinely unused resource formal need not force specialization.
 
 Legalization is fixed-point because inlining one layer can expose a pointer at
@@ -340,7 +347,7 @@ XIR operation, metadata, or hint.
 | Splat composites | `setUseReplicatedComposites(true)` only when the device negotiated `shaderReplicatedComposites` | ordinary `Op*Composite` |
 | Dispatch-bounds predicate | `OpExpectKHR(pred, false)` only when `shaderExpectAssume` is enabled | plain predicate |
 | Loop-control literals | `ControlFlowOptimizationPlan`: `Unroll` only for an exact constant trip count, a provably duplicable payload, and a checked code-size budget | `MaskNone` |
-| Word-ABI memory operands | `plan_spirv_aligned_word_access`: `Aligned 4` only when the existing byte-offset proof is exactly ≥ 4 | original masked access |
+| Word-ABI / typed memory operands | `plan_spirv_aligned_word_access`: `Aligned 4`, `8`, or `16` (`min(byte_alignment, 16)`) when `access_scalar_size` is power-of-two `<= 16` and `byte_alignment` is power-of-two `>= access_scalar_size` and `>= 2` | original masked access |
 
 Subgroup reads: SPIR-V admits only scalar/vector result types, so a matrix is
 decomposed into column vectors, read one column at a time, and reconstructed.
@@ -350,8 +357,7 @@ component. `OpGroupNonUniformBroadcastFirst` is exactly "the value of the first
 active invocation", so it replaces `Ballot` + `BallotFindLSB` + one shuffle per
 component without changing semantics and without requiring the shuffle
 capability: a first-active-only module needs `GroupNonUniform` +
-`GroupNonUniformBallot` (`+ GroupNonUniformExtendedTypes` for narrow types) and
-nothing else.
+`GroupNonUniformBallot` (plus concrete width capabilities such as `Int16` for BF16/`i16`; narrow subgroup types check Vulkan feature `shaderSubgroupExtendedTypes` / `target_feature::subgroup_extended_types`, not a nonexistent `GroupNonUniformExtendedTypes` SPIR-V capability).
 
 `SPV_EXT_replicated_composites` (not `SPV_KHR_...`) is negotiated from
 `VK_EXT_shader_replicated_composites` separately from
@@ -372,25 +378,16 @@ absent from `VulkanExtensionStatusExt`.
 The dispatch-bounds branch is backend-owned, so `OpExpectKHR` needs no XIR
 likelihood hint. It changes optimization metadata only: the compare, the branch
 targets, and which invocations return are untouched. `OpAssumeTrueKHR`,
-`SubgroupUniformControlFlowKHR`, `Nontemporal`, and any XIR-carried hint stay
+`SubgroupUniformControlFlowKHR` (extension/policy bit tracked in `SpirvTargetFeatureMask2`, but execution mode is never declared yet), `Nontemporal`, and any XIR-carried hint stay
 out of scope.
 
 `ControlFlowOptimizationPlan` is built from the same immutable XIR as
 `ControlFlowPlan`, before any physical block ID exists, and emission only
-consumes it. `LUISA_SPIRV_LOOP_HINTS=0` disables it and the environment value is
-part of the shader cache identity. Synthetic software loops (compare-exchange
-remainder, ray-query traversal) stay `MaskNone`; only `xir::LoopInst` regions are
-candidates, and any unknown trip count, early exit, nested construct, memory
-access, atomic, thread-group operation, call, or over-budget expansion rejects
-the loop. `SelectionControlMask::Flatten`, `DontUnroll`, dependency lengths,
+consumes it. `LUISA_SPIRV_LOOP_HINTS=0` disables it (`LUISA_SPIRV_LOOP_UNROLL_MAX_TRIP` overrides the default trip limit of 16, clamped to 65536; `0` disables unrolling), and both env values are part of `xir_spirv_environment_hash`. Synthetic software loops (compare-exchange remainder, ray-query traversal) stay `MaskNone`; both `xir::LoopInst` and canonical single-exit `xir::SimpleLoopInst` regions are candidates. Memory/resource accesses and internal structured control (`IF`, `SWITCH`, `BREAK`, `CONTINUE`) stay eligible within budget (default `max_trip_count = 16`, `max_expanded_instructions = 512`), while nested loops, `ALLOCA`, `ATOMIC`, `THREAD_GROUP`, `CALL`/`OUTLINE`, `RETURN`/`UNREACHABLE`, ray-query state, `PRINT`, `CLOCK`, and `ASSERT` reject the loop. `SelectionControlMask::Flatten`, `DontUnroll`, dependency lengths,
 peel/partial counts, and min/max-iteration hints have no exact proof in the
 current XIR and must not be invented.
 
-`plan_spirv_aligned_word_access` annotates only ordinary uint32 word-ABI
-loads/stores, never atomics, the masked compare-exchange window, typed or image
-accesses, `NonPrivatePointerKHR`, or `Nontemporal`. It never rounds a proof up:
-one- and two-byte proofs stay unannotated, and every existing memory-access bit
-(notably `Volatile`) is preserved rather than replaced.
+`plan_spirv_aligned_word_access` (`memory_access_plan.cpp:24-36`, `spirv_max_aligned_access = 16`) annotates ordinary uint32 word-ABI loads/stores as well as typed StorageBuffer loads/stores and wide bindless companion heaps, never atomics, the masked compare-exchange window, image accesses, `NonPrivatePointerKHR`, or `Nontemporal`. It never rounds a proof up: one-byte proofs stay unannotated, and every existing memory-access bit (notably `Volatile`) is preserved rather than replaced.
 
 ## Types and layout literals
 
@@ -420,7 +417,7 @@ runtime does not request that Vulkan feature as part of this ABI.
 Direct-buffer `StorageBufferMetadata` carries a runtime descriptor bias, but
 the Vulkan argument preprocessor proves that a typed buffer view's offset and
 size are exact multiples of its logical element stride. Preserve the resulting
-`gcd(element_size, 4)` alignment in word-storage reads and writes. Dropping it
+`gcd(element_size, 16)` alignment in word-storage reads and writes. Dropping it
 to one byte needlessly expands ordinary aligned stores into masked atomic-CAS
 loops. Raw byte-buffer operations have no such proof and remain alignment one.
 
@@ -451,15 +448,15 @@ All GEP, dynamic extract/insert, and atomic address walks use
 
 ## Bindings and Vulkan ABI
 
-`hlsl::Property` is a persisted ABI shared by codegen, serialization, Vulkan
+`lc::shader_abi::Property` is a persisted ABI shared by codegen, serialization, Vulkan
 layout creation, and dispatch binding. The backend uses:
 
 - set 0: dense local descriptors;
 - set 1: sixteen immutable samplers;
 - sets 2+: enabled buffer, 2D texture, and 3D texture heaps in that order;
-- `ConstantValue`: a descriptor-free push-constant pseudo-property.
+- push constants: emitted directly as `_property_ids[0]` (`_PushConstant`, never placed in `_properties`; `_emit_bindings` has no `ConstantValue` case). Size is variable: `16` bytes for raster, `32 + 4 * _push_constant_bias_words` for compute (optional ≤24 V2 direct-buffer bias words at byte offset 32; `buffer_push_bias_elements` marks element-unit biases for typed storage buffers, while texture slots and >24-slot kernels stay in `_Global`).
 
-All consumers must ignore `ConstantValue` during descriptor lookup regardless
+All consumers must ignore legacy `ConstantValue` (HLSL/fallback push-constant marker) during descriptor lookup regardless
 of property order. Writer and reader both validate the canonical property
 shape. Runtime planning separately checks ordinary descriptor limits,
 update-after-bind aggregate limits, acceleration-structure limits, set count,
@@ -520,9 +517,7 @@ aliased companion `StorageBuffer` runtime-array views (`bdls_u4` with
 same `(DescriptorSet, Binding)` and `NonWritable` contract as `bdls` so drivers
 do not fail to vectorize scalar loads/stores across `NonUniformEXT`. Register
 them only through `_register_entry_point_interface` — never push companion heap
-variables into `_properties` or `_property_ids`. Three-component vectors split
-into `.xy` + `.z` to avoid 16-byte tail over-reads or padding clobber, and
-`BINDLESS_BYTE_BUFFER_*` retains 1-byte alignment on `bdls`.
+variables into `_properties` or `_property_ids`. Three-component vectors split into `.xy` + `.z` only on the aligned wide path (e.g. `cur_alignment % 8u == 0u` for 4-byte components) to avoid 16-byte tail over-reads or padding clobber, and `BINDLESS_BYTE_BUFFER_*` retains 1-byte alignment on `bdls`.
 
 Bindless slots accept arbitrary byte slices. The descriptor base is aligned
 to at least 16 bytes, but a typed access must test the runtime byte bias
@@ -531,15 +526,13 @@ stores in the unaligned arm. Resolve cached per-width heap pointers in the
 selection header so they dominate both arms and subsequent uses. A typed
 read can split a physical block, including in `Loop.prepare`.
 
-The native route currently accepts only ordinary `BindlessSlotType::MULTIPLE` layout
-operations whose uniformity can be proven from XIR. Typed and explicit
-uniform-index AST operations remain honest HLSL fallback reasons: XIR resource
-instructions do not yet preserve the typed slot layout or the caller's
-uniform-index promise. Do not erase those route guards or map typed operations
-onto ordinary resource ops. Native support requires first-class orthogonal
-layout/index-mode flags through AST↔XIR, cloning, verification, text/bitcode,
-callable argument analysis, persisted Vulkan argument roles, runtime layout
-checking, and SPIR-V slot resolution before the fallback can be relaxed.
+The native route preserves both typed slot layout and uniform-index promises in
+XIR via `BindlessResourceAccess { typed, uniform }` (`include/luisa/xir/op.h`),
+supporting `MULTIPLE`, `BUFFER_ONLY`, `TEXTURE2D_ONLY`, and `TEXTURE3D_ONLY`
+bindless arrays. `access.typed` selects the texture slot stride/field (buffer
+descriptor index comes from shared metadata), and `access.uniform` or uniformity
+analysis proves non-`NonUniformEXT` indexing. Typed/uniform bindless ops are no
+longer HLSL fallback reasons in `plan_user_compute_codegen_route`.
 
 For a divergent descriptor lookup, apply `NonUniformEXT` to the actual
 descriptor-array index and preserve it through the resulting access-chain
@@ -550,9 +543,7 @@ same module-global SPIR-V ID and may unnecessarily pessimize driver analysis.
 
 Acceleration structures likewise have two independent native roles: traversal
 uses `SPIRVAccel`, while instance-property access uses the separate
-`SPIRVAccelInstance`/`SPIRVAccelInstanceRW` buffer. `SpirvResult::argument_roles`
-is parallel to `argument_usages` and persists the exact role mask in
-`SavedArgument::resource_aux`. A zero role mask is valid for an unused native
+`SPIRVAccelInstance`/`SPIRVAccelInstanceRW` buffer. `SpirvResult::argument_roles` is parallel to `argument_usages`. `SavedArgument::resource_aux` persists the raw role mask for ACCEL and BINDLESS roles (for BUFFER/TEXTURE, it packs a metadata slot index plus dedicated flag bits 31/30 rather than raw `kernel_argument_role` bits). A zero role mask is valid for an unused native
 accel. The all-ones sentinel means an older/non-native artifact whose role is
 unspecified; native serialization and dispatch must never infer optional accel
 descriptors greedily from neighboring properties.
@@ -603,14 +594,7 @@ Every optional capability has two sides:
 2. the resulting required-feature mask is persisted and checked against the
    enabled logical-device mask on load.
 
-Operations call `_require_target_feature(bit, enabled)` at the semantic
-emission site to record a provisional requirement. Availability validation is
-deferred until after optimization only for one-to-one capability-owned bits:
-dead-code elimination may remove the last feature-bearing instruction, and
-the final SPIRV-Tools trim-capabilities pass may then remove its declaration.
-Runtime/layout and lowering-owned bits still fail immediately. Codegen
-reconciles capability-backed bits from the final validated binary before
-checking the complete logical-device mask and persisting the artifact. This is
+Operations call `_require_target_feature(bit, enabled)` (v1 `SpirvTargetFeatureMask`) or `_require_target_feature2(bit, enabled)` (v2 `SpirvTargetFeatureMask2`, 10 subgroup/policy bits; every unsupported v2 bit fails immediately via `_reject_stage`) at the semantic emission site to record a provisional requirement. Availability validation is deferred until after optimization only for one-to-one capability-owned v1 bits (except `shader_split_barrier`, which fails immediately via `LUISA_ERROR`): dead-code elimination may remove the last feature-bearing instruction, and the final SPIRV-Tools trim-capabilities pass may then remove its declaration. Runtime/layout and lowering-owned bits still fail immediately. Codegen reconciles both masks from the final validated binary (`reconcile_spirv_target_features2` also maps `OpExtension "SPV_EXT_shader_subgroup_partitioned"`, and v1 ORs in `subgroup_basic` for Subgroup-scope barriers) before checking the complete logical-device masks and persisting the artifact. This is
 also how narrow arithmetic remains distinct from narrow storage: Vulkan's
 8/16-bit storage capabilities permit restricted loads, stores, and width-only
 conversions without `Int8`, `Int16`, or `Float16`, while constants and
@@ -625,8 +609,7 @@ is absent. Conversely, do not strip unsupported capabilities with a raw
 binary rewrite. The vendored SPIRV-Tools trim pass has an explicit, incomplete
 input contract, so codegen registers it only when every declared capability is
 in the locally audited allowlist. Storage-only
-`UniformAndStorageBuffer16BitAccess` without `Int16` or `Float16` is excluded
-because this pass revision would remove that live capability. Outside the
+`UniformAndStorageBuffer16BitAccess` without `Int16` or `Float16`, as well as modules with `GroupNonUniform` and Subgroup-scope barriers, are excluded so live capabilities are not stripped. Outside the
 audited domain, retain provisional requirements conservatively.
 
 Final reconciliation does not make every dead unsupported source operation
@@ -654,14 +637,19 @@ has a canonical semantic digest built by appending each field in little-endian
 order; never hash raw struct padding. Verify that digest before trusting the
 persisted dialect or feature mask. Then bound all serialized section sizes,
 read the complete payload, verify every section digest, and validate SPIR-V for
-the Vulkan environment before interpreting final capabilities. For the
-serialized `XIR_SPIRV` dialect only, reconcile all capability-owned bits from
+the Vulkan environment before interpreting final capabilities. Both
+`ShaderSerHeader` and `RasterSerHeader` persist two masks:
+`required_spirv_features` (v1) and `required_spirv_features2` (v2). For the
+serialized `XIR_SPIRV` dialect only, reconcile all v1 capability-owned bits from
 the validated module (or the union of stage modules) and require an exact match
-with the persisted mask. Preserve emission-owned bits from the integrity-
-protected header, then check the reconciled requirements against the logical
-device. Do not apply native capability-accounting assumptions to HLSL or LLVM
-artifacts. Builds with the LLVM SPIR-V path still link the common validator and
-validate loaded modules before pipeline creation.
+with the persisted v1 mask (v2 is checked for unknown bits in the codec and
+against logical-device `enabled_spirv_artifact_features2` in the loader, not
+reconciled against the module on load). Preserve emission-owned bits from the
+integrity-protected header, then check the reconciled requirements against the
+logical device. Do not apply native capability-accounting assumptions to HLSL or
+LLVM artifacts. Builds with the LLVM SPIR-V path still link `luisa-compute-spirv`
+/ `lc-spirv` for common utilities, but loaded `LLVM_SPIRV` and `HLSL_SPIRV`
+modules skip SPIRV-Tools validation (only `XIR_SPIRV` calls `validate_spirv`).
 
 Cache consumers also state their required shader identity explicitly. Compute
 cache reads require shader MD5, type MD5, and the selected codegen dialect on
@@ -711,7 +699,7 @@ a valid candidate commits; optimizer failure or invalid output restores the
 caller's original binary byte-exactly and entry then validates that restored
 module as `post-optimization`. If an earlier check validated the final binary
 (pre-optimization or committed candidate), entry skips the post check unless
-full validation is forced. Each preset conditionally
+full validation is forced. Each optimizing preset (`lightweight`, `compute`, `full`, and `raster-quad`; never `none`) conditionally
 registers the grammar-aware trim-capabilities pass (before optional custom pass
 flags) when the input module satisfies the locally audited capability contract.
 Final feature reconciliation always uses the binary that will actually be
@@ -819,8 +807,7 @@ the contraction output form from the negotiated `shaderFmaFloat32` feature
 `compute`/`full` presets run one extra post-convergence stage after the fixed
 point — `FmaContractionPass` -> `EliminateDeadConstant` -> `CompactIds` — and
 `FmaContractionPass` itself still honors `NoContraction` and still propagates
-`RelaxedPrecision`; the output is `OpFmaKHR` when `shaderFmaFloat32` is enabled,
-otherwise GLSL.std.450 `Fma`. A fast-math run that contracts nothing is still a
+`RelaxedPrecision`; the output is `OpFmaKHR` for 32-bit float contractions when `shaderFmaFloat32` is enabled, otherwise GLSL.std.450 `Fma`. A fast-math run that contracts nothing is still a
 successful no-op: `SpirvOptimizerReport::fma_contraction_attempted` is true
 while `fma_contraction_applied` stays false unless the post stage's bytes
 differ from the pre-stage binary, so tests must assert both fields separately
@@ -865,13 +852,7 @@ native coverage. The typed `BUFFER_ONLY`, `TEXTURE2D_ONLY` and volume cases
 install the strict guard themselves through a scoped
 `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1` and assert on the native
 XIR-to-SPIR-V route, so they belong in strict runs, not in an exclusion list.
-Only two cases deliberately take the compatibility route, both because an HLSL
-`native_include` block is part of the contract they pin:
-`vk_hlsl_writer_to_native_consumer_preserves_indirect_abi` and
-`vk_indirect_host_empty_plan_is_a_true_noop`. A third declared case,
-`vk_dxc_fallback_retains_typed_bindless_slot_abis`, is compiled only when
-`LUISA_TEST_VK_HAS_DXC_COMPATIBILITY` is defined; the xmake test build leaves it
-undefined, so that case is absent rather than excluded.
+Three cases contain `native_include` compatibility code when `#if LUISA_TEST_VK_HAS_DXC_COMPATIBILITY` is nonzero: `vk_dxc_fallback_retains_typed_bindless_slot_abis` and `vk_hlsl_writer_to_native_consumer_preserves_indirect_abi` are compiled out when the macro is 0/undefined, and `vk_indirect_host_empty_plan_is_a_true_noop` compiles only its native `write` path in that mode. CMake always defines `LUISA_TEST_VK_HAS_DXC_COMPATIBILITY=0` (DXC compatibility `ON` is a configure-time `FATAL_ERROR`), and the xmake test target never defines it, so in both default builds zero cases in the suite take the HLSL compatibility route.
 Run the whole suite once under Vulkan validation without the strict guard, then
 run every remaining case individually with
 `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1`. Do not clear the guard inside a
@@ -885,22 +866,22 @@ The Vulkan backend's shared `backend_print_code_enabled()` contract reads
 
 ## Floating-point remainder
 
-Exact software remainder lowering on `x % y` (`BINARY_MOD`) is gated on strict
-math (`!enable_fast_math`), matching HLSL codegen (`_lc_fmod` vs `fmod`). Under
-`enable_fast_math = true`, `BINARY_MOD` lowers to native `OpFRem` with zero
-`Int64` or loop overhead. `test_spirv_float_remainder` pins both strict and
-fast-math emission contracts without a device, while `test_device_math` and
-`test_hip_fmod` verify runtime execution.
+Exact software remainder lowering on `x % y` (`BINARY_MOD`) is **always** used
+for `float16`, `float32`, and `float64` in **both** strict and fast-math modes
+(never `OpFRem`, which is inexact on NVIDIA — matching HLSL's unconditional
+`_lc_fmod`/`fmod`). `test_spirv_float_remainder` pins both strict and fast-math
+emission contracts without a device (`OpFRem` count `== 0`), while
+`test_device_math` and `test_hip_fmod` verify runtime execution.
 
-- Under strict math (`enable_fast_math = false`), binary16 widens to binary32,
+- Binary16 widens to binary32,
   reuses the exact binary32 reduction, and narrows once (exact since the exact
   remainder of two binary16 values fits in binary16).
-- Under strict math, binary32 uses a pure 32-bit structured `OpLoopMerge`
+- Binary32 uses a pure 32-bit structured `OpLoopMerge`
   shift-and-reduce loop processing up to 8 exponent bits per iteration: since
   `rem < safe_y_significand <= 2^24`, `rem << step < 2^32`, eliminating
   `OpCapability Int64` and `OpFDiv` completely.
-- Under strict math, binary64 uses a bounded 41-iteration structured
-  `OpLoopMerge` chunked reduction: for
+- Binary64 uses a bounded 41-iteration structured
+  `OpLoopMerge` chunked reduction (using `Int64`/`uint64`): for
   `s = clamp(exponent(|x|) - exponent(|y|) - 52, 0, 2045)`, `t = |y| * 2^s`, the
   floored quotient `floor(r / t)` fits below `2^53`, and `r - q * t` is formed
   with unconditional `NoContraction` on `Fma`, `OpFMul`, and `OpFAdd`, selecting
@@ -959,7 +940,6 @@ Important targets under `src/tests/unit/ext/`:
 - `test_vk_ext_shader_caps` and `test_vk_extension_registry` (the shader-capability tables)
 - `test_vk_android_plan`
 - `test_vk_saved_argument_contract`
-- `test_vk_shader_binary_contract`
 - `test_argument_block_layout`
 
 For an accepted feature, test both the exact boundary and one-over rejection.

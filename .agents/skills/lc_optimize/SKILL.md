@@ -9,7 +9,7 @@ description: Optimize LuisaCompute inference and DSL kernels using roofline/prof
 
 ## 1. Available Warp/Wave Primitives
 
-LuisaCompute exposes the following warp-level (subgroup) intrinsics via `luisa/dsl/builtin.h`. All operate on *active lanes within the current warp*. This list is complete: `builtin.h` defines exactly 19 collective/communication entry points, one per `CallOp::WARP_*` kind, plus `warp_lane_count()`, `warp_lane_id()` and `set_warp_size()` (which are `FunctionBuilder` builtins, not call ops). There is **no** `wave_*` alias, no `warp_write_lane`, and no `warp_reduce_*` in the DSL.
+LuisaCompute exposes warp-level (subgroup) intrinsics via `luisa/dsl/builtin.h`. All operate on *active lanes within the current warp*. The tables below cover the original 19 `CallOp::WARP_*` collective/communication entry points (there are now 45 `CallOp::WARP_*` enumerators in `op.h:463-481, 735-767` and 52 `warp_*` functions in `builtin.h`, plus `subgroup_count()`, `subgroup_id()`, `warp_lane_mask_{eq,ge,gt,le,lt}()`, `sync_subgroup()`, `quad_*()`, `set_required_warp_size()`, `set_warp_size_range()`, and `set_require_full_subgroups()`). There is **no** `wave_*` alias, no `warp_write_lane`, and no `warp_reduce_*` in the DSL.
 
 ### 1.1 Query / Metadata
 
@@ -18,7 +18,7 @@ LuisaCompute exposes the following warp-level (subgroup) intrinsics via `luisa/d
 | `warp_lane_count()` | `UInt` | Total lanes in the warp (e.g. 32 or 64). |
 | `warp_lane_id()` | `UInt` | Current lane index `[0, warp_lane_count())`. |
 | `warp_is_first_active_lane()` | `Bool` | True if this lane is the first active lane in the warp. Lowers to `WaveIsFirstLane` (HLSL) / `OpGroupNonUniformElect` (SPIR-V) / `__ffs(__activemask())-1 == laneid` (CUDA). |
-| `warp_first_active_lane()` | `UInt` | Lane index of the first active lane. **Not implemented in the HLSL codegen path** (`src/backends/common/hlsl/codegen_utils/function_codegen.cpp:1985` → `LUISA_NOT_IMPLEMENTED()`); prefer `warp_is_first_active_lane()`, or `ctz(warp_active_bit_mask(true).x)`. |
+| `warp_first_active_lane()` | `UInt` | Lane index of the first active lane (on CUDA sm_90+ non-OptiX, `warp_is_first_active_lane()` uses PTX `elect.sync`; otherwise `__ffs(__activemask()) - 1`). Implemented on HLSL via `_wave_first_active_lane` (`src/backends/common/hlsl/codegen_utils/function_codegen.cpp:2903-2905`). |
 | `device.compute_warp_size()` | `uint` | Host-side query for the backend/device's native warp size (see section 6). |
 
 ### 1.2 Active-Lane Reductions (All-Reduce)
@@ -65,7 +65,7 @@ Each lane receives the exclusive prefix of all *preceding active* lanes. The fir
 
 | DSL Call | Description |
 |---|---|
-| `set_warp_size(uint8_t)` | Asserted by `luisa_compute_validate_warp_size` (`src/dsl/builtin.cpp:10`): must be `1`, `2`, or a power of two in `[4, 128]` — i.e. one of 1, 2, 4, 8, 16, 32, 64, 128. Call *inside* kernel lambda before compilation; it sets `Function::allowed_warp_size()`, an **exact** width requirement the backend can refuse (CUDA and both Metal backends `LUISA_ERROR` on anything but 32, the CPU fallback on anything but 1, the SIMD backend on anything but its configured width, and Vulkan errors if subgroup-size control is unavailable or out of `[minSubgroupSize, maxSubgroupSize]`). |
+| `set_warp_size(uint8_t)` / `set_required_warp_size(uint8_t)` | Asserted by `luisa_compute_validate_warp_size` (`src/dsl/builtin.cpp:10`): must be `1`, `2`, or a power of two in `[4, 128]`. Call *inside* kernel lambda before compilation: `set_warp_size(n)` is a **non-binding `SubgroupSizeMode::Hint`** (min=max=preferred=n; backends honor it where supported or warn and run at native/default width). For an **exact** guarantee that `LUISA_ERROR`s if unsupported, use **`set_required_warp_size(n)`** (`SubgroupSizeMode::Required`) or `set_warp_size_range(min, max, preferred, /*required=*/true)` (`include/luisa/dsl/builtin.h:423-455`). |
 | `sync_block()` | Full block barrier. All threads in the block must reach it (`CallOp::SYNCHRONIZE_BLOCK`). |
 
 **Critical rule:** Warp operations only communicate within the *same warp*. No `sync_block()` is needed for warp collectives — they are guaranteed to complete within the warp without barriers.
@@ -111,7 +111,7 @@ Kernel2D mat_mul = [&](BufferFloat lhs, BufferFloat rhs, BufferFloat result, UIn
 };
 ```
 
-**Key insight:** Warp-active reductions eliminate the need for shared memory entirely. All lanes in a warp already execute in lockstep, so `warp_active_sum` is one `WaveActiveSum` intrinsic on DX and one `OpGroupNonUniform{I,F}Add` on SPIR-V; on CUDA it is `__reduce_add_sync` for the integer types but a 5-step `__shfl_xor_sync` butterfly for float/half (`src/backends/cuda/cuda_builtin/cuda_device_resource.h:2772-2780`, `:2981-2997`) — still cheaper than shared memory plus a barrier.
+**Key insight:** Warp-active reductions can eliminate shared-memory staging and block barriers when the reduction stays within a warp (they are not universally cheaper than a simple shared tree when wrapping a 1-element/thread DRAM-bound block reduction). `warp_active_sum` is one `WaveActiveSum` intrinsic on DX and one `OpGroupNonUniform{I,F}Add` on SPIR-V; on CUDA, `uint/int/ushort/short/ubyte/byte` `min/max/sum` use `__reduce_*_sync` on sm_80+, while float/half/double/bfloat16, 64-bit integers, and `product` use `lc_warp_active_reduce_impl` (`__activemask()` + `fns.b32` + `__shfl_sync` + selects, `src/backends/cuda/cuda_builtin/cuda_device_resource.h:3306-3338`, not a `__shfl_xor_sync` butterfly).
 
 ### 2.2 Butterfly Reduction via `warp_read_lane`
 
@@ -253,17 +253,18 @@ $if (thread_x() == 0u) {
 **After:** Use `warp_active_sum` per warp, then one lane writes.
 ```cpp
 // Each warp computes its own partial sum
+Shared<int> warp_sums{num_warps_per_block}; // sized to block_size / warp_size (Shared is uninitialized)
 Int warp_partial = warp_active_sum(1);   // a raw literal is a valid Expr argument
-// First lane of each warp writes that warp's slot in the block
+// First lane of each warp writes that warp's distinct slot (no shared atomic needed)
 $if (warp_is_first_active_lane()) {
-    shared.atomic(thread_x() / warp_lane_count()).fetch_add(warp_partial);
+    warp_sums[thread_x() / warp_lane_count()] = warp_partial;
 };
 sync_block();
 // One thread (e.g. thread 0) combines across warps
 $if (thread_x() == 0u) {
     Int block_total = 0;
     for (auto w : dynamic_range(num_warps_per_block)) {
-        block_total += shared.read(w);
+        block_total += warp_sums.read(w);
     };
     global_counter.atomic(0u).fetch_add(block_total);
 };
@@ -403,7 +404,7 @@ constexpr uint kBlockThreads = 128u;
 constexpr uint kWarpThreads = 32u;
 constexpr uint kWarpsPerBlock = kBlockThreads / kWarpThreads;
 set_block_size(kBlockThreads, 1u, 1u);
-set_warp_size(static_cast<uint8_t>(kWarpThreads)); // pin so the mapping is exact
+set_required_warp_size(static_cast<uint8_t>(kWarpThreads)); // Required so the mapping is exact
 
 UInt lane = warp_lane_id();                         // 0..warp_lane_count()-1
 UInt warp_in_block = thread_x() / warp_lane_count();// which warp inside this block
@@ -411,7 +412,7 @@ UInt item_idx = block_id().x * kWarpsPerBlock + warp_in_block;
 $if (item_idx < num_items) { /* ... work on item_idx with lanes `lane` ... */ };
 ```
 
-- **Pin the warp size.** If the algorithm assumes 32 lanes per item, call `set_warp_size(32)` (host: `device.compute_warp_size()`). Without pinning, a backend may choose a wider wave/subgroup (e.g. 64), which shrinks `warp_in_block` and silently skips items.
+- **Pin the warp size.** If the algorithm assumes 32 lanes per item, call `set_required_warp_size(32)` (host: `device.compute_warp_size()`). `set_warp_size(32)` is only a hint; without a `Required` width, a backend may choose a wider wave/subgroup (e.g. 64), which shrinks `warp_in_block` and silently skips items.
 - **Keep the tail guard.** `$if (item_idx < num_items)` makes idle warps in the last block harmless, so the host dispatch needs no change: `dispatch(num_items * warp_size)` still covers every item.
 - **When each thread owns an item** (no cross-lane cooperation), the same block-size increase is simpler: keep `dispatch_id().x` indexing and just raise `set_block_size`; the total thread count is unchanged.
 - **Verify on multiple backends.** Warp intrinsics lower to different hardware ops (`Wave*` intrinsics on DX, `OpGroupNonUniform*` subgroup ops on Vulkan/SPIR-V, `__shfl*`/`__reduce_*_sync` on CUDA). Re-run the same correctness cases — including tail/partial-item sizes that exercise idle warps and boundary lanes — on at least two backends after the change.
@@ -430,7 +431,7 @@ Warp collectives (section 3) only communicate *within one warp*. When cooperatio
 | `s[i]` | Returns `Var<T>&` — a temporary reference for read or write; `i` must be an integral expr (`requires is_integral_expr_v<U>`, shared.h:57-58). |
 | `s.read(i)` / `s.write(i, v)` | Explicit read / write helpers (`read` returns `s[i]`, `write` does `s[i] = v`; shared.h:68, 74). |
 | `s.atomic(i)` | Returns `detail::AtomicRef<T>` for that slot (shared.h:17, via the `detail::SharedAsAtomic<T>` base). It is **not** a no-op: it must be followed by a scalar op — `.fetch_add(v)`, `.fetch_sub`, `.fetch_min/max`, `.fetch_and/or/xor`, `.exchange`, `.compare_exchange(e, v)` (atomic.h:63-122). `fetch_and/or/xor` exist only on the int/uint/slong/ulong specialization, not on the `float` one (atomic.h:128-175). |
-| vector / array / matrix / tuple elements | `AtomicRef<Vector<T,N>>` exposes no aggregate op — reach the scalar lanes first: `s.atomic(i).x.fetch_add(v)` or `s.atomic(i)[k]` (atomic.h:204-249); same for `std::array` (`operator[]`), `Matrix<float,N>` and `std::tuple` (`get<i>()`). |
+| vector / array / matrix / tuple elements | `AtomicRef<Vector<T,N>>` exposes no aggregate op — reach the scalar lanes first: `s.atomic(i).x.fetch_add(v)` or `s.atomic(i)[k]` (atomic.h:204-249); same for `std::array` (`operator[]`), `Matrix<float,N>` (two indices: `s.atomic(i)[col][row].fetch_add(v)`, `atomic.h:253-260`), and `std::tuple` (`get<i>()`). Bitwise atomics are absent on both `float` and `double` specializations. |
 | custom-struct elements | Unavailable: `detail::SharedAsAtomic<T>` has an empty `requires is_custom_struct_v<T>` specialization (shared.h:26-28), so `s.atomic(i)` does not exist. |
 | `s.size()` | Element count (`size_t`, host-side constant; shared.h:53). |
 | `new Shared<T>{n}` | Heap-allocate so helper classes can *own* shared scratch. `Shared<T>` deletes copy-construction and **both** assignment operators and only defaults the move constructor (shared.h:47-50), so it cannot be stored by value in a container. The shared variable itself is registered on the enclosing `FunctionBuilder`, which is why the pointer form works. See `WarpReduce` in `test_decoupled_look_back.cpp:122`. |
@@ -544,7 +545,7 @@ sync_block();                                 // publish to the whole block
 3. **Size to the block.** Match the array length to `set_block_size(...)`; use a power-of-two block for the halving tree reduction, and pad out-of-range lanes with the reduction identity (e.g. `0.f` for sum) — see the `$if (index < size) {...} $else {...}` guards in `test_softmax.cpp:46-51`.
 4. **Register-then-write.** In tree reductions, compute into a `Var`/register and write back only after a barrier to avoid RAW/WAR hazards.
 5. **Move-construct only.** `Shared<T>` deletes copy construction and both assignment operators; store `Shared<T> *` (via `new`) when a helper class must hold shared scratch.
-6. **Stay inside the 32 KiB HLSL floor.** The HLSL codegen path asserts total shared size `<= 32768` bytes per group (`src/backends/common/hlsl/hlsl_codegen.cpp:798`); the Vulkan path allows more (`Device::compute_max_shared_memory_size()`).
+6. **Stay inside the 32 KiB HLSL floor.** The HLSL codegen path asserts total shared size `<= 32768` bytes per group (`src/backends/common/hlsl/hlsl_codegen.cpp:3332`); native Vulkan XIR→SPIR-V allows more (`Device::compute_max_shared_memory_size()`, minus `splitBarrierReservedSharedMemory` when `VK_EXT_shader_split_barrier` is enabled), while any kernel taking the Vulkan HLSL compatibility fallback still hits the 32 KiB HLSL assert. (`luisa_compute_validate_block_size` checks dims/threads only, not shared bytes.)
 7. **Prefer warp collectives when they suffice.** Shared memory costs a barrier and on-chip capacity; only reach for it when cooperation exceeds one warp or needs privatization/staging/arbitrary indexing.
 
 ---
@@ -614,7 +615,7 @@ Practical guidance:
 **Concrete CLI workflow (repo tooling):** before relying on vendor prose, use the `.agents/skills/gpu-profiling/SKILL.md` workflow and the scripts under `scripts/profiling/`:
 - `benchmark_kernel_profile <cuda|dx|vk> --kernel <archetype> --json ... --stats-dir ... --artifact-dir ...` gives a named, repeatable kernel with verification, timing percentiles, cost-model stats and `shaders.jsonl`; CUDA compute entries are uniquely named `luisa_kernel_<name>_<hash>` after A1 so `ncu -k regex:` selects one kernel in a multi-kernel process.
 - `test_block_size_bench <backend>` remains the 8-archetype block-size sweep; raw rows land in `benchmark_results/<backend>_block_size_bench.csv` (corpus header shared with the profile harness).
-- `python scripts/profiling/run_bench.py ... [--compare baseline.json]` for variance-aware A/B deltas; `capture_ncu.py --backend cuda --kernel <k> --set detailed --profile-scope --analyze` for SOL/occupancy/stall + ISA + ranked bottleneck; `dump_isa.py` for offline SASS/SPIR-V/DXIL; `analyze_bottleneck.py --run-dir <run>` to fuse everything. Missing tools exit `2`; capture/parse failures exit `3`.
+- `python scripts/profiling/run_bench.py ... [--compare baseline.json]` for variance-aware A/B deltas; `capture_ncu.py --backend cuda --kernel <k> --set detailed --profile-scope --analyze` for SOL/occupancy/stall + ISA + ranked bottleneck; `dump_isa.py` for offline SASS/SPIR-V/DXIL; `analyze_bottleneck.py --run-dir <run>` to fuse everything. Missing tools exit `2` for `run_bench.py`/`capture_ncu.py`/`dump_isa.py`; capture/parse failures exit `3` (`analyze_bottleneck.py` exits `0` recording missing evidence, or `3` if run dir/inputs are unreadable).
 
 The right size is found empirically:
 - **NVIDIA:** Nsight Compute — check "Speed of Light" throughput and Roofline charts. If memory utilization > 60% while SM utilization < 60%, the kernel is memory-bound → reduce group size.
@@ -654,7 +655,7 @@ LuisaCompute-specific traps hit while building the harness (verified in source �
 
 1. `dispatch(n)` takes a *total thread count*, not a block count — the runtime computes grid = ceil(n / block_size). Dispatching n/block_size silently under-dispatches by BS× and every case "passes" with ~0 ms.
 2. D3D12 caps dispatch *group* dimensions at `D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION` (65535); a 1D grid over >65535 groups fails on DX with `"Dispatch size X out of range"` (`src/backends/dx/DXRuntime/CommandBuffer.cpp:82`). Split into a 2D grid (round dim0 to a multiple of the block size) and flatten with `dispatch_id().y * dispatch_size().x + dispatch_id().x`.
-3. The DX/HLSL path asserts shared memory ≤ 32 KiB per group (`src/backends/common/hlsl/hlsl_codegen.cpp:798`); the VK path reports a larger `VkPhysicalDeviceLimits::maxComputeSharedMemorySize` via `compute_max_shared_memory_size()` (`src/backends/vk/device.cpp:626`). Size shared tiles for the 32 KiB floor for portability.
+3. The DX/HLSL path asserts shared memory ≤ 32 KiB per group (`src/backends/common/hlsl/hlsl_codegen.cpp:3332`); the native XIR→SPIR-V VK path reports a larger `VkPhysicalDeviceLimits::maxComputeSharedMemorySize` (minus split-barrier reserved shared memory when enabled) via `compute_max_shared_memory_size()` (`src/backends/vk/device.cpp:1561-1583`). Size shared tiles for the 32 KiB floor for portability.
 4. `warp_active_sum(v)` of a warp-uniform v returns 32×v — chained collectives compound this (32^k). Scale back by 1/lane_count or reduce non-uniform values.
 
 ## 6. Hardware Mapping
@@ -663,21 +664,21 @@ Every backend implements `DeviceInterface::compute_warp_size()` (`include/luisa/
 
 | Backend | Terminology | How `compute_warp_size()` is obtained | Anchored value / behaviour |
 |---|---|---|---|
-| CUDA | warp | `return 32u;` | `src/backends/cuda/cuda_device.h:199`; `create_shader` hard-rejects any other pinned size ("CUDA backend only support warp size 32.", `src/backends/cuda/cuda_device.cpp:949`) |
-| HIP | wavefront | `hipDeviceGetAttribute(hipDeviceAttributeWarpSize)` | `src/backends/hip/hip_device.cpp:1015` (queried, not assumed) |
-| Vulkan | subgroup | `VkPhysicalDeviceSubgroupProperties.subgroupSize` | `src/backends/vk/device.cpp:617`; a pinned size becomes `requiredSubgroupSize` and errors if subgroup-size control is unavailable (`src/backends/vk/compute_shader.cpp:69-85`) |
-| DirectX | wave | D3D12 `WaveLaneCountMax` (`feature_check.wave_lane_count_max()`) | `src/backends/dx/DXApi/LCDevice.cpp:935` → `src/backends/dx/DXRuntime/Device.cpp:442`, `src/backends/dx/Resource/FeatureCheck.cpp:44` — note this is the **maximum** wave width the device supports, not the width a given dispatch uses; pin with `set_warp_size`, which emits `[WaveSize(n)]` and raises the target to shader model 6.6 (`src/backends/common/hlsl/codegen_utils/entry_points.cpp:819`, `src/backends/dx/DXApi/LCDevice.cpp:417`) |
-| Metal / Metal4 | SIMD-group | `[MTLDevice threadExecutionWidth]` | `src/backends/metal/metal_device.cpp:210`, `src/backends/metal4/metal_device.cpp:373`; both reject a pinned size other than 32 (`metal_device.cpp:391`, `metal4/metal_device.cpp:568`) |
-| SIMD (CPU) | configured lane width | device-created `_warp_width` | `src/backends/simd/runtime/simd_device.cpp:181`; a mismatching `set_warp_size` errors (`src/backends/simd/runtime/simd_shader.cpp:297`) |
-| Fallback (CPU) | — | `return 1;` | `src/backends/fallback/fallback_device.cpp:142`; warp collectives degenerate to one lane |
+| CUDA | warp | `return 32u;` | `src/backends/cuda/cuda_device.h:199`; `Required` errors on non-32 (`"CUDA backend only supports a fixed subgroup size of 32..."`, `src/backends/cuda/cuda_device.cpp:1533-1572`); `Hint` (`set_warp_size`) only warns and runs at 32 |
+| HIP | wavefront | `hipDeviceGetAttribute(hipDeviceAttributeWarpSize)` | `src/backends/hip/hip_device.cpp:671-714`; `Required` errors if unsupported, `Hint` warns and runs at default wave size |
+| Vulkan | subgroup | `32u` if `prefers_default_wave32()`, else `VkPhysicalDeviceSubgroupProperties.subgroupSize` | `src/backends/vk/device.cpp:1212-1222, 1442-1523`; `Required` errors if unsupported, `Hint` sets `requiredSubgroupSize` when supported else warns and runs at default (`src/backends/vk/compute_shader.cpp:171-196`) |
+| DirectX | wave | `native_device.wave_size()` (`32u` if `prefers_default_wave32()`, else `wave_lane_count_max()` / 32 fallback) | `src/backends/dx/DXApi/LCDevice.cpp:602-679, 1422-1424`, `DXRuntime/Device.cpp:615-624`; SM 6.6 is selected by default when supported (`:753-758`), `[WaveSize(n)]` is emitted for powers of two in `[4,128]` (`entry_points.cpp:1163-1175`), `Required` errors if unsupported, `Hint` warns and uses default |
+| Metal / Metal4 | SIMD-group | `[MTLDevice threadExecutionWidth]` | `src/backends/metal/metal_device.cpp:624-642`, `src/backends/metal4/metal_device.cpp:1119-1137`; only `Required` `LUISA_ERROR`s on non-32, `Hint` warns and runs at native SIMD width |
+| SIMD (CPU) | configured lane width | device-created `_warp_width` | `src/backends/simd/runtime/simd_shader.cpp:336-355`; only `Required` errors on mismatch, `Hint` warns and runs at configured width |
+| Fallback (CPU) | — | `return 1;` | `src/backends/fallback/fallback_device.cpp:288-305`; only `Required` errors on non-1, `Hint` warns and runs at 1 |
 
-Never hardcode a width. Query `device.compute_warp_size()` on the host and `warp_lane_count()` on the device (it lowers to the *hardware* lane count: `WaveGetLaneCount()` in HLSL, `spv::BuiltIn::SubgroupSize` in SPIR-V, CUDA's `warpSize` — `src/backends/common/hlsl/codegen_utils/variable.cpp:72`, `src/backends/common/spirv/spirv_codegen/emit.cpp:647`, `src/backends/cuda/cuda_builtin/cuda_device_resource.h:2691`). `set_warp_size(n)` is a *request* the backend can reject, not a guarantee.
+Never hardcode a width. Query `device.compute_warp_size()` on the host and `warp_lane_count()` on the device (it lowers to the *hardware* lane count: `WaveGetLaneCount()` in HLSL, `spv::BuiltIn::SubgroupSize` in SPIR-V, CUDA's `warpSize`). `set_warp_size(n)` is a non-binding **hint** (`SubgroupSizeMode::Hint`); use `set_required_warp_size(n)` (`SubgroupSizeMode::Required`) when correctness depends on an exact width.
 
 ---
 
 ## 7. Rules of Thumb
 
-1. **Prefer warp collectives over shared memory.** `warp_active_sum`, `warp_active_max`, `warp_prefix_sum` lower to native group operations: one DX `WaveActive*` / `WavePrefix*` intrinsic each (`src/backends/common/hlsl/codegen_utils/function_codegen.cpp:1924-1975`), one SPIR-V `OpGroupNonUniform*` (`…FAdd`/`…IAdd` at `src/backends/common/spirv/spirv_codegen/instruction.cpp:5010`, `ExclusiveScan` at `:4869`), but on CUDA they are built in the builtin header — a 5-step `__shfl_xor_sync` butterfly for the reductions (`src/backends/cuda/cuda_builtin/cuda_device_resource.h:2772-2780`) and a `__shfl_sync` + 5-step `__shfl_up_sync` chain for the prefixes (`:3117-3129`), except integer min/max/sum which use `__reduce_*_sync` on SM 8.0+ (`:2981-2997`). Either way: no barrier needed.
+1. **Prefer warp collectives over shared memory when they eliminate staging/barriers.** `warp_active_sum`, `warp_active_max`, `warp_prefix_sum` lower to native group operations: one DX `WaveActive*` / `WavePrefix*` intrinsic each (`src/backends/common/hlsl/codegen_utils/function_codegen.cpp`), one SPIR-V `OpGroupNonUniform*` (`…FAdd`/`…IAdd`, `ExclusiveScan`), and on CUDA the builtin header uses `lc_warp_active_reduce_impl` / `lc_warp_prefix_reduce_impl` (`__activemask()` + `fns.b32` + `__shfl_sync` + selects, `src/backends/cuda/cuda_builtin/cuda_device_resource.h:3306-3338, 3781-3805`), except sm_80+ `uint/int/ushort/short/ubyte/byte` min/max/sum which use `__reduce_*_sync` (`:3601-3655`). No barrier needed, though weigh register pressure on DRAM-bound kernels.
 
 2. **Set warp size explicitly** when using warp collectives: `set_warp_size(device.compute_warp_size())` inside the kernel lambda (see section 6 for which sizes a backend will accept).
 
@@ -976,7 +977,7 @@ Before adding a transformation of your own, check whether an existing XIR pass a
 | 10.6 address strength reduction | `indvar_simplify` ("Strength reduction is plain-CFG-only", `include/luisa/xir/passes/indvar_simplify.h`) | `src/tests/unit/runtime/test_dsl_indvar_strength_reduce.cpp`, `src/tests/unit/xir/test_xir_pass_indvar_simplify.cpp` |
 | 10.7 / hoisting & const-folding | `licm`, `early_cse`, `sccp`, `const_fold` | `src/tests/unit/xir/test_xir_pass_licm.cpp`, `test_xir_pass_early_cse.cpp`, `test_xir_pass_sccp.cpp` |
 
-Caveat from `src/xir/passes/pass_pipeline.cpp:280-282`: the structured loop transforms (`loop_fusion`, `loop_rotation`, `loop_vectorization`) are deliberately **excluded from the default pipelines** — treat them as opt-in (`test_xir_pass_loop_rotation.cpp`, `test_xir_pass_loop_fusion.cpp`, `test_xir_pass_loop_vectorization.cpp` exercise them directly), not as something that will clean up after the emitter. There is no loop-unroll pass and no `lower_switch` pass in this repo; if you need unrolling the generator must do it (10.6), and a `SwitchInst` reaches raw-CFG `IndexedBranchInst` only through `destructure_cfg`.
+Caveat: in `create_ssa_optimization_pipeline` (`src/xir/passes/pass_pipeline.cpp:949,992-1007`), both **`loop_rotation`** and **`loop_unroll`** (`include/luisa/xir/passes/loop_unroll.h`, full/partial unroll + profitability heuristic) are **enabled by default** when `!options.target_has_downstream_llvm_opt` (native SPIR-V and DXIL leave it false; Metal4 sets it true to defer to LLVM). Only `loop_vectorization` (GPU default `false`) and `loop_fusion` (standalone opt-in pass) are excluded from default pipelines. There is no `lower_switch` pass; a `SwitchInst` reaches raw-CFG `IndexedBranchInst` only through `destructure_cfg`.
 
 ### 10.1 Audit for replicated work first
 
@@ -1001,7 +1002,7 @@ Partitioned loops usually carry a bounds guard (`if (idx < total)`) that is fals
 - Emit **unguarded full chunks** plus **one guarded tail chunk**; the tail is a uniform branch, not a per-element predicate.
 - When extents and block/warp size are host-known, prove `total % stride == 0` at generation time and **omit the tail entirely** — same for per-lane guards in warp-strided loops (`k < K` vanishes when `K % lanes == 0`).
 - Apply the same elision to identity-initialization of accumulators: if the guard is gone, the "else: identity" path is gone too.
-- Never elide based on the *runtime* warp size unless it was pinned with `set_warp_size`; eliding against a fixed host constant is only sound because warp sizes are powers of two within the DSL's contract (`luisa_compute_validate_warp_size` accepts 1, 2, 4, 8, 16, 32, 64, 128 only — `src/dsl/builtin.cpp:10-16`).
+- Never elide based on the *runtime* warp size unless it was pinned with `set_required_warp_size` (not the hint-only `set_warp_size`); eliding against a fixed host constant is only sound because warp sizes are powers of two within the DSL's contract (`luisa_compute_validate_warp_size` accepts 1, 2, 4, 8, 16, 32, 64, 128 only — `src/dsl/builtin.cpp:10-16`).
 
 ### 10.4 Memory-level parallelism in generated copy loops
 
@@ -1020,7 +1021,7 @@ Per-element index computation (div/mod decompositions, stride multiplies) is inv
 
 - Decompose multi-dimensional coordinates **once per thread** (from the linear thread id), then stride both axes — never per element.
 - Hoist loop-invariant base addresses (block offsets, row bases) out of the `$for`; a codegen bug where an outer-loop induction variable leaks into a hoisted offset silently scatters all writes.
-- Unroll inner loops by a small host-known factor (`k_pack` = 4–8) when the trip count divides evenly; unrolled iterations need no guards. There is **no loop-unroll XIR pass** in `src/xir/passes` (unrolling happens only inside `autodiff.cpp` for fixed-trip loops), so this must be done at emission time — and there is no `lower_switch` pass either; `SwitchInst` is lowered to raw-CFG `IndexedBranchInst` by `destructure_cfg`.
+- Unroll inner loops by a small host-known factor (`k_pack` = 4–8) when the trip count divides evenly; unrolled iterations need no guards. XIR also has a default-on `loop_unroll` pass (`include/luisa/xir/passes/loop_unroll.h`, run in `create_ssa_optimization_pipeline` when `!target_has_downstream_llvm_opt`) for general loops, though there is no `lower_switch` pass — `SwitchInst` is lowered to raw-CFG `IndexedBranchInst` by `destructure_cfg`.
 
 ### 10.7 Barriers in generated code
 
@@ -1244,7 +1245,7 @@ Mode selection guidance:
 - **CDNA (MI-series)**: optimize for 64-thread wave granularity, leverage matrix cores, consider AGPRs for accumulators ([HIP hardware docs](https://rocm.docs.amd.com/projects/HIP/en/latest/understand/hardware_implementation.html)).
 - **RDNA**: design for wave32; wave64 is emulated as two sequential wave32 passes on gfx11 and **loses VOPD dual-issue**; SGPR read/write ordering across the two passes can surprise; cross-half permutes need LDS staging ([rdna3-zen3-unified](https://github.com/thejeangenie18/rdna3-zen3-unified)). Divergence-heavy shaders favor wave32 (half the wasted lanes); uniform compute-dense shaders can favor wave64 (dual-issue constraints always satisfied in wave64 on RDNA3) ([Chips and Cheese](https://chipsandcheese.com/p/starfield-on-the-rx-6900-xt-rx-7600-and-rtx-2060-mobile), [velog.io](https://velog.io/@lunacat16/%EA%B7%B8%EB%9E%98%ED%94%BD-%ED%94%84%EB%A1%9C%EA%B7%B8%EB%9E%98%EB%B0%8D-Fundamentals-1)).
 - **RDNA4 (gfx1201) went wave32-only**, added dynamic VGPR allocation (wave32-only feature), split `vmcnt` into per-class counters, and doubled LDS banks to 64 — together these closed a long-context FlashAttention gap: a wave32 toggle plus row-splitting and Q-register caching delivered the measured win ([zolotukhin.ai](https://zolotukhin.ai/blog/2026-05-11-the-wave32-commit-that-closes-rdna4-long-context-flash-attention-gap/)).
-- **CDNA5 (MI455X) also abandons wave64 for wave32**, with up to 1,024 VGPRs/thread addressable and 64 resident waves/WGP ([pcgameshardware.de](https://www.pcgameshardware.de/Grafikkarten-Grafikkarte-97980/Specials/AMD-Instinct-MI455X-CDNA-5-432-GiB-HBM4-Technik-Check-1549242/)) — the industry is converging on 32-lane groups; LuisaCompute's `set_warp_size(32)`-pinned kernels age well.
+- **CDNA5 (MI455X) also abandons wave64 for wave32**, with up to 1,024 VGPRs/thread addressable and 64 resident waves/WGP ([pcgameshardware.de](https://www.pcgameshardware.de/Grafikkarten-Grafikkarte-97980/Specials/AMD-Instinct-MI455X-CDNA-5-432-GiB-HBM4-Technik-Check-1549242/)) — the industry is converging on 32-lane groups; LuisaCompute's `set_required_warp_size(32)` kernels age well.
 - Workgroup size: **make it a multiple of 64** to be optimal across all AMD generations even when wave32 is native ([AMD GPUOpen](https://gpuopen.com/learn/rdna-performance-guide/)).
 
 ### 18.2 Register/LDS Budgets and Occupancy on AMD
@@ -1286,7 +1287,7 @@ HIPIFY translates 80–95% of straightforward CUDA automatically; the rest is wh
 
 ### 19.1 Apple Silicon / Metal
 
-- Apple GPUs run **SIMD-groups of 32** (`threadExecutionWidth`); both LuisaCompute Metal backends reject any other pinned size (§6). Threadgroup memory is **32 KiB** by default (64 KiB on newer families) — note this is *smaller* than the 48 KB static-SMEM floor on NVIDIA; size portable kernels to the lowest target.
+- Apple GPUs run **SIMD-groups of 32** (`threadExecutionWidth`); both LuisaCompute Metal backends reject any other `Required` size via `set_required_warp_size` (`Hint` via `set_warp_size` warns and runs at 32; §6). Threadgroup memory is **32 KiB** by default (64 KiB on newer families) — note this is *smaller* than the 48 KB static-SMEM floor on NVIDIA; size portable kernels to the lowest target.
 - Apple Silicon is **unified memory**: prefer `.shared` buffers for CPU↔GPU exchange (zero-copy), `.private` for GPU-only intermediates ([Medium/macoclock](https://medium.com/macoclock/unlocking-the-gpu-a-deep-dive-into-metal-kernels-on-apple-silicon-adc0859413bd)).
 - Two-tier locality model: registers + `simd_shuffle` (1–2 cy) first, threadgroup memory (32 KiB, ~2–4 cy) as an exchange tier between SIMD-groups ([arXiv 2603.27569](https://www.alphaxiv.org/abs/2603.27569)). Cross-vendor study found **intra-wave shuffle is essential on NVIDIA but optional on Apple** — Apple's scheduler tolerates barrier-based reductions with ~98% efficiency ([arXiv 2603.28793](https://arxiv.org/html/2603.28793v1)) — so warp-collective refactors (§3) are still correct on Metal, just less decisive.
 - Query capabilities at runtime (`supportsFamily:`) and select kernels accordingly; never hardcode a family. Metal 4 adds MTLTensor and quantized types ([macoclock](https://medium.com/macoclock/unlocking-the-gpu-a-deep-dive-into-metal-kernels-on-apple-silicon-adc0859413bd)).
@@ -1559,8 +1560,8 @@ Hardware background in §15–§20 is not an API support claim. Start from the c
 | Feature | Production route and gate | Important non-support boundary |
 |---|---|---|
 | `split_barrier_arrive/wait` | Vulkan compute, `VK_EXT_shader_split_barrier`; native SPIR-V and compatibility HLSL routes | DX/CUDA/HIP/Metal/CPU reject; never degrades to `sync_block()` |
-| Cooperative vectors | DX SM 6.9 experimental; Vulkan `VK_NV_cooperative_vector` plus required memory-model/composite features | CUDA compute is not the general path; HIP/Metal/CPU lack lowering |
-| `dot2add` | CUDA, DX, Vulkan with exact `(half2,half2,float)` signature | HIP/Metal do not provide a general lowering; rounding differs by route |
+| Cooperative vectors | DX SM 6.9 experimental; Vulkan `VK_NV_cooperative_vector` or `VK_EXT_cooperative_vector` plus required memory-model/composite features | Default CUDA AST is partial OptiX ABI only; opt-in CUDA LLVM supports general coop ops; HIP/Metal/CPU lack lowering |
+| `dot2add` | CUDA, DX (SM 6.4+ / `Dot2AddHalf`), Vulkan with exact `(half2,half2,float)` signature | HIP/Metal do not provide a general lowering; rounding differs by route |
 | `async_copy` pipeline | CUDA AST emits `cp.async` for 4/8/16-byte copies | Vulkan currently emulates synchronously; DXIL and AST→XIR reject; no public TMA/tensormap API |
 | PDL wait/trigger | CUDA AST, sm_90+, stream driver ≥12.0; graph edges require CUDA 12.4+ | No XIR/HLSL/SPIR-V lowering; graph edge is not automatic |
 | mbarrier/cluster barriers/CLC | CUDA AST/PTX; broad backend gate sm_90+, CLC instructions are Blackwell-family | No XIR/HLSL/SPIR-V route; check exact instruction architecture, not only the broad gate |
@@ -1568,7 +1569,7 @@ Hardware background in §15–§20 is not an API support claim. Start from the c
 
 ### 27.1 Trace AST/DSL capability before selecting an optimization
 
-A DSL call normally enters `FunctionBuilder::call(CallOp, ...)`, is validated in `src/ast/op.cpp`, and then follows either CUDA AST source generation, shared HLSL generation, or AST→XIR→target lowering. `ast2xir.cpp:1130-1228` carries split barriers, warp collectives, cooperative calls, and `dot2add`; `:1229-1261` explicitly rejects async copy and CUDA-only cluster/graph/PDL controls. XIR enum entries that exist only for exhaustive interchange are not proof of backend support.
+A DSL call normally enters `FunctionBuilder::call(CallOp, ...)`, is validated in `src/ast/op.cpp`, and then follows either CUDA AST source generation, shared HLSL generation, or AST→XIR→target lowering. In `src/xir/translators/ast2xir.cpp`: `DOT2ADD` is at `:864`, split barriers at `:1248-1249`, `CUDA_PREFETCH_L2`/`CUDA_SET_MAX_NREG` translate to XIR `ThreadGroupOp`s at `:1254-1255` (then rejected outside CUDA), warp ops at `:1256-1318`, and cooperative calls via `_translate_cooperative_call` at `:1330-1395`. True AST-only rejects are `ASYNC_COPY` at `:1401-1406`, cluster/mbarrier/proxy-fence ops at `:1417-1425`, and CUDA graph/PDL controls at `:1426-1433` (`PIPELINE_COMMIT`/`PIPELINE_WAIT_PRIOR` hit the default `LUISA_NOT_IMPLEMENTED` at `:1434`). XIR enum entries that exist only for exhaustive interchange are not proof of backend support.
 
 When a feature matters, verify all four boundaries: AST flag propagation through callables, target-lowering support, device/extension/toolkit capability, and execution numerics. A shader that compiles through one Vulkan route may fail under `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1`; use that guard when claiming native XIR→SPIR-V coverage.
 
@@ -1598,7 +1599,7 @@ Rules (`include/luisa/dsl/builtin.h:2149-2174`):
 
 ### 27.3 Cooperative vectors for inference matvec
 
-The public types are `CoopVector<T>`, `CoopVectorRef`, and `CoopMatrixRef` (`include/luisa/dsl/coop_vector.h`). Matrix/vector references describe static element interpretation and dimensions plus a runtime **byte offset**. The matrix is K×N, input is K, output is N. Core calls live at `include/luisa/dsl/resource.h:974-1260`: `cooperative_vector_load/store`, `cooperative_mat_mul`, `cooperative_mat_mul_add`, bindless/typed-bindless forms, workgroup load/store, splat/cast, and training accumulation operations.
+The public types are `CoopVector<T>`, `CoopVectorRef`, and `CoopMatrixRef` (`include/luisa/dsl/coop_vector.h`). Matrix/vector references describe static element interpretation and dimensions plus a runtime **byte offset**. The matrix is K×N, input is K, output is N. Core calls live at `include/luisa/dsl/resource.h:1120-1406` (scalar per-element helper math follows at `:1408-1553`): `cooperative_vector_load/store`, `cooperative_mat_mul`, `cooperative_mat_mul_add`, bindless/typed-bindless forms, workgroup load/store, splat/cast, and training accumulation operations.
 
 ```cpp
 CoopMatrixRef w{CoopRefVecType::FLOAT16, K, N};
@@ -1618,8 +1619,8 @@ Do not infer the physical weight layout from the logical K×N dimensions. Prove 
 Backend gates:
 
 - **DX:** requires experimental features and compiles cooperative kernels as SM 6.9. Enable through `DirectXDeviceConfigExt::UseExperimental()` and check `ExperimentalFeaturesEnabled()` before constructing/dispatching the fast path.
-- **Vulkan:** requires `VK_NV_cooperative_vector`, compute support, Vulkan memory-model DeviceScope, and `VK_EXT_shader_replicated_composites`; FP32 configurations are probed separately. Both native SPIR-V and HLSL compatibility routes emit real cooperative-vector instructions. There is no universal public capability-query key in the probe, so use a real compile/execute/numeric probe.
-- **CUDA:** only a partial OptiX-ABI subset exists in CUDA AST (not ordinary compute): mul-add/bindless mul-add and training accumulation use inference-optimal OptiX layout. General load/store/splat/cast and plain `cooperative_mat_mul` are not a compute inference route; CUDA LLVM rejects cooperative operations. Do not present the DX/VK path as CUDA-ready.
+- **Vulkan:** supports both `VK_NV_cooperative_vector` (preferred when usable) and cross-vendor `VK_EXT_cooperative_vector`, requiring compute support, Vulkan memory-model DeviceScope, and `VK_EXT_shader_replicated_composites` (`vk_cooperative_vector_plan.h:92-138`; EXT also checks optional `VK_EXT_shader_long_vector` and training features). Native SPIR-V emits NV or EXT instructions accordingly; the legacy HLSL compatibility route (`vk_linalg.bytes`) emits `SPV_NV_cooperative_vector` builtins only and should be verified via non-aborting `compile_to` + numeric probes. `device.query` has no coop-vector key, so query negotiated state via `device.extension<VulkanExtensionStatusExt>()` (`is_enabled`/`is_active` or `cooperative_status()`) plus real numeric/layout probes.
+- **CUDA:** default NVRTC AST supports only a partial OptiX-ABI subset (fused `cooperative_mat_mul_add`/bindless mul-add use `INFERENCING_OPTIMAL` layout; training accumulates do not take that layout arg; plain `cooperative_mat_mul` and general load/store/splat/cast are rejected). Under opt-in **`LUISA_EXPERIMENTAL_LLVM_CODEGEN=1`** (CUDA LLVM XIR route, `cuda_codegen_llvm_impl_resource.cpp`), general coop vector load/store/splat/cast, workgroup load/store, `cooperative_mat_mul`/`cooperative_mat_mul_add` (emitting sm_80+ FP16 `mma.sync.aligned.m16n8k16.row.col` when gated, else scalar fallback), and vector/outer-product accumulates are implemented; reserved elementwise `COOPERATIVE_VECTOR_*` ops remain rejected.
 
 The reserved native `COOPERATIVE_VECTOR_DOT/ABS/.../ADD/...` AST operations remain rejected. The separately named helper templates at `resource.h:1262-1407` intentionally perform scalar per-element DSL math; they are not hardware cooperative elementwise instructions. There is also no general user-facing cooperative-matrix matmul API: `CoopMatrixRef` here describes cooperative-vector weights, not a WMMA/wgmma/tcgen05 interface.
 
@@ -1642,7 +1643,7 @@ CUDA AST lowers `async_copy` to `cp.async` and `pipeline_commit`/`pipeline_wait_
 This API is **not portable hardware async**:
 
 - Vulkan selects the HLSL compatibility route and currently performs a synchronous per-thread copy into fixed 16 KiB group-shared scratch; commit is a no-op and wait becomes a full group barrier. The implementation also assumes the first buffer argument as source. Do not benchmark it as `cp.async` or `OpGroupAsyncCopyKHR` hardware execution (`user_compute_codegen_route.h:16-25`, `hlsl/codegen_utils/function_codegen.cpp:2573-2622`).
-- AST→XIR explicitly cannot represent the current async-copy AST contract; pipeline controls have no generic XIR lowering (`src/xir/translators/ast2xir.cpp:1229-1234`). DXIL rejects them.
+- AST→XIR explicitly cannot represent the current async-copy AST contract (`src/xir/translators/ast2xir.cpp:1401-1406`); pipeline controls hit the generic `LUISA_NOT_IMPLEMENTED` default (`:1434`). DXIL rejects them.
 - TMA/`cp.async.bulk.tensor`, host tensor maps, wgmma, and tcgen05 are not exposed as general LuisaCompute DSL/runtime APIs. The mbarrier instructions below do not imply TMA support. Keep the hardware discussion in §15–§17 as design background unless a native backend-specific path is explicitly implemented and tested.
 
 Re-check occupancy after adding buffers/stages, and remember §24's measured cases where `cp.async` gave no gain or regressed an already latency-hidden workload.
@@ -1706,7 +1707,7 @@ The DSL exposes mbarrier init/arrive/expect-tx/test-or-try-wait, proxy fences, c
 
 An mbarrier phase completes only when both its arrival count and expected transaction bytes are satisfied. Expecting 16 response bytes without the matching arrival can hang. Initialize from thread 0, synchronize before use, pair async response bytes with arrival, and preserve acquire/release fences. `cluster_launch_control_work_stealing_1d(body)` contains the canonical init→cancel request→compute→parity wait→next-block sequence (`include/luisa/dsl/cluster_launch_control.h`).
 
-There is no general DSL cluster-dimension launch API; sm_90+ kernels have an implicit 1×1×1 cluster, which is sufficient for testing basic cluster barriers but not a multi-CTA multicast contract. Use `test_mbarrier_fence` and `test_cluster_launch_control` for correctness. Apply CLC to imbalanced inference tiles only after proving that work-stealing overhead beats a static scheduler and that cancellation/failure paths cannot strand a phase.
+There is no in-kernel DSL setter for cluster dimensions, but host `ShaderOption::cluster_dim` (`{x,y,z}` in blocks, default `{0,0,0}` = unset/1×1×1) launches multi-CTA clusters on CUDA sm_90+ with driver ≥12.0 (`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`; `ShaderOption::portable_cluster_size_mode` controls portable/non-portable sizing). Use `test_mbarrier_fence` and `test_cluster_launch_control` for correctness. Apply CLC to imbalanced inference tiles only after proving that work-stealing overhead beats a static scheduler and that cancellation/failure paths cannot strand a phase.
 
 ### 27.9 Platform-feature validation checklist
 
@@ -1742,11 +1743,11 @@ Eleven optimization techniques from the downloaded vendor/community corpus (`opt
 
 1. **Register-tile GEMM (4×4 outer product/thread)** after shared-memory staging: cuts shared loads/FMA ~4× and lifts FMA-pipe activity 3.1× (5.7% → 17.8% NCU) even as occupancy drops 66.8% → 40.8% (40 regs, 8.7 KB smem). Pad shared strides in both arms and guard ragged M/N/K.
 2. **Aggregate same-address warp atomics**: `$if (warp_active_all_equal(bin))` → `warp_active_sum(v)` → `warp_is_first_active_lane()` commits one `fetch_add`, with a `$else` per-lane fallback for divergent bins. Cuts L2 atomic sectors 32× (8.39M → 262k). Bit-exact for integers; NVIDIA's Vulkan driver already auto-aggregates (VK 1.00×), CUDA/DX gain 26–29×.
-3. **Fuse elementwise chains in registers**: `bias → tanh → scale+residual` in one pass moves 4 B/element instead of 8 B and drops 2 launches (~2.1× on all backends). Keep identical op order for near-bitwise parity.
+3. **Fuse elementwise chains in registers**: `bias → tanh → scale+residual` in one pass moves 16 B/element instead of 32 B (4 vs 8 FP32 accesses/element) and drops 2 launches (~2.1× on all backends). Keep identical op order for near-bitwise parity.
 4. **Eliminate divergent SFU work algebraically, not just with `ite`**: a plain `ite` still evaluates both costly arms. When arms are mirror images (`±x`), hoisting `abs(x)` + `sin(a)cos(a) = 0.5*sin(2a)` removes divergence AND halves MUFU ops (1.74× CUDA) — but only pays when SFU work exceeds the memory roof (single-term fast-math transcendentals are already if-converted and DRAM/L2-bound → NEUTRAL).
 5. **Prefer SoA over `float3` AoS**: `luisa::float3` is `alignas(16)` (16 B, `basic_types.h:38-47`), not 12 B. AoS `p + v*dt` moves 48 B/particle vs 36 B for 3-plane SoA → 1.33× at the same ~598 GB/s DRAM roof (48/36 ratio). Padding to `float4` AoS alone saves nothing.
 6. **Use `Kernel2D/3D` `dispatch_id()` instead of runtime integer `%`/`/`**: runtime kernel-argument extents emit ~20-instruction `div.u32` sequences on CUDA. Hardware IDs + IMAD give +22% CUDA (DXC already magic-multiplies; +9–10% DX/VK). Pass runtime extents as kernel args when testing this — host `constexpr` captures constant-fold for free.
-7. **Pad shared tiles by +1 (or XOR-swizzle) on column/transposed access**: stride 32→33 cut NCU shared-load bank conflicts 164× (16.29M → 99.5k) and raised memory SOL 60.4% → 76.6%; end-to-end gain is +10–14% because 104 MB DRAM traffic caps the transpose.
+7. **Pad shared tiles by +1 (or XOR-swizzle) on column/transposed access**: stride 32→33 cut NCU shared-load bank conflicts 164× (16.29M → 99.5k) and raised memory SOL 60.4% → 76.6%; end-to-end gain is +10–14% because 128 MiB (134.2 MB) of read+write DRAM traffic caps the transpose.
 
 ### 28.2 Conditioned / Rejected Priors & Harness Lessons
 

@@ -172,9 +172,9 @@ Layouts describe allocation-local addresses, not execution mapping. They must be
 - `CompileOptions::lowering`: `NATIVE` (default) or `TIRX`. Support is operation-, shape-, and backend-specific; unsupported routes fail closed rather than silently falling back.
 - Nonzero `threads_per_group` is an exact constraint, not a hint. Zero selects a legal default.
 - Runtime compilation defaults to `enable_fast_math=false`; local ordered-reduction/MMA policies still constrain eligible transformations.
-- Check `kernel.valid()` after capture. Print `kernel.diagnostics()` and, for verifier failures, `verify(kernel.module()).diagnostics()`.
+- Check `kernel.valid()` after capture. Print each string in `kernel.diagnostics()` (capture diagnostics) and, when invalid or for verifier failures, each `.message` in `verify(kernel.module()).diagnostics()`.
 - Check `static_cast<bool>(shader)` after compilation and report `shader.metadata().error`. `metadata().arguments`, `dispatch_size`, `source`, and `realization` expose the realized ABI/route.
 
 ## Source map
 
-Start with executable examples in `examples/compute/tile/kernels.h` and `docs/source/tile/tile_programming_poc.cpp`. Public semantics live in `include/luisa/tile/{dsl,value,memory,algorithms,runtime}.h`. Capture and automatic carries are implemented in `src/tile/dsl.cpp`; shape, purity, dominance, and MemoryState checks are in `src/tile/verifier.cpp`. Use `src/tests/unit/tile/test_tile_{dsl,values,memory,primitives,native_runtime}.cpp` as conformance references, then the `bridge/` tests for route-specific support.
+Start with executable examples in `docs/source/tile/tile_programming_poc.cpp` (captured by `src/tests/unit/tile/test_tile_values.cpp`) and `src/tests/common/tile_migrated_test_utils.h` (migrated kernels tested by `src/tests/unit/tile/test_tile_migrated.cpp`). Public semantics live in `include/luisa/tile/{dsl,value,memory,algorithms,runtime}.h`. Capture and automatic carries are implemented in `src/tile/dsl.cpp`; shape, purity, dominance, and MemoryState checks are in `src/tile/verifier.cpp`. Use `src/tests/unit/tile/test_tile_{dsl,values,memory,primitives,native_runtime}.cpp` as conformance references, then the `bridge/` tests for route-specific support.

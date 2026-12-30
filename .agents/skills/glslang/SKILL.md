@@ -12,6 +12,9 @@ Located in `src/ext/glslang/SPIRV`. Headers:
 #include "SPIRV/spvIR.h"
 #include "SPIRV/GlslangToSpv.h"
 #include "SPIRV/disassemble.h"
+namespace spv {
+#include "SPIRV/GLSL.std.450.h"
+}
 ```
 
 Consumers in this repo: the native XIR->SPIR-V codegen owns one builder per module
@@ -53,7 +56,9 @@ builder.setMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450)
 spv::Id glsl450 = builder.import("GLSL.std.450");
 ```
 
-## Types (canonicalized)
+## Types (mostly canonicalized)
+
+(Structs, forward pointers, and explicitly-strided arrays are not deduplicated.)
 
 ```cpp
 spv::Id voidTy   = builder.makeVoidType();
@@ -74,8 +79,9 @@ spv::Id arrTy    = builder.makeArrayType(floatTy, builder.makeUintConstant(16), 
 spv::Id runArrTy = builder.makeRuntimeArray(floatTy);
 
 std::vector<spv::Id> members = {floatTy, int32Ty};
-// Second argument is member debug info; use {} when no per-member debug data is needed.
-spv::Id structTy = builder.makeStructType(members, {}, "MyStruct", false);
+// Second argument is member debug info; {} is valid when NonSemantic debug info is off
+// or compilerGenerated=true (otherwise memberDebugInfo.size() must equal members.size()).
+spv::Id structTy = builder.makeStructType(members, {}, "MyStruct", true);
 
 spv::Id ptrTy     = builder.makePointer(spv::StorageClass::Function, floatTy);
 spv::Id fwdPtrTy  = builder.makeForwardPointer(spv::StorageClass::PhysicalStorageBuffer);
@@ -194,7 +200,7 @@ ifBuilder.makeEndIf();
 ```cpp
 std::vector<int> caseValues = {0, 1}, valueToSegment = {0, 1};
 int defaultSegment = 2, numSegments = 3;
-std::vector<Block*> segmentBB;
+std::vector<spv::Block*> segmentBB;
 builder.makeSwitch(selectorId, spv::SelectionControlMask::MaskNone, numSegments, caseValues, valueToSegment, defaultSegment, segmentBB);
 builder.nextSwitchSegment(segmentBB, 0); /* ... */ builder.addSwitchBreak(false);
 builder.nextSwitchSegment(segmentBB, 1); /* ... */ builder.addSwitchBreak(false);
@@ -205,6 +211,7 @@ builder.endSwitch(segmentBB);
 ### Loops
 ```cpp
 spv::Builder::LoopBlocks& loop = builder.makeNewLoop();
+builder.createBranch(true, &loop.head);
 builder.setBuildPoint(&loop.head);
 builder.createLoopMerge(&loop.merge, &loop.continue_target, spv::LoopControlMask::MaskNone, {});
 builder.createConditionalBranch(cond, &loop.body, &loop.merge);
@@ -231,7 +238,7 @@ spv::Id div  = builder.createBinOp(spv::Op::OpFDiv, floatTy, a, b);
 spv::Id and_ = builder.createBinOp(spv::Op::OpBitwiseAnd, uint32Ty, a, b);
 
 // OpExtInst: the entry point is a literal, so use createBuiltinCall (not createOp)
-spv::Id fma = builder.createBuiltinCall(floatTy, glsl450, GLSLstd450Fma, {a, b, c});
+spv::Id fma = builder.createBuiltinCall(floatTy, glsl450, spv::GLSLstd450Fma, {a, b, c});
 
 // Generic operand-vector form (any createOp arity)
 spv::Id r = builder.createOp(spv::Op::OpVectorTimesMatrix, vec4Ty, {vec, mat});
@@ -259,8 +266,8 @@ std::vector<spv::Id> indexes = {builder.makeUintConstant(0), builder.makeUintCon
 spv::Id chain = builder.createAccessChain(spv::StorageClass::Function, basePtr, indexes);
 
 // Composite
-spv::Id elem  = builder.createCompositeExtract(composite, elemType, 2);
-spv::Id elem  = builder.createCompositeExtract(composite, elemType, std::vector<unsigned>{0, 1});
+spv::Id elem      = builder.createCompositeExtract(composite, elemType, 2);
+spv::Id elemMulti = builder.createCompositeExtract(composite, elemType, std::vector<unsigned>{0, 1});
 spv::Id ins   = builder.createCompositeInsert(newVal, composite, compositeType, 0);
 spv::Id dynEl = builder.createVectorExtractDynamic(vec, elemType, indexId);
 spv::Id dynVec= builder.createVectorInsertDynamic(vec, vecType, newElem, indexId);
@@ -343,8 +350,8 @@ builder.createMemoryBarrier(spv::Scope::Device, spv::MemorySemanticsMask::ImageM
 ```
 
 Group (subgroup) ops have no dedicated helper: add the capability, then emit the
-`OpGroupNonUniform*` opcode through `createOp` (with `IdImmediate` literals as above) or
-`createNoResultOp` — as done throughout `src/backends/common/spirv/spirv_codegen/instruction.cpp`
+`OpGroupNonUniform*` opcode through `createOp` (with `vector<Id>` or `IdImmediate`
+literals as above) — as done throughout `src/backends/common/spirv/spirv_codegen/instruction.cpp`
 (e.g. `builder.addCapability(spv::Capability::GroupNonUniformVote);` then
 `builder.createOp(spv::Op::OpGroupNonUniformAll, boolTy, {scope, val});`).
 
@@ -360,20 +367,25 @@ builder.setSourceText(sourceText);
 
 ### NonSemantic Shader Debug Info
 ```cpp
+// 1. Enable debug info and set the main source file BEFORE creating types/functions
+//    (getDebugType is lookup-only; mappings are populated during make*Type / setup).
 builder.setEmitNonSemanticShaderDebugInfo(true);  // trackDebugInfo + NonSemantic import; emits DebugLine ext-insts (not OpLine)
+builder.setDebugMainSourceFile("shader.glsl");
+// 2. Create types (e.g. spirvTypeId) and spv::Function* func, then attach function debug info:
 spv::Id debugType = builder.getDebugType(spirvTypeId);
-builder.enterLexicalBlock(line, column);
-builder.leaveLexicalBlock();
 builder.setupFunctionDebugInfo(func, "myFunc", paramTypes, paramNames);
+// 3. Inside an active function build point:
+builder.enterLexicalBlock("shader.glsl", line, column);
 spv::Id dbgGlobal = builder.createDebugGlobalVariable(debugType, "globalVar", varId);
 spv::Id dbgLocal  = builder.createDebugLocalVariable(debugType, "localVar", argNumber);
 spv::Id dbgDecl = builder.makeDebugDeclare(dbgLocal, ptrId);
 spv::Id dbgVal = builder.makeDebugValue(dbgLocal, valueId);
+builder.leaveLexicalBlock();
 ```
 
 Import string and enumerators are versioned but *not* named with a `100` suffix: the
 OpExtInstImport name is built as `"NonSemantic.Shader.DebugInfo." + version`
-(`SpvBuilder.cpp:2241`, `requireNonSemanticShaderDebugInfoVersion(unsigned)`), and the
+(`SpvBuilder.cpp:2329`, `:2341-2350`, `requireNonSemanticShaderDebugInfoVersion(unsigned)`), and the
 opcode enumerators in `SPIRV/NonSemanticShaderDebugInfo.h` are
 `NonSemanticShaderDebugInfoDebug*` (e.g. `NonSemanticShaderDebugInfoDebugLine`).
 
@@ -381,7 +393,7 @@ opcode enumerators in `SPIRV/NonSemanticShaderDebugInfo.h` are
 
 ```cpp
 spv::Id result = builder.createFunctionCall(calleeFunc, {arg0, arg1, arg2});
-spv::Id sqrtVal = builder.createBuiltinCall(floatTy, glsl450, GLSLstd450Sqrt, {val});
+spv::Id sqrtVal = builder.createBuiltinCall(floatTy, glsl450, spv::GLSLstd450Sqrt, {val});
 ```
 
 ## Post-Processing & Serialization
@@ -429,24 +441,20 @@ process and assert the deterministic nonzero exit.
 ## IR Classes (`spvIR.h`)
 
 ```cpp
+spv::Module module;
+spv::Function* func = new spv::Function(funcId, retType, funcType, firstParamId, linkage, name, module);
+// the Function ctor already registers itself with the module (spvIR.h: `parent.addFunction(this)`)
+spv::Block* block = new spv::Block(blockId, *func);
+func->addBlock(block);
 spv::Instruction* inst = new spv::Instruction(resultId, typeId, spv::Op::OpIAdd);
 inst->addIdOperand(opA);
 inst->addIdOperand(opB);
-
-spv::Block* block = new spv::Block(blockId, *function);
+// addInstruction also maps nonzero-result instructions into the module
 block->addInstruction(std::unique_ptr<spv::Instruction>(inst));
 block->addLocalVariable(std::unique_ptr<spv::Instruction>(varInst));
 bool terminated = block->isTerminated();
-
-spv::Function* func = new spv::Function(funcId, retType, funcType, firstParamId, linkage, name, module);
-// the Function ctor already registers itself with the module (spvIR.h: `parent.addFunction(this)`)
-func->addBlock(block);
 func->setReturnPrecision(spv::Decoration::RelaxedPrecision);
 func->addParamPrecision(0, spv::Decoration::RelaxedPrecision);
-
-spv::Module module;
-module.addFunction(func);
-module.mapInstruction(inst);
 spv::Instruction* found = module.getInstruction(id);
 spv::Id typeId = module.getTypeId(resultId);
 ```
@@ -482,11 +490,17 @@ else
     builder.setAccessChainLValue(id);
 
 spv::StorageClass sc = builder.getStorageClass(id);
-if (builder.isGlobalVariable(id))
+if ((spvVersion >= glslang::EShTargetSpv_1_4 && builder.isGlobalVariable(id)) ||
+    sc == spv::StorageClass::Input || sc == spv::StorageClass::Output)
     iOSet.insert(id);
 
-builder.addExtension("SPV_GOOGLE_hlsl_functionality1");
-builder.addDecorationId(id, spv::Decoration::HlslCounterBufferGOOGLE, counterId);
+#ifdef ENABLE_HLSL
+if (linkageOnly && counterId != spv::NoResult) {
+    // Rebind id to the originator buffer before decorating it.
+    builder.addExtension("SPV_GOOGLE_hlsl_functionality1");
+    builder.addDecorationId(originatorId, spv::Decoration::HlslCounterBufferGOOGLE, counterId);
+}
+#endif
 ```
 
 ### visitBinary (Assignment)
@@ -505,7 +519,10 @@ builder.clearAccessChain(); builder.setAccessChainRValue(rValue);
 // zero-extend narrow uint indexes to 32-bit
 if (builder.isUintType(indexType) && builder.getScalarTypeWidth(indexType) < 32)
     index = builder.createUnaryOp(spv::Op::OpUConvert, builder.makeUintType(32), index);
-builder.accessChainPush(index, coherentFlags, alignment);
+if (!isArray && isVector)
+    builder.accessChainPushComponent(index, convertGlslangToSpvType(node->getLeft()->getType()), coherentFlags, alignment);
+else
+    builder.accessChainPush(index, coherentFlags, alignment);
 ```
 
 ### visitBinary (Swizzle)
@@ -523,7 +540,7 @@ spv::Id one = builder.makeIntConstant(1);   // makeFloatConstant(1.0F) / makeInt
 // EOpAdd/EOpSub + decorations), which in turn calls builder.createBinOp.
 spv::Id result = createBinaryOperation(op, decorations, convertGlslangToSpvType(node->getType()),
                                        operand, one, node->getType().getBasicType());
-builder.accessChainStore(result, TranslateNonUniformDecoration(builder.getAccessChain().coherentFlags));
+accessChainStore(node->getOperand()->getType(), result);
 builder.clearAccessChain();
 if (node->getOp() == glslang::EOpPreIncrement || node->getOp() == glslang::EOpPreDecrement)
     builder.setAccessChainRValue(result);   // pre: yield the new value
@@ -535,8 +552,8 @@ else
 ```cpp
 // Builtin
 spv::Id result = builder.createBuiltinCall(resultType(), stdBuiltins, opcode, {operand});
-// No-result (visitUnary; discard / terminate-invocation / demote are statement
-// terminators emitted in visitBranch instead)
+// No-result ops in visitUnary; discard/terminate-invocation use statement terminators
+// (or SPIR-V 1.6 demote) in visitBranch, while EOpDemote emits non-terminating createNoResultOp there.
 builder.createNoResultOp(spv::Op::OpAssumeTrueKHR, operand);
 builder.createNoResultOp(spv::Op::OpEmitStreamVertex, operand);
 builder.createNoResultOp(spv::Op::OpRayQueryTerminateKHR, operand);
@@ -577,13 +594,13 @@ spv::Id var = builder.createVariable(precision, spv::StorageClass::Function, typ
 spv::Id loaded = builder.createLoad(ptrId, precision);
 builder.createStore(valueId, ptrId);
 // Debug scopes
-builder.enterLexicalBlock(loc.line, loc.column); /* body */ builder.leaveLexicalBlock();
+builder.enterLexicalBlock(loc.getFilename(), loc.line, loc.column); /* body */ builder.leaveLexicalBlock();
 ```
 
 ### visitSelection
 ```cpp
 // Scalar ternary
-spv::Id result = builder.createTriOp(spv::Op::OpSelect, resultType, cond, trueVal, falseVal);
+result = builder.createTriOp(spv::Op::OpSelect, resultType, cond, trueVal, falseVal);
 // Vector selection: for SPIR-V < 1.4 smear the scalar condition to the vector width;
 // for SPIR-V >= 1.4 OpSelect accepts a scalar condition directly.
 if (glslangIntermediate->getSpv().spv < glslang::EShTargetSpv_1_4 && builder.isVector(trueVal)) {
@@ -610,7 +627,9 @@ builder.endSwitch(segmentBB);
 
 ### visitLoop
 ```cpp
+// Simplified test-first loop shape:
 spv::Builder::LoopBlocks& loop = builder.makeNewLoop();
+builder.createBranch(true, &loop.head);
 builder.setBuildPoint(&loop.head);
 builder.createLoopMerge(&loop.merge, &loop.continue_target, spv::LoopControlMask::MaskNone, {});
 builder.createConditionalBranch(cond, &loop.body, &loop.merge);

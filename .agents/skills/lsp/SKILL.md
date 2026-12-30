@@ -9,7 +9,7 @@ Provides clangd-powered syntax checks and symbol queries over an HTTP bridge.
 
 ## Architecture
 
-- **Server** (`scripts/cpp_lsp_server.py`): FastAPI + uvicorn wrapper around one `clangd` subprocess driven over raw JSON-RPC/stdio (no `pygls`). Requires `compile_commands.json`.
+- **Server** (`scripts/cpp_lsp_server.py`): FastAPI + uvicorn wrapper around one `clangd` subprocess driven over raw JSON-RPC/stdio (no `pygls`). Uses `compile_commands.json` when found (falls back to project root if absent; see Workflow).
   - `GET /health` → `{"status": "ok", "clangd_running": bool}`
   - `POST /check_syntax` → `{file_path, content?, verbose, timeout}`
   - `POST /symbol` → `{file_path, line, character, content?, action, timeout}`
@@ -93,6 +93,6 @@ curl http://127.0.0.1:8000/health
 ## Notes
 
 - The server holds a single clangd process. Restart it if `compile_commands.json` changes — there is no idle timeout and no hot-reload; stop it with Ctrl+C (the lifespan hook sends LSP `shutdown`/`exit` and kills clangd after a 2 s grace).
-- Every clangd call is serialized behind one `asyncio.Lock`, and each endpoint sleeps first (`0.5 s` before diagnostics, `0.3 s` before a symbol query), so concurrent client calls queue instead of running in parallel.
+- Each clangd LSP request acquires one `asyncio.Lock` (separately for `didOpen`, the query, and `didClose`), and each endpoint sleeps after `didOpen` before querying (0.5 s before diagnostics, 0.3 s before a symbol query; sleeps run outside the lock). Run client calls sequentially — concurrent client requests can interleave on the server and cause premature empty diagnostics.
 - The server always starts clangd with `--clang-tidy=true` (plus `--log=error --completion-style=bundled --pch-storage=memory`), unlike `check_cpp_syntax.py`, where clang-tidy is off unless `--clang-tidy`.
 - `line` and `character` in `symbol` requests are 0-based, matching the LSP protocol; the diagnostic positions `check` prints are converted to 1-based `line`/`col`.

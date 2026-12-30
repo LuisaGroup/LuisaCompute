@@ -5,9 +5,9 @@ description: Manual AST construction with FunctionBuilder for kernels and callab
 
 # Manual AST Construction
 
-Two approaches: **DSL** (`Kernel2D<>`, `Callable<>` lambdas) vs **Manual AST** (`FunctionBuilder`). Use manual AST for codegen, metaprogramming, programmatic kernel building.
+Two approaches: **DSL** (`Kernel2D<>`, `Callable<void()>` lambdas) vs **Manual AST** (`FunctionBuilder`). Use manual AST for codegen, metaprogramming, programmatic kernel building.
 
-**Header**: `#include <luisa/ast/function_builder.h>` (plus `#include <luisa/ast/atomic_ref_node.h>` for atomics; it is not pulled in by `function_builder.h`)
+**Header**: `#include <luisa/ast/function_builder.h>` (plus `#include <luisa/ast/atomic_ref_node.h>` for atomics; it is not pulled in by `function_builder.h`). Snippets below assume `using namespace luisa; using namespace luisa::compute;`.
 
 ## FunctionBuilder
 
@@ -36,14 +36,23 @@ cur.warp_lane_count();    // uint
 cur.coro_id();            // uint3 (alias of dispatch_id(), for coroutines)
 cur.coro_token();         // uint  (a fresh local(uint), for coroutines)
 
+// Subgroup / warp builtins
+cur.subgroup_count();       // uint
+cur.subgroup_id();          // uint
+cur.warp_lane_mask_eq();    // uint4
+cur.warp_lane_mask_ge();    // uint4
+cur.warp_lane_mask_gt();    // uint4
+cur.warp_lane_mask_le();    // uint4
+cur.warp_lane_mask_lt();    // uint4
+
 // Rasterization stage only
-cur.raster_object_id();   // uint
-cur.raster_barycentrics(); // float3
-cur.raster_is_front_face(); // bool
-cur.raster_base_instance(); // uint
+cur.raster_object_id();     // uint
+cur.raster_barycentrics();  // float3 (fragment-only)
+cur.raster_is_front_face(); // bool (fragment-only)
+cur.raster_base_instance(); // uint (vertex-only)
 ```
 
-That is the complete list: `Variable::Tag` (`include/luisa/ast/variable.h:19-46`) has no cluster, tensor, or device-index builtin. Read the configured block size with `cur.block_size()`; cluster work is `CallOp::CLUSTER_LAUNCH_CONTROL_*` / `MBARRIER_*` (`op.h:573-584`).
+That is the complete list: `Variable::Tag` (`include/luisa/ast/variable.h:19-55`) has no cluster, tensor, or device-index builtin. Read the configured block size with `cur.block_size()`; cluster work is `CallOp::CLUSTER_LAUNCH_CONTROL_*` / `MBARRIER_*` (`op.h:578-588, 617-628`).
 
 ### Config
 
@@ -180,8 +189,8 @@ auto ref = luisa::compute::detail::AtomicRefNode::create(buffer)
 auto old = ref->operate(CallOp::ATOMIC_EXCHANGE, {new_value});
 
 // Custom callable
-auto f = cur.call(Function(callable.get()), {arg1, arg2}); // typed form
-cur.call(Function(callable.get()), {arg1, arg2}); // void form
+auto f = cur.call(Type::of<float>(), Function(callable.get()), {arg1, arg2}); // typed form; match callee return type
+cur.call(Function(callable.get()), {arg1, arg2}); // void/discarded-result form
 
 // External function (implemented outside the AST)
 auto ext = luisa::make_shared<ExternalFunction>("my_ext", Type::of<float>(),
@@ -203,7 +212,7 @@ cur.string_id("my_string");                                      // string ID ->
 cur.type_id(Type::of<float3>());                                 // type ID -> uint64
 ```
 
-`Type::of<void>()` is `nullptr` (the `call` overloads document "nullptr for void"). Prefer explicit `CallOp::MAKE_*` through `cur.call(...)` for vector construction: `make_vector` derives its op from the element type (`src/ast/function_builder.cpp:395-428`) and is never called by repo code except `assign`'s swizzle write-back (`:387`); the built-in kernels and tests spell the op (`src/runtime/builtin_kernel.cpp:97`, `src/tests/unit/ast/test_manual_ast.cpp:42`).
+`Type::of<void>()` is `nullptr` (the `call` overloads document "nullptr for void"). Prefer explicit `CallOp::MAKE_*` through `cur.call(...)` for vector construction: `make_vector` derives its op from the element type and dimension (`src/ast/function_builder.cpp:466-501`) and is called by `assign`'s swizzle write-back (`:458`) and `function_builder_debugger.cpp:258,283`; the built-in kernels and tests spell the op (`src/runtime/builtin_kernel.cpp:97`, `src/tests/unit/ast/test_manual_ast.cpp:42`).
 
 ## Statements
 
@@ -255,7 +264,7 @@ cur.print_("value = {}", luisa::vector<const Expression *>{value_expr});
 cur.comment_("marker");
 ```
 
-Underlying statement classes: `AssignStmt`, `IfStmt`, `LoopStmt`, `ForStmt`, `SwitchStmt`, `SwitchCaseStmt`, `SwitchDefaultStmt`, `ReturnStmt`, `BreakStmt`, `ContinueStmt`, `SuspendStmt`, `ExprStmt`, `CommentStmt`, `PrintStmt`, `RayQueryStmt`, `AutoDiffStmt`, `DebugBreakStmt`, `ScopeStmt` (`include/luisa/ast/statement.h:65-85`). There is no `VarDeclStmt`, `AsnStmt`, or `CaseDefaultStmt`: variables come from `local`/`shared`/`argument`/... and only assignments are statements.
+Underlying statement classes: `AssignStmt`, `IfStmt`, `LoopStmt`, `ForStmt`, `SwitchStmt`, `SwitchCaseStmt`, `SwitchDefaultStmt`, `ReturnStmt`, `BreakStmt`, `ContinueStmt`, `SuspendStmt`, `ExprStmt`, `CommentStmt`, `PrintStmt`, `RayQueryStmt`, `AutoDiffStmt`, `SpawnStmt`, `DebugBreakStmt`, `ScopeStmt` (`include/luisa/ast/statement.h:67-88`). There is no `VarDeclStmt`, `AsnStmt`, or `CaseDefaultStmt`: variables come from `local`/`shared`/`argument`/... and only assignments are statements.
 
 ## Type System
 
@@ -303,7 +312,7 @@ Type::cooperative_vector_ref(CoopRefVecType::FLOAT32, 8); // shared-memory coopv
 Type::cooperative_matrix_ref(CoopRefVecType::FLOAT32, 8, 8); // shared-memory coopmat reference
 ```
 
-`Type::custom` names must be `[a-zA-Z_][a-zA-Z0-9_]*` and must not collide with a builtin description (`src/ast/type.cpp:163-200`). `Type::texture` requires a `float`/`int`/`uint` element and dimension 2 or 3 (`src/ast/type.cpp:793-799`). `Type::from` descriptions take no spaces.
+`Type::custom` names must be `[a-zA-Z_][a-zA-Z0-9_]*` and must not collide with a builtin description (`src/ast/type.cpp:163-200`). `Type::texture` requires a `float`/`int`/`uint` element and dimension 2 or 3 (`src/ast/type.cpp:796-802`). `Type::from` descriptions take no spaces.
 
 ## Operators
 
@@ -325,7 +334,7 @@ PLUS, MINUS, NOT, BIT_NOT
 
 ### CallOp
 
-The full set is defined in `include/luisa/ast/op.h` (408 enumerators, `CUSTOM` .. `UNDEFINED`). Common groups:
+The full set is defined in `include/luisa/ast/op.h` (`CUSTOM` .. `WARP_ROTATE`, `call_op_count` enumerators). Common groups:
 
 ```
 // Vector construction
@@ -397,7 +406,7 @@ FENCE_PROXY_ASYNC_ACQUIRE, FENCE_PROXY_ASYNC_RELEASE
 COOPERATIVE_MUL_ADD, COOPERATIVE_MUL, COOPERATIVE_OUTER_PRODUCT_ACCUMULATE,
 COOPERATIVE_VECTOR_ACCUMULATE, COOPERATIVE_VECTOR_LOAD/STORE/SPLAT/CAST,
 COOPERATIVE_VECTOR_WORKGROUP_LOAD/STORE, plus the element-wise
-COOPERATIVE_VECTOR_ADD/SUB/MUL/DIV/DOT/... family (op.h:522-564)
+COOPERATIVE_VECTOR_ADD/SUB/MUL/DIV/DOT/... family (future/reserved; all backends currently reject them, `op.h:522-568`)
 
 // Auto differentiation
 REQUIRES_GRADIENT, GRADIENT, GRADIENT_MARKER, ACCUMULATE_GRADIENT, BACKWARD, DETACH
@@ -430,13 +439,13 @@ enum struct Usage : uint32_t {
 };
 ```
 
-Statements and builtin calls mark usage automatically: `assign` marks lhs `WRITE` / rhs `READ` (`statement.h:204-208`), and `CallExpr::_mark` marks call arguments by op (`src/ast/expression.cpp:42+`; `TEXTURE_WRITE` marks arg 0 `WRITE`, later args only `READ`). A `reference()` argument passed through therefore stays `READ`, so in/out parameters need an explicit mark:
+Statements, builtin calls, external calls, and custom calls mark usage automatically: `assign` marks lhs `WRITE` / rhs `READ` (`statement.h:208-212`), `CallExpr::_mark` marks builtin args by op (`src/ast/expression.cpp:42+`; `TEXTURE_WRITE` marks arg 0 `WRITE`, later args only `READ`), external args from `ExternalFunction::argument_usages()`, and custom-callable reference/resource/custom args from `custom().variable_usage(arg.uid())`. Use an explicit mark when supplementing usage not already captured by AST expressions/statements:
 
 ```cpp
 cur.mark_variable_usage(ref->variable().uid(), Usage::READ_WRITE);
 ```
 
-`mark_variable_usage` ORs flags, so it is safe to call multiple times (`src/ast/function_builder.cpp:675-679`). Read the result back with `cur.variable_usage(uid)` / `Function{...}.variable_usage(uid)`.
+`mark_variable_usage` ORs flags, so it is safe to call multiple times (`src/ast/function_builder.cpp:800-804`). Read the result back with `cur.variable_usage(uid)` / `Function{...}.variable_usage(uid)`.
 
 ## Examples
 
@@ -461,7 +470,6 @@ auto callable = FuncBuilder::define_callable([&]() {
     auto &cur = *FuncBuilder::current();
     auto tex = cur.texture(Type::of<Image<float>>());
     auto coord_ref = cur.reference(Type::of<uint2>());
-    cur.mark_variable_usage(coord_ref->variable().uid(), Usage::READ_WRITE);
     auto color = cur.argument(Type::of<float3>());
     auto alpha = cur.literal(Type::of<float>(), 1.0f);
     auto value = cur.call(Type::of<float4>(), CallOp::MAKE_FLOAT4, {color, alpha});
@@ -491,7 +499,6 @@ auto kernel = FuncBuilder::define_kernel([&]() {
     auto &cur = *FuncBuilder::current();
     auto input = cur.argument(Type::of<float4>());
     auto output = cur.reference(Type::of<float4>());
-    cur.mark_variable_usage(output->variable().uid(), Usage::READ_WRITE);
     uint64_t swizzle_xyz = (0ull) | (1ull << 4ull) | (2ull << 8ull);
     auto xyz = cur.swizzle(Type::of<float3>(), input, 3, swizzle_xyz);
     auto w = cur.swizzle(Type::of<float>(), input, 1, 3ull); // .w
@@ -540,13 +547,13 @@ auto kernel = FuncBuilder::define_kernel([&]() {
 ## Key Rules
 
 1. Always use `Type::of<T>()` for explicit types.
-2. Mark reference usage with `mark_variable_usage(uid, Usage::READ_WRITE)`.
+2. Explicit `mark_variable_usage(uid, ...)` supplements usage not captured by AST expressions/statements (custom-callable reference usage propagates automatically when the callee marks its parameter).
 3. Swizzle: component indices in nibbles, lowest bits first.
 4. Use `FunctionBuilder::current()` within define callbacks.
 5. Statements and expressions are owned by `FunctionBuilder`; do not delete them.
 6. Set block size for compute kernels (typically `uint3(16, 16, 1)` for 2D).
 7. Use `cur.with(scope, body)` to append statements into `if`/`loop`/`for`/`switch`/`ray_query`/`autodiff` bodies.
-8. Atomic operations require `AtomicRefNode` rooted at a buffer or `shared` reference; raw buffer variables are rejected.
+8. `AtomicRefNode` is the recommended helper for building validated atomic access chains (its root `RefExpr` must be a buffer or `shared` variable; `FunctionBuilder::call` itself also accepts flat `CallOp::ATOMIC_*` argument lists).
 9. `print_` takes a format string and a `luisa::span`/`vector` of expressions, not an initializer list.
 10. `BinaryOp` comparison names are `EQUAL`, `NOT_EQUAL`, `LESS`, `GREATER`, `LESS_EQUAL`, `GREATER_EQUAL`.
 11. No refraction op exists: `CallOp::REFRACT` is not in `op.h` (the geometric helpers are `FACEFORWARD` and `REFLECT` only).

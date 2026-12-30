@@ -100,8 +100,10 @@ plain-CFG-only mutation.
 Follow the inliner's actual contract:
 
 - Inline a single-block callee into a structured caller without splitting CFG.
-- Reject a multi-block call while either caller or callee contains structured
-  control flow.
+- Reject a multi-block call while either caller or callee has inline barriers —
+  structured control flow, coroutine ops (`AWAIT`, `ASYNC`, `SPAWN`, `JOIN`,
+  `CORO_SUSPEND`, `CORO_RESUME`, `CORO_TERMINATE`), or `AUTODIFF_SCOPE` (unless
+  `allow_autodiff_scope_in_caller` is set, caller-side only).
 - Destructure caller and callee, then run `inline_all` immediately. Do not
   insert cleanup, SSA, or another CFG pass between those two steps. This
   enables eligible multi-block call sites.
@@ -111,11 +113,14 @@ Follow the inliner's actual contract:
   (`src/backends/common/spirv/spirv_codegen/utils.cpp`) is the only
   pipeline that sets it; every other call keeps the `false` default. With the
   option set, a multi-block callee that can exit early (more than one
-  `ReturnInst`, or a single return block that has more than one predecessor
-  after `spill_early_returns`) is not inlined into a caller that directly or
-  transitively executes a subgroup collective (`WARP_*`), workgroup/split barrier
-  (`SYNCHRONIZE_BLOCK`, `SPLIT_BARRIER_ARRIVE`, `SPLIT_BARRIER_WAIT`), quad
-  derivative (`RASTER_QUAD_DDX`/`DDY`), or `SHADER_EXECUTION_REORDER`. Cloning
+  `ReturnInst`, a `RASTER_DISCARD` terminator, or a single non-`body_block()`
+  return block with more than one predecessor after `spill_early_returns`) is
+  not inlined into a caller that directly or transitively executes a subgroup
+  collective (`WARP_*`), workgroup/subgroup/split barrier (`SYNCHRONIZE_BLOCK`,
+  `SYNCHRONIZE_SUBGROUP`, `SPLIT_BARRIER_ARRIVE`, `SPLIT_BARRIER_WAIT`,
+  `SET_MAX_NREG`), quad op/derivative (`QUAD_READ_LANE_AT`, `QUAD_SWAP_*`,
+  `QUAD_ALL`/`ANY`, `RASTER_QUAD_DDX`/`DDY`), implicit-LOD texture sample in a
+  fragment-stage call chain, or `SHADER_EXECUTION_REORDER`. Cloning
   it would make every statement after the call site per-invocation conditional,
   and `restructure_cfg` can express such a continuation only as a guarded
   region, where convergent operations run with a partially active scope and
@@ -154,10 +159,11 @@ After basic optimization, the Metal4 AIR consumer conditionally normalizes
 autodiff scopes with:
 
 ~~~text
-optional outline-ray-query-pipelines (when ray-query pipelines are enabled)
+optional outline-ray-query-pipelines (when option.enable_ray_query_pipeline && ray_query_policy.enabled)
 lower_ray_query_to_loop (checked)
 -> destructure_cfg (checked)
 -> inline_all (immediately adjacent; allow_autodiff_scope_in_caller)
+-> deduplicate-ray-query-handlers
 -> post-inline cleanup (one fixed-point iteration)
 -> simplify_cfg
 -> reg2mem
@@ -171,10 +177,11 @@ lower_ray_query_to_loop (checked)
 It then lowers every module with:
 
 ~~~text
-optional outline-ray-query-pipelines (when ray-query pipelines are enabled)
+optional outline-ray-query-pipelines (when option.enable_ray_query_pipeline && ray_query_policy.enabled)
 lower_ray_query_to_loop (checked)
 -> destructure_cfg (checked)
 -> inline_all (immediately adjacent)
+-> deduplicate-ray-query-handlers
 -> hoist-allocas-after-inline
 -> mem2reg
 -> SSA optimization
@@ -185,8 +192,8 @@ lower_ray_query_to_loop (checked)
 
 The AIR entry point repeats the reachable-block verification before XIR-to-LLVM
 translation. Treat `destructure_cfg -> inline_all` as the common adjacency and
-`inline_all -> mem2reg`, possibly with an intervening alloca hoist, as the
-ordinary-phase adjacency. Read `src/backends/metal4/metal_xir_pipeline.cpp`
+`inline_all -> deduplicate-ray-query-handlers -> mem2reg` (possibly with an
+intervening alloca hoist) as the ordinary-phase adjacency. Read `src/backends/metal4/metal_xir_pipeline.cpp`
 before changing either schedule;
 read `src/xir/passes/pass_pipeline.cpp` for the current contents of factory
 pipelines rather than copying their expansion here.
@@ -282,12 +289,17 @@ iteration, child changes there do not consume a convergence budget.
 
 Do not infer implementation maturity from registration. Read the header and
 source. Region outlining is unimplemented: `outline_pass_run_on_module` leaves
-the IR unchanged and reports "outlining is not implemented. IR was left
-unchanged." (`include/luisa/xir/passes/outline.h`, `src/xir/passes/outline.cpp`).
+the IR unchanged, returns `OutlineInfo` (`outlined_func_count == 0`,
+`unsupported_outline_count`, `succeeded() == false` when `OutlineInst` nodes
+are present), and logs `"Outline pass encountered {} OutlineInst node(s), but region outlining is not implemented. IR was left unchanged."`
+(`include/luisa/xir/passes/outline.h`, `src/xir/passes/outline.cpp`).
 The loop transforms that do rewrite (`loop_fusion`, `loop_rotation`,
 `loop_vectorization`) are unstructured-CFG-only: structured functions are
-rejected without mutation, and they stay out of the factory pipelines in
-`src/xir/passes/pass_pipeline.cpp`.
+rejected without mutation. Only `loop_fusion` is excluded from the factory
+pipelines in `src/xir/passes/pass_pipeline.cpp`: `loop_rotation` runs in
+`create_ssa_optimization_pipeline` on the `!target_has_downstream_llvm_opt` path
+(enabled by default via `OptimizationPipelineOptions::enable_loop_rotation`),
+and `loop_vectorization` is opt-in there via `enable_loop_vectorization`.
 
 ## Respect backend preflight normal forms
 
@@ -446,7 +458,7 @@ xmake run test_xir_passes
 There is a second, older test location: `src/xir/tests/test_<name>.cpp`
 (`dce`, `mem2reg`, `debug_printer`, `ray_query`, `aggregate_field_bitmasks`) is built
 as `xir_test_<name>` by `luisa_compute_xir_add_test()` only when
-`-DLUISA_COMPUTE_ENABLE_XIR_TESTS` is passed (`src/xir/CMakeLists.txt:177-189`). That
+`-DLUISA_COMPUTE_ENABLE_XIR_TESTS` is passed (`src/xir/CMakeLists.txt:220-233`). That
 variable is never declared with `option()`, so it does not appear in the generated help,
 and those targets are plain `add_executable` — not CTest-registered. Prefer
 `src/tests/unit/xir/` for new pass tests.

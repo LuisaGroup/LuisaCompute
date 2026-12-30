@@ -22,14 +22,14 @@ src/
 ├── osl/ Open Shading Language parser
 ├── py/ Python bindings (pybind11 + pure Python)
 ├── runtime/ Unified runtime: device, buffer, image, stream, RTX, raster
-├── tests/ Unit/integration/example tests
+├── tests/ Unit/integration/benchmark/repro tests
 ├── tile/ Tile-level IR (TIRx/XIR bridges, layouts, verifier)
 ├── vstl/ Virtual STL: custom containers, allocators, hashes
 └── xir/ Extended IR: SSA, basic blocks, passes, translators
 
 include/luisa/ Public headers mirroring src/ layout (no py/, tests/, ext/; backends only as include/luisa/backends/{common,ext}/)
 
-Root also has: examples/, tutorials/, utils/, docs/, cmake/, config/, scripts/
+Root also has: examples/ (README pointer to LuisaComputeGallery), tutorials/, utils/, docs/, cmake/, config/, scripts/
 ```
 
 ## Modules
@@ -63,11 +63,11 @@ DSL traces C++ lambdas → AST nodes.
 
 ### `src/xir/` — Native C++ IR
 SSA IR with basic blocks, instructions, optimization passes. Receives AST via `ast2xir`.
-- `instructions/` — 31 files: arithmetic, memory, control flow, resource, autodiff, atomic, coro, ray_query, raster_discard, thread_group
-- `passes/` — 89 pass sources: DCE, mem2reg, SROA, autodiff, outline, dom-tree, GEP tracing, local load/store elimination, ray-query lowering, unused callable removal, LICM, GVN, SCCP, inlining, CFG simplification (plus coro_*, loop_*, vectorization, alias/uniformity analysis)
+- `instructions/` — 30 files: arithmetic, memory, control flow, resource, autodiff, atomic, coro, ray_query, raster_discard, thread_group
+- `passes/` — 130 pass `.cpp` sources: DCE, mem2reg, SROA, autodiff, outline, dom-tree, GEP tracing, local load/store elimination, ray-query lowering, unused callable removal, LICM, GVN, SCCP, inlining, CFG simplification (plus coro_*, loop_*, vectorization, alias/uniformity analysis)
 - `translators/` — `ast2xir`, `xir2json`, `json2xir`, `xir2text`, `xir2ast`, `xir_interchange`
 - `metadata/` — source locations, names, comments, curve basis
-- `tests/` — XIR unit tests: `luisa_compute_xir_add_test(<name>)` builds `xir_test_<name>` from `tests/test_<name>.cpp` (aggregate_field_bitmasks, mem2reg, debug_printer, dce, ray_query) when `LUISA_COMPUTE_ENABLE_XIR_TESTS` is set. The variable is read at `src/xir/CMakeLists.txt:177` but never declared via `option()`, so it only takes effect when passed explicitly with `-D`; the targets are plain `add_executable` — no CTest registration.
+- `tests/` — XIR unit tests: `luisa_compute_xir_add_test(<name>)` builds `xir_test_<name>` from `src/xir/tests/test_<name>.cpp` (aggregate_field_bitmasks, mem2reg, debug_printer, dce, ray_query) when `LUISA_COMPUTE_ENABLE_XIR_TESTS` is set. The variable is read at `src/xir/CMakeLists.txt:220` but never declared via `option()`, so it must be set from outside (e.g. `-DLUISA_COMPUTE_ENABLE_XIR_TESTS=ON` or `scripts/options.cmake`); the targets are plain `add_executable` — no CTest registration.
 - Key classes: `Module`, `Function`, `BasicBlock`, `Instruction`, `Value`, `Use`, `Builder`
 
 ### `src/dsl/` — Embedded DSL
@@ -99,28 +99,28 @@ Dynamically loaded (`luisa-backend-<name>.dll/.so`). Each: codegen (AST/XIR→na
 
 | Backend | Technology |
 |---|---|
-| **CUDA** (`cuda/`) | AST → NVRTC, or XIR → LLVM → PTX (`cuda_codegen_ast.h`, `llvm_codegen/`), plus OptiX and CUDA driver |
-| **DirectX** (`dx/`) | DX12 + DXR + HLSL DXC |
+| **CUDA** (`cuda/`) | AST → NVRTC, or experimental opt-in XIR → LLVM → PTX (`cuda_codegen_ast.h`, `llvm_codegen/`), plus OptiX and CUDA driver |
+| **DirectX** (`dx/`) | DX12 + DXR; native XIR → DXIL via vendored DXIL builder (`src/ext/dxil_builder`, `src/backends/common/dxil/dxil_codegen/`) in CMake and default XMake; legacy HLSL DXC only in non-XIR XMake (`lc_enable_xir=false`) |
 | **Metal** (`metal/`) | Metal 3 + MSL (`metal_codegen_ast.h`) |
 | **Metal4** (`metal4/`) | Metal 4 AIR via LLVM codegen (`llvm_codegen/`, `metal_xir_pipeline.cpp`) |
 | **Vulkan** (`vk/`) | Vulkan + SPIR-V (native XIR→SPIR-V, or experimental AST→LLVM→SPIR-V) |
 | **HIP** (`hip/`) | AMD HIP + HIPRT ray tracing |
-| **Fallback** (`fallback/`) | Native C++ LLVM JIT (`ExecutionEngine`) + Embree |
+| **Fallback** (`fallback/`) | LLVM ORC JIT (`llvm::orc::LLJIT`) for XIR→LLVM shaders + Embree |
 | **SIMD** (`simd/`) | Experimental CPU backend: XIR → schedule → LLVM (Embree packets) |
 | **Remote** (`remote/`) | Experimental client/server backend (`remote_protocol.cpp`, `remote_server.cpp`) |
 | **Common** (`common/`) | `hlsl/`, `spirv/`, `spirv_llvm/`, `native_shader/`, `rtx/`, `llvm_native_math.*`, Vulkan swapchain/instance, OIDN denoiser |
 | **Validation** (`validation/`) | Debug layer |
-| **Tools** (`tools/`) | Host AOT tool `lc_compile_builtin` (`main.cpp`), not a plugin backend |
+| **Tools** (`tools/`) | Host AOT tool `lc_compile_builtin` (`main.cpp`), not a plugin backend; XMake-only target (binary `lc-compile-builtin`), created only in non-XIR XMake builds with DX or VK DXC compatibility (no CMake target) |
 
 **Native shader injection** (`NativeShaderExt`): `include/luisa/backends/ext/native_shader_ext.h` (public API),
 `src/backends/common/native_shader/native_shader_reflection.h` (shared SPIR-V reflection parser),
-`src/backends/dx/DXApi/native_shader_ext.{h,cpp}` (HLSL→DXIL + DXC reflection),
+`src/backends/dx/DXApi/native_shader_ext.{h,cpp}` (HLSL→DXIL + DXC reflection; legacy non-XIR XMake only — excluded from CMake and `lc_enable_xir=true` XMake builds, and `NativeShaderExt` unregistered on DX when `LUISA_ENABLE_XIR`),
 `src/backends/vk/native_shader_ext.{h,cpp}`, `native_shader.{h,cpp}`, `glslang_compiler.{h,cpp}`
-(GLSL/HLSL→SPIR-V, Tier-B pipeline built from reflection), `src/backends/validation/native_shader_ext_impl.*`,
+(GLSL→SPIR-V via glslang always; HLSL→SPIR-V via DXC only when built with DXC compatibility `!LC_NO_HLSL_BUILTIN`, which is off in CMake and default XMake; Tier-B pipeline built from reflection), `src/backends/validation/native_shader_ext_impl.*`,
 `src/backends/cuda/native_shader_ext.{h,cpp}`, `native_shader.{h,cpp}`, `native_shader_reflection.h`
 (CUDA C++ -> PTX via NVRTC + driver-API module load; reflection from the `__global__` signature crossed
 with the compiled PTX parameter layout),
-`examples/compute/native_shader.cpp`, and the `test_native_shader*` tests. Dispatch goes through
+and the `test_native_shader*` tests (examples moved to `LuisaComputeGallery`). Dispatch goes through
 `CustomCommandUUID::NATIVE_SHADER_DISPATCH` (`NativeShaderDispatchCommand`), so the reorder pass and the per-backend
 barriers use the declared per-argument `Usage`.
 
@@ -143,21 +143,21 @@ Split-function / coroutine kernel scheduling on top of DSL + XIR (CMake target `
 - **clangcxx**: Clang/libTooling C++→GPU compiler (experimental)
 - **osl**: OSO bytecode parser for shader interop
 - **gui**: Cross-platform windowing + ImGui
-- **ext**: git submodules (`.gitmodules`): EASTL, glfw, glslang, imgui, pybind11, spdlog, reproc, SPIRV-Tools, spirv-headers, stb, yyjson, xxhash, marl, HIPRT, magic_enum, llvm-downgrade, tvm; vendored in-tree (not submodules): `volk/`, `half/`, `liblmdb/`, `BTree/`, `tvm_ext/`
+- **ext**: git submodules (`.gitmodules`): EASTL, glfw, glslang, imgui, pybind11, spdlog, reproc, SPIRV-Tools, spirv-headers, stb (`src/ext/stb/stb`), yyjson, xxhash, marl, HIPRT, magic_enum, llvm-downgrade, tvm, optix, tracy; vendored in-tree (not submodules): `volk/`, `half/`, `liblmdb/`, `BTree/`, `tvm_ext/`, `dxil_builder/`
 
 ### `src/tests/`
-- `unit/{core,ast,dsl,runtime,xir,coro,tile,ext,fallback,simd}/` — unit tests by layer
+- `unit/{core,ast,dsl,runtime,xir,coro,tile,ext,fallback,simd,osl}/` — unit tests by layer
 - `integration/runtime/` — cross-cutting tests (`test_rtx.cpp`, `test_raster.cpp`, `test_aot.cpp`, `test_metal_xir_air*.cpp`, …); `integration/xir/` — `test_xir2ast_roundtrip.cpp`
-- `benchmark/`, `cuda/`, `ios/` — benchmark and platform-specific tests
+- `benchmark/`, `cuda/`, `repro/` — benchmarks, CUDA-specific tests, and repro tests (`ios` link tests live under `integration/runtime/ios/`)
 - `common/` — shared headers (`test_device.h`, `tiny_obj_loader.h`, `tinyexr.h`, `*_test_utils.h`)
 - `cxx_shaders/` — C++ shader tests
 - `python/` — Python frontend tests (`test-*.py`)
 - `ut/` — vendored Boost.UT single header (`ut.hpp`)
-- No test sources at the `src/tests/` root; all live in the directories above (`luisa_compute_add_test(name source)` in `src/tests/CMakeLists.txt`) 
+- No test sources at the `src/tests/` root; tests live under `unit/`, `integration/` (`runtime`, `xir`, `compute`, `coro`, `ml`, `rendering`, `simulation`, …), `benchmark/`, `cuda/`, `cxx_shaders/`, `repro/` (`luisa_compute_add_test` defined at `src/tests/CMakeLists.txt:19`)
 
 ## Build System
 
-- **CMake (primary)**: root + `src/CMakeLists.txt`, targets: `luisa-compute-<name>` (`core`, `vstl`, `tile`, `ast`, `xir`, `runtime`, `dsl`, `coro`, `osl`, `gui`, `backends`, `clangcxx`), aggregate interface `compute` with alias: `luisa::compute`. Backends built by `luisa_compute_add_backend(<name>)` as `MODULE` plugins (`STATIC` on iOS) with `OUTPUT_NAME luisa-backend-<name>`. Options: `LUISA_COMPUTE_ENABLE_CUDA|DX|METAL|METAL4|VULKAN|HIP|FALLBACK|SIMD|REMOTE|DSL|GUI|CLANG_CXX|SAFE_MODE|...` (there is no `..._ENABLE_TENSOR`; the tensor module was removed). Outputs: `${CMAKE_BINARY_DIR}/bin` (+ `/bin/<config>` for multi-config), libs to `${CMAKE_BINARY_DIR}/lib` (`scripts/setup_output_dirs.cmake`).
+- **CMake (primary)**: root + `src/CMakeLists.txt`, targets: `luisa-compute-<name>` (`core`, `vstl`, `tile`, `ast`, `xir`, `runtime`, `dsl`, `coro`, `osl`, `gui`, `backends`, `clangcxx`), aggregate interface `compute` with alias: `luisa::compute`. Backends built by `luisa_compute_add_backend(<name>)` as `MODULE` plugins (`STATIC` on iOS) with `OUTPUT_NAME luisa-backend-<name>`. Options: `LUISA_COMPUTE_ENABLE_CUDA|DX|METAL|METAL4|VULKAN|HIP|FALLBACK|SIMD|REMOTE|DSL|GUI|CLANG_CXX|SAFE_MODE|...` (there is no `..._ENABLE_TENSOR`; the tensor module was removed). Outputs: runtime executables and shared libraries to `${CMAKE_BINARY_DIR}/bin` (`/bin/<config>` for multi-config), static/import archives to `${CMAKE_BINARY_DIR}/lib` (`/lib/<config>` for multi-config) (`scripts/setup_output_dirs.cmake`).
 - **XMake (secondary)**: `xmake.lua` in root + `src/` and subdirs; module targets `lc-*` (e.g. `lc-runtime`), plugin targets `lc-backend-{dx,cuda,metal,vk,fallback}` — hip/metal4/simd/remote have no xmake targets, CMake only. Options declared as `option("lc_*")` in the root `xmake.lua` (e.g. `lc_dx_backend`, `lc_vk_backend`, `lc_cuda_backend`, `lc_metal_backend`, `lc_fallback_backend`, `lc_enable_dsl`, `lc_enable_simd`); `lc_enable_tensor` does not exist.
 - **Bootstrap**: `bootstrap.py` at repo root
 - **IntelliSense**: `update_intellisense.lua`
@@ -177,13 +177,17 @@ ast2xir (src/xir/translators/ast2xir.cpp)
 XIR Module / CFG (src/xir/) + PassPipeline (src/xir/passes/)
         │
         ▼  Backend codegen
-          ├── DX: AST → HLSL (src/backends/common/hlsl/hlsl_codegen.cpp) → DXC
+          ├── DX: XIR → DXIL (src/backends/common/dxil/dxil_codegen/, lc-dxil-codegen / luisa-compute-dxil-codegen) via vendored DXIL builder (src/ext/dxil_builder); no HLSL/DXC in CMake or default XMake. Legacy AST → HLSL (src/backends/common/hlsl/hlsl_codegen.cpp) → DXC only in XMake with lc_enable_xir=false
           ├── Metal: AST → MSL (src/backends/metal/metal_codegen_ast.cpp)
           ├── Vulkan: XIR → SPIR-V (src/backends/common/spirv/spirv_codegen/);
                  experimental AST → LLVM → SPIR-V (src/backends/common/spirv_llvm/)
           ├── CUDA: AST → device C++ → PTX via NVRTC (cuda_codegen_ast.cpp),
-                 or AST → XIR → LLVM → PTX (cuda/llvm_codegen/); autodiff requires LLVM
-          ├── HIP: AST → device C++ or XIR → LLVM (hip/llvm_codegen/)
+                 or experimental opt-in AST → XIR → LLVM → PTX (src/backends/cuda/llvm_codegen/;
+                 CMake LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN=ON + runtime LUISA_EXPERIMENTAL_LLVM_CODEGEN=1,
+                 or non-empty XMake lc_llvm_path); autodiff does NOT require LLVM
+                 (default NVRTC route lowers autodiff via XIR pass + xir2ast: src/backends/common/xir_autodiff.h, cuda_device.cpp:1668-1674)
+          ├── HIP: AST → XIR → LLVM AMDGPU code object via hip_codegen_llvm (src/backends/hip/llvm_codegen/);
+                 requires LLVM (LUISA_COMPUTE_ENABLE_LLVM), no AST → device C++ route
           ├── Metal4: XIR → AIR via LLVM (src/backends/metal4/llvm_codegen/)
           ├── Fallback / SIMD: XIR → LLVM (JIT / CPU packet schedule)
           └── xir2ast (src/xir/translators/xir2ast.cpp): XIR → AST, used by the DX/VK tile paths
@@ -196,7 +200,7 @@ Runtime execution (src/runtime/)
 
 | Header | Scope |
 |---|---|
-| `<luisa/luisa-compute.h>` | Universal header: Core + vstl + AST + XIR + tile + Runtime + osl + DSL/GUI/clangcxx (the last three behind `LUISA_ENABLE_DSL` / `LUISA_ENABLE_GUI` / `LUISA_ENABLE_CLANGCXX`) |
+| `<luisa/luisa-compute.h>` | Universal header: Core + vstl + AST + tile + Runtime + osl, plus XIR and osl-translator headers behind `LUISA_ENABLE_XIR` and DSL/GUI/clangcxx behind `LUISA_ENABLE_DSL` / `LUISA_ENABLE_GUI` / `LUISA_ENABLE_CLANGCXX` |
 | `<luisa/dsl/syntax.h>` | DSL core |
 | `<luisa/dsl/sugar.h>` | Sugar macros |
 | `<luisa/runtime/context.h>` | Runtime entry |
@@ -206,7 +210,7 @@ Runtime execution (src/runtime/)
 
 1. **RHI**: `include/luisa/runtime/rhi/` (`device_interface.h`, `command.h`, `command_encoder.h`, `resource.h`; impl in `src/runtime/rhi/`) abstracts GPU APIs into common interfaces
 2. **Plugin Architecture**: Backends as runtime-loaded dynamic modules — `Context::load_backend()` / `DynamicModule::load(..., "luisa-backend-<name>")` in `src/runtime/context.cpp`
-3. **RAII Resources**: Move-only handles (`Buffer`, `Image`, `Stream`, `Accel`)
+3. **RAII Resources**: Copyable reference-counted handles (`Buffer`, `Image`, `Stream`, `Accel` — copies share the underlying resource via `Resource` refcounting)
 4. **Command-Based**: Work encoded as `Command` → `CommandList` → `Stream`
 5. **DSL Tracing**: Operator overloading + lambda capture builds AST at definition time
 6. **AST + XIR**: AST frontend tree plus native C++ SSA IR and optimization passes
@@ -223,7 +227,7 @@ Runtime execution (src/runtime/)
 
 ## Maintenance
 
-- **New backend**: `src/backends/<name>/`, implement `DeviceInterface`, add `add_subdirectory(<name>)` behind a `LUISA_COMPUTE_ENABLE_<NAME>` guard in `src/backends/CMakeLists.txt` and call `luisa_compute_add_backend(<name> ...)` there
+- **New backend**: `src/backends/<name>/`, implement `DeviceInterface`; add `add_subdirectory(<name>)` behind an `if (LUISA_COMPUTE_ENABLE_<NAME>)` guard in `src/backends/CMakeLists.txt`, and in `src/backends/<name>/CMakeLists.txt` call `luisa_compute_add_backend(<name> MODEL <GPU|VECTOR_CPU|SCALAR_CPU> SOURCES ...)`
 - **New XIR pass**: `src/xir/passes/`, register in `src/xir/CMakeLists.txt`
 - **New runtime resource**: define in `include/luisa/runtime/rhi/resource.h`, implement per-backend, expose in `runtime/` + `include/luisa/runtime/`
-- `hip/`, `metal4/`, `simd/`, `remote/` backends and `clangcxx/` are OFF by default (CMake) and experimental. There is no `tensor/` module any more (`add_subdirectory(tensor)` is commented out in `src/CMakeLists.txt` and `src/xmake.lua`); `examples/tensor/` is a hand-written DSL example.
+- `hip/`, `metal4/`, `simd/`, `remote/` backends and `clangcxx/` are OFF by default (CMake) and experimental. There is no `tensor/` module any more (`# add_subdirectory(tensor)` in `src/CMakeLists.txt`, `-- includes("tensor")` in `src/xmake.lua`); examples moved to `LuisaComputeGallery`.

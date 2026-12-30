@@ -391,7 +391,7 @@ stream << list.commit();
 
 - Prefer batching into one `CommandList` + single commit/sync. Non-empty uncommitted lists assert on destruction; call `clear()` to discard (cannot cancel already-committed batches).
 - **Deferred destruction**: dropping the last frontend `Resource` handle calls `destroy_*` immediately (GPU UAF if in flight). Capturing by move into a stream/`CommandList::add_callback` lambda destroys it on the backend callback thread once GPU-idle.
-- Callback rules: runs on a backend thread (never submit/sync the same stream -> deadlock); closes the current batch (subsequent commands start a new submission); `add_dtor_callback` runs at **commit**, not GPU completion (host temporaries only); bound in-flight queue depth with events/syncs.
+- Callback rules: runs on a backend thread (never submit/sync the same stream -> deadlock); on `Stream::Delegate` (`stream << ...` chaining) a callback closes the current batch (subsequent commands start a new submission), whereas `CommandList::add_callback` callbacks run once after the whole committed list's commands complete (recording position does not split the list); `add_dtor_callback` runs at **commit**, not GPU completion (host temporaries only); bound in-flight queue depth with events/syncs.
 
 ### Native Shader Injection (`NativeShaderExt`)
 
@@ -473,7 +473,7 @@ dn << std::move(cmd) << synchronize();
 - **Strict single-direction streams**: `Upload` accepts only `DStorageRead[Batch]Command`; `Download` accepts only `DStorageWrite[Batch]Command`. Mixing directions triggers `LUISA_ERROR` in `DStorageStream::_dispatch`. Order across streams via `Event`/`TimelineEvent` `signal()`/`wait()` or `synchronize()` (CUDA `Event` requires a Vulkan ICD for the same GPU; use `synchronize()` otherwise).
 - **`DStorageCommandList`**: closed variant `DStorageCommand` (`Read`, `ReadBatch`, `Write`, `WriteBatch`). Record with `<<` / `add_range` / `add_callback`, submit via `stream << list.commit()`. Non-empty uncommitted destructor asserts (call `clear()` to discard). Completion callbacks close the preceding batch on `DStorageStream::Delegate`. (`prepend_callback` is accepted post-commit for runtime bookkeeping.)
 - **`DStorageStream` methods**: `type()`, `synchronize()`, `set_log_callback()`, `set_error_callback(cb)`, `poll_last_error()`, `cancel_requests(mask, value)`, `query_queue_status()` -> `DStorageQueueStatus{pending_requests, available_slots, pending_bytes}`, `query_info()` -> `DStorageStreamInfo`.
-- **Errors**: installing `set_error_callback` makes recoverable I/O/decompression/cancellation failures non-fatal (`DStorageErrorRecord{code, failure_count, native_error_code, cancellation_tag, message}`); without one, failures are fatal `LUISA_ERROR`. Contract errors (wrong direction, unwritable/short dst, unsupported sparse) stay fatal.
+- **Errors**: installing `set_error_callback` makes recoverable I/O/decompression/cancellation and dispatch-time planner/sparse-layout rejections non-fatal (`DStorageErrorRecord{code, failure_count, native_error_code, cancellation_tag, message}`); without one, failures are fatal `LUISA_ERROR`. Wrong-direction stream dispatches stay fatal.
 - **Counters**: test `dstorage_counter_is_reported(info, DStorageCounterField::...)` before reading `DStorageStreamCounters`; zero without its validity bit means unreported.
 
 #### Reads, Writes, Batches, Growth & Textures
@@ -490,14 +490,14 @@ dn << std::move(cmd) << synchronize();
 
 | Backend | Upload | Download | Sparse DL | Host Dst |
 |---|---|---|---|---|
-| `dx` | Native `IDStorageQueue2` (`dstorage*.dll`) | D3D12 COPY queue + Win32 (no DLL needed) | Yes (64 KiB) | Owned readback + staged |
+| `dx` | Host-staged software uploader (`ReadFile`/mmap + D3D12 COPY queue; no DLL needed, rejects `Native`) | D3D12 COPY queue + Win32 (no DLL needed) | Yes (64 KiB) | Owned readback + zero-copy/external + staged |
 | `vk` | Host-staged transfer queue | Readback ring + worker | Yes (driver tile) | Owned host-visible / imported |
 | `cuda` | `Auto` mmap/pin/positional (+nvCOMP); opt-in `HostStaged` ring (uncompressed only, lazy on `Auto`) | Staged D2H ring + positional writes | No | `cuMemHostAlloc` + staged |
 | `metal` | MTLIO | No | No | - |
 
-- `supports_native_file_{upload,download}` and `{upload,download}_hardware_direct_io` are `false` on all current backends; forcing `Native` or `require_hardware_direct_io` fails closed at `create_dstorage_stream`. Forced upload `HostStaged` requires `supports_upload_host_staged_io` (VK/CUDA only, not DX; CUDA `HostStaged` rejects compressed/sparse reads).
+- `supports_native_file_{upload,download}` and `{upload,download}_hardware_direct_io` are `false` on all current backends; forcing `Native` or `require_hardware_direct_io` fails closed at `create_dstorage_stream`. Forced upload `HostStaged` requires `supports_upload_host_staged_io` (VK/CUDA/DX all report it; DX upload is host-staged in all modes and rejects `Native`; CUDA `HostStaged` rejects compressed/sparse reads).
 - Stream geometry knobs (preferred over env vars): `staging_buffer_size`, `download_{staging_buffer_size,ring_slots,chunk_size,queue_capacity}`, `page_aligned_io`, `DStorageConfig::io_threads`.
-- Diagnostic env vars: `LUISA_VK_DSTORAGE_{DIRECT,HOST_MARKER,HOST_IMPORT,STAGING_MEM,SLOT_KB,RING_SLOTS,COPY_THREADS,PARALLEL_KB,SYNC_SPIN_US,FAULT_STAGE}`, `LUISA_CUDA_DSTORAGE_FILE_REGISTER` (`auto|1|0`; `auto` disables on WSL2), `LUISA_DX_DSTORAGE_{DOWNLOAD_ONLY_NO_DLL,HOST_DELAY_MS,IO_DELAY_MS,IO_DELAY_FILE,FAULT_STAGE}`, `LUISA_<DX|VK|CUDA>_DSTORAGE_{SCHEDULE=serial,DELAY_US}`.
+- Diagnostic env vars: `LUISA_VK_DSTORAGE_{DIRECT,HOST_MARKER,HOST_IMPORT,STAGING_MEM,SLOT_KB,RING_SLOTS,COPY_THREADS,PARALLEL_KB,SYNC_SPIN_US,FAULT_STAGE}`, `LUISA_CUDA_DSTORAGE_FILE_REGISTER` (`auto|1|0`; `auto` disables on WSL2), `LUISA_DX_DSTORAGE_{HOST_DELAY_MS,IO_DELAY_MS,IO_DELAY_FILE,FAULT_STAGE}`, `LUISA_<DX|VK|CUDA>_DSTORAGE_{SCHEDULE=serial,DELAY_US}`.
 - Refs: `tutorials/12_dstorage/main.cpp`, `src/tests/integration/runtime/test_dstorage{,_download}.cpp` (`--validation`), `src/tests/unit/runtime/test_dstorage_*.cpp`, `src/tests/benchmark/benchmark_dstorage.cpp`.
 
 ### Runtime Key Headers
@@ -555,8 +555,8 @@ v.visit([&](auto &x) {}); v.multi_visit(f1, f2); v.visit_or(fallback, f); v.rese
 vstd::StackObject<T, false> so; so.create(args...); so.destroy(); // vstd::optional<T> = StackObject<T, true>
 
 // Strings (<vstl/{vstring,string_builder,string_utility}.h>)
-vstd::string s = vstd::to_string(42); s << val;
-vstd::StringBuilder sb; sb.append("hi"); sb << 42; auto sv = sb.view();
+vstd::string s = vstd::to_string(42); vstd::to_string(val, s); // or s += vstd::to_string(val)
+vstd::StringBuilder sb; sb.append("hi"); vstd::to_string(42, sb); auto sv = sb.view(); // NOTE: sb << 42 appends char(42)='*'!
 // StringUtil: split(s, ','), to_lower, to_upper, to_base64/from_base64, to_hex_string
 
 // Hash, Compare, FuncRef (<vstl/{hash,compare,functional}.h>)
@@ -564,8 +564,8 @@ vstd::StringBuilder sb; sb.append("hi"); sb << 42; auto sv = sb.view();
 vstd::FuncRef<void(int)> cb = vstd::make_func_ref(lambda);
 
 // Ranges (<vstl/ranges.h>): one-shot; chain via range_linker (no operator|)
-auto r = vstd::range_linker{vstd::make_ite_range(c), vstd::filter_range{pred}, vstd::transform_range{fn}};
-// vstd::range([begin,] end[, step]), ptr_range(p, n), ite_range(c), i_range()
+auto r = vstd::range_linker{vstd::make_ite_range(c), vstd::filter_range{std::move(pred)}, vstd::transform_range{std::move(fn)}};
+// vstd::range([begin,] end[, step]), ptr_range(p, n), make_ite_range(c) (or rvalue ite_range), .i_range() member
 
 // Misc: vstd::scope_exit(fn), KILL_COPY_CONSTRUCT/KILL_MOVE_CONSTRUCT (<vstl/memory.h>),
 // VSTD_TRIVIAL_COMPARABLE(T), vengine_{malloc,realloc,free,new,new_array,delete},
@@ -581,7 +581,7 @@ Refs: `src/tests/unit/core/*.cpp`.
 ### Traits, Types & Mathematics
 
 - **`<core/basic_traits.h>`**: `always_false_v`/`always_true_v`; `is_{integral,boolean,floating_point,signed,unsigned,scalar,basic}_v`; `is_vector[2/3/4]_v`, `is_{boolean,floating_point,integral,signed_integral,unsigned_integral}_vector_v`, `is_vector_same_dimension_v`; `is_matrix[2/3/4]_v`; `is_*_or_vector_v`; `vector_element_t`, `matrix_element_t`, `vector_dimension_v`, `matrix_dimension_v`, `to_underlying`.
-- **`<core/basic_types.h>`**: scalars `byte`, `ubyte`, `ushort`, `uint`, `ulong`, `slong`, `half`; vectors `2/3/4` for all scalars; matrices `2x2/3x3/4x4` for `float`/`double`/`half` (default = identity, `eye(s)`, `fill(s)`, column-major `m[col][row]`); `T::zero()/one()`; component-wise ops, comparisons -> bool vector, `any/all/none`; `make_float2/3/4(...)`, `make_float2x2/3x3/4x4(...)` (scalar diag, row-major scalars, or column vectors).
+- **`<core/basic_types.h>`**: scalars `byte`, `ubyte`, `ushort`, `uint`, `ulong`, `slong`, `half`; vectors `2/3/4` for all scalars; matrices `2x2/3x3/4x4` for `float`/`double`/`half` (default = identity, `eye(s)`, `fill(s)`, column-major `m[col][row]`); `T::zero()/one()`; component-wise ops, comparisons -> bool vector, `any/all/none`; `make_float2/3/4(...)`, `make_float2x2/3x3/4x4(...)` (scalar diag, column-major scalars, or column vectors).
 - **`<core/mathematics.h>`**: `next_pow2`, `fract`, `radians`, `degrees`, trig/math (`sin/cos/sqrt/abs/floor/ceil/min/max/pow/atan2/fmod/isnan/isinf`), `dot`, `length`, `distance`, `normalize`, `cross`, `transpose`, `inverse`, `determinant`, `translation`/`scaling`/`rotation`, `select(false_v, true_v, cond)`, `lerp`, `clamp`, `sign`, `fma`; `luisa::constants::{pi, pi_over_two, pi_over_four, inv_pi, two_over_pi, sqrt_two, inv_sqrt_two, one_minus_epsilon}`.
 
 ### Binary I/O, Blobs, Allocators, Clock & DynamicModule

@@ -28,10 +28,15 @@ Non-zero exit codes are data, not failures: `git diff --check` exits 2 when it
 finds whitespace errors, and `git diff --no-index` exits 1 when the two sides
 differ (0 when identical).
 
-17 vendored libraries under `src/ext/` are git submodules, so a touched one
-shows up as ` M src/ext/<name>` (the remaining `src/ext/` entries are ordinary
-tracked files/dirs). Read a pointer change with
-`git diff --ignore-submodules=none -- src/ext/<name>`, hide these entries with
+19 vendored libraries under `src/ext/` are git submodules: 18 sit directly at
+`src/ext/<name>` and one is nested at `src/ext/stb/stb` (inside the ordinary
+tracked directory `src/ext/stb/`; the remaining `src/ext/` entries are ordinary
+tracked files/dirs). In `git status --short`, submodule codes differ by state:
+` M` = unstaged new commit (HEAD differs from index gitlink), ` m` = dirty
+tracked content, ` ?` = untracked content, `M ` = staged gitlink pointer
+change. Read a pointer or dirty-content change with
+`git diff --ignore-submodules=none -- src/ext/<name>` (scope the nested one to
+`src/ext/stb/stb`), hide these entries with
 `git diff --ignore-submodules=all`, list them with `git submodule status`, and
 never stage a `src/ext/*` gitlink unless updating it is the task.
 
@@ -40,66 +45,30 @@ never stage a `src/ext/*` gitlink unless updating it is the task.
 ```bash
 git show --stat --oneline <commit>
 git show --format=fuller --find-renames <commit> -- <path> [path ...]
-git diff <commit>^ <commit> -- <path> [path ...]
+git diff "<commit>^" <commit> -- <path> [path ...]
 ```
 
+(Quote `"<commit>^"` / `"<commit>^1"` or use `<commit>~1` — Windows `cmd.exe`
+strips an unquoted `^`, silently turning `HEAD^ HEAD` into `HEAD HEAD` and
+breaking `HEAD^1`.)
 For a root commit, use `git show <commit>` because `<commit>^` does not exist.
-Use `git diff --name-status` when only the changed-file inventory is needed.
+Use `git diff --name-status "<commit>^" <commit>` (or
+`git show --name-status --format= <commit>`) when only a commit's changed-file
+inventory is needed; bare `git diff --name-status` inspects the working tree.
 
 For a merge commit, plain `git show` prints only the combined diff (files that
 differ from *every* parent), which usually looks nearly empty. Count parents with
 `git rev-list --parents -n1 <commit>`, then read per-parent changes with
 `git show -m --stat --oneline <commit>` or first-parent changes with
-`git diff --stat <commit>^1 <commit> -- <path>`.
+`git diff --stat "<commit>^1" <commit> -- <path>`.
 
-## update_sha256 — DX SDK zip update
+## SDK package metadata
 
-Update the DX SDK zip name and its SHA256 pin in the two files that record them,
-via `scripts/update_sha256.py` (only `scripts/sdks.cmake` carries the hash).
-
-```bash
-python scripts/update_sha256.py [zip_name]
-```
-
-### Behavior
-
-| Arg | Effect |
-|-----|--------|
-| **zip_name given** | Uses `SDKs/<zip_name>` as the local zip; must exist. |
-| **zip_name omitted** | Parses zip name from `LUISA_COMPUTE_DX_SDK` in `scripts/sdks.cmake`. |
-
-Computes SHA256 of the local zip, then updates:
-
-| File | What changes |
-|------|-------------|
-| `scripts/sdks.cmake` | `LUISA_COMPUTE_DX_SDK` (URL + SHA256 as one CMake list) |
-| `scripts/find_sdk.lua` | `name` field under `dx_sdk` entry |
-
-### Examples
-
-```bash
-# Provide zip name explicitly
-python scripts/update_sha256.py dx_sdk_20260815.zip
-
-# Auto-detect the zip name from scripts/sdks.cmake
-python scripts/update_sha256.py
-```
-
-### Notes
-
-- Zip must live under `SDKs/` relative to repo root (the parent of `scripts/`).
-- Skips files not found with a warning (non-fatal) — see the exit-1 cases below.
-- No-op if all values are already up-to-date.
-- **Write recipe, not inspection**: it rewrites both files in place, and the URL
-  written into `sdks.cmake` is always
-  `https://github.com/LuisaGroup/SDKs/releases/download/sdk/<zip_name>`.
-- DX SDK only: the `vk_sdk` entry in `scripts/find_sdk.lua` and
-  `LUISA_COMPUTE_VK_SDK_DOWNLOAD_URL` / `LUISA_COMPUTE_VK_SDK_SHA256` in
-  `src/backends/vk/CMakeLists.txt` are left untouched and must be edited by hand.
-- There is no `--dry-run`; only the first argument is read, so trailing arguments
-  are silently ignored (`--dry-run` alone fails as an invalid zip name).
-- A missing `SDKs/<zip>`, a name without the `.zip` suffix, or an unparsable
-  `LUISA_COMPUTE_DX_SDK` prints `[ERROR] ...` and exits 1. The non-fatal `[WARN]`
-  skip only applies to a missing `scripts/find_sdk.lua` (or a missing
-  `scripts/sdks.cmake` when a zip name is given); with no argument a missing
-  `scripts/sdks.cmake` is fatal.
+`scripts/update_sha256.py` and `scripts/sdks.cmake` have been removed (along
+with `LUISA_COMPUTE_DX_SDK`, `LUISA_COMPUTE_VK_SDK_DOWNLOAD_URL`, and
+`LUISA_COMPUTE_VK_SDK_SHA256`). SDK archive names now live solely in
+`scripts/find_sdk.lua` (`dx_sdk.name` and `vk_sdk.name`, with no pinned SHA256
+file — local zip hashes are used only for extraction caching). Update them
+either by editing `scripts/find_sdk.lua` directly or via
+`python scripts/pack_dxsdk.py <dxc_source_dir>`, which builds/packages into
+`SDKs/`, uploads, and rewrites both entries in `scripts/find_sdk.lua`.

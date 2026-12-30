@@ -52,7 +52,7 @@ LuisaCompute's LLVM 22 in the same process:
 
 | Path | Role |
 |---|---|
-| `include/dxil_builder/` | Pure C++20 public API (`dxil_config.h`, `dxil_types.h`, `dxil_opcodes.h`, `dxil_resources.h`, `dxil_options.h`, `dxil_builder.h`); zero LLVM/DXC/Win32 headers; builds with `-fno-exceptions -fno-rtti` |
+| `include/dxil_builder/` | Pure C++20 public API (`dxil_config.h`, `dxil_types.h`, `dxil_opcodes.h`, `dxil_resources.h`, `dxil_options.h`, `dxil_cost.h`, `dxil_builder.h`); zero LLVM/DXC/Win32 headers; builds with `-fno-exceptions -fno-rtti` |
 | `src/` | `dxil_builder.cpp` (facade), `dxil_pipeline.cpp` (passes + runtime init), `dxil_container_bridge.cpp` (bitcode, DXBC, validation, retail hash), `dxil_disassembler_bridge.cpp`, `dxil_internal.h` |
 | `config/`, `generated/` | Portable LLVM/DXC headers (`Intrinsics.gen`) and pre-generated tables (`DxilValidation*.inc`, `DxcDisassembler.inc`) |
 | `vendor/`, `scripts/` | Pruned DXC/LLVM 3.7 subset; `sync_from_dxc.py` regenerates `sources.cmake` and `sources.lua`; `gen_disassembler_bridge.py` regenerates disassembler tables |
@@ -74,9 +74,11 @@ recorded in `Diagnostics` rather than thrown.
    `set_compute_props` (or graphics/mesh/library props + `add_subobject` for
    `lib_6_3+`).
 3. **Resources & handles**: declare `add_cbuffer`, `add_srv`, `add_uav`,
-   `add_sampler`; materialize handles with `create_resource_handle` (lowered by
-   `DxilLowerCreateHandleForLib` to `CreateHandle` on SM 6.0–6.5 or
-   `CreateHandleFromBinding` + `AnnotateHandle` on SM 6.6+), or SM 6.6+
+   `add_sampler`; materialize handles with `create_resource_handle` (emits
+   `createHandleForLib`, lowered by `DxilLowerCreateHandleForLib` to
+   `CreateHandle` on SM 6.0–6.5 or `CreateHandleFromBinding` on SM 6.6+; call
+   `annotate_handle` explicitly on SM 6.6+ — the pass only updates pre-existing
+   annotations on coherent/counter UAVs), or SM 6.6+
    `create_handle_from_heap` + `annotate_handle`. Graphics/mesh stages declare
    I/O elements and call `pack_signatures()` before `build()`; optionally embed
    a root signature (`set_root_signature`).
@@ -96,21 +98,25 @@ recorded in `Diagnostics` rather than thrown.
      and signs the retail/preview header hash (unless `skip_validation`).
    - **Low-level pipeline (`dxil_pipeline.cpp`)**: optional pre-canon
      `DynamicIndexingVectorToArray` + `LoopRotate` + `DxilConditionalMem2Reg`
-     (`run_mem2reg_before_canon`), `legalize_ssa_aggregates_for_o0` at `O0`
-     (folds `insertvalue`/`extractvalue`, which DXIL forbids in final bitcode),
+     (`run_mem2reg_before_canon`), all-opt-level `legalize_ssa_aggregates`
+     before Phase A and again before Phase C at O1+ (folds
+     `insertvalue`/`extractvalue`, which DXIL forbids in final bitcode),
      Phase A canonicalization (`DxilPrecisePropagatePass`, `Scalarizer`,
-     `DxilEliminateVector`, `DxilLoopUnroll`), Phase B-0 (`O0`) or Phase B-Opt
-     (`O1`–`O3`, including `DxilSimpleGVNHoist` when `!ResMayAlias` and
+     `DxilEliminateVector`, `DxilLoopUnroll`), Phase B-0 (`O0`, including
+     handle/resource passes) or Phase B-Opt (`O1`–`O3`, including
+     `DxilSimpleGVNHoist` at `O2`–`O3` when `!ResMayAlias` and
      `DxilAggressiveOptimizePass` at `O3`), Phase C handle/resource
-     legalization, and Phase D (`DxilFinalizeModule`, `ComputeViewIdState`,
-     `DxilEmitMetadata`).
+     legalization (`O1`–`O3`), and Phase D (`DxilFinalizeModule`,
+     `ComputeViewIdState`, `DxilEmitMetadata`).
    - **Runtime guards**: `ScopedThreadMalloc` lazily runs `DxcInitThreadMalloc()`
      once per process; on Windows `ensure_thread_file_system()` installs a
      per-thread `MSFileSystem` so malformed-buffer diagnostics never hit a
      `DXASSERT` crash.
-   - **Static utilities**: `Builder::validate(bytes, update_hash_in_place)`,
-     `Builder::sign_retail_hash(bytes)`, `Builder::disassemble(bytes)` accept
-     DXBC containers, `DxilProgramHeader` blobs, or raw LLVM 3.7 bitcode.
+   - **Static utilities**: `Builder::validate(bytes, update_hash_in_place)`
+     (DXBC container only; writes updated bytes to
+     `ValidationResult::updated_container_bytes`), `Builder::sign_retail_hash(bytes)`,
+     `Builder::disassemble(bytes)` (accepts DXBC containers, `DxilProgramHeader`
+     blobs, or raw LLVM 3.7 bitcode), and `Builder::analyze_cost(bytes, options)`.
 
 ---
 
@@ -133,7 +139,7 @@ recorded in `Diagnostics` rather than thrown.
 | `function.cpp` | Module frame (`main`, `dsp_c`), outlined callables, local/TGSM allocations (32 KiB limit), uniform unpacking |
 | `instruction.cpp` | Core instructions, branches/switches, casts, aggregate ops, special registers |
 | `buffer.cpp` | Unified `DxilAddress` byte/word load-store engine with alignment proofs and chunking |
-| `atomic.cpp` | Buffer UAV and TGSM atomics (32/64-bit int, CAS-loop float, masked sub-word 16-bit/bool) |
+| `atomic.cpp` | Buffer UAV (32/64-bit int, f32/f64 CAS) and 32-bit TGSM atomics (64-bit TGSM rejected; masked sub-word code currently unreachable past XIR verification) |
 | `math.cpp` | Scalarized math, transcendentals, exact software `fmod` (`BINARY_MOD`), dot2add/dot4add |
 | `matrix.cpp` | Column-major matrix arithmetic, multiply, transpose, cofactor determinant/inverse, outer product |
 | `texture.cpp` | Direct 2D/3D texture SRV/UAV ops, size queries, explicit-level sampling (`SampleLevel` lod=0) |
@@ -143,7 +149,7 @@ recorded in `Diagnostics` rather than thrown.
 | `ray_query.cpp` | DXR 1.1 inline ray query (`intersect`, `intersect_any`, stateful `RayQuery`), `_MeshInst` (64B) accessors |
 | `print_debug.cpp` | `_printCounter`/`_printBuffer` 1 MiB ring/drop printer ABI, debug `ASSERT`, and OOB guards |
 | `builtins.h/.cpp` | Native `Builder`-built internal kernels (`bindless_upload`, `accel_process`, `cluster_build_info`, `accel_archive_checksum`) |
-| `src/backends/dx/Shader/NativeShaderArtifact.cpp` | Device-free v8 `XIR_DXIL` artifact codec and DXBC structural verifier |
+| `src/backends/dx/Shader/NativeShaderArtifact.cpp` | Device-free v9 `XIR_DXIL` artifact codec and DXBC structural verifier |
 | `src/backends/dx/DXApi/LCDeviceXIR.cpp` | Live/AOT `LCDevice::create_shader` / `load_shader` integration and cache MD5 |
 | `src/backends/dx/Shader/BuiltinKernel.cpp` | Native internal builtin loader (`build_native_builtin_*` -> `compile_native_dxil`) |
 
@@ -173,7 +179,10 @@ DxilResult compile_dxil_xir(Function kernel, const xir::Module *module,
   5. Assemble `DxilResult` (recording `required_target_features`, effective
      `wave_size`, `printers`, `properties`, `argument_usages`, `type_md5`,
      optional `disassembly`, and `DxilCompileTimings` when profiling). On any
-     error, `dxil_container` stays empty and `diagnostics` records `{severity, stage, message}`.
+     failure before result assembly (or build/validation failure), `dxil_container`
+     stays empty; check `succeeded()` (no Error diagnostics and non-empty
+     container), since a post-build disassembly error appends an Error diagnostic
+     after a container was produced.
 
 ### Normalization and dialect boundary
 
@@ -238,7 +247,10 @@ definitions/blocks for the native DXIL subset.
     `int8`/`uint8` -> canonical sign/zero-extended `i32` when `emulate_8bit` is
     true (`DxilTarget::validate_reason()` rejects `emulate_8bit == false`
     because vendored DXC aborts on `i8`); matrices -> `[N x <N x T>]`. FP8/FP4
-    and coop-vec/matrix types are rejected.
+    (and `int4`) scalars and `COOPERATIVE_*_REF` metadata types are rejected;
+    SM 6.9 LinAlg cooperative-vector ops are rejected, while `COOPERATIVE_VECTOR`
+    value types and a subset of load/splat/cast/mul/accumulate/store ops are
+    supported via software array/CAS lowering.
   - *Physical* (buffers/`_Global`): `bool` = 1 byte, `vec3` = 4-lane padded.
   - *Memory* (local/TGSM): `bool`/`boolN` occupy 4-byte `i32` slots; TGSM is
     bounded to 32 KiB (8192 dwords).
@@ -247,15 +259,20 @@ definitions/blocks for the native DXIL subset.
   - `DxilAddress` drives Private, GroupShared, Structured, Raw, and `_Global`
     loads/stores with `proven_alignment` (never rounded up, max 16) and
     `rawBufferLoad`/`rawBufferStore` chunking (4 lanes for 16/32-bit, 2 for 64-bit, 1 for bool).
-  - Atomics: 32/64-bit integer native (`IMin`/`IMax`/`UMin`/`UMax`, `Add(0-v)`);
-    float `EXCHANGE`/`COMPARE_EXCHANGE` via bit proxy and `FETCH_*` via raw-CFG
-    CAS loops (`old <= val` / `old >= val` min/max); 16-bit and 1-byte `bool`
-    via masked 32-bit CAS.
-  - `SYNCHRONIZE_BLOCK` emits `TGSMFence | SyncThreadGroup` plus
-    `UAVFenceGlobal | UAVFenceThreadGroup` when `has_uav_resources()`.
+  - Atomics: accepted inputs are buffer UAV 32/64-bit integer native
+    (`IMin`/`IMax`/`UMin`/`UMax`, `Add(0-v)`) and f32/f64 (`EXCHANGE`/`COMPARE_EXCHANGE`
+    via bit proxy, `FETCH_*` via raw-CFG CAS loops; 64-bit leaves require SM 6.6 +
+    `enable_int64_atomics`), plus 32-bit TGSM int and TGSM f32 CAS. 64-bit TGSM
+    atomics are rejected by the dialect (`"has no DXIL pointer form"`), and
+    masked 16-bit/`bool` CAS lowering in `atomic.cpp` is currently unreachable
+    because generic XIR verification rejects sub-word atomic leaves.
+  - `SYNCHRONIZE_BLOCK` emits `TGSMFence | SyncThreadGroup` (plus
+    `UAVFenceThreadGroup` when `has_uav_resources()`, not `UAVFenceGlobal`).
 - **Root/descriptor `Property` order (`resource_plan.cpp`)**:
   1. `dsp_c`: `ConstantValue` (4 dwords at `b0, space 0`).
-  2. `SamplerHeap`: 16 static samplers (`index = address * 4 + filter`).
+  2. `SamplerHeap`: `properties[1]`, always reserved as a 16-entry sampler
+     descriptor table (`s0, space 1`, 1 root DWORD) bound from `device->sampler_heap`;
+     index = `clamp(address,0,3) * 4 + clamp(filter,0,3)`.
   3. `_Global` (when `total_size_bytes > 0`): `StructuredBuffer` at `t0, space 0`
      using `lc::ArgumentBlockLayout` plus trailing `uint32` validation/size
      words (same single `validation_count != 0` host switch) for debug OOB,
@@ -271,15 +288,18 @@ definitions/blocks for the native DXIL subset.
      `IndirectDispatchBuffer` (`RWStructuredBuffer<uint>`).
   6. Optional `_printCounter` / `_printBuffer` UAVs (`space 0`, 1 MiB cap; debug
      OOB occupies printer slot 0 in non-`NDEBUG` builds with `enable_debug_info`).
-  - `resources_may_alias` is set conservatively for $\ge 2$ buffer/accel UAVs,
-    any volatile access, or printers.
+  - `resources_may_alias` defaults to `false` for non-volatile UAVs regardless of
+    count (enabling O2+ GVN hoisting); it is set `true` by any volatile buffer
+    access, reserved printer UAVs (`needs_printers`), or `LUISA_DXIL_RES_MAY_ALIAS`.
 
 ### Persisted artifacts, caching, and environment knobs
 
-- **v8 `XIR_DXIL` artifact (`NativeShaderArtifact.cpp`)**: `SerializeNativeRaw` /
-  `ParseNativeArtifact` write/verify `NativeShaderHeader` (`kNativeHeaderVersion`,
+- **v9 `XIR_DXIL` artifact (`NativeShaderArtifact.cpp`)**: `SerializeNativeRaw` /
+  `ParseNativeArtifact` write/verify `NativeShaderHeader` (`kNativeHeaderVersion` = 9,
   `ShaderArtifactDialect::XIR_DXIL`, `codegenAbiVersion`), `requiredShaderModel`
-  (`0x65..0x69` $\le$ device max), D3D12 `blockSize` bounds (`1..1024 x 1..1024 x 1..64`,
+  (`0x65..0x6b`, SM 6.5–6.11, $\le$ device max), packed v9 `requiredWaveSize`
+  metadata (reconciled against device SM/wave capabilities and `[min_lanes, max_lanes]`),
+  D3D12 `blockSize` bounds (`1..1024 x 1..1024 x 1..64`,
   product $\le 1024$), `requiredTargetFeatures` subset check, `luisa::hash64`
   `payloadChecksum`, `checkMD5`/`typeMD5`, bounded `ArtifactCursor` reads, and
   DXBC + `DXIL` part framing (`validate_dxbc_container`).
@@ -319,19 +339,23 @@ its own attachments, bindings and draws.
 
 ## Testing and change checklist
 
-Host-only unit tests in `src/tests/unit/ext/` use `dxil_test_utils.h` and
-require no D3D12 device or external `dxil.dll`:
+Host-only unit tests in `src/tests/unit/ext/` require no D3D12 device or
+external `dxil.dll` to pass in default strict-XIR builds (the 9 `test_dxil_xir_*`
+tests use `dxil_test_utils.h`; `test_dxil_builder` does not, and in non-XIR
+Windows builds probes `dxil.dll` if present; `test_dxil_shader_artifact`
+requires the DX backend target; `test_raster_abi_plan` is a target-neutral
+`shader_abi` test):
 
 - `test_dxil_builder` — `luisa::dxil::Builder` stages, types, IR, passes, validation, disassembly
-- `test_dxil_xir_dialect` — ABI & fail-closed dialect matrix + ray-query lifetime rejections
-- `test_dxil_xir_codegen_core` — core SSA, callables, strict/fast math, `compile_dxil_xir`
+- `test_dxil_xir_dialect` — ABI & fail-closed dialect matrix
+- `test_dxil_xir_codegen_core` — layout/resource plan, core SSA, callables, `compile_dxil_xir`, O0–O3, SM 6.6/6.9 handles
 - `test_dxil_xir_layout_and_memory` — `_Global`, trailers, alignment, aggregate indexing, `bfloat16`/8-bit
-- `test_dxil_xir_codegen_cfg` — destructuring, PHIs, switches, loops, unroll hints
-- `test_dxil_xir_codegen_math` — scalar/vector math, exact `fmod`, matrices, dot products
-- `test_dxil_xir_codegen_resources` — buffers, textures, bindless, atomics, wave ops, indirect dispatch
-- `test_dxil_xir_codegen_advanced` — inline ray query, accel, autodiff, printers, OOB/assert, builtins
-- `test_dxil_shader_artifact` — v8 `XIR_DXIL` serialization, corruption rejection, `NativeShaderArtifact`
-- `test_dxil_xir_raster` — stage lowering, signatures, helper lanes, depth, resource and artifact contracts
+- `test_dxil_xir_codegen_cfg` — destructuring, PHIs, switches, loops, early return, `select`, `unreachable`, outlined callables & rejections
+- `test_dxil_xir_codegen_math` — scalar/vector math, strict/fast math, exact `fmod`, matrices, dot products
+- `test_dxil_xir_codegen_resources` — buffers, textures, bindless, uniformity, native builtins, bindless alignment/CSE
+- `test_dxil_xir_codegen_advanced` — atomics, wave ops, indirect dispatch, inline ray query & lifetime rejections, accel, autodiff, printers, OOB/assert, emulated 8-bit
+- `test_dxil_shader_artifact` — v9 `XIR_DXIL` serialization, raster artifact layout/rehash, corruption rejection, `NativeShaderArtifact`
+- `test_dxil_xir_raster` — stage lowering, signatures, helper lanes, depth, uniform alignment, bounded print, bindless
 - `test_raster_abi_plan` — mesh semantics, stage interfaces, attachments and draw ranges
 
 Before handing off a DXIL change:

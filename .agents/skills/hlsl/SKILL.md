@@ -55,23 +55,26 @@ includes `vstl/string_hash.h` - and that header has `using namespace std::litera
 
 ### Function Declaration
 ```cpp
-// real source: CodegenUtility members, codegen_utils/function_codegen.cpp
-void GetFunctionDecl(Function func, vstd::StringBuilder &str) {
+// real source: CodegenUtility member, codegen_utils/function_codegen.cpp
+void CodegenUtility::GetFunctionDecl(Function func, vstd::StringBuilder &str) {
     vstd::StringBuilder data;
-    if (func.return_type()) CodegenUtility::GetTypeName(*func.return_type(), data, Usage::READ);
+    if (func.return_type()) GetTypeName(*func.return_type(), data, Usage::READ);
     else data += "void"sv;
     data += " "sv;
-    CodegenUtility::GetFunctionName(func, data);
+    GetFunctionName(func, data);
     data += '(';
+    bool has_emitted_arg = false;
     for (auto &&arg : func.arguments()) {
+        // Real code skips promoted resource args and maps buffer/texture args to T0, T1...
         Usage usage = func.variable_usage(arg.uid());
-        CodegenUtility::GetTypeName(*arg.type(), data, usage);
+        GetTypeName(*arg.type(), data, usage);
         data << ' ';
         vstd::StringBuilder varName;
-        CodegenUtility::GetVariableName(func, arg, varName);
+        GetVariableName(func, arg, varName);
         data << varName << ',';
+        has_emitted_arg = true;
     }
-    if (!func.arguments().empty()) data[data.size() - 1] = ')';
+    if (has_emitted_arg) data[data.size() - 1] = ')';
     else data += ')';
     str << '\n' << data;
 }
@@ -79,11 +82,13 @@ void GetFunctionDecl(Function func, vstd::StringBuilder &str) {
 
 ### Template Parameters
 ```cpp
-str << "template<"sv;
-for (uint64 i = 0; i < tempIdx; ++i) {
-    str << "typename T"sv; vstd::to_string(static_cast<int64_t>(i), str); str << ',';
+if (tempIdx > 0) {
+    str << "template<"sv;
+    for (uint64 i = 0; i < tempIdx; ++i) {
+        str << "typename T"sv; vstd::to_string(static_cast<int64_t>(i), str); str << ',';
+    }
+    *(str.end() - 1) = '>';
 }
-if (tempIdx > 0) *(str.end() - 1) = '>';
 ```
 
 ### Call Expression
@@ -169,12 +174,10 @@ pre-compiled blobs: `CacheType::Internal` (`src/backends/dx/Shader/ComputeShader
 and `SerdeType::kBuiltin` (`src/backends/vk/shader_serializer.cpp`) try the embedded
 asset first, then fall back to `BinaryIO::read_internal_shader`.
 
-With `LC_NO_HLSL_BUILTIN` defined (CMake `LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY=OFF`,
-xmake: `lc_vk_backend_enable_dxc_compatibility` not set) `get_hlsl_builtin` is stubbed out and
-returns `{}`, so no builtin is available.
+With `LC_NO_HLSL_BUILTIN` defined (`get_hlsl_builtin` is stubbed out and returns `{}`), no embedded HLSL builtin is available. **CMake never configures `src/backends/common/hlsl/` at all**: both DX and VK unconditionally define `LC_NO_HLSL_BUILTIN=1` in CMake, and `LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY=ON` is a configure-time `FATAL_ERROR`. In XMake (`lc_enable_xir` defaults to `true`), `lc-hlsl-codegen` is only created when `lc_enable_xir=false` (and `lc_dx_backend` or `lc_vk_backend`); DX defines `LC_NO_HLSL_BUILTIN=1` iff `lc_enable_xir`, while VK defines it iff `lc_enable_xir || !lc_vk_backend_enable_dxc_compatibility` (`scripts/xmake_func.lua` force-disables DXC compat under XIR and force-enables it in non-XIR VK builds).
 
 ### Header Files (`.bytes`)
-Keys are the strings passed to `ReadInternalHLSLFile` / `get_hlsl_builtin`. The backing file is `builtin/<key>` with `.bytes` appended unless the key already carries the extension (three keys below keep `.bytes` in the lookup string), and the BC6/BC7 encoder fragments are extensionless files.
+Keys are the strings passed to `ReadInternalHLSLFile` / `get_hlsl_builtin`. The backing file is `builtin/<key>` with `.bytes` appended unless the key already carries the extension (four keys carry `.bytes`: `bindless_upload.bytes`, `accel_process.bytes`, `cluster_build_info.bytes`, `accel_process_vk_motion.bytes`), and the BC6/BC7 encoder fragments are extensionless files. (Other registered keys omitted from the short tables below: `bfloat16_fallback`, `cluster_build_info.bytes`, and `cluster_build_info.dxil`.)
 
 | Key | Description |
 |---|---|
@@ -250,6 +253,8 @@ check-only variant; `luisa-compute-hlsl-codegen` depends on the embed target.
 Regenerating a compiled `.dxil` builtin from its `.bytes` source (same compiler as the
 runtime, `src/backends/tools/main.cpp`):
 
+`lc_compile_builtin` is **XMake-only** and only exists in legacy non-XIR builds (`xmake f -c -y --lc_enable_xir=n --lc_dx_backend=y ...`; it is absent in CMake and default `lc_enable_xir=true` XMake builds):
+
 ```text
 xmake build lc_compile_builtin
 xmake run lc_compile_builtin dx src/backends/common/hlsl/builtin/bindless_upload.bytes \
@@ -259,25 +264,24 @@ xmake run lc_compile_builtin dx|vk inspect <artifact> # decode contract fields
 ```
 
 `--shader-model <n>` is a packed model (`62` == `cs_6_2`, default `62`); DX runtime
-selection is `kShaderModel = 65`, `kHighShaderModel = 66` (allowed warp size),
+selection is `kShaderModel = 65`, `kHighShaderModel = 66` (inside `#ifndef LUISA_ENABLE_XIR`),
 `kTensorShaderModel = 69` (cooperative ops / 8-bit, `src/backends/dx/DXApi/LCDevice.cpp`).
 Dumped HLSL can also be compiled by hand: `python scripts/compile_dxil.py [source]
 [--shader-model 6_5|6_6|6_9] [-E main] [--dxc <dxc.exe>] [-o out.dxil]` (dxc is
 auto-searched: `D:\DirectXShaderCompiler\build\bin\dxc.exe`, then PATH, then
-`bin/debug/dxc.exe`). `scripts/compile_builtin.py dx|vk <output> [--name <kernel>] [--no-build]`
-is a thin wrapper that first builds `lc_compile_builtin` in release.
+`bin/debug/dxc.exe`). Note: `scripts/compile_builtin.py` is currently broken
+(it configures default XIR where `lc_compile_builtin` is absent and omits `<input-shader>`).
 
 ### Codegen Debug
 
-Set env `LUISA_DUMP_SOURCE=1` to dump generated HLSL to per-shader files.  
-Output: `hlsl_output_<shader_name>.hlsl` in the working directory.
+Set env `LUISA_DUMP_SOURCE=1` to dump generated shader source (legacy HLSL builds write `hlsl_output_<shader_name>.hlsl`; native XIR→DXIL writes `.dump.ll` disassembly, and native VK XIR→SPIR-V writes `spv_code_<name>.spvasm`).
 
-**Naming priority** depends on the backend and shader path:
+**Legacy HLSL naming priority** depends on the backend and shader path (note: DX legacy HLSL dumps sit inside `#else` of `#ifdef LUISA_ENABLE_XIR` and `RasterShader.cpp` is excluded in strict-XIR builds):
 
-*DX compute / raster / save paths:*
-1. `ShaderOption::name` / `fileName` — user-provided name
-2. `Function::name()` — kernel/callable debug name
-3. `Function::hash()` formatted as hex — fallback (e.g. `hlsl_output_a1b2c3d4.hlsl`)
+*DX legacy compute / raster / save paths:*
+1. `fileName` — in `compile_compute`/`compile_raster`, only non-empty when `enable_cache` (then `option.name` or `<md5>.dxil`); in `save_compute`/`save_raster`, `option.name`
+2. `Function::name()` — kernel/callable debug name (for raster, `vertexKernel.name()`)
+3. `Function::hash()` formatted as lowercase hex — fallback
 
 *VK compute on the HLSL-to-SPIR-V compatibility route (`ComputeShader::compile`, `src/backends/vk/compute_shader.cpp`):*
 1. `file_name` — `ShaderOption::name`, else the cache name `<md5>.spv` when `enable_cache`
@@ -289,6 +293,6 @@ Output: `hlsl_output_<shader_name>.hlsl` in the working directory.
 *VK raster (`VkRasterExt`):*
 `ShaderOption::name` is always required (`LUISA_ASSERT(!option.name.empty(), "Raster shader name must not be empty.")`), so the dump file uses that name.
 
-VK user compute normally goes through native XIR-to-SPIR-V; it falls back to this HLSL route only for features the native codegen cannot express - `native_include`, device printing, `async_copy`/pipeline commit+wait, motion blur, or software (fallback-RTX) ray tracing (`lc::vk::detail::plan_user_compute_codegen_route` in `src/backends/vk/user_compute_codegen_route.h`). `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1` forbids the HLSL fallback, and `LC_NO_HLSL_BUILTIN` (no DXC compatibility) removes the HLSL route entirely - then those features must be compiled by `LUISA_XIR_TO_SPIRV` or `LUISA_AST_LLVM_TO_SPIRV`.
+VK user compute normally goes through native XIR-to-SPIR-V; in legacy non-XIR XMake builds with DXC compatibility it falls back to this HLSL route for six reasons (`lc::vk::detail::plan_user_compute_codegen_route` in `src/backends/vk/user_compute_codegen_route.h`): `NATIVE_INCLUDE`, `FALLBACK_RTX`, `ASYNC_COPY`, `MOTION_BLUR`, `BFLOAT16`, and `RAY_QUERY_CLUSTER_ID` (device `PRINTING` is implemented natively by XIR-to-SPIR-V, not routed to HLSL). `LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1` forbids the HLSL fallback, and `LC_NO_HLSL_BUILTIN` (all CMake and default XMake builds) removes the HLSL route entirely.
 
 Per-shader dumps are written with `"wb"` (overwrite). The one exception is the VK `option.compile_only` path (`src/backends/vk/device.cpp`), which still appends everything to a single `hlsl_output.hlsl` with `"ab"`.

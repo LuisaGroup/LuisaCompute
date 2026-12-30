@@ -5,7 +5,7 @@ description: High-performance C JSON parsing, creation, and modification with yy
 
 # yyjson Usage Guide
 
-Single-header ANSI C (`yyjson.h` + `yyjson.c`). Two data models: immutable (`yyjson_doc`/`yyjson_val`) and mutable (`yyjson_mut_doc`/`yyjson_mut_val`). Free the doc to free all values. Mutable arrays/objects are intrusive circular lists (`yyjson_mut_val.next`); immutable ones are contiguous 16-byte slots — either way index/key lookup is a linear search, so prefer iterators.
+ANSI C (C89) library in two files (`yyjson.h` + `yyjson.c`). Two data models: immutable (`yyjson_doc`/`yyjson_val`) and mutable (`yyjson_mut_doc`/`yyjson_mut_val`). Free the doc to free all values. Mutable arrays/objects are intrusive circular lists (`yyjson_mut_val.next`); immutable ones are contiguous 16-byte slots — key lookup and mutable/non-flat array index lookup are linear searches (flat immutable arrays support O(1) `yyjson_arr_get`), so prefer iterators for full traversal or key scans.
 
 **Ownership rule of thumb**: the document owns everything it allocated, and *borrows* every string you hand it unless you use a `cpy` API. See [Memory Management](#memory-management).
 
@@ -15,20 +15,23 @@ Single-header ANSI C (`yyjson.h` + `yyjson.c`). Two data models: immutable (`yyj
   `src/ext/yyjson/src/yyjson.h:590`). The xmake option `lc_yyjson_use_xrepo`
   (`xmake.lua:147`, used at `src/ext/xmake.lua:36`) switches to the xmake-repo package; the CMake
   counterpart is `LUISA_COMPUTE_USE_SYSTEM_YYJSON` (`CMakeLists.txt:186`).
-- The only custom `yyjson_alc` in-tree is `make_allocator()` in
-  `src/xir/translators/xir2json.cpp:10-17`: it forwards to
-  `luisa::detail::allocator_allocate/reallocate/deallocate` (`include/luisa/core/stl/memory.h:68-70`
-  — all three take an explicit `alignment`) with 16-byte alignment and a `NULL` `ctx`.
+- Two custom `yyjson_alc` instances exist in-tree outside `src/ext/yyjson`:
+  `make_allocator()` in `src/xir/translators/xir2json.cpp:10-17` (forwards to
+  `luisa::detail::allocator_allocate/reallocate/deallocate` with 16-byte alignment and a `NULL` `ctx`)
+  and the budget-limited `yyjson_alc` in `src/ast/json2ast.cpp:2550-2555` (libc wrapped by `YYJsonBudget`).
 - `yyjson_write()` / `yyjson_mut_write()` / `yyjson_val_write()` allocate their output string with the default allocator. Use the `_opts` variants and pass an allocator if the output must use the same allocator as the document.
 - The bundled target compiles `yyjson.c` with `/utf-8` on MSVC (xmake `lc-yyjson`,
   `src/ext/xmake.lua:47-49`); the CMake `luisa-compute-ext-yyjson` object target instead defines
   `YYJSON_EXPORTS=1` / `YYJSON_IMPORTS=1` (`src/ext/CMakeLists.txt:464-470`).
-- Where it is used today (the only yyjson call sites outside `src/ext/yyjson`; good patterns to
-  copy): `src/ast/json2ast.cpp:2406-2430` (reader + budget-limited custom `yyjson_alc`, frees the
-  doc on every exit), `src/xir/translators/xir2json.cpp` (the only builder: literal keys,
+- Notable call sites outside `src/ext/yyjson` (good patterns to copy):
+  `src/ast/json2ast.cpp` (reader + budget-limited custom `yyjson_alc`, frees the doc on every exit),
+  `src/xir/translators/xir2json.cpp` (the only mutable builder in production code: literal keys,
   `_opts` writer sharing one 16-byte-aligned `yyjson_alc`), and the readers
   `src/tests/unit/xir/test_xir_translators.cpp:920-939` and
-  `src/tests/unit/xir/test_ast_to_xir.cpp:201-207` (default allocator, `yyjson_doc_free` on every path).
+  `src/tests/unit/xir/test_ast_to_xir.cpp:201-207`. Tests/benchmarks also use yyjson — e.g.
+  `src/tests/benchmark/benchmark_bindless_buffer_codegen.cpp:1453-1526` builds/writes a mutable
+  doc with a `std::unique_ptr` guard, and other readers live in `test_host_profiler.cpp`,
+  `test_shader_cost_model.cpp`, and `src/tests/benchmark/*`.
 - Read [Memory Management](#memory-management) before adding or freeing anything: most yyjson bugs
   in this repo are borrowed-string lifetime bugs, not syntax bugs.
 
@@ -67,7 +70,7 @@ double d = yyjson_get_real(v);        double n = yyjson_get_num(v);   // any num
 const char *str = yyjson_get_str(v);  size_t len = yyjson_get_len(v);
 const char *raw = yyjson_get_raw(v);  yyjson_type t = yyjson_get_type(v);
 
-// Array (linear by index)
+// Array (O(1) for flat immutable arrays; linear for non-flat)
 size_t sz = yyjson_arr_size(arr);
 yyjson_val *v = yyjson_arr_get(arr, idx);
 yyjson_val *v = yyjson_arr_get_first(arr) / yyjson_arr_get_last(arr);
@@ -149,10 +152,13 @@ yyjson_doc *idoc3 = yyjson_mut_val_imut_copy(mval, alc);      // mut value -> *n
 ```
 
 All of these **deep-copy, string bytes included** (`STR`/`RAW` values are re-allocated into the
-target's `str_pool`), so the source document may be freed as soon as the copy returns. They are
-also recursive — deep trees can overflow the stack. Note the `*_imut_copy` results are independent
-**documents** (own pools, free with `yyjson_doc_free`), not values that belong to another doc —
-the `*_mut_copy` results are values owned by the `doc` passed as the first argument.
+target's `str_pool`), so the source document may be freed as soon as the copy returns.
+`yyjson_doc_mut_copy`/`yyjson_val_mut_copy` are iterative, whereas `yyjson_mut_*_mut_copy` and
+`yyjson_mut_*_imut_copy` are recursive (deep trees can overflow the stack). The doc-returning
+functions (`yyjson_doc_mut_copy`, `yyjson_mut_doc_mut_copy`, `*_imut_copy`) return independent
+**documents** (own pools; free with `yyjson_mut_doc_free` / `yyjson_doc_free`), while only
+`yyjson_val_mut_copy(mdoc, ival)` and `yyjson_mut_val_mut_copy(mdoc, mval)` return values owned
+by `mdoc`.
 
 ## Write JSON
 
@@ -190,7 +196,9 @@ yyjson_mut_doc_ptr_remove(doc, "/b");
 //   yyjson_mut_doc_ptr_getx(doc, ptr, len, &ctx, &err)
 //   yyjson_mut_doc_ptr_setx/addx(doc, ptr, len, new_val, bool create_parent, &ctx, &err)
 //   yyjson_mut_doc_ptr_removex(doc, ptr, len, &ctx, &err)
-// ctx records the parent so yyjson_ptr_ctx_remove/append/replace can undo-edit it.
+// ctx caches ctn (parent), pre (previous sibling), and old (removed value) so
+// yyjson_ptr_ctx_append/replace/remove can apply those edits without re-parsing;
+// use ctx->old to restore the previous state if needed.
 // There is also a replace family (yyjson_mut_doc_ptr_replace returns the old value).
 
 // Patch (doc is a yyjson_mut_doc *; orig/patch are immutable values;
@@ -320,10 +328,10 @@ bump-arena allocation per string is cheaper than the bug. Real example:
   way: `free()` for a `NULL` alc, otherwise `alc.free(alc.ctx, json)` — see
   `write_document()` in `src/xir/translators/xir2json.cpp`.
 - The non-`_opts` helpers (`yyjson_write`, `yyjson_mut_write`, `yyjson_val_write`) always use the
-  library's **default** allocator — libc `malloc`/`free` unless `YYJSON_CUSTOM_ALC` is defined — so
-  `free()` is the only correct release; with a custom `yyjson_alc`
-  for the document, output and document then live in two different heaps (that is also where
-  mismatched free bugs come from). Use the `_opts` variant to keep one allocator.
+  library's **default** allocator (`YYJSON_DEFAULT_ALC` — libc `malloc`/`free` unless
+  `YYJSON_CUSTOM_ALC` or `YYJSON_FREESTANDING` is defined). Under default libc settings `free()` is
+  the matching release; under `YYJSON_CUSTOM_ALC` call that custom allocator's `free` instead. With
+  a custom `yyjson_alc` for the document, use the `_opts` variant to keep one allocator.
 - `yyjson_write_file` / `yyjson_mut_write_file` / `yyjson_write_fp` allocate their temp buffer with
   the passed `alc`, free it before returning, and report failure via `bool` + `yyjson_write_err`
   (`YYJSON_WRITE_ERROR_MEMORY_ALLOCATION` vs. I/O codes). Nothing to clean up at the call site.
@@ -361,8 +369,9 @@ yyjson_alc MY_ALC = { my_malloc, my_realloc, my_free, my_ctx };
   past `max_parse_memory_bytes`, turning a hostile/large document into a clean
   `YYJSON_READ_ERROR_MEMORY_ALLOCATION` instead of unbounded memory growth — pair it with
   `max_document_bytes` / `max_string_bytes` checks on the input.
-- Allocation failures are recoverable, not fatal: every `yyjson_mut_*` creator returns `NULL` and
-  every `yyjson_mut_obj_add_*` / `arr_add_*` returns `false`. If unchecked, you silently lose a
+- Allocation failures are recoverable, not fatal: every `yyjson_mut_*` creator returns `NULL`,
+  scalar/string `yyjson_mut_obj_add_*` / `arr_add_*` helpers return `false`, and `_add_arr` /
+  `_add_obj` return `yyjson_mut_val *` (`NULL` on failure). If unchecked, you silently lose a
   field rather than crash — check them when the JSON is load-bearing.
 
 ### Thread safety
@@ -441,6 +450,7 @@ yyjson_mut_doc_free(doc);
 ```
 
 `yyjson_doc_mut_copy` deep-copies, so the mutable doc is independent of `idoc`'s memory (you may
-free `idoc` immediately). The plain `*_write` calls above use the libc allocator → `free()`; if
-the mutable doc was built with a custom `yyjson_alc`, use `yyjson_mut_write_opts(doc, flg, &alc, …)`
-and `alc.free(alc.ctx, json)` instead.
+free `idoc` immediately). The `yyjson_mut_write_file` call above frees its own temporary buffer
+internally (nothing to `free()`); pass `&alc` as its 4th argument for a custom allocator. Use
+`yyjson_mut_write_opts(doc, flg, &alc, …)` + `alc.free(alc.ctx, json)` only when you want the JSON
+string returned in memory.

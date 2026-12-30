@@ -118,7 +118,7 @@ Each run directory contains `run.json` (schema, command, git rev, GPU(s), tool v
 
 `benchmark_kernel_profile <backend> [--list] [--kernel NAME[,NAME...]] [--shape NAME] [--block N] [--iterations N] [--warmup N] [--batch N] [--debug-info] [--json PATH|-] [--stats-dir DIR] [--artifact-dir DIR] [--name-prefix P] [--profile-scope] [--frame-boundary] [--verify-only] [--device-index N]`.
 
-- Defaults: `--iterations 15 --warmup 3 --batch 0` (auto), `--name-prefix luisa_prof_`; `--list` prints `<kernel> <shape> <block>` without creating a device; `--kernel histogram` selects both histogram variants; `--verify-only` skips timing; `--debug-info` sets `ShaderOption::enable_debug_info`.
+- Defaults: `--iterations 15 --warmup 3 --batch 0` (auto), `--name-prefix luisa_prof_`; `--list` prints `<kernel> <shape> <block>` without creating a device; `--kernel histogram` selects both histogram variants; `--verify-only` disables `detailed_timing` (still runs 3 warmup + auto-batch timing loop, and suppresses capture scopes); `--debug-info` sets `ShaderOption::enable_debug_info`.
 - Corpus (`kernel shape block`): `elementwise 256 256`, `block_reduction 256 256`, `gemm_tile 16x16 256`, `warp_reduce 256 256`, `divergent 256 256`, `register_heavy 256 256`, `histogram_global 256 256`, `histogram_shared 256 256`, `image_2d 16x16 256`.
 - `--stats-dir DIR` writes `<DIR>/<kernel>.json` cost reports (init kernels excluded); `--artifact-dir DIR` sets `LUISA_SHADER_MANIFEST=<DIR>` and records `symbol`/`artifact_path`/`stats_path` in `--json`; `--profile-scope` brackets one steady-state dispatch with `DebugCaptureExt` (CUDA `cuProfilerStart/Stop`; DX PIX/RenderDoc scope; VK RenderDoc in-app frame or marker/frame-boundary scope); `--frame-boundary` arms a VK `VK_EXT_frame_boundary` submission. `--profile-scope`/`--frame-boundary` also set `LUISA_PROFILE_MARKERS=1` when unset so shader/PSO names exist for capture; plain runs leave markers off.
 
@@ -182,9 +182,9 @@ Writes `reports/rgp_<k>.json` (`capture_status: captured`, `.rgp` path/bytes, co
 `python scripts/profiling/dump_isa.py --manifest shaders.jsonl --kernel SELECTOR [--gpu NAME] [--arch ARCH] [--tool auto|nvdisasm|ptxas|spirv-dis|dxc|rga] [--run-dir DIR] [--json PATH] [--timeout SEC]`.
 Selects a manifest record by kernel/shader/symbol, then per backend:
 - **CUDA**: `.ptx` -> `ptxas -arch=<sm> -o <cubin>` -> `nvdisasm -g -c <cubin>` (plus `cuobjdump -sass` when available). Architecture resolution: `--arch` -> `--gpu` name map -> `nvidia-smi --query-gpu=compute_cap`; unresolved is exit `3`.
-- **Vulkan**: `.spv` -> `spirv-dis`; SPIR-V opcode histogram and `OpBranch*` count.
+- **Vulkan**: `.spv` -> `spirv-dis`; SPIR-V opcode histogram and branch count (`OpBranch`, `OpBranchConditional`, `OpSwitch`).
 - **DX12**: manifest `disassembly_path` (`.dump.ll`) when present, else `dxc -dumpbin <dxil>`; DXIL/LLVM opcode histogram and branches.
-- **AMD**: `--tool rga` or `--arch`/`--gpu` on AMD: best-effort `rga --offline --api auto --profile <target> --source <artifact> --output <dir>`; flags vary by RGA release, parsed with the SASS parser.
+- **AMD**: only when `--tool rga` is passed (plus `--arch gfxXXXX` or AMD `--gpu`): runs RGA 2.15 commands (`-s vk-spv-offline`/`vk-offline` for `.spv`, `-s dx12` for `.dxil`, `-c <target> --isa <stem>`; legacy `--offline --api auto --profile ... --source ... --output <stem>-legacy` only as last resort), parsed by `parse_amd_isa_text` (not the NVIDIA SASS parser).
 Writes raw disassembly under `<run>/artifacts/` (or alongside the manifest) and `reports/isa_<k>.json` (`--json` override) with `opcode_histogram`, `branches`, register/spill info, `raw_text_path`, tool, and artifact path; exit `2` missing tool, `3` input/compile/disassembly failure. Auto-invoked by `analyze_bottleneck.py` when a manifest exists but no ISA report does.
 
 ### 3.12 `analyze_bottleneck.py` (fusion)
@@ -235,7 +235,7 @@ if (ext != nullptr) {
 | `LUISA_PROFILE_MARKERS=0/1` | unset (off; zero-overhead regular path) | Gate PIX events, VK debug-utils labels/names, NVTX dispatch ranges. `1` enables for the process; an active capture scope forces them on. `benchmark_kernel_profile` sets `1` when `--profile-scope` or `--frame-boundary` is passed. |
 | `LUISA_VK_FRAME_BOUNDARY=1` | off | Request `VK_EXT_frame_boundary` + allow boundary-only submissions (only usable when a layer such as Nsight Graphics capture exposes the extension) |
 | `ShaderOption::name` | auto | Used for kernel label/symbol and manifest `shader_name`; pass `--name-prefix` to `benchmark_kernel_profile` |
-| `ShaderOption::stats_file_path` | unset | Cost-model report JSON (`static/dynamic cycles`, `peak_live_regs_32b`, `hw_isa`, `spill_bytes`, `theoretical_occupancy`) |
+| `ShaderOption::stats_file_path` | unset | Cost-model report JSON (`static/dynamic cycles`, `peak_live_regs_32b`, `hw_isa` with `spill_load_bytes`/`spill_store_bytes`, `theoretical_occupancy`) |
 | `LUISA_CUDA_EVENT_TRACE=<csv>` | unset | CUDA diagnostic per-launch CSV (`host_ns,gpu_ms,shader_name`) recorded with CUDA events and flushed on stream synchronize/destruction; keep unset for the zero-overhead launch fast path |
 | `LUISA_CORO_SHADER_MAP=1` | off | Names generated coroutine scheduler shaders for profiler/debug labels |
 | `LUISA_DUMP_DXIL=1`, `LUISA_DUMP_PTX=1` | off | Backend-specific extra raw DXIL/PTX dumps (compilation debugging); `LUISA_DUMP_SOURCE` remains the main manifest/source switch |
@@ -295,7 +295,7 @@ the shader label. `ast_kernel_name` is empty for unnamed DSL lambdas; match on
 ## 6. Reading assembly and hardware counters
 
 - **NVIDIA**: `ncu --import <report>.ncu-repz --page raw --csv` yields one
-  header/units/value table per launch (note `.ncu-repz` on 2026.4); the
+  table with a header row, a units row, and one value row per profiled launch (note `.ncu-repz` on 2026.4); the
   normalized report keeps `sol_sm_pct` (`sm__throughput.avg...`),
   `sol_memory_pct` (`gpu__compute_memory_throughput.avg...`), `occupancy_pct`
   (`sm__warps_active.avg.pct_of_peak_sustained_active`),
@@ -317,7 +317,8 @@ the shader label. `ast_kernel_name` is empty for unnamed DSL lambdas; match on
   ISA text. Treat all AMD numbers as provisional until the AMD gate is run.
 - Repo-measured priors live in `.agents/skills/lc_optimize/SKILL.md` §5.7; the
   cost model (`ShaderOption::stats_file_path`) reports `static_alu_cycles`,
-  `dynamic_alu_cycles`, `peak_live_regs_32b`, `hw_isa.spill_bytes`,
+  `dynamic_alu_cycles`, `peak_live_regs_32b`, `hw_isa.spill_load_bytes` /
+  `hw_isa.spill_store_bytes` (Python `extract_cost_metrics` synthesizes their sum as `spill_bytes`),
   `theoretical_occupancy` and fuses into `analyze_bottleneck.py`.
 
 ## 7. Cost model analyzer usage
@@ -328,7 +329,7 @@ The shader cost model is a read-only/offline analyzer (no GPU capture required f
 
 - **Runtime C++ API**: pass `ShaderOption{.name = "my_kernel", .stats_file_path = "out/my_kernel_stats.json"}` to `device.compile(kernel, option)`. `stats_file_path` is excluded from `luisa::hash<ShaderOption>` and forces `dx`/`vk`/`cuda` to bypass shader-cache reads so warm caches still emit fresh reports without changing emitted binaries. When using `compile_only = true` on `dx`/`vk`, set a non-empty `option.name`.
 - **Benchmark harness**: `benchmark_kernel_profile <backend> ... --stats-dir <run>/stats --artifact-dir <run>/artifacts` sets `stats_file_path = <stats-dir>/<kernel>.json` for each non-init shader (init kernels excluded). `run_bench.py` and every capture wrapper wire `<run>/stats`, `<run>/artifacts`, and `benchmark.json` automatically. The harness embeds `stats_path`, `symbol`, `artifact_path` in `benchmark.json`.
-- **Report schema** (`KernelStatsReport`, `schema_version` 1): `kernel_name`, `kernel_hash`, `block_size`, `backend`, `target_desc`, `enable_fast_math`, `enable_debug_info`, `profile`, `stages[]` (`stage`, `total_instructions`, `total_basic_blocks`, `binary_bytes`, `alu` static/dynamic/uniform/divergent/critical-path cycles + op breakdown, `mem_ctrl`, `pressure`, `defects`, `hot_loops`, `bound_regime`), `pass_trace[]` (`pass_name`, `elapsed_ms`, delta static/dynamic ALU cycles, delta peak live regs, delta local alloca ops), and `hw_isa` (`available`, `source`, physical VGPR/SGPR, stack/spill bytes, occupancy, ISA instruction counts). `hw_isa.available=false` or zero fields mean "not measured" — never report them as measured zeros.
+- **Report schema** (`KernelStatsReport`, `schema_version` 2): `kernel_name`, `kernel_hash`, `kernel_hash_hex`, `route`, `block_size`, `backend`, `target_desc`, `enable_fast_math`, `enable_debug_info`, `profile`, `stages[]` (`stage`, `total_instructions`, `total_basic_blocks`, `binary_bytes`, `alu` static/dynamic/uniform/divergent/critical-path cycles + op breakdown, `mem_ctrl`, `pressure`, `defects`, `hot_loops`, `bound_regime`), `pass_trace[]` (`pass_name`, `elapsed_ms`, delta static/dynamic ALU cycles, delta peak live regs, delta local alloca ops), and `hw_isa` (`available`, `source`, physical VGPR/SGPR, stack/spill bytes, occupancy, ISA instruction counts). `hw_isa.available=false` or zero fields mean "not measured" — never report them as measured zeros.
 
 ### 7.2 Direct XIR analyzer (`analyze_xir_module_cost`)
 
@@ -372,13 +373,13 @@ It appears as `metrics.cost` in `reports/bottleneck.json` and as the "Cost-model
 
 | Hypothesis | Confirming evidence | Next experiment |
 |---|---|---|
-| memory-bound | `sol_memory_pct` ≥ 55 and > SOL SM; long-scoreboard high; high DRAM bytes | reduce traffic / coalescing; `--block 128/256`; `lc_optimize` §5.1 |
+| memory-bound | `sol_memory_pct` ≥ 55 and > SOL SM; long-scoreboard high; high DRAM bytes | reduce traffic / coalescing; sweep blocks with `test_block_size_bench`; `lc_optimize` §5.1 |
 | compute-bound | `sol_sm_pct` ≥ 55 and > SOL memory; `math_pipe_throttle` | inspect dominant SASS/SPIR-V opcodes; `--debug-info`; `lc_optimize` §5 compute |
-| latency-occupancy-bound | occupancy < 40%, latency stalls, high regs/shared | lower registers/shared or `--block 64/128/256`; occupancy formula |
-| divergence | `branch_resolving`/`no_instructions` stalls, high ISA branch ratio | compare divergent archetype; tune `--block` |
+| latency-occupancy-bound | occupancy < 40%, latency stalls, high regs/shared | lower registers/shared or sweep blocks with `test_block_size_bench` (`--block` on `benchmark_kernel_profile` only filters corpus variants, all 256 today); occupancy formula |
+| divergence | `branch_resolving`/`no_instructions` stalls, high ISA branch ratio | compare divergent archetype; sweep blocks with `test_block_size_bench` |
 | barrier/sync | `barrier`/`membar` stalls ≥ 10% | reduce barriers, tune occupancy; `lc_optimize` §5.3 |
-| register spills | ISA `STL`/`LDL` or `spill_bytes` > 0 | shrink live ranges/unroll; `--block 128/256` |
-| launch overhead | nsys launch gap median comparable to kernel mean | increase `--batch`/`--iterations` or batch dispatches |
+| register spills | ISA `STL`/`LDL` or `spill_bytes` > 0 | shrink live ranges/unroll; sweep blocks with `test_block_size_bench` |
+| launch overhead | nsys launch gap median comparable to kernel mean | increase `--batch` (not `--iterations`) or batch dispatches |
 
 `analyze_bottleneck.py` always emits at least one ranked hypothesis with
 evidence; when ncu is absent it lists `ncu report absent (offline-only
@@ -441,16 +442,16 @@ The scripts need RenderDoc installed (`renderdoccmd.exe`), Python 3.8+ stdlib on
 python scripts/profiling/capture_renderdoc.py --backend vk --kernel divergent --scope
 python scripts/profiling/capture_renderdoc.py --backend dx --kernel divergent --scope
 
-# Manual/windowed capture through renderdoccmd
+# Manual/windowed capture through renderdoccmd (example path for default xmake; CMake uses <build>/bin[/Release])
 "C:/Program Files/RenderDoc/renderdoccmd.exe" capture -c captures/cap -w \
-    build/bin/example_path_tracing.exe dx
+    bin/release/test_path_tracing.exe dx
 ```
 
 - Register the Vulkan layer once per machine (admin): `renderdoccmd vulkanlayer --register --system`.
 - Compute-only binaries have no `vkQueuePresentKHR`/swapchain frame. `capture_renderdoc.py`/`benchmark_kernel_profile --profile-scope` use `DebugCaptureExt` (RenderDoc in-app `StartFrameCapture`/`EndFrameCapture`) so headless captures work for both `vk` and `dx`; `--frame-boundary` is the alternative Vulkan headless delimiter when a capture layer exposes `VK_EXT_frame_boundary`.
 - `--scope` (default in `capture_renderdoc.py`) passes `--profile-scope` to the harness; `--capture-template`/RENDERDOC_DIR control the output path. Menu-driven/UI capture of a windowed target still requires a present frame; `--offline`/`--compare` headsless examples produce no window.
 - Prefer the **`dx` backend for D3D12 resource names**: `Resource::set_name(...)` forwards to `ID3D12Resource::SetName` and shader labels name the PSO (`ComputeShader::set_label`), so names appear in the UI and `named_resources`. The Vulkan backend now also names shader modules/pipelines and emits `VK_EXT_debug_utils` dispatch labels (`<capture label>:<shader name>`), exposed in `rdc_report.py --json` as `debug_labels` / `vulkan_object_names` / `kernel_labels`.
-- Name your own resources before capturing (`resource.set_name("SceneColor")`); kernel names come free from `ShaderOption::name` (`luisa_prof_<kernel>_<shape>` or `luisa_kernel_...` on CUDA), and `LUISA_CORO_SHADER_MAP=1` names coro scheduler shaders. `LUISA_DUMP_SOURCE=1` / `LUISA_SHADER_MANIFEST=<dir>` dumps generated artifacts + `shaders.jsonl` so disassembly can be mapped back to it.
+- Name your own resources before capturing (`resource.set_name("SceneColor")`); kernel names come free from `ShaderOption::name` (`luisa_prof_<kernel>_<shape>` or `luisa_kernel_...` on CUDA), and `LUISA_CORO_SHADER_MAP=1` names coro scheduler shaders. `LUISA_DUMP_SOURCE=<dir>` / `LUISA_SHADER_MANIFEST=<dir>` dumps generated artifacts + `shaders.jsonl` so disassembly can be mapped back to it (`LUISA_DUMP_SOURCE=1` alone does **not** create `shaders.jsonl`).
 - Enable API validation in capture options when you suspect invalid use (D3D12 SDK layers ship in `build/bin`), then read RenderDoc's Debug Messages.
 
 ### 10.3 Headless triage with the scripts

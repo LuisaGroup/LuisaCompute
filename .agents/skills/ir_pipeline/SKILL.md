@@ -39,10 +39,11 @@ Treat these files as the source of truth:
   LLVM 14 bitcode downgrade, including explicit macOS/iOS AIR targets.
 - `src/backends/metal4/metal_metallib.cpp` for target-specific metallib
   container headers and validation.
-- `src/tests/ios/metal4_ios_path_tracing_aot.cpp`,
-  `src/tests/ios/metal4_device_conformance.cpp`, and
-  `examples/ios/metal4_path_tracing/` for the host-AOT oracle, shared
-  conformance workload, and runtime-linked on-device XIR/LLVM/AIR probe.
+- `LuisaComputeGallery/tests/ios/metal4_ios_path_tracing_aot.cpp`,
+  `LuisaComputeGallery/tests/ios/metal4_device_conformance.cpp`, and
+  `LuisaComputeGallery/src/ios/metal4_path_tracing/` (external Gallery repo)
+  for the host-AOT oracle, shared conformance workload, and runtime-linked
+  on-device XIR/LLVM/AIR probe.
 - `src/backends/common/spirv/spirv_codegen/utils.cpp` and
   `src/coro/coro_compile.cpp` for the other assemblers of the same shared XIR
   passes, so a pass-order change is not judged against Metal4 alone.
@@ -97,8 +98,10 @@ Interpret `SimpleLoopInst` as an unconditional loop with a body backedge and
 explicit `break` exit. It has no condition and is not a do-while construct.
 
 `destructure_cfg` lowers `IfInst`, `SwitchInst`, `LoopInst`, `SimpleLoopInst`,
-`BreakInst`, and `ContinueInst` (`DestructureCFGInfo::destructured_switch_count`
-tracks the switch count). `SwitchInst` becomes the native raw-CFG
+`BreakInst`, and `ContinueInst`, and converts task control flow
+(`AwaitInst`/`AsyncInst` → `SpawnInst`/`JoinInst`, tracked in
+`DestructureCFGInfo::destructured_await_count`;
+`DestructureCFGInfo::destructured_switch_count` tracks the switch count). `SwitchInst` becomes the native raw-CFG
 `IndexedBranchInst`, preserving selector, case labels, case targets, and
 default target; `restructure_cfg` converts it back. The pass still deliberately
 preserves ray-query, autodiff-scope, and outline constructs, so use
@@ -125,13 +128,7 @@ pipeline.add("destructure-cfg", [](xir::Module *module,
             "CFG destructuring failed (errors={}, leaked_blocks={}).",
             info.error_count, info.leaked_block_count);
     }
-    return info.destructured_if_count != 0u ||
-           info.destructured_switch_count != 0u ||
-           info.destructured_loop_count != 0u ||
-           info.destructured_simple_loop_count != 0u ||
-           info.destructured_break_count != 0u ||
-           info.destructured_continue_count != 0u ||
-           info.destructured_early_return_count != 0u;
+    return info.changed();
 });
 auto stats = pipeline.run(module);
 stats.log("backend lowering");
@@ -144,8 +141,9 @@ Available shared factory entry points in `pass_pipeline.h` are:
 - `create_ssa_optimization_pipeline`
 - `create_post_restructure_cleanup_pipeline`
 
-All take an `OptimizationPipelineOptions` (currently only
-`enable_fast_math`). Other assemblies live with their consumers, for example
+All take an `OptimizationPipelineOptions` (`include/luisa/xir/passes/pass_pipeline.h`,
+~28 flags including `enable_fast_math`, `enable_loop_rotation`,
+`enable_loop_unswitch`, `enable_loop_unroll`, `enable_loop_vectorization`, etc.). Other assemblies live with their consumers, for example
 `spirv::create_spirv_codegen_post_restructure_pipeline` in
 `src/backends/common/spirv/spirv_codegen/utils.h` and the coroutine pipelines in
 `src/coro/coro_compile.cpp`.
@@ -172,9 +170,11 @@ Apply these constraints when they match the selected passes:
    `InlineOptions{.preserve_invocation_convergence = true}`: a multi-block
    callee that can exit early is then kept as a call instead of being cloned
    into a caller that (directly or transitively through another callee) executes
-   a subgroup collective (`WARP_*`), workgroup/split barrier (`SYNCHRONIZE_BLOCK`,
-   `SPLIT_BARRIER_ARRIVE`, `SPLIT_BARRIER_WAIT`), quad derivative
-   (`RASTER_QUAD_DDX`/`DDY`), or `SHADER_EXECUTION_REORDER`.
+   a subgroup collective (`WARP_*`), workgroup/subgroup/split barrier
+   (`SYNCHRONIZE_BLOCK`, `SYNCHRONIZE_SUBGROUP`, `SPLIT_BARRIER_ARRIVE`,
+   `SPLIT_BARRIER_WAIT`, `SET_MAX_NREG`), quad op/derivative (`QUAD_*`,
+   `RASTER_QUAD_DDX`/`DDY`), implicit-LOD texture sample in a fragment chain, or
+   `SHADER_EXECUTION_REORDER`.
    Cloning would turn the caller's continuation into per-invocation control
    flow, which `restructure_cfg` can only rebuild as a guarded region, so the
    convergent operation would run with a partially active scope. Both
@@ -205,6 +205,7 @@ outline_ray_query_pipelines (only when ShaderOption::enable_ray_query_pipeline
 -> lower_ray_query_to_loop (checked)
 -> destructure_cfg (checked)
 -> inline_all (immediately adjacent; autodiff scopes allowed)
+-> deduplicate-ray-query-handlers
 -> post-inline cleanup (one fixed-point iteration)
 -> simplify_cfg
 -> reg2mem
@@ -222,7 +223,8 @@ outline_ray_query_pipelines (same optional gate)
 -> lower_ray_query_to_loop (checked)
 -> destructure_cfg (checked)
 -> inline_all (immediately adjacent)
--> hoist_allocas_after_inlining
+-> deduplicate-ray-query-handlers
+-> hoist_allocas_after_inlining (registered as "hoist-allocas-after-inline")
 -> mem2reg
 -> SSA optimization
 -> unused_callable_removal
@@ -246,7 +248,7 @@ unsupported structured or cross-call form. `outline_ray_query_pipelines`
 (`lower_ray_query_to_pipeline`) is the optional alternative destination for
 eligible triangle-only loops; it runs before loop lowering, and a module that
 still needs stateful traversal is left intact and reported through
-`retained_non_triangle_ray_query_module`.
+`retained_ray_query_loop` (via `PassReport` and `LowerRayQueryToPipelineOptions::skipped_loop_count`, using `loop_filter = metal_ray_query_loop_supported`).
 
 For the AIR-facing pipeline, ABI, and fail-closed contract, read
 [AIR_INTRINSICS_AND_TRANSLATION.md](../../../src/backends/metal4/llvm_codegen/AIR_INTRINSICS_AND_TRANSLATION.md).
@@ -256,7 +258,8 @@ For the AIR-facing pipeline, ABI, and fail-closed contract, read
 Preserve these ABI rules when changing lowering or adding types:
 
 - Keep separate register and memory forms. SSA vectors use LLVM vectors;
-  memory vectors use padded arrays with `align(N, 2)` elements. Structures use
+  memory vectors also use native LLVM vectors except bool vectors, which use
+  byte-aligned `i1` arrays with `align(N, 2)` elements so lanes are not bit-packed. Structures use
   explicit gaps and Luisa member offsets rather than LLVM's default aggregate
   layout.
 - Reject `double`, float8, `int4`, and `fp4_e2m1` explicitly at Metal4 AIR
@@ -452,10 +455,12 @@ Preserve these ABI rules when changing lowering or adding types:
   buffer via `MTL4::CommandBufferOptions`; keep direct/indirect format tables
   deterministic and normalize bool markers in the log callback.
 - Keep one immutable `MTL4::CommandBufferOptions` with that log state per
-  stream and create a fresh command buffer for each submission. Pool only
-  command allocators, reset them from commit feedback after GPU completion,
-  and cap the pool. Argument tables and residency sets remain submission-
-  owned. Never reset or recycle an allocator while any command encoded from it
+  stream and create a fresh command buffer for each submission. Pool bounded
+  `CommandAllocatorBundle`s (`MTL4::CommandAllocator` + small argument table up
+  to 16 buffer / 4 texture slots, `metal_stream.h:33-39`), reset allocators and
+  recycle bundles from commit feedback after GPU completion, and cap the pool.
+  Argument tables exceeding pool slot limits are per-submission and callback-
+  released, as are submission residency sets. Never reset or recycle an allocator while any command encoded from it
   is in flight, and do not pool command buffers without separate lifetime and
   numerical-correctness proof.
 - Verify final XIR with reachable-block ownership required both at the end of
@@ -541,12 +546,12 @@ image-correctness claims,
 use the deterministic offline cutout seed and compare Metal4 AIR against the
 separate same-build legacy `metal` MSL backend.
 
-Use `test_metal4_device_conformance` as the shared macOS/iOS closure workload.
-It must execute the exact Metal LogState message, bindless update/read,
-GPU-authored MTL4 indirect dispatch, D32 vertex/fragment draw, guarded
-Mesh/TLAS build, closest/any-hit tracing, shader execution reordering, and RTX
-Cornell path trace. Keep the workload implementation in
-`src/tests/ios/metal4_device_conformance.{h,cpp}`, the single source that both
+Use `test_metal4_device_conformance` (requires `-DLUISA_METAL4_IOS_HARNESS_DIR=<gallery>/tests/ios`)
+as the shared macOS/iOS closure workload. It must execute the exact Metal
+LogState message, bindless update/read, GPU-authored MTL4 indirect dispatch, D32
+vertex/fragment draw, guarded Mesh/TLAS build, closest/any-hit tracing, and RTX
+Cornell path trace (it does not execute SER). Keep the workload implementation in
+`LuisaComputeGallery/tests/ios/metal4_device_conformance.{h,cpp}`, the single source that both
 the host CTest target and the signed iOS application compile, so they cannot
 silently diverge. Validate both the exact scalar/checksum results and the final image;
 compilation alone is not a pass.
@@ -577,12 +582,14 @@ At the time of this skill update:
 - `outline` reports unsupported outline instructions without outlining
   (`OutlineInfo::unsupported_outline_count`; "outlining is not implemented. IR
   was left unchanged.").
-- `loop_rotation`, `loop_fusion`, `loop_vectorization`, and `loop_unswitch` are
-  real unstructured-CFG-only transforms: a function that still contains
-  structured control flow is rejected without mutation through each pass's
-  `structured_cfg_error_count`. They are deliberately left out of the shared
-  factory pipelines (see the comments in `pass_pipeline.cpp`) rather than being
-  placeholders. There is no `loop_unroll` pass any more.
+- `loop_rotation`, `loop_fusion`, `loop_vectorization`, `loop_unswitch`, and
+  `loop_unroll` are real unstructured-CFG-only transforms: a function that still
+  contains structured control flow is rejected without mutation through each
+  pass's `structured_cfg_error_count`. Only `loop_fusion` is excluded from the
+  shared factory pipelines in `pass_pipeline.cpp`: `loop_rotation`,
+  `loop_unswitch`, and `loop_unroll` are enabled by default on the
+  `!target_has_downstream_llvm_opt` path of `create_ssa_optimization_pipeline`,
+  and `loop_vectorization` is opt-in there via `enable_loop_vectorization`.
 - SLP vectorization performs real transformations.
 
 Recheck the public header and implementation before relying on any status in
@@ -628,23 +635,21 @@ cmake --build cmake-build-metal4-air --target test_indirect -j 8
 cmake-build-metal4-air/bin/test_indirect metal4
 cmake --build cmake-build-metal4-air --target test_metal4_raster_stencil -j 8
 ctest --test-dir cmake-build-metal4-air -R '^test_metal4_raster_stencil(_validation)?$' --output-on-failure
-cmake --build cmake-build-metal4-air --target luisa-metal4-ios-path-tracer-aot -j 8
-ctest --test-dir cmake-build-metal4-air -R '^test_metal4_ios_air_aot_codegen$' --output-on-failure
-cmake --build cmake-build-metal4-air --target test_metal4_device_conformance -j 8
-ctest --test-dir cmake-build-metal4-air -R '^test_metal4_device_conformance$' --output-on-failure -V
-LUISA_ENABLE_VALIDATION=1 MTL_DEBUG_LAYER=1 \
-  ctest --test-dir cmake-build-metal4-air -R '^test_metal4_device_conformance$' --output-on-failure -V
+# Gallery-side / external harness (requires LUISA_METAL4_IOS_HARNESS_DIR=<gallery>/tests/ios for test_metal4_device_conformance):
+# cmake --build cmake-build-metal4-air --target test_metal4_device_conformance -j 8
+# ctest --test-dir cmake-build-metal4-air -R '^test_metal4_device_conformance$' --output-on-failure -V
+# LUISA_ENABLE_VALIDATION=1 MTL_DEBUG_LAYER=1 \
+#   ctest --test-dir cmake-build-metal4-air -R '^test_metal4_device_conformance$' --output-on-failure -V
 cmake --build cmake-build-metal4-air --target test_texture_compress -j 8
 cmake-build-metal4-air/bin/test_texture_compress metal4
 LUISA_ENABLE_VALIDATION=1 MTL_DEBUG_LAYER=1 \
   ctest --test-dir cmake-build-metal4-air -L integration_metal4 --output-on-failure -j 1
 ~~~
 
-For physical-device iOS validation, configure the project with the Xcode
-generator, `iphoneos`, LLVM 22 iOS static libraries, Metal4 enabled, and the
-signing team, then build the
-`luisa-metal4-ios-device-air-path-tracer` application target. Verify the final
-link contains `libluisa-backend-metal4.a` and the static create/destroy symbols,
+For physical-device iOS validation, use `LuisaComputeGallery` (which hosts
+`luisa-metal4-ios-device-air-path-tracer`; in-repo CMake only builds the
+static-link smoke tests under `LUISA_COMPUTE_BUILD_IOS_LINK_TESTS=ON`). Verify
+the final link contains `libluisa-backend-metal4.a` and the static create/destroy symbols,
 then sign, install, and launch it. Retrieve both PNG and JSON. A successful
 build or launch alone is insufficient: require metadata identifying the
 on-device XIR/LLVM/AIR plus `DeviceInterface` path, the exact

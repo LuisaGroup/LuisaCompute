@@ -5,9 +5,9 @@ description: XMake 3.1.2 CLI, Lua APIs, and LuisaCompute build configuration; us
 
 # XMake Build System
 
-> Documentation baseline: the English reference in `D:\xmake-docs\docs`, synchronized through XMake 3.1.2. For API details, read the file named in the appended [XMake API Reference](#xmake-api-reference-xmake-312); use `D:\xmake` source or `xmake <command> -h` only to resolve version/source drift.
+> Documentation baseline: the English reference for XMake 3.1.2 (note: `D:\xmake-docs\docs` and `D:\xmake` do not exist on this machine; installed XMake is under `C:\dev\xmake`, or locate via `xmake.programdir()`). Use `xmake.programdir()` sources or `xmake <command> -h` to resolve version/source drift.
 
-Primary build system. Requires XMake 3.0.6+ (`set_xmakever("3.0.6")` in root `xmake.lua`). Optional: CUDA Toolkit, LLVM 22 (`--lc_llvm_path=`, used by `lc_enable_clangcxx`/`lc_tvm_llvm`), and Embree (`--lc_embree_path=`). The DX/VK shader-compiler SDKs are downloaded automatically into `SDKs/` by the `lc_backend_sdk` target (`scripts/find_sdk.lua`; override the directory with `--lc_sdk_dir=`, an empty string disables installation).
+Primary build system. Requires XMake 3.0.6+ (`set_xmakever("3.0.6")` in root `xmake.lua`). Optional: CUDA Toolkit, LLVM 22 (`--lc_llvm_path=`, used by `lc_enable_clangcxx`/`lc_tvm_llvm`), and Embree (`--lc_embree_path=`). In legacy non-XIR builds (`--lc_enable_xir=n`), DX/VK DXC runtime SDKs are downloaded automatically into `SDKs/` by the `lc_backend_sdk` target (`scripts/find_sdk.lua`; override with `--lc_sdk_dir=`, empty disables). Default strict-XIR builds (`lc_enable_xir=true`) fetch no SDKs.
 
 ## Quick Start
 
@@ -40,7 +40,7 @@ xmake project -k compile_commands --lsp=clangd .vscode
 
 ### Project Options
 
-Every option is declared as `option("lc_*")` in root `xmake.lua` — including the internal `lc_scripts_path` and `lc_ext_path` (defaults below are the `{default = ...}` values there); `scripts/xmake_func.lua` adds the underscore-prefixed `_lc_check_env`, `_lc_bin_dir` and `_lc_enable_py` options. There are no other valid option names — pass them as `--lc_name=value`.
+Every option is declared as `option("lc_*")` in root `xmake.lua` — including the auto-set internal path options `lc_scripts_path` and `lc_ext_path` (defaults below are the `{default = ...}` values there); `scripts/xmake_func.lua` adds the underscore-prefixed `_lc_check_env`, `_lc_bin_dir` and `_lc_enable_py` options. Pass them as `--lc_name=value`.
 
 | Option | Default | Meaning |
 |---|---|---|
@@ -51,7 +51,7 @@ Every option is declared as `option("lc_*")` in root `xmake.lua` — including t
 | `lc_vk_backend_use_ast_llvm_spirv` | false | experimental AST→LLVM→SPIR-V route; requires `lc_llvm_path`, mutually exclusive with the row above |
 | `lc_vk_backend_enable_dxc_compatibility` | false | legacy runtime DXC/HLSL compatibility route for Vulkan shader features the native codegen cannot express; an XIR build force-disables it (no `lc-hlsl-codegen` dependency, no DXC runtime next to the binary), while a non-XIR Vulkan build force-enables it as the only codegen route |
 | `lc_vk_min_api_version` | `"auto"` | Vulkan API floor for device negotiation (`auto`, `1.2`, `1.3`) |
-| `lc_vk_bindless_heap_capacity` | 262144 | requested update-after-bind heap capacity (0 disables bindless) |
+| `lc_vk_bindless_heap_capacity` | 262144 | requested update-after-bind heap capacity (only positive values emit `LC_VK_BINDLESS_HEAP_CAPACITY`; `0` omits it and falls back to `262144`) |
 | `lc_cuda_ext_lcub` | false | CUDA CUB extension (`lc-compute-cuda-ext-lcub`), off by default due to compile time |
 | `lc_dx_cuda_interop`, `lc_vk_cuda_interop` | false | auto-enabled when both sides of the interop are enabled |
 | `lc_enable_dxil_builder` | false | lightweight cross-platform DXIL builder (`src/ext/dxil_builder`: vendored DXC/LLVM 3.7 subset + C++20 `luisa::dxil::Builder` facade); works on Windows and Linux, unlike `lc_dx_backend`; force-enabled on Windows when `lc_dx_backend` + `lc_enable_xir` are both on |
@@ -63,7 +63,8 @@ Every option is declared as `option("lc_*")` in root `xmake.lua` — including t
 | `lc_enable_mimalloc` | true | switches bundled EASTL (and SPIRV-Tools) onto the mimalloc override (`src/ext/xmake.lua`) |
 | `lc_enable_custom_malloc` | false | custom allocator instead of the system allocator |
 | `lc_external_marl` | false | external marl instead of the bundled `src/ext/marl` |
-| `lc_use_lto` | false | declared in `xmake.lua`, but `lc_basic_settings` reads the **`lto`** key (`_get_or("lto")` → `lc_lto`), so `--lc_use_lto=true` alone changes nothing; set LTO per target with `_config_project({lto = true})`, which applies the `build.optimization.lto` policy |
+| `lc_use_lto` | false | declared in `xmake.lua`, but `lc_basic_settings` reads the **`lto`** key (`_get_or("lto")` → `lc_lto`), so `--lc_use_lto=true` alone changes nothing; set LTO per target with `_config_project({lto = true, toolchain = "<name>"})` (requires a non-empty `toolchain` string to avoid `toolchain:find` crashing on `false` at `scripts/xmake_func.lua:492`), or call `set_policy("build.optimization.lto", true)` |
+| `lc_enable_tracy` | false | host profiling via Tracy; defines `LUISA_ENABLE_TRACY=1` on `lc-core` and builds `luisa-tracy` (`xmake.lua:123`, `src/core/xmake.lua:62`) |
 | `lc_rtti`, `lc_safe_mode` | false | RTTI (off: `-fno-rtti` / `/GR-`), runtime safe mode |
 | `lc_cxx_standard`, `lc_c_standard` | `'cxx20'`, `'clatest'` | language standards applied by `lc_basic_settings` |
 | `lc_bin_dir` | `"bin"` | output directory root; the mode is appended (`bin/debug`) |
@@ -77,7 +78,7 @@ Every option is declared as `option("lc_*")` in root `xmake.lua` — including t
 | `lc_disable_win_message_box` | true | defines `LUISA_DISABLE_WIN_MESSAGE_BOX` publicly on `lc-core` (Windows, all modes) and forces consumers to retain `luisa-core` via `/INCLUDE:luisa_platform_disable_message_box_anchor`; installs early CRT/abort/invalid-parameter/WER dialog suppression in `luisa::platform::disable_message_box()` (`src/core/platform.cpp`), routing diagnostics to stderr |
 | `lc_tile_tirx_bridge`, `lc_tvm_stack`, `lc_tvm_llvm` | false | TileIR→TVM TIRx bridge, bundled TVM stack, TVM LLVM codegen |
 
-`scripts/options.lua` holds the per-machine defaults: it assigns `lc_options = { toolchain = "...", lc_<name> = <value>, ... }` and root `xmake.lua` applies each entry with `set_config(k, v)` before the targets are loaded, so command-line `--lc_*=` values win over the file. Generate a starter file with `xmake lua scripts/write_options.lua`.
+`scripts/options.lua` holds the per-machine defaults: it assigns `lc_options = { toolchain = "...", lc_<name> = <value>, ... }` and root `xmake.lua` applies each entry with `set_config(k, v)` before the targets are loaded, so command-line `--lc_*=` values win over the file. Generate a starter file with `xmake lua scripts/write_options.lua [key=value ...]` (WARNING: overwrites gitignored `scripts/options.lua` in place — back it up first; pass `key=value` **without** leading `--`, otherwise `--key = value` is written as a Lua comment and silently ignored).
 
 ### Internal options and target names
 
@@ -168,7 +169,7 @@ A bare policy name enables it, `name:n` disables it, and `name:value` sets a val
 - An "incremental" build that insists on recompiling or relinking: turn on the dependency diagnosis with `xmake f --lc_check_build_deps=y -y` and build with `-v`; every object/link xmake considers out of date is then printed as `[check_build_deps]: file <dep> is changed, mtime: ..., lastmtime: ...` (or `value X != Y at index N` for a flag change). The option only adds console output and is not part of any command line, so toggling it never rebuilds anything; turn it off with `--lc_check_build_deps=n`.
 - `xmake` runs the config action on every build (`task.run("config")` in the build action) and `xmake run` clears/reloads the config first, so anything hooked into `on_config()` must be idempotent: `target:add("files"/"defines"/"links", ...)` *appends*, so adding the same entries on each pass changes the compile/link command lines and makes xmake rebuild targets whose files did not change (keep such file selection in the description scope, like `src/ext/reproc/xmake.lua` and the other `src/ext/*` targets do).
 - Link ordering vs. `add_deps(..., {links = false})`: xmake skips ordering the dependent's link stage after the dependency's for such deps (`_add_targetjobs_plain_orders()`), while `get_linkdepfiles()` still tracks every *transitive static* dep. Binaries that reach the backends through the phony `lc-backends-dummy` hub therefore linked before `luisa-shader-abi.lib`/`luisa-spirv.lib`/... were re-archived, and the *next* `xmake` relinked every binary in the tree (423 targets, `[check_build_deps]: file bin\release\luisa-shader-abi.lib is changed`) although nothing had changed. Keep `links` at its default (`true`) on the `lc-backends-dummy` edges: a phony target has no targetfile, so it adds nothing to the link line while preserving the ordering.
-- Entering one checkout through different path spellings (junction, symlink, subst drive, or its real path) must not change compiler/linker dependency values. Keep project-owned include paths, generated-source dependency lists and internal path options project-relative; `path.normalize()` alone does not resolve reparse points and `os.readlink()` does not handle every Windows junction chain. XMake's MSVC PCH path handling also needs the local fix in `D:\xmake\modules\core\tools\cl.lua` (PCH basename + relative include directory, rather than `path.absolute()`) and `D:\xmake\modules\private\action\build\pcheader.lua` (wrapper include relative to the wrapper). Without that XMake-side fix, project-relative include dirs still leave PCH wrappers/flags path-sensitive.
+- Entering one checkout through different path spellings (junction, symlink, subst drive, or its real path) must not change compiler/linker dependency values. Keep project-owned include paths, generated-source dependency lists and internal path options project-relative; `path.normalize()` alone does not resolve reparse points and `os.readlink()` does not handle every Windows junction chain. Note: installed `C:\dev\xmake`'s `cl.lua` / `pcheader.lua` still use `path.absolute(pcheaderfile)`, so MSVC PCH wrappers/flags remain path-sensitive without a local patch.
 - PCH error like `has been modified since the precompiled header` / `redefinition of ...`: use `xmake build -r <target>` to rebuild; if stale compiler-cache output is involved, reconfigure with `xmake f --ccache=n -c`. XMake 3.1.2 also fixes clang-cl PCH dependency tracking and disables compiler caching while creating MSVC PCH artifacts. PCH is emitted by `lc_set_pcxxheader()` only while `lc_enable_pch` is on.
 - The root project sets `check.auto_ignore_flags=false`, so unsupported flags are errors rather than being silently discarded. Use a valid tool filter or fix the flag; do not add `{force=true}` unless bypassing detection is intentional.
 - `build.ccache` controls XMake's compiler cache (`xmake f --ccache=n` disables it). In release/releasedbg, `build.release.strip` defaults on and may strip symbols unless `set_strip()` was explicit; disable it with `set_policy("build.release.strip", false)` when needed. With clang-cl, LTO selects `lld-link`; `clang-cl[llvm]` explicitly selects the full LLVM toolset.
@@ -557,7 +558,9 @@ on_load(function(target)
 end)
 ```
 
-### Standalone Condition Functions (usable in any scope)
+### Description-Scope Condition Functions (plus `core/sandbox/modules` globals)
+
+Note: `is_os`, `is_kind`, and `is_cross` are **description-scope only** (`nil` inside `on_load`/hooks; use `target:is_plat(...)`, `target:is_static()`/`target:kind()`, `target:is_cross()` there), and bare `is_subarch` is `nil` everywhere (use `os.is_subarch`).
 
 ```lua
 if is_plat("windows") then ... end    -- Current target platform
@@ -807,7 +810,7 @@ test_proj("test_bar", "tests/test_bar.cpp", function()
 end)
 ```
 
-The real helper is `local function test_proj(name, source, gui_dep, callable, kind, cxx_standard)` in `src/tests/xmake.lua`; it always adds `lc-runtime`, `lc-dsl`, `lc-vstl`, `stb-image` and `lc-backends-dummy` (with `{inherit = false, links = false}`), calls `_config_project({...})` for the mode/standard settings, and skips the target when `gui_dep` is set but `lc_enable_gui` is off. Test target names are `test_*` and benchmark names `benchmark_*` (most created through that helper; a few, e.g. `test_reproc_win32_contract`, are plain `target(...)` blocks), so `xmake build test_dsl` / `xmake run benchmark_tile_native` work directly.
+The real helper is `local function test_proj(name, source, gui_dep, callable, kind, cxx_standard)` in `src/tests/xmake.lua`; it always adds `lc-runtime`, `lc-dsl`, `lc-vstl`, `stb-image` and `lc-backends-dummy` (with `{inherit = false}`, keeping `links` default `true` for link ordering), plus `lc-gui` when `lc_enable_gui` is on, calls `_config_project({...})` for the mode/standard settings, and skips the target when `gui_dep` is set but `lc_enable_gui` is off. Test target names are `test_*` and benchmark names `benchmark_*` (most created through that helper; `test_cuda_tensor_dispatch` is a plain `target(...)` block), so `xmake build test_dsl` / `xmake run benchmark_tile_native` work directly.
 
 Tutorials use the parallel `local function tutorial_proj(name, source, gui_dep, callable)` in `tutorials/xmake.lua` (same dependency set, `add_includedirs("../src/tests/", "../src/tests/common/")`). A tutorial that needs a *device extension* rather than a plain compute device must still be a plain `tutorial_proj(...)` target and must **not** be registered for CTest in `tutorials/CMakeLists.txt`: the offline tutorial test backend defaults to `fallback`, so a GPU-extension tutorial would only ever fail there. `tutorial_12_dstorage` (DStorageExt, `dx|vk|cuda` only) follows exactly that rule, e.g.
 

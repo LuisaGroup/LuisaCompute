@@ -15,8 +15,10 @@ dispatch/queue submission.
   occupancy/stalls, cost model, ncu/nsys/RenderDoc/PIX/RGP see
   `.agents/skills/gpu-profiling/SKILL.md`. Host bubbles and GPU kernel
   bottlenecks are complementary: pair a host trace with
-  `scripts/profiling/` (`benchmark_kernel_profile`, `capture_nsys.py`,
-  `capture_ncu.py`).
+  `scripts/profiling/` scripts (`capture_nsys.py`, `capture_ncu.py`) driving
+  the `benchmark_kernel_profile` harness executable (built from
+  `src/tests/benchmark/benchmark_kernel_profile.cpp`, e.g.
+  `build/bin/benchmark_kernel_profile`).
 - **Default builds contain zero host profiling.** Public stubs are inline
   functions guarded by `if constexpr (luisa::host_profiler::enabled)`. With the
   option OFF no Tracy target/binary/header/include path/link dependency exists,
@@ -31,7 +33,7 @@ dispatch/queue submission.
 | CMake | `LUISA_COMPUTE_ENABLE_TRACY` | `luisa-compute-ext-tracy` (`OUTPUT_NAME luisa-tracy`) | same, in `bin/` next to `luisa-core` |
 
 ```bash
-# XMake (Windows/Linux)
+# XMake (Windows; on Linux omit lc-backend-dx, which is Windows-only)
 xmake f -m release --lc_enable_tracy=y -y
 xmake build luisa-tracy lc-core lc-runtime lc-backend-vk lc-backend-dx lc-backend-cuda
 # default remains n: xmake f -m release --lc_enable_tracy=n -y
@@ -41,8 +43,10 @@ cmake -S . -B build-tracy -DLUISA_COMPUTE_ENABLE_TRACY=ON
 cmake --build build-tracy --parallel --target luisa-compute-ext-tracy luisa-compute-core
 ```
 
-- Upstream Tracy is the `src/ext/tracy` git submodule pinned to `v0.15.1`
-  (commit `460c346d4ffae20469ce628e102ba13aace947e7`). Glue lives in
+- Upstream Tracy is the `src/ext/tracy` git submodule pinned to
+  `v0.15.1-7-gde70b370` (commit `de70b3704b33e69b409754593b28ff1f61ab0c45`,
+  7 commits past tag `v0.15.1`; version header `0.15.1` and protocol `83` still
+  match `v0.15.1`). Glue lives in
   `src/ext/tracy.cmake` / `src/ext/tracy.xmake.lua`; the submodule itself stays
   pristine. If the option is ON and `src/ext/tracy/public/TracyClient.cpp` is
   missing, configure fails with the `git submodule update --init
@@ -52,8 +56,8 @@ cmake --build build-tracy --parallel --target luisa-compute-ext-tracy luisa-comp
   backend. Core includes `tracy/TracyC.h` only for ABI types/signature
   `decltype`, and resolves every `___tracy_*` symbol by name at runtime through
   `luisa::DynamicModule` (never `TRACY_IMPORTS`; no import library dependency).
-- `luisa-core` loads the library lazily on the first enabled hook (or the first
-  `store()` that initializes) in this order:
+- `luisa-core` loads the library lazily on the first enabled host-profiler call
+  (not on `store()`) in this order:
   1. `LUISA_TRACY_LIBRARY` (exact path; useful for tests/custom layouts),
   2. `luisa-tracy` next to the executable (`current_executable_path()`),
   3. normal `DynamicModule::load("luisa-tracy")` search paths/working directory,
@@ -67,9 +71,11 @@ cmake --build build-tracy --parallel --target luisa-compute-ext-tracy luisa-comp
   Headers only use it to set `host_profiler::enabled`; there are no
   preprocessor-selected stub definitions.
 - **Version matching:** `tracy-profiler` / `tracy-capture` must match the pinned
-  submodule protocol tag. Build them from `src/ext/tracy` (upstream `capture/`
-  and `profiler/` targets) or use a matching `v0.15.1` release; do not mix
-  arbitrary Tracy GUI versions.
+  submodule protocol tag. Build them as standalone CMake projects (e.g.
+  `cmake -S src/ext/tracy/capture -B build-tracy-capture -DCMAKE_BUILD_TYPE=Release`
+  → target `tracy-capture`, and analogously `src/ext/tracy/profiler` → target
+  `tracy-profiler`) or use a matching `v0.15.1` release; do not mix arbitrary
+  Tracy GUI versions.
 - **Platform load caveat:** Windows expects `luisa-tracy.dll` next to the
   executable; Linux expects `libluisa-tracy.so` in the executable directory,
   `$ORIGIN`, `LD_LIBRARY_PATH`, or `LUISA_TRACY_LIBRARY`.
@@ -81,7 +87,7 @@ Two outputs are fed by the same hooks:
 ### 2.1 Live capture / `.tracy` via the Tracy server
 
 ```bash
-# Build matching tools from src/ext/tracy (capture/ and profiler/), then:
+# Build standalone tools from src/ext/tracy/capture and src/ext/tracy/profiler, then:
 tracy-capture -o trace.tracy -a 127.0.0.1        # headless server/CLI
 # or start the tracy-profiler GUI and connect to the running application
 ```
@@ -91,8 +97,9 @@ tracy-capture -o trace.tracy -a 127.0.0.1        # headless server/CLI
   `tracy-capture` CLI).
 - Start the server before (or while) the profiled loop runs; short one-shot
   loops may finish before connection unless repeated/looped.
-- The Tracy client starts on the first enabled `luisa.*` hook and connects to
-  the server.
+- The Tracy client library is loaded (and the Tracy client started/emitted to)
+  on the first enabled host-profiler call — a `zone` (any name), `frame_mark`,
+  `plot`, `message`, or `set_thread_name` — not by `store()`.
 
 ### 2.2 In-process JSON report via `store(path)`
 
@@ -234,7 +241,7 @@ caller-visible cost and where the backend spends it.
 | `luisa.vk.stream.throttle` | in-flight frame throttle (host block candidate) |
 | `luisa.vk.stream.wait_host_fence` | host wait on retired timeline fence |
 | `luisa.vk.stream.finish_record` | finalize command-buffer record batch |
-| `luisa.vk.stream.submit_recorded` | native `vkQueueSubmit2`/`vkQueueSubmit` |
+| `luisa.vk.stream.submit_recorded` | `Stream::submit_recorded` (Vulkan replay-extension recorded-batch submission only; calls `_evt._signal` → `detail::queue_submit`) |
 | `luisa.vk.stream.sync` | full stream synchronize (wait idle + callbacks) |
 | `luisa.vk.stream.event_signal` / `luisa.vk.stream.event_wait` | timeline events |
 | `luisa.vk.stream.present` | swapchain present path |
@@ -249,8 +256,8 @@ caller-visible cost and where the backend spends it.
 
 **Nesting example:** frontend `luisa.stream.submit` → backend
 `luisa.cuda.stream.dispatch` → nested `...record` / `...commit`, or
-`luisa.vk.stream.dispatch` → `...dispatch_chunk` → `...finish_record` →
-`...submit_recorded`, or `luisa.device.compile` → backend `create_shader` →
+`luisa.vk.stream.dispatch` → `...dispatch_chunk` (containing `...finish_record`
+followed by uninstrumented `detail::queue_submit`/`Event::_signal`), or `luisa.device.compile` → backend `create_shader` →
 `shader_cache_lookup` / `shader_codegen` / `shader_compile` /
 `nvrtc_compile` / `dxil_compile` / `spirv_codegen` / `pipeline_create`.
 Nested zones are intentional; do not flatten them.
@@ -263,7 +270,7 @@ Nested zones are intentional; do not flatten them.
    creation/compile).
 2. **Check host-to-GPU pipeline coverage.** Look for visible host gaps
    (bubbles) between backend submit zones (`...commit` /
-   `...submit_recorded` / `...queue.execute`) and the next submit while the GPU
+   `...dispatch_chunk` / `...queue.execute`) and the next submit while the GPU
    would be idle. Look for long host-only zones (`luisa.cmdlist.*`,
    `luisa.stream.submit` outside backend encode, compile subtrees) or blocking
    waits.
@@ -274,8 +281,9 @@ Nested zones are intentional; do not flatten them.
      `luisa.dx.record.dispatch*`. High per-command overhead or thousands of tiny
      commands → batch via `CommandList`, reduce per-frame commands, CUDA graph
      etc.
-   - **Submission/queue:** `...stream.commit` / `...submit_recorded` /
-     `...queue.execute` / `...stream.execute_chunk`. Long submit means driver
+   - **Submission/queue:** `...stream.commit` / `...dispatch_chunk` /
+     `...queue.execute` / `...stream.execute_chunk` (`...submit_recorded` is
+     replay-extension only). Long submit means driver
      overhead, huge batch, or queue full.
    - **Synchronization/throttle stalls:** `luisa.stream.synchronize` and nested
      `luisa.cuda.stream.driver_sync` / `luisa.cuda.stream.synchronize` /
@@ -293,7 +301,8 @@ Nested zones are intentional; do not flatten them.
      `shader_module_load`; DX `create_shader` → `dxil_compile` /
      `shader_native_dxil` / `pipeline_create` / `shader_cache`; VK
      `create_shader` → `spirv_codegen` / `shader_cache` /
-     `compute_shader_compile` / `pipeline_create` / `shader_compile_pool`.
+     `compute_shader_compile` / `pipeline_create` (`shader_compile_pool` is the
+     root zone of `VulkanShaderCompileExt::compile_shaders` batch compiles).
      Cold-start compile in the loop appears as huge host stalls; warm builds
      should show cache-lookup/short cache zones only.
 4. **Thread attribution:** inspect `threads` metadata in the JSON or Tracy
@@ -301,8 +310,10 @@ Nested zones are intentional; do not flatten them.
    `CommandQueue::_execute_thread`, VK retirement/submit threads, CUDA callback
    thread) can hide stalls; use `set_thread_name` in application workers.
 5. **Cross-check with GPU profiling:** if the host trace shows sync/throttle
-   waits, pair with `scripts/profiling/` (`benchmark_kernel_profile`,
-   `capture_nsys.py`, `capture_ncu.py`) to confirm whether GPU kernels or host
+   waits, pair with `scripts/profiling/` scripts (`capture_nsys.py`,
+   `capture_ncu.py`) driving the `benchmark_kernel_profile` harness executable
+   (built from `src/tests/benchmark/benchmark_kernel_profile.cpp`, e.g.
+   `build/bin/benchmark_kernel_profile`) to confirm whether GPU kernels or host
    queueing are responsible. Cite `.agents/skills/lc_optimize/SKILL.md` §8.8
    (async callbacks / avoiding synchronize) and §20.1 (launch overhead), and
    `.agents/skills/gpu-profiling/SKILL.md`.
@@ -314,7 +325,7 @@ Nested zones are intentional; do not flatten them.
 | Host gap between GPU work; low GPU utilization | gaps between `luisa.stream.submit`; `luisa.cmdlist.append`; backend `...record` / `...execute_chunk` / `...dispatch_chunk` | per-command host overhead or too many small submissions; batch via `CommandList`, reduce per-frame sync |
 | Loop stalls every N frames | `luisa.vk.stream.throttle`, `luisa.vk.stream.wait_host_fence`, `luisa.dx.queue.complete`, `...stream.sync`, `luisa.stream.synchronize` | in-flight throttle / host waiting on GPU; pipeline deeper or remove sync; inspect GPU kernel time |
 | First iterations slow, then fast | `luisa.device.compile` subtree (`create_shader` → codegen/compile/pipeline/cache) | JIT shader compile/pipeline creation; precompile/warm cache/`compile_to` |
-| Submit call itself slow | `...stream.commit`, `...submit_recorded`, `...queue.execute` | driver submit/serialization, large batch, lock contention (`_dispatch_mtx` gaps) |
+| Submit call itself slow | `...stream.commit`, `...dispatch_chunk`, `...queue.execute` | driver submit/serialization, large batch, lock contention (`_dispatch_mtx` gaps) |
 | Periodic spike at synchronization | `luisa.stream.synchronize`, backend sync (`driver_sync`/`stream.sync`/`queue.complete`), `luisa.event.synchronize` | blocking sync in loop; use callbacks/events instead of `synchronize()` |
 | Warm run still shows cache serialization/hitches | `luisa.dx.shader_cache`, `luisa.vk.shader_cache`, `shader_cache_lookup` | cache read/write/deserialize cost; check cache layout/BinaryIO |
 

@@ -1,6 +1,6 @@
 ---
 name: lc_native_shader
-description: Compile hand-written native compute shaders and dispatch them from a Stream through NativeShaderExt — HLSL on dx/vk (DXC), GLSL on vk (glslang), CUDA C++ on cuda (NVRTC) — and native raster (vertex + pixel) pipelines on dx and vk, covering compile/reflect/load, NativeShaderLauncher binding by index/register+space/positional, uniforms (root constants / push constants / scalar kernel params), the per-argument Usage contract, include dirs, and lifetime.
+description: Compile hand-written native compute shaders and dispatch them from a Stream through NativeShaderExt — GLSL on vk (glslang), CUDA C++ on cuda (NVRTC), and HLSL on legacy non-XIR XMake builds (DXC) — and native raster (vertex + pixel) pipelines on vk (GLSL in strict-XIR builds; DX raster draw aborts), covering compile/reflect/load, NativeShaderLauncher binding by index/register+space/positional, uniforms (root constants / push constants / scalar kernel params), the per-argument Usage contract, include dirs, and lifetime.
 ---
 
 # Native Shader Injection (`NativeShaderExt`)
@@ -13,25 +13,31 @@ a `Stream`. It bypasses the DSL/AST/XIR path entirely.
 - **JIT only** (no `ShaderSerializer`/AOT, no `LUISA_DUMP_SOURCE`).
 - **Compute and raster.** A compute module is compiled by `compile()` and dispatched
   by `NativeShaderLauncher::build()`; a vertex+pixel pair is compiled by
-  `compile_raster()` and drawn by `NativeShaderLauncher::draw()`. The
-  native raster route is implemented on **dx (HLSL only)** and **vk (HLSL or GLSL)**;
-  cuda inherits a fail-closed default.
+  `compile_raster()` and drawn by `NativeShaderLauncher::draw()`. See the
+  **Backend support matrix** below for build-profile availability (in strict-XIR
+  builds — all CMake builds and default XMake `lc_enable_xir=true` — DX has no
+  `NativeShaderExt` and VK is GLSL-only; CUDA raster fails closed).
 - Only buffers and uniform blocks; textures/samplers/accel reflect but are rejected at `load()`.
 - The per-argument `Usage` you declare is the command-reorder synchronization contract.
 - Destroy a `NativeShader` before the `Device` that created it.
 
 ## Backend support matrix
 
-| `NativeShaderLanguage` | dx | vk | cuda |
+| `NativeShaderLanguage` | dx (legacy non-XIR XMake only; absent in CMake & default XMake) | vk | cuda |
 |---|---|---|---|
-| `HLSL` | DXIL via DXC | SPIR-V via DXC | rejected |
+| `HLSL` | DXIL via DXC (compute only; raster `draw()` aborts) | SPIR-V via DXC (legacy non-XIR only; rejected when `LC_NO_HLSL_BUILTIN`) | rejected |
 | `GLSL` | rejected | SPIR-V via glslang | rejected |
 | `CUDA_NVRTC` | rejected | rejected | PTX via NVRTC |
 
-Native raster (`compile_raster` / `load_raster` / `draw`) is implemented by **dx** (HLSL,
-DXIL + DXC reflection, with the root signature and the PSO built from that reflection) and
-**vk** (HLSL or GLSL, SPIR-V); the base class fails closed on every other backend, so an
-unsupported backend costs no code.
+**Build-profile availability:** In all CMake builds and default XMake builds
+(`lc_enable_xir=true`), `dx` omits `NativeShaderExt` entirely
+(`device.extension<NativeShaderExt>() == nullptr`), and `vk` compiles with
+`LC_NO_HLSL_BUILTIN=1`, leaving **GLSL compute** and **GLSL+GLSL native raster**
+(`compile_raster` / `load_raster` / `draw`). Even in legacy non-XIR XMake builds
+(`--lc_enable_xir=n`), DX native raster `draw()` aborts at stream submission
+(`LCCmdBuffer.cpp`: `"DirectX raster draws require the native XIR profile."`), so
+working native raster `draw()` today is **vk with GLSL stages only**. The base
+class fails closed on every other backend.
 
 Do not confuse it with the *DSL* rasterisation extension: `RasterExt` in
 `luisa/backends/ext/raster_ext.hpp` is provided by **dx, vk and metal4** and compiles a
@@ -94,9 +100,11 @@ cbuffer Uniforms : register(b0) { float k; float c; }; // uniform block (root co
 [numthreads(64, 1, 1)]
 void CSMain(uint3 tid : SV_DispatchThreadID) { dst[tid.x] = src[tid.x] * k + c; }
 ```
-The `b0` cbuffer is the launcher's uniform block, fed by `add_uniform` values and removed
-from `load()`'s binding table (`compile()` still reports it). Root-constant limit: 64 ×
-32-bit; `push_constant_size` must be a multiple of 4.
+When `push_constant_size > 0`, the `b0` cbuffer is the launcher's uniform block,
+fed by `add_uniform` values and removed from `load()`'s binding table (`compile()`
+still reports it). At `push_constant_size == 0`, `b0` remains a bindable
+`ConstantBuffer` resource. Root-constant limit: 64 × 32-bit; `push_constant_size`
+must be a multiple of 4.
 
 **HLSL on vk** — SPIR-V decorations are the authoritative reflection table:
 
@@ -109,7 +117,7 @@ struct Uniforms { float k; float c; };
 void CSMain(uint3 tid : SV_DispatchThreadID) { dst[tid.x] = src[tid.x] * uniforms.k + uniforms.c; }
 ```
 Plain registers also work (`t<n>`/`u<n>` → binding `n`, space 0); use
-`[[vk::binding(set, binding)]]` for a specific set/binding.
+`[[vk::binding(binding, set)]]` (binding first, set second) for a specific set/binding.
 
 **GLSL on vk** — single entry point named `main`:
 
@@ -185,7 +193,7 @@ auto cmd = std::move(launcher).build(uint3{thread_count, 1u, 1u});
 // or: std::move(launcher).build(shader_handle, thread_count, block_size);
 ```
 Uniforms are packed into a blob (offsets shifted past the argument header; alignment
-clamped to ≤ 16). `NativeShaderDispatchCommand` is a `CustomDispatchCommand`
+must be nonzero and ≤ 16, enforced by `LUISA_ASSERT` in `add_uniform`, not clamped). `NativeShaderDispatchCommand` is a `CustomDispatchCommand`
 (`CustomCommandUUID::NATIVE_SHADER_DISPATCH`, 0x0600) tagged `StreamTag::COMPUTE`; enqueue
 it like any other command.
 
@@ -212,11 +220,12 @@ info.push_object_id = false; // true: reserve 4 bytes in front of the block
                              // for RasterMesh::object_id
 auto result = ext->compile_raster(info);
 if (!result.ok()) { /* result.error names the failing stage(s) */ }
-auto shader = ext->create_raster_shader(info); // or load_raster(result)
+auto shader = ext->create_raster_shader(info); // load_raster(result) returns metadata only, not a shader
 
+Stream graphics_stream = device.create_stream(StreamTag::GRAPHICS);
 auto launcher = shader.launcher();
 launcher.add_uniform(tint).add_uniform(scale); // the uniform block
-stream << std::move(launcher).draw(
+graphics_stream << std::move(launcher).draw(
             std::move(meshes), mesh_format, Viewport{0, 0, w, h},
             raster_state, depth_buffer_or_nullptr, color_target)
        << synchronize();
@@ -230,7 +239,8 @@ The contract the two stages must satisfy:
   `POSITION`, `NORMAL`, `TANGENT`, `COLOR`, `TEXCOORD0..3` at semantic index 0..3
   (`float4 position : POSITION`).
 - The vertex stage writes `SV_Position`/`gl_Position`; pixel outputs are
-  `SV_Target0..7` (or `SV_Depth`, for a depth-only draw with no colour target).
+  `SV_Target0..7` in HLSL (`layout(location = n) out ...` in GLSL), or depth
+  output (`SV_Depth` / `gl_FragDepth`) when writing depth.
   Varyings between the stages are yours, the backend does not rewrite
   them: on vk give both sides matching explicit locations, on dx declare them in the same
   *order* in both stages, because dx links the stages by hardware register (which DXC
@@ -251,9 +261,9 @@ The contract the two stages must satisfy:
   declared size must cover the bytes the shader *reads* from that block.
 - A draw's `MeshFormat` must outlive the command, like the DSL raster path.
 
-`NativeRasterShader` is an RAII owner; `destroy_raster_shader()` is the raw form. A native
-raster shader is built in memory on both backends, so unlike the DSL raster path it needs
-no AOT round-trip (the serializer is not involved at all).
+`NativeRasterShader` is an RAII owner; `destroy_raster_shader()` is the raw form. Native
+raster pipelines are compiled/loaded in memory without `ShaderSerializer` shader-artifact
+AOT serialization.
 
 ## Usage contract
 
@@ -303,10 +313,14 @@ teardown with a warning, never silently.
   `build(uint3{1024,1,1})`).
 - On dx, bind by the `load()`/`metadata.bindings` table (`compile()` reports the raw DXC
   table including the b0 cbuffer).
-- Block size must match the reflected workgroup size, or `build()` asserts. dx/vk derive it
-  from `[numthreads]`/`local_size_*`; cuda requires it (or `__launch_bounds__`).
+- `shader.launcher()` initializes `_block_size` from `metadata.block_size`, so
+  `build(thread_count)` dispatches with the reflected workgroup size; with the
+  standalone `build(shader_handle, thread_count, block_size)` overload on a
+  default-constructed launcher (`_block_size == {0,0,0}`), `build()` does not
+  check `block_size` against the shader module (only CUDA checks at launch).
 - UAV-as-`READ` needs `set_allow_usage_override(true)`; SRV-as-`WRITE` is never allowed.
 - Destroy the shader before the device and before its dispatches are torn down.
+- Raster: `draw()` creates a `StreamTag::GRAPHICS` command and must be submitted on a `StreamTag::GRAPHICS` stream (`device.create_stream(StreamTag::GRAPHICS)`, not the default `COMPUTE` stream).
 - Raster: `build()` on a raster launcher and `draw()` on a compute launcher both assert —
   they would bind the wrong pipeline type. Use `NativeRasterShader::launcher()` + `draw()`.
 - Raster: `push_constant_size` smaller than the block a stage declares is rejected (the
@@ -314,9 +328,10 @@ teardown with a warning, never silently.
   a Vulkan pipeline layout may declare a wider range than a stage's block.
 - Raster: two stages that declare the same `(set, binding)` with different resource kinds
   are rejected — one pipeline layout cannot satisfy both.
-- Raster: an HLSL `ConstantBuffer` push block is padded to a 16-byte register, so the
-  reflected size is >= the application's byte count; leave `push_constant_size = 0` on the
-  HLSL stages and let the reflection decide.
+- Raster: on `compile_raster()`, `push_constant_size = 0` derives the uniform size from
+  the stages' reflected *used* byte extent (`max(offset + size)`, minus `object_id_bytes`),
+  not D3D12's 16-byte-rounded allocation size; an explicit `push_constant_size` may be
+  equal to or larger than what the stages read.
 - Raster on dx: the two stages must declare their varyings in the same order. DirectX links
   them by hardware register (DXC numbers them in declaration order), so a pixel stage that
   reads `COLOR` while the vertex stage writes `SV_Position` first is a pipeline-creation
