@@ -720,8 +720,13 @@ bool coalesce_tasks(
         if (keep_in_parent) { break; }
         peers.emplace_back(Projection{std::move(target), writes});
     }
-    if (keep_in_parent || (pinned == n && n > 1u && fuse_tasks &&
-                           share_wide_inputs(site, leaves, access))) {
+    // After a ready inline prefix, the sole remaining task cannot overlap
+    // any sibling. Apply the same transfer cost test to its own inputs. Its
+    // actual suspend points still participate in normal frame allocation.
+    if (pinned == n && fuse_tasks && share_wide_inputs(site, leaves, access)) {
+        keep_in_parent = true;
+    }
+    if (keep_in_parent) {
         std::fill(groups.begin(), groups.end(), 0u);
     }
 

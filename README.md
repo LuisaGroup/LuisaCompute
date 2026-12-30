@@ -475,6 +475,8 @@ bring a dependent sibling into the same ordered chain. If every task is
 inline, the group needs no child frame. When the marked chain cannot
 suspend, it can finish in the current continuation before the remaining
 tasks are admitted. This keeps its temporary inputs out of the frame.
+A lone remaining task with a large input can also stay in the parent.
+It has no sibling to overlap with the additional transfer.
 Each `$suspend`, including one
 inside a callable or nested group, retains its usual meaning.
 

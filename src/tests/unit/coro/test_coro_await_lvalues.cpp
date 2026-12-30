@@ -696,6 +696,55 @@ void test_await_lvalues(Device &device, Stream &stream) {
     };
 
 
+    "await_wide_last_task_has_no_sibling_to_overlap"_test = [&] {
+        using Packet = std::array<uint, 40u>;
+        constexpr auto count = 29u;
+        auto input = device.create_buffer<Packet>(count);
+        auto output = device.create_buffer<uint>(count);
+        luisa::vector<Packet> packets(count);
+        for (uint i = 0u; i < count; ++i) {
+            for (uint j = 0u; j < 40u; ++j) { packets[i][j] = i * 43u + j; }
+        }
+        stream << input.copy_from(packets.data()) << synchronize();
+        for (auto width : {8u, 36u}) {
+            for (bool separate : {true, false, false}) {
+                ScopedEnvVar mode{"LUISA_CORO_DISABLE_TASK_FUSION", separate ? "1" : "0"};
+                Coroutine<void(Buffer<Packet>, Buffer<uint>)> task =
+                    [width](BufferVar<Packet> source, BufferUInt out) {
+                        UInt lane = dispatch_id().x;
+                        auto values = source.read(lane);
+                        UInt first = 0u;
+                        UInt second = 0u;
+                        $await {
+                            $async_inline("commit") { first = 5u * lane; };
+                            $async("consume") {
+                                for (uint k = 0u; k < width; ++k) { second += values[k]; }
+                                $suspend("probe_after_reduce");
+                                out.atomic(lane).fetch_add(7u);
+                            };
+                        };
+                        out.write(lane, first + second + out.read(lane));
+                    };
+                const auto &graph = task.graph();
+                const auto split = separate || width < 32u;
+                expect(graph.spawn_edge_count() == (split ? 1u : 0u));
+                expect(!graph.nodes_by_name("probe_after_reduce").empty());
+                WavefrontCoroScheduler wave{
+                    device, task,
+                    WavefrontCoroSchedulerConfig{.thread_count = 7u, .child_frame_capacity = 2u}};
+                expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+                luisa::vector<uint> data(count, 0u);
+                stream << output.copy_from(data.data());
+                stream << wave(input, output).dispatch(count);
+                stream << output.copy_to(data.data()) << synchronize();
+                for (uint i = 0u; i < count; ++i) {
+                    const uint sum = width * i * 43u + (width - 1u) * width / 2u;
+                    expect(data[i] == sum + 5u * i + 7u);
+                }
+            }
+        }
+    };
+
     "await_uses_shared_projections_to_estimate_fusion"_test = [&] {
         using Packet = std::array<uint, 72u>;
         constexpr uint count = 13u;
