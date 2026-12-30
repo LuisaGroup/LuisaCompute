@@ -29,6 +29,9 @@
 #include <luisa/core/logging.h>
 #include <luisa/runtime/byte_buffer.h>
 #include <luisa/runtime/device.h>
+#include <luisa/runtime/event.h>
+#include <luisa/runtime/rhi/device_execution_info.h>
+#include <luisa/backends/ext/batch_copy_cmd.h>
 #include <luisa/runtime/shader.h>
 
 namespace luisa::compute::coro {
@@ -235,6 +238,17 @@ struct WavefrontCoroDispatchStats {
     // Side steps chosen over runnable root work specifically because the
     // root was waiting for many children or the larger batch was a child.
     uint64_t join_priority_step_count{0u};
+    // Entry dispatches submitted with their group, including nested groups.
+    uint64_t grouped_admission_batches{0u};
+    uint64_t grouped_parent_count{0u};
+    uint64_t grouped_entry_dispatches{0u};
+    // Synchronizations issued by this dispatch's pending-command drain.
+    uint64_t scheduler_sync_count{0u};
+    uint64_t count_readback_batches{0u};
+    uint64_t count_readback_ready{0u};
+    uint64_t shared_gather_count{0u};
+    uint64_t merged_gather_count{0u};
+    uint64_t merged_admission_count{0u};
     double elapsed_ms{0.0};
     luisa::vector<WavefrontCoroContinuationStats> continuations;
     luisa::vector<WavefrontCoroExtensionStats> extensions;
@@ -394,6 +408,7 @@ private:
     Shader1D<uint, Buffer<uint>, uint, Buffer<uint>, uint, uint>
         _publish_resumed_count_shader;
     Shader1D<uint, Buffer<uint>, Buffer<uint>, uint> _gather_shader;
+    Shader1D<uint, Buffer<uint>, Buffer<uint>, uint, uint4> _gather_many_shader;
     Shader1D<uint, Buffer<uint>, Buffer<uint>, uint, uint, uint>
         _gather_selected_shader;
     Shader1D<uint, Buffer<uint>, Buffer<uint>, uint, uint, uint>
@@ -487,6 +502,7 @@ private:
         luisa::vector<uint32_t> tails;
         bool tails_dirty{false};
         bool dirty_d0_counts{false};
+        bool batch_group_entries{false};
         struct AsyncBatch {
             size_t stage_idx{0u};
             uint32_t frame_count{0u};
@@ -910,6 +926,15 @@ private:
         const WavefrontCoroSchedulerSnapshot &snap,
         bool wait_one,
         bool report_stats) noexcept;
+
+    void _encode_side_node(
+        CommandList &cmds, SideDispatchRuntime &rt, uint32_t qid, bool report_stats,
+        uint64_t &resumed_count, compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept;
+
+    void _encode_group_entries(
+        CommandList &cmds, SideDispatchRuntime &rt, const detail::WavefrontSpawnSitePlan &site,
+        uint32_t batch, bool report_stats, uint64_t &resumed_count,
+        compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept;
 
     [[nodiscard]] bool _step_side_domain(
         Stream &stream,
@@ -2148,6 +2173,36 @@ private:
         if (_config.incremental_continuation_counts) {
             if (device.compute_warp_size() == 32u) {
                 _gather_selected_4x = true;
+                if (_md_plan.has_spawn && _config.largest_continuation_first &&
+                    _config.fused_continuation_counts) {
+                    // Each warp reads its frame tokens once. A zero token in
+                    // the selector is unused, never a request for free slots.
+                    Kernel1D gather_many_kernel =
+                        [frame_buffer, read_scheduler_token](UInt frame_capacity, BufferUInt indices,
+                                                             BufferUInt offset, UInt n, UInt4 tokens) noexcept {
+                            set_block_size(256u);
+                            set_warp_size(32u);
+                            auto frame_buf = Expr<ByteBuffer>{*frame_buffer};
+                            auto x = dispatch_x();
+                            auto token = def(0u);
+                            $if(x < n) { token = read_scheduler_token(x, frame_buf, frame_capacity); };
+                            for (auto k = 0u; k < 4u; ++k) {
+                                auto selected = tokens[k];
+                                auto keep = (selected == token) & (selected != 0u);
+                                auto rank = warp_prefix_count_bits(keep);
+                                auto count = warp_active_count_bits(keep);
+                                auto base = def(0u);
+                                $if(((thread_x() & 31u) == 0u) & (count != 0u)) {
+                                    base = offset.atomic(selected).fetch_add(count);
+                                };
+                                base = warp_read_first_active_lane(base);
+                                $if(keep) { indices.write(base + rank, x); };
+                            }
+                        };
+                    enqueue_compile(_gather_many_shader, std::move(gather_many_kernel),
+                                    detail::coro_scheduler_shader_option(_config.shader_option, "wavefront_gather_many"),
+                                    "wavefront_gather_many");
+                }
                 Kernel1D gather_selected_kernel =
                     [frame_buffer, layout = _frame_layout,
                      soa = _config.global_memory_soa,
@@ -3424,6 +3479,7 @@ private:
             }
             flush_pending_raw();
             stream.synchronize();
+            if (_last_dispatch_stats.collected) { ++_last_dispatch_stats.scheduler_sync_count; }
             collect_counted();
             side_rt.pending_uploads.clear();
             side_rt.retired_async_buffers.clear();
@@ -3504,6 +3560,15 @@ private:
         _last_dispatch_stats.max_active_count = 0u;
         _last_dispatch_stats.max_join_wait_count = 0u;
         _last_dispatch_stats.join_priority_step_count = 0u;
+        _last_dispatch_stats.grouped_admission_batches = 0u;
+        _last_dispatch_stats.grouped_parent_count = 0u;
+        _last_dispatch_stats.grouped_entry_dispatches = 0u;
+        _last_dispatch_stats.scheduler_sync_count = 0u;
+        _last_dispatch_stats.count_readback_batches = 0u;
+        _last_dispatch_stats.count_readback_ready = 0u;
+        _last_dispatch_stats.shared_gather_count = 0u;
+        _last_dispatch_stats.merged_gather_count = 0u;
+        _last_dispatch_stats.merged_admission_count = 0u;
         _last_dispatch_stats.elapsed_ms = 0.0;
         _last_dispatch_stats.online_timing_active = online_timing_active;
         _last_dispatch_stats.online_timing_hw_timestamps = false;
@@ -3648,6 +3713,20 @@ private:
             std::getenv("LUISA_CORO_WAVEFRONT_VERIFY_QUEUES") != nullptr;
         const bool batch_queues_enabled = parse_bool_env(
             "LUISA_CORO_WAVEFRONT_BATCH_QUEUES", true);
+        side_rt.batch_group_entries = batch_queues_enabled && !verify_queues &&
+                                      _config.largest_continuation_first &&
+                                      _config.incremental_continuation_counts && !online_timing_active;
+        // A single outstanding epoch owns the destination spans until the
+        // first count consumer. Keep synchronous execution for handlers with
+        // host callback dependencies and for the diagnostic reference paths.
+        TimelineEvent counts_ready;
+        uint64_t count_epoch = 0u;
+        if (_md_plan.has_spawn && side_rt.batch_group_entries && _auxiliary_work.empty()) {
+            auto caps = _device->query<DeviceExecutionInfo>();
+            if (caps && caps->stream_signal_event_cmd) {
+                counts_ready = _device->create_timeline_event();
+            }
+        }
         const bool post_batch_chain_enabled = parse_bool_env(
             "LUISA_CORO_WAVEFRONT_POST_BATCH_CHAIN", true);
         const bool defer_aux_until_needed = parse_bool_env(
@@ -4084,13 +4163,41 @@ private:
                 }
             }
         }
+        constexpr size_t gather_width = 4u;
+        auto gather_batch = [&](luisa::span<const size_t> queues, uint scan_count) noexcept {
+            // Snapshot all queue ranges before any of their producers resume.
+            // The host upload must stay intact until this command list retires.
+            LUISA_ASSERT(queues.size() >= 2u && queues.size() <= gather_width,
+                         "Invalid wavefront gather width {}.", queues.size());
+            recompute_host_offsets();
+            auto &offsets = side_rt.pending_uploads.emplace_back(_host_offset);
+            pending_commands << _resume_offset.copy_from(luisa::span{offsets});
+            if (_gather_many_shader) {
+                auto tokens = make_uint4(0u);
+                for (size_t k = 0u; k < queues.size(); ++k) {
+                    tokens[k] = static_cast<uint>(queues[k]);
+                }
+                pending_commands << _gather_many_shader(
+                    _config.thread_count, _resume_index, _resume_offset,
+                    scan_count, tokens).dispatch(scan_count);
+            } else {
+                pending_commands << _gather_shader(
+                    _config.thread_count, _resume_index, _resume_offset,
+                    scan_count).dispatch(scan_count);
+            }
+            gather_scan_count += scan_count;
+            if (report_stats) {
+                ++_last_dispatch_stats.shared_gather_count;
+                _last_dispatch_stats.merged_gather_count += queues.size() - 1u;
+            }
+        };
         auto encode_single_member_main_queue = [&](size_t q, uint cur_scan_count,
-                                                   const WavefrontCoroSchedulerSnapshot &snap) noexcept -> bool {
+                                                   const WavefrontCoroSchedulerSnapshot &snap, bool snapshot = false) noexcept -> bool {
             const auto count = _host_count[q];
             const auto continuation = _queue_continuation[q];
             bool fused_extension_gather = false;
             bool use_identity_selected = false;
-            if (q >= nc && q < nq_ext_end) {
+            if (!snapshot && q >= nc && q < nq_ext_end) {
                 const auto &ext_stage = _extension_stages[q - nc];
                 if (!ext_stage.before_resume_chain.empty()) {
                     const bool has_hint = _hint_plan.at(continuation);
@@ -4102,7 +4209,7 @@ private:
                                 count, cur_scan_count);
                     }
                 }
-            } else if (count == cur_scan_count &&
+            } else if (!snapshot && count == cur_scan_count &&
                        !_hint_plan.at(q) &&
                        (!(_has_block_local_sort && q < _block_local_sort_at.size() && _block_local_sort_at[q]) ||
                         (iteration_count == 0u && q == _deterministic_entry_target))) {
@@ -4113,7 +4220,7 @@ private:
                 }
                 use_identity_selected = true;
             }
-            if (!fused_extension_gather && !use_identity_selected) {
+            if (!snapshot && !fused_extension_gather && !use_identity_selected) {
                 auto count_slot = global_count_slot;
                 global_count_slot ^= 1u;
                 auto gather_threads = _gather_selected_4x ?
@@ -4169,10 +4276,10 @@ private:
                 }
                 gather_scan_count += cur_scan_count;
             }
-            _host_offset[q] = 0u;
+            if (!snapshot) { _host_offset[q] = 0u; }
             if (q >= nc && q < nq_ext_end) {
                 const auto &registered = _extension_stages[q - nc];
-                auto indices = _resume_index.view().subview(0u, count);
+                auto indices = _resume_index.view().subview(_host_offset[q], count);
                 bool ungathered_head = fused_extension_gather;
                 for (auto index : registered.before_resume_chain) {
                     auto &stage = _extension_stages[index];
@@ -4228,7 +4335,7 @@ private:
             } else {
                 auto indices = use_identity_selected ?
                                    _identity_index.view() :
-                                   _resume_index.view();
+                                   _resume_index.view().subview(_host_offset[q], count);
                 resume(continuation, static_cast<uint>(q), indices, count);
             }
             return continuation < deterministic_sink_continuation.size() &&
@@ -4268,27 +4375,6 @@ private:
         while (true) {
             iteration_count++;
             auto scan_count = _config.frame_buffer_compaction ? _used_frame_count : _active_frame_capacity;
-            // A non-draining queue may execute indefinitely. Keep explicit
-            // diagnostics useful without turning the failure mode into an
-            // unbounded log producer: retain the prefix and then sample at
-            // powers of two.
-            auto trace_this_iteration =
-                trace_iterations &&
-                (iteration_count <= 64u ||
-                 (iteration_count & (iteration_count - 1u)) == 0u);
-            if (trace_this_iteration) {
-                LUISA_INFO(
-                    "Wavefront iteration {} begin: dispatched={} used={} scan={} capacity={}.",
-                    iteration_count, dispatch_counter, _used_frame_count,
-                    scan_count, _active_frame_capacity);
-            }
-            // The incremental policy defers its one selected-token scan until
-            // after host selection. Legacy policies materialize every token
-            // bucket here.
-            if (!_config.incremental_continuation_counts) {
-                gather_scan_count += scan_count;
-            }
-            max_scan_count = std::max(max_scan_count, scan_count);
             // Queue-count readbacks are ordered after all producers and side
             // consumers from the previous iteration. The scheduler's normal
             // main-queue synchronization below also completes these copies,
@@ -4305,6 +4391,7 @@ private:
                 counts_known_on_host && !verify_queues && !any_aux_dirty &&
                 !side_rt.tails_dirty;
             bool need_sync_readback = false;
+            bool count_copy_in_flight = false;
             if (!skip_readback) {
                 for (size_t i = 0u; i < _auxiliary_work.size(); ++i) {
                     if (verify_queues || !_config.incremental_continuation_counts ||
@@ -4331,7 +4418,15 @@ private:
                         need_sync_readback = true;
                     }
                     if (need_sync_readback) {
-                        sync_pending();
+                        if (counts_ready && pending_commands.callbacks().empty()) {
+                            const auto signal = counts_ready.signal(++count_epoch);
+                            pending_commands << luisa::make_unique<StreamSignalEventCommand>(
+                                signal.handle, signal.fence);
+                            flush_pending();
+                            count_copy_in_flight = true;
+                        } else {
+                            sync_pending();
+                        }
                     }
                 }
                 counts_known_on_host = false;
@@ -4405,6 +4500,48 @@ private:
                 sync_pending();
             }
 
+            // A non-draining queue may execute indefinitely. Keep explicit
+            // diagnostics useful without turning the failure mode into an
+            // unbounded log producer: retain the prefix and then sample at
+            // powers of two.
+            auto trace_this_iteration =
+                trace_iterations &&
+                (iteration_count <= 64u ||
+                 (iteration_count & (iteration_count - 1u)) == 0u);
+            if (trace_this_iteration) {
+                LUISA_INFO(
+                    "Wavefront iteration {} begin: dispatched={} used={} scan={} capacity={}.",
+                    iteration_count, dispatch_counter, _used_frame_count,
+                    scan_count, _active_frame_capacity);
+            }
+            // The incremental policy defers its one selected-token scan until
+            // after host selection. Legacy policies materialize every token
+            // bucket here.
+            if (!_config.incremental_continuation_counts) {
+                gather_scan_count += scan_count;
+            }
+            max_scan_count = std::max(max_scan_count, scan_count);
+            auto active_count = 0u;
+            std::fill(logical_count.begin(), logical_count.end(), 0u);
+            std::fill(logical_members.begin(), logical_members.end(), 0u);
+            // This tally only depends on parked async batches, never on a GPU
+            // counter. Queue membership and filtered advances below need both
+            // the main counts and all child ring tails from the same epoch.
+            uint64_t side_active_count = 0ull;
+            for (const auto &b : side_rt.in_flight_async) {
+                side_active_count += b.frame_count;
+            }
+            if (count_copy_in_flight) {
+                const auto ready = counts_ready.is_completed(count_epoch);
+                if (!ready) { counts_ready.synchronize(count_epoch); }
+                if (report_stats) {
+                    ++_last_dispatch_stats.count_readback_batches;
+                    _last_dispatch_stats.count_readback_ready += static_cast<uint64_t>(ready);
+                }
+                collect_counted();
+                side_rt.pending_uploads.clear();
+                side_rt.retired_async_buffers.clear();
+            }
             if (pending_filtered_stage < _extension_stages.size()) {
                 const uint new_next =
                     pending_filtered_next_queue < nq ?
@@ -4418,9 +4555,6 @@ private:
                 pending_filtered_stage = _extension_stages.size();
             }
 
-            auto active_count = 0u;
-            std::fill(logical_count.begin(), logical_count.end(), 0u);
-            std::fill(logical_members.begin(), logical_members.end(), 0u);
             for (size_t i = 1u; i < ntok; ++i) {
                 active_count += _host_count[i];
                 if (i < nq) {
@@ -4544,7 +4678,6 @@ private:
                     compact_empty_count);
             }
 
-            uint64_t side_active_count = 0ull;
             uint32_t live_d0_joined_children = 0u;
             bool any_d0_admit_blocked = false;
             bool side_pressure = false;
@@ -4560,9 +4693,6 @@ private:
                     if (kind == Kind::node) {
                         largest_child_batch = std::max(largest_child_batch, count);
                     }
-                }
-                for (const auto &b : side_rt.in_flight_async) {
-                    side_active_count += b.frame_count;
                 }
                 for (size_t d = 1u; d < _md_plan.domains.size(); ++d) {
                     const uint32_t cfq = _md_plan.domains[d].free_queue_id;
@@ -6401,10 +6531,19 @@ private:
                                 stream, pending_commands, static_cast<uint>(batch_req[a]));
                         }
                     }
+                    // Sorted and extension queues own their own ordering or
+                    // gather, so keep the original policy for mixed batches.
+                    const bool shared_scan =
+                        _md_plan.has_spawn && side_rt.batch_group_entries &&
+                        batch.size() >= 2u && batch.size() <= gather_width &&
+                        std::all_of(batch.begin(), batch.end(), [&](size_t q) noexcept {
+                            return q < nc && (!_has_block_local_sort || !_block_local_sort_at[q]);
+                        });
+                    if (shared_scan) { gather_batch(batch, scan_count); }
                     bool all_batch_sinks = true;
                     for (size_t q : batch) {
                         if (!encode_single_member_main_queue(
-                                q, scan_count, scheduler_snapshot)) {
+                                q, scan_count, scheduler_snapshot, shared_scan)) {
                             all_batch_sinks = false;
                         }
                     }
@@ -6734,10 +6873,37 @@ private:
                 }
                 bool fused_extension_gather = false;
                 bool use_identity_selected = false;
+                // Distinct root admission sites own disjoint child domains.
+                // Only consume the parents in this snapshot. A join, retry or
+                // fresh admission published by any entry waits for the next
+                // decision, even if it targets another member of this batch.
+                luisa::fixed_vector<size_t, gather_width> admission_batch;
+                if (side_rt.batch_group_entries && _config.fused_continuation_counts &&
+                    !main_counts_dirty && !side_rt.tails_dirty &&
+                    in_flight_async_count == 0u && side_rt.in_flight_async.empty() &&
+                    selected < nq && selected >= nq_ext_end && scan_count != 0u &&
+                    !selected_is_deferred && !selected_blocker_override && !proactive_async_launch &&
+                    d0_admit_site_of(selected) != detail::kWavefrontInvalidQueue &&
+                    logical_members[selected_priority] == 1u && selected_count != 0u) {
+                    admission_batch.emplace_back(selected);
+                    for (size_t i = nq_ext_end; i < nq && admission_batch.size() < gather_width; ++i) {
+                        if (i == selected || _host_count[i] == 0u ||
+                            d0_admit_site_of(i) == detail::kWavefrontInvalidQueue ||
+                            is_queue_async_unavailable(i) || logical_members[queue_owner(i)] != 1u ||
+                            (i < _queue_deferred.size() && _queue_deferred[i])) { continue; }
+                        admission_batch.emplace_back(i);
+                    }
+                }
+                const bool grouped_sites = admission_batch.size() > 1u;
                 if (_config.incremental_continuation_counts &&
                     selected < nq && selected_count != 0u &&
                     scan_count != 0u) {
-                    if (logical_members[selected_priority] > 1u) {
+                    if (grouped_sites) {
+                        gather_batch({admission_batch.data(), admission_batch.size()}, scan_count);
+                        if (report_stats) {
+                            _last_dispatch_stats.merged_admission_count += admission_batch.size() - 1u;
+                        }
+                    } else if (logical_members[selected_priority] > 1u) {
                         // Snapshot all memberships before resuming any member.
                         // A member may requeue paths into another entry of the
                         // same continuation; those new paths must not leak
@@ -7217,7 +7383,10 @@ private:
                 }
                 if (_md_plan.has_spawn) {
                     for (size_t i = nq_ext_end; i < nq; ++i) {
-                        if (_config.largest_continuation_first &&
+                        if (grouped_sites) {
+                            if (std::find(admission_batch.begin(), admission_batch.end(), i) ==
+                                admission_batch.end()) { continue; }
+                        } else if (_config.largest_continuation_first &&
                             queue_owner(i) != selected_priority) {
                             continue;
                         }
@@ -7247,6 +7416,26 @@ private:
                                                     _host_offset[i], _side_ring_slots, _side_tails,
                                                     _spawn_join_counters, ch_view, batch)
                                                     .dispatch(batch);
+                            // Admission moves exactly batch parents and initializes one
+                            // frame per child. Use the same gather indices for a task
+                            // adopted by the root. A hinted entry needs its normal sort.
+                            const auto target = site.d0_after_admit_token();
+                            const bool runnable = !site.has_stolen_job ||
+                                                  (!_hint_plan.at(target) &&
+                                                   (target >= _queue_deferred.size() || !_queue_deferred[target]));
+                            if (side_rt.batch_group_entries && runnable &&
+                                logical_members[selected_priority] == 1u &&
+                                (grouped_sites || (!main_counts_dirty && !side_rt.tails_dirty))) {
+                                if (site.has_stolen_job) {
+                                    resume(target, target,
+                                           _resume_index.view().subview(_host_offset[i], batch), batch);
+                                    if (report_stats) { ++_last_dispatch_stats.grouped_entry_dispatches; }
+                                }
+                                _encode_group_entries(pending_commands, side_rt, site, batch,
+                                                      report_stats, resumed_count, args...);
+                                side_rt.dirty_d0_counts = false;
+                            }
+                            // The entry bodies can now change counts based on their data.
                             main_counts_dirty = true;
                             counts_known_on_host = false;
                             side_rt.tails_dirty = true;
@@ -7290,9 +7479,21 @@ private:
                        max_scan_count, max_active_count,
                        _last_dispatch_stats.elapsed_ms);
             if (_md_plan.has_spawn) {
-                LUISA_INFO("Wavefront joins: max_waiting={} priority_steps={}",
+                LUISA_INFO("Wavefront joins: max_waiting={} priority_steps={} "
+                           "groups={} parents={} entries={} syncs={}",
                            _last_dispatch_stats.max_join_wait_count,
-                           _last_dispatch_stats.join_priority_step_count);
+                           _last_dispatch_stats.join_priority_step_count,
+                           _last_dispatch_stats.grouped_admission_batches,
+                           _last_dispatch_stats.grouped_parent_count,
+                           _last_dispatch_stats.grouped_entry_dispatches,
+                           _last_dispatch_stats.scheduler_sync_count);
+                LUISA_INFO("Wavefront batches: readbacks={} ready={} gathers={} "
+                           "merged_queues={} merged_admissions={}",
+                           _last_dispatch_stats.count_readback_batches,
+                           _last_dispatch_stats.count_readback_ready,
+                           _last_dispatch_stats.shared_gather_count,
+                           _last_dispatch_stats.merged_gather_count,
+                           _last_dispatch_stats.merged_admission_count);
             }
             if (online_timing_active) {
                 uint32_t calibrated_models = 0u;

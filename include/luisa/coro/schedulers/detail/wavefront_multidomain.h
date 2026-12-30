@@ -122,6 +122,8 @@ struct WavefrontDomainPlan {
     CoroFrameStorageLayout layout;
     CoroFrameIOPlan io_plan;
     uint32_t free_queue_id{kWavefrontInvalidQueue};
+    // Admission skips the domain prologue and enters the first real continuation.
+    uint32_t admission_queue_id{kWavefrontInvalidQueue};
     luisa::vector<size_t> ancestor_chain;
 };
 
@@ -149,6 +151,10 @@ struct WavefrontSpawnSitePlan {
     luisa::vector<uint32_t> child_domains;
     luisa::vector<size_t> sibling_wb_parent_fields;
     luisa::vector<size_t> join_edge_indices;
+
+    [[nodiscard]] uint32_t d0_after_admit_token() const noexcept {
+        return has_stolen_job ? static_cast<uint32_t>(*stolen_entry_node_index) : d0_join_wait_token;
+    }
 };
 
 struct WavefrontMultiDomainPlan {

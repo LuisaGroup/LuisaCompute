@@ -369,15 +369,13 @@ void WavefrontCoroScheduler<Args...>::_compile_side_domain_shaders(
                     for (const auto &[cf, rf] : r_shared[j]) {
                         copy_resolved_field(cd, child_slot, cf, rf);
                     }
-                    const auto &centry_q = _md_plan.side_queues[_md_plan.nodes[jg.child_entry_node_index].side_queue_id];
+                    const auto &centry_q = _md_plan.side_queues[cdom.admission_queue_id];
                     _emit_side_enqueue(rings, tails, centry_q, child_slot);
                 }
             };
 
         if (pd == 0u) {
-            const uint target_tok = site.has_stolen_job ?
-                                        static_cast<uint>(*site.stolen_entry_node_index) :
-                                        site.d0_join_wait_token;
+            const uint target_tok = site.d0_after_admit_token();
             Kernel1D d0_admit_k =
                 [emit_spawn_children_body,
                  needed_bufs = std::move(needed_bufs),
@@ -1036,6 +1034,60 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
 }
 
 template<typename... Args>
+void WavefrontCoroScheduler<Args...>::_encode_side_node(
+    CommandList &cmds, SideDispatchRuntime &rt, uint32_t qid, bool report_stats,
+    uint64_t &resumed_count, compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept {
+    const auto &q = _md_plan.side_queues[qid];
+    const size_t ni = q.owner_index;
+    const uint32_t head = rt.heads[qid];
+    const uint32_t count = rt.tails[qid] - rt.heads[qid];
+    LUISA_ASSERT(count != 0u && count <= q.capacity,
+                 "Invalid side queue {} batch of {} in capacity {}.", qid, count, q.capacity);
+    rt.heads[qid] += count;
+    cmds << _side_resume_kernels[ni](
+                _side_ext_scratch_indices, _side_ring_slots, _side_tails,
+                make_uint4(q.ring_base, q.ring_cap, head, count),
+                args...)
+                .dispatch(count);
+    resumed_count += count;
+    if (report_stats && ni < _last_dispatch_stats.continuations.size()) {
+        auto &st = _last_dispatch_stats.continuations[ni];
+        st.dispatch_count++;
+        st.executed_count += count;
+        st.peak_queued_count = std::max(st.peak_queued_count, count);
+    }
+    rt.tails_dirty = true;
+    if (_md_plan.domains[q.domain_id].parent_domain_id == 0u) {
+        rt.dirty_d0_counts = true;
+    }
+}
+
+template<typename... Args>
+void WavefrontCoroScheduler<Args...>::_encode_group_entries(
+    CommandList &cmds, SideDispatchRuntime &rt, const detail::WavefrontSpawnSitePlan &site,
+    uint32_t batch, bool report_stats, uint64_t &resumed_count,
+    compute::detail::prototype_to_shader_invocation_t<Args>... args) noexcept {
+    // All entry rings receive a known prefix from the same admission.
+    // Consume only this snapshot. Resume outputs, joins and extensions
+    // remain behind the normal count readback.
+    auto launch = [&](uint32_t qid) noexcept {
+        rt.tails[qid] += batch;
+        if (report_stats) { ++_last_dispatch_stats.grouped_entry_dispatches; }
+        _encode_side_node(cmds, rt, qid, report_stats, resumed_count, args...);
+    };
+    if (site.parent_domain_id != 0u && site.has_stolen_job) {
+        launch(_md_plan.nodes[*site.stolen_entry_node_index].side_queue_id);
+    }
+    for (auto cd : site.child_domains) {
+        launch(_md_plan.domains[cd].admission_queue_id);
+    }
+    if (report_stats) {
+        ++_last_dispatch_stats.grouped_admission_batches;
+        _last_dispatch_stats.grouped_parent_count += batch;
+    }
+}
+
+template<typename... Args>
 bool WavefrontCoroScheduler<Args...>::_step_side_domain(
     Stream &stream,
     CommandList &cmds,
@@ -1111,26 +1163,7 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
 
     const auto &q = _md_plan.side_queues[best_q];
     if (q.kind == detail::WavefrontSideQueueInfo::Kind::node) {
-        const size_t ni = q.owner_index;
-        const uint32_t head = rt.heads[best_q];
-        const uint32_t count = q_count(best_q);
-        rt.heads[best_q] += count;
-        cmds << _side_resume_kernels[ni](
-                    _side_ext_scratch_indices, _side_ring_slots, _side_tails,
-                    make_uint4(q.ring_base, q.ring_cap, head, count),
-                    args...)
-                    .dispatch(count);
-        resumed_count += count;
-        if (report_stats && ni < _last_dispatch_stats.continuations.size()) {
-            auto &st = _last_dispatch_stats.continuations[ni];
-            st.dispatch_count++;
-            st.executed_count += count;
-            st.peak_queued_count = std::max(st.peak_queued_count, count);
-        }
-        rt.tails_dirty = true;
-        if (_md_plan.domains[q.domain_id].parent_domain_id == 0u) {
-            rt.dirty_d0_counts = true;
-        }
+        _encode_side_node(cmds, rt, best_q, report_stats, resumed_count, args...);
         return true;
     }
 
@@ -1157,6 +1190,9 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
                     _side_ring_slots, _side_tails, _spawn_join_counters,
                     ch_view, sp_head, batch)
                     .dispatch(batch);
+        if (rt.batch_group_entries && !rt.tails_dirty) {
+            _encode_group_entries(cmds, rt, site, batch, report_stats, resumed_count, args...);
+        }
         rt.tails_dirty = true;
         return true;
     }
