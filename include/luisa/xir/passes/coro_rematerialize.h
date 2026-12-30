@@ -26,6 +26,9 @@ struct CoroRematerializeOptions {
     // memory until its shared effects have been resolved. Only forward a
     // single replayable definition that dominates every use.
     bool preserve_task_storage{false};
+    // After decomposition, forward single immutable definitions and
+    // rebuild zero-cost defaults. Keep all other versioning decisions.
+    bool replay_invariants_only{false};
 };
 
 // Promotes coroutine local state back to exact SSA values. Replayable values
@@ -71,6 +74,7 @@ struct CoroRematerializeInfo {
     size_t rejected_forwarding_cycle_count{0u};
     size_t promoted_alloca_count{0u};
     size_t promoted_nonreplayable_alloca_count{0u};
+    size_t replayed_initializer_count{0u};
     size_t replaced_load_count{0u};
     size_t inserted_extract_count{0u};
     size_t initializer_replay_instruction_cost{0u};
@@ -78,7 +82,7 @@ struct CoroRematerializeInfo {
     size_t invalid_semantic_cfg_count{0u};
 
     [[nodiscard]] bool changed() const noexcept {
-        return replaced_load_count != 0u;
+        return replaced_load_count != 0u || replayed_initializer_count != 0u;
     }
 };
 

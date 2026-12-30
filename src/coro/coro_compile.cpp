@@ -383,11 +383,13 @@ void verify_coro_xir_or_error(
                     i.removed_aggregate_load_count);
               return i.changed();
           });
-    // Keep mutable storage in place. A successful round removes at least
-    // one load and can expose another invariant initializer through a copy.
-    auto replay_invariants = [coroutine](xir::Module *, xir::PassReport &r) {
+    // A round eliminates a load or resolves live-in state at a resume.
+    // Never infer branch exclusivity across a multi-arrival task join.
+    auto replay_invariants = [coroutine, preserve_tasks](xir::Module *, xir::PassReport &r) {
         xir::CoroRematerializeOptions options;
-        options.preserve_task_storage = true;
+        options.preserve_task_storage = preserve_tasks;
+        options.replay_invariants_only = true;
+        size_t initializers = 0u;
         size_t rounds = 0u;
         size_t replaced = 0u;
         size_t projected = 0u;
@@ -398,11 +400,13 @@ void verify_coro_xir_or_error(
             ++rounds;
             replaced += i.replaced_load_count;
             projected += i.inserted_extract_count;
+            initializers += i.replayed_initializer_count;
         }
         r.set("rounds", rounds);
         r.set("replaced_load", replaced);
         r.set("inserted_extract", projected);
-        return replaced != 0u;
+        r.set("replayed_initializer", initializers);
+        return replaced != 0u || initializers != 0u;
     };
     if (preserve_tasks) {
         // Preserve every alias within the modified member. Disjoint members
@@ -426,6 +430,7 @@ void verify_coro_xir_or_error(
                   auto i = xir::
                       coro_rematerialize_local_state_pass_run_on_function(
                           coroutine, options);
+                  r.set("replayed_initializer", i.replayed_initializer_count);
                   r.set("semantic_block", i.semantic_block_count);
                   r.set("semantic_edge", i.semantic_edge_count);
                   r.set("scanned_alloca", i.scanned_alloca_count);
