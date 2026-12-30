@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <type_traits>
 #include <luisa/luisa-compute.h>
 #include <luisa/coro/schedulers/persistent_threads.h>
 #include <luisa/coro/schedulers/state_machine.h>
@@ -30,6 +31,14 @@ struct AsyncTransform {
     uint limit;
 };
 LUISA_STRUCT(AsyncTransform, transform, inverse, offset, limit) {};
+
+struct AsyncScalars {
+    float transform;
+    float inverse;
+    float4 offset;
+    uint limit;
+};
+LUISA_STRUCT(AsyncScalars, transform, inverse, offset, limit) {};
 
 static bool continuation_reads_lane(Function fn) {
     for (auto var : fn.builtin_variables()) {
@@ -622,7 +631,9 @@ void test_await_lvalues(Device &device, Stream &stream) {
             const auto &e = g.spawn_edges().front();
             expect(e.has_stolen_job && e.jobs.size() == 1u) << fatal;
             const auto &input = e.jobs.front().shared_read_mappings;
-            expect(input.size() == (mutate ? 8u : 0u)) << input.size();
+            // A dynamic write to a[] keeps its four values live. No lane
+            // overwrites b[], so the child can recover it from the argument.
+            expect(input.size() == (mutate ? 4u : 0u)) << input.size();
             auto out = device.create_buffer<uint>(count);
             auto check = [&](auto &scheduler) {
                 luisa::vector<uint> h(count, ~0u);
@@ -645,14 +656,12 @@ void test_await_lvalues(Device &device, Stream &stream) {
 
     "await_replays_dispatch_values_in_suspended_callables"_test = [&] {
         constexpr uint count = 53u;
-        const AsyncTransform inputs{
-            make_float4x4(2.0f), make_float4x4(0.5f), make_float4(4.0f), 37u};
-        for (bool mutate : {false, true}) {
-            Callable<float(AsyncTransform)> read = [](Var<AsyncTransform> p) {
+        auto exercise = [&]<typename Parameters>(Parameters inputs, bool mutate) {
+            Callable<float(Parameters)> read = [](Var<Parameters> p) {
                 return p.offset.x + cast<float>(p.limit);
             };
-            Coroutine<void(Buffer<float>, AsyncTransform)> task =
-                [&](BufferFloat output, Var<AsyncTransform> p) {
+            Coroutine<void(Buffer<float>, Parameters)> task =
+                [&](BufferFloat output, Var<Parameters> p) {
                     UInt lane = dispatch_x();
                     Float extra = 0.0f;
                     Float result = 0.0f;
@@ -664,7 +673,11 @@ void test_await_lvalues(Device &device, Stream &stream) {
                         $if (id < p.limit) {
                             v = read(p);
                             $suspend("transform");
-                            v += p.transform[0][0] + p.inverse[1][1];
+                            if constexpr (std::is_same_v<Parameters, AsyncTransform>) {
+                                v += p.transform[0][0] + p.inverse[1][1];
+                            } else {
+                                v += p.transform + p.inverse;
+                            }
                         };
                         return v;
                     };
@@ -684,14 +697,12 @@ void test_await_lvalues(Device &device, Stream &stream) {
             expect(edge.jobs.size() == 1u) << fatal;
             const auto &job = edge.jobs.front();
             const auto &desc = graph.frame_domain(job.child_domain_id).frame_desc;
-            if (!mutate) {
-                expect(job.shared_read_mappings.empty());
-                for (auto name : {"consume", "transform"}) {
-                    const auto *node = graph.node_by_name(name, job.child_domain_id);
-                    expect(node != nullptr) << fatal;
-                    for (auto field : node->input_fields) {
-                        expect(!desc.frame_field_type(field)->is_matrix()) << name << field;
-                    }
+            expect(job.shared_read_mappings.size() == (mutate ? 4u : 0u));
+            for (auto name : {"consume", "transform"}) {
+                const auto *node = graph.node_by_name(name, job.child_domain_id);
+                expect(node != nullptr) << fatal;
+                for (auto field : node->input_fields) {
+                    expect(!desc.frame_field_type(field)->is_matrix()) << name << field;
                 }
             }
             auto out = device.create_buffer<float>(count);
@@ -713,6 +724,31 @@ void test_await_lvalues(Device &device, Stream &stream) {
             check(wave);
             StateMachineCoroScheduler serial{device, task};
             check(serial);
+
+            // Count actual bytes even when an aggregate is scalarized. Keep
+            // separate totals for the parent and child and for each cut.
+            luisa::vector<size_t> layout;
+            for (size_t d = 0u; d < graph.frame_domain_count(); ++d) {
+                layout.emplace_back(graph.frame_domain(d).frame_desc.frame_type()->size());
+            }
+            for (const auto &node : graph.nodes()) {
+                const auto &frame = graph.frame_domain(node.domain_id).frame_desc;
+                auto bytes = [&](auto fields) {
+                    size_t n = 0u;
+                    for (auto i : fields) { n += frame.frame_field_type(i)->size(); }
+                    return n;
+                };
+                layout.emplace_back(bytes(node.input_field_span()));
+                layout.emplace_back(bytes(node.output_field_span()));
+                layout.emplace_back(bytes(node.relocation_field_span()));
+            }
+            return layout;
+        };
+        for (bool mutate : {false, true}) {
+            auto small = exercise(AsyncScalars{2.0f, 0.5f, make_float4(4.0f), 37u}, mutate);
+            auto wide = exercise(AsyncTransform{make_float4x4(2.0f), make_float4x4(0.5f),
+                                                make_float4(4.0f), 37u}, mutate);
+            expect(small == wide) << "Uniform matrix width must not change per-path storage or I/O";
         }
     };
 

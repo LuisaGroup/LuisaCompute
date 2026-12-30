@@ -8,6 +8,8 @@
 #include <luisa/core/logging.h>
 #include <luisa/core/stl/optional.h>
 
+#include "helpers.h"
+
 #include <cmath>
 #include <limits>
 #include <bit>
@@ -1184,7 +1186,7 @@ static void algebraic_simplify_on_function(Function *function, AlgebraicSimplify
     XIRBuilder builder;
 
     luisa::vector<Instruction *> to_simplify;
-    def->traverse_instructions([&](Instruction *inst) noexcept {
+    traverse_local_instructions(def, [&](Instruction *inst) noexcept {
         if (inst->isa<ArithmeticInst>() || inst->isa<CastInst>()) {
             to_simplify.push_back(inst);
         }

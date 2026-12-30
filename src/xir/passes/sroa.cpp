@@ -55,9 +55,12 @@ static void collect_elem_types(const Type *type, luisa::vector<const Type *> &el
     }
 }
 
-[[nodiscard]] static bool is_sroa_candidate(AllocaInst *alloca, const SROAOptions &options) noexcept {
+[[nodiscard]] static bool is_sroa_candidate(
+    AllocaInst *alloca, const SROAOptions &options,
+    bool partial_argument_copies_only) noexcept {
     if (alloca->op() != AllocaOp::LOCAL || alloca->coro_dedicated_slot()) return false;
     auto type = alloca->type();
+    if (partial_argument_copies_only && !type->is_structure()) { return false; }
     if (type->is_scalar()) return false;
     if (!(type->is_structure() || type->is_array() ||
           (type->is_vector() && options.decompose_vectors) ||
@@ -72,6 +75,8 @@ static void collect_elem_types(const Type *type, luisa::vector<const Type *> &el
     luisa::vector<const Instruction *> work_list;
     luisa::unordered_set<const Instruction *> visited;
     auto *single_vector_use_block = static_cast<const BasicBlock *>(nullptr);
+    bool has_argument_store = false;
+    bool has_projected_write = false;
     for (auto &&use : alloca->use_list()) {
         if (auto user = use->user(); user != nullptr && user->isa<Instruction>()) {
             work_list.push_back(static_cast<const Instruction *>(user));
@@ -90,7 +95,21 @@ static void collect_elem_types(const Type *type, luisa::vector<const Type *> &el
                 return false;
             }
         }
-        if (u->isa<LoadInst>() || u->isa<StoreInst>()) continue;
+        if (u->isa<LoadInst>()) { continue; }
+        if (u->isa<StoreInst>()) {
+            if (partial_argument_copies_only) {
+                const auto *store = static_cast<const StoreInst *>(u);
+                if (store->variable() == alloca) {
+                    auto *value = store->value();
+                    if (has_argument_store || value->is_lvalue() ||
+                        value->derived_value_tag() != DerivedValueTag::ARGUMENT) { return false; }
+                    has_argument_store = true;
+                } else {
+                    has_projected_write = true;
+                }
+            }
+            continue;
+        }
         if (u->isa<GEPInst>()) {
             auto gep = static_cast<const GEPInst *>(u);
             // Only the first index of a GEP directly rooted at the alloca
@@ -127,7 +146,7 @@ static void collect_elem_types(const Type *type, luisa::vector<const Type *> &el
             return false;
         }
     }
-    return true;
+    return !partial_argument_copies_only || (has_argument_store && has_projected_write);
 }
 
 static void decompose_alloca(AllocaInst *alloca, SROAInfo &info, XIRBuilder &builder,
@@ -239,15 +258,16 @@ static void decompose_alloca(AllocaInst *alloca, SROAInfo &info, XIRBuilder &bui
     info.decomposed_alloca_count++;
 }
 
-static void sroa_pass_on_function(Function *function, SROAInfo &info, const SROAOptions &options) noexcept {
+static void sroa_pass_on_function(Function *function, SROAInfo &info, const SROAOptions &options,
+                                  bool partial_argument_copies_only = false) noexcept {
     auto def = function == nullptr ? nullptr : function->definition();
     if (def == nullptr || def->body_block() == nullptr) { return; }
 
     luisa::vector<AllocaInst *> candidates;
-    def->traverse_instructions([&](Instruction *inst) noexcept {
+    traverse_local_instructions(def, [&](Instruction *inst) noexcept {
         if (inst->isa<AllocaInst>()) {
             auto alloca = static_cast<AllocaInst *>(inst);
-            if (is_sroa_candidate(alloca, options)) {
+            if (is_sroa_candidate(alloca, options, partial_argument_copies_only)) {
                 candidates.push_back(alloca);
             }
         }
@@ -263,6 +283,12 @@ static void sroa_pass_on_function(Function *function, SROAInfo &info, const SROA
 }
 
 }// namespace detail
+
+SROAInfo sroa_pass_run_on_partial_argument_copies(Function *function) noexcept {
+    SROAInfo info;
+    detail::sroa_pass_on_function(function, info, {}, true);
+    return info;
+}
 
 SROAInfo sroa_pass_run_on_function(Function *function, SROAOptions options) noexcept {
     SROAInfo info;

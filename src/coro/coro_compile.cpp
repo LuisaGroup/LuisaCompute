@@ -383,30 +383,39 @@ void verify_coro_xir_or_error(
                     i.removed_aggregate_load_count);
               return i.changed();
           });
+    // Keep mutable storage in place. A successful round removes at least
+    // one load and can expose another invariant initializer through a copy.
+    auto replay_invariants = [coroutine](xir::Module *, xir::PassReport &r) {
+        xir::CoroRematerializeOptions options;
+        options.preserve_task_storage = true;
+        size_t rounds = 0u;
+        size_t replaced = 0u;
+        size_t projected = 0u;
+        for (;;) {
+            auto i = xir::coro_rematerialize_local_state_pass_run_on_function(
+                coroutine, options);
+            if (!i.changed()) { break; }
+            ++rounds;
+            replaced += i.replaced_load_count;
+            projected += i.inserted_extract_count;
+        }
+        r.set("rounds", rounds);
+        r.set("replaced_load", replaced);
+        r.set("inserted_extract", projected);
+        return replaced != 0u;
+    };
     if (preserve_tasks) {
-        // Forward only invariant initializers. Each successful round
-        // removes at least one load, potentially exposing a new replayable
-        // initializer. No allocation is split while siblings can alias it.
-        p.add("coro-replay-task-inputs",
+        // Preserve every alias within the modified member. Disjoint members
+        // initialized from the dispatch arguments can then use the ordinary
+        // replay analysis before child inputs are materialized.
+        p.add("coro-split-argument-copies",
               [coroutine](xir::Module *, xir::PassReport &r) {
-                  xir::CoroRematerializeOptions options;
-                  options.preserve_task_storage = true;
-                  size_t rounds = 0u;
-                  size_t replaced = 0u;
-                  size_t projected = 0u;
-                  for (;;) {
-                      auto i = xir::coro_rematerialize_local_state_pass_run_on_function(
-                          coroutine, options);
-                      if (!i.changed()) { break; }
-                      ++rounds;
-                      replaced += i.replaced_load_count;
-                      projected += i.inserted_extract_count;
-                  }
-                  r.set("rounds", rounds);
-                  r.set("replaced_load", replaced);
-                  r.set("inserted_extract", projected);
-                  return replaced != 0u;
+                  auto i = xir::sroa_pass_run_on_partial_argument_copies(coroutine);
+                  r.set("decomposed_alloca", i.decomposed_alloca_count);
+                  r.set("inserted_alloca", i.inserted_alloca_count);
+                  return i.changed();
               });
+        p.add("coro-replay-task-inputs", replay_invariants);
     } else {
         p.add("coro-rematerialize-local-state",
               [coroutine](xir::Module *, xir::PassReport &r) {
@@ -548,6 +557,10 @@ void verify_coro_xir_or_error(
                     i.dead_code_worklist_pop_count);
               return i.changed();
           });
+    // A mixed argument can include both mutable and replayable data.
+    // After scalar replacement, invariant members can be reconstructed at
+    // each use without keeping neighboring mutable values in the same slot.
+    p.add("post-sroa-replay-invariants", replay_invariants);
     // SROA and aggregate-load projection expose the final scalar expression
     // graph. Run GVN here, rather than before rematerialization: the earlier
     // placement did not reduce rematerialization's dataflow work and left 215

@@ -1,4 +1,5 @@
 #include <luisa/xir/passes/const_fold.h>
+#include "helpers.h"
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/instructions/arithmetic.h>
@@ -1348,7 +1349,7 @@ static void const_fold_pass_on_function(Function *function, ConstFoldInfo &info)
     auto module = function->parent_module();
 
     luisa::vector<ArithmeticInst *> to_fold;
-    def->traverse_instructions([&](Instruction *inst) noexcept {
+    traverse_local_instructions(def, [&](Instruction *inst) noexcept {
         if (inst->isa<ArithmeticInst>()) {
             auto *ari = static_cast<ArithmeticInst *>(inst);
             // Constants are module-uniqued and therefore cannot own

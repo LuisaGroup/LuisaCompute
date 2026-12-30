@@ -13,9 +13,13 @@
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/metadata/reg2mem_spill.h>
 #include <luisa/xir/module.h>
+#include <luisa/xir/passes/algebraic_simplify.h>
+#include <luisa/xir/passes/const_fold.h>
 #include <luisa/xir/passes/coro_cfg_distill.h>
 #include <luisa/xir/passes/coro_rematerialize.h>
 #include <luisa/xir/passes/dce.h>
+#include <luisa/xir/passes/sroa.h>
+#include <luisa/xir/passes/trace_gep.h>
 #include <luisa/xir/verifier.h>
 
 using namespace luisa;
@@ -52,6 +56,42 @@ namespace {
 }// namespace
 
 void register_coro_rematerialize_tests() {
+
+    "local_passes_follow_token_only_resume_roots"_test = [] {
+        Module module;
+        BasicBlock *entry;
+        auto *kernel = make_kernel(module, entry);
+        auto *resume = kernel->create_basic_block();
+        auto *u = Type::of<uint>();
+        auto *pair = Type::array(u, 2u);
+        auto *rows = Type::array(pair, 2u);
+        auto *arg = kernel->create_argument(pair, false);
+        auto *zero = module.create_constant_zero(u);
+        auto *one = module.create_constant_one(u);
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        builder.coro_suspend(11u, "resume_only", nullptr);
+        builder.set_insertion_point(resume);
+        builder.coro_resume(11u, nullptr);
+        auto *state = builder.alloca_local(rows);
+        auto *value = builder.call(rows, ArithmeticOp::AGGREGATE, {arg, arg});
+        builder.store(state, value);
+        auto *index = builder.call(u, ArithmeticOp::BINARY_ADD, {zero, one});
+        auto *row = builder.gep(pair, state, {index});
+        auto *column = builder.gep(u, row, {zero});
+        static_cast<void>(builder.load(u, column));
+        builder.return_void();
+
+        expect(xir_verify_module(&module).succeeded()) << fatal;
+        expect(const_fold_pass_run_on_function(kernel).folded_inst_count == 1u);
+        expect(trace_gep_pass_run_on_function(kernel).traced_gep_count == 1u);
+        expect(sroa_pass_run_on_function(kernel).decomposed_alloca_count == 1u);
+        expect(algebraic_simplify_pass_run_on_function(kernel).simplified_inst_count == 2u);
+        auto result = coro_rematerialize_local_state_pass_run_on_function(
+            kernel, {.preserve_task_storage = true});
+        expect(result.replaced_load_count == 1u);
+        expect(xir_verify_module(&module).succeeded());
+    };
 
     "unique_constant_store_dominates_across_suspend"_test = [] {
         Module module;
