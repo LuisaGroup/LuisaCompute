@@ -231,6 +231,10 @@ struct WavefrontCoroDispatchStats {
     uint64_t compact_scan_count{0u};
     uint max_scan_count{0u};
     uint max_active_count{0u};
+    uint max_join_wait_count{0u};
+    // Side steps chosen over runnable root work specifically because the
+    // root was waiting for many children or the larger batch was a child.
+    uint64_t join_priority_step_count{0u};
     double elapsed_ms{0.0};
     luisa::vector<WavefrontCoroContinuationStats> continuations;
     luisa::vector<WavefrontCoroExtensionStats> extensions;
@@ -3498,6 +3502,8 @@ private:
         _last_dispatch_stats.compact_scan_count = 0u;
         _last_dispatch_stats.max_scan_count = 0u;
         _last_dispatch_stats.max_active_count = 0u;
+        _last_dispatch_stats.max_join_wait_count = 0u;
+        _last_dispatch_stats.join_priority_step_count = 0u;
         _last_dispatch_stats.elapsed_ms = 0.0;
         _last_dispatch_stats.online_timing_active = online_timing_active;
         _last_dispatch_stats.online_timing_hw_timestamps = false;
@@ -4542,10 +4548,17 @@ private:
             uint32_t live_d0_joined_children = 0u;
             bool any_d0_admit_blocked = false;
             bool side_pressure = false;
+            uint32_t join_wait_count = 0u;
+            uint32_t largest_child_batch = 0u;
             if (_md_plan.has_spawn) {
                 for (size_t qid = 0u; qid < _md_plan.side_queues.size(); ++qid) {
-                    if (_md_plan.side_queues[qid].kind != detail::WavefrontSideQueueInfo::Kind::free_pool) {
-                        side_active_count += side_rt.tails[qid] - side_rt.heads[qid];
+                    using Kind = detail::WavefrontSideQueueInfo::Kind;
+                    const auto kind = _md_plan.side_queues[qid].kind;
+                    if (kind == Kind::free_pool) { continue; }
+                    const auto count = side_rt.tails[qid] - side_rt.heads[qid];
+                    side_active_count += count;
+                    if (kind == Kind::node) {
+                        largest_child_batch = std::max(largest_child_batch, count);
                     }
                 }
                 for (const auto &b : side_rt.in_flight_async) {
@@ -4567,12 +4580,13 @@ private:
                     }
                 }
                 for (size_t q = nq_ext_end; q < nq; ++q) {
-                    if (_host_count[q] != 0u) {
+                    if (is_d0_passive_queue(q)) {
+                        join_wait_count += _host_count[q];
+                    } else if (_host_count[q] != 0u) {
                         const uint32_t se_i = d0_admit_site_of(q);
                         if (se_i != detail::kWavefrontInvalidQueue &&
                             d0_admit_avail_children(se_i) == 0u) {
                             any_d0_admit_blocked = true;
-                            break;
                         }
                     }
                 }
@@ -5856,8 +5870,20 @@ private:
                 d0_can_refill ||
                 (dispatch_auxiliary != _auxiliary_work.size()) ||
                 (selected_count != 0u);
+            // Waiters occupy real slots, even when spread across many sites
+            // whose individual child pools are far from full. Count each
+            // parent once. Child counts would overcount multi-task groups.
+            // Only the scheduling preference changes, never the live count.
+            const bool prefer_children =
+                join_wait_count > active_count / 2u ||
+                (_config.largest_continuation_first && !d0_can_refill &&
+                 largest_child_batch > selected_count);
+            if (report_stats) {
+                _last_dispatch_stats.max_join_wait_count = std::max(
+                    _last_dispatch_stats.max_join_wait_count, join_wait_count);
+            }
             if (_md_plan.has_spawn && side_active_count != 0u &&
-                (!d0_has_runnable || any_d0_admit_blocked || side_pressure)) {
+                (!d0_has_runnable || any_d0_admit_blocked || side_pressure || prefer_children)) {
                 bool stepped = _step_side_domain(
                     stream, pending_commands, side_rt, dispatch_size,
                     scheduler_snapshot, false, report_stats, resumed_count, args...);
@@ -5872,6 +5898,10 @@ private:
                         true, report_stats);
                 }
                 if (stepped) {
+                    if (report_stats && d0_has_runnable &&
+                        !any_d0_admit_blocked && !side_pressure) {
+                        ++_last_dispatch_stats.join_priority_step_count;
+                    }
                     if (side_rt.dirty_d0_counts) {
                         main_counts_dirty = true;
                         counts_known_on_host = false;
@@ -7259,6 +7289,11 @@ private:
                        gather_scan_count, compact_scan_count,
                        max_scan_count, max_active_count,
                        _last_dispatch_stats.elapsed_ms);
+            if (_md_plan.has_spawn) {
+                LUISA_INFO("Wavefront joins: max_waiting={} priority_steps={}",
+                           _last_dispatch_stats.max_join_wait_count,
+                           _last_dispatch_stats.join_priority_step_count);
+            }
             if (online_timing_active) {
                 uint32_t calibrated_models = 0u;
                 for (const auto &tm : timing_models) {

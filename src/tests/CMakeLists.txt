@@ -2094,6 +2094,7 @@ target_sources(test_coro_spawn_lowering PRIVATE
         unit/coro/test_coro_spawn_desugar.cpp
         unit/coro/test_coro_await_lvalues.cpp
         unit/coro/test_coro_await_projections.cpp
+        unit/coro/test_coro_join_pressure.cpp
         # Exercise the internal projection planner on native XIR without
         # adding implementation-only symbols to the coroutine DLL API.
         ../coro/coro_spawn_analysis.cpp)

@@ -84,6 +84,7 @@ public:
 }// namespace
 
 void test_await_lvalues(Device &device, Stream &stream);
+void test_join_pressure(Device &device, Stream &stream);
 
 int main(int argc, char *argv[]) {
     auto options = luisa::test::coro_test::parse_options(argc, argv);
@@ -91,6 +92,7 @@ int main(int argc, char *argv[]) {
     auto &device = dc.device;
     auto stream = device.create_stream();
     test_await_lvalues(device, stream);
+    test_join_pressure(device, stream);
 
     "spawn_ast_and_callable_library_roundtrip"_test = [] {
         ScopedEnvVar disable_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
