@@ -713,7 +713,7 @@ void verify_coro_xir_or_error(
     xir::CoroTokenAllocator &token_allocator,
     const xir::XIRPassVerificationTransaction *nested_pass_verification_transaction,
     bool verify_intermediate_xir,
-    size_t &next_site_global_id,
+    bool fuse_tasks, size_t &next_site_global_id,
     size_t &nested_pass_boundary_verifier_count,
     CoroutineCompilePhaseProfiler &profiler) {
 
@@ -818,7 +818,7 @@ void verify_coro_xir_or_error(
     auto spawn_lowering = coro_spawn_lower_domain_sites(
         module.get(), coro_func, top_root_arguments,
         token_allocator, nested_pass_verification_transaction,
-        verify_intermediate_xir, next_site_global_id);
+        verify_intermediate_xir, fuse_tasks, next_site_global_id);
     nested_pass_boundary_verifier_count +=
         spawn_lowering.nested_pass_boundary_verifier_count;
     call_info.callable_count += spawn_lowering.extra_coro_call_count;
@@ -1264,7 +1264,10 @@ CoroutineCompileResult compile_coroutine_pipeline(
         LUISA_ERROR_WITH_LOCATION(
             "Coroutine cannot use {}. A continuation has no fixed workgroup.", error);
     }
-    auto cache_lookup = coro_compile_cache_try_load(*builder, result);
+    // Keep the diagnostic policy and the disk cache key identical for all
+    // domains even if a subsequent compilation changes its configuration.
+    const bool fuse_tasks = !environment_flag_enabled("LUISA_CORO_DISABLE_TASK_FUSION");
+    auto cache_lookup = coro_compile_cache_try_load(*builder, result, fuse_tasks);
     if (cache_lookup.hit) {
         profiler.checkpoint("disk cache load");
         profiler.finish();
@@ -1317,7 +1320,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
         token_allocator,
         nested_pass_verification_transaction,
         verify_intermediate_xir,
-        next_site_global_id,
+        fuse_tasks, next_site_global_id,
         nested_pass_boundary_verifier_count,
         profiler));
 
@@ -1343,7 +1346,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
                     token_allocator,
                     verify_intermediate_xir ? nullptr : &child_tx,
                     verify_intermediate_xir,
-                    next_site_global_id,
+                    fuse_tasks, next_site_global_id,
                     child_nested_verifiers,
                     profiler);
                 auto child_v = child_tx.verify_output({

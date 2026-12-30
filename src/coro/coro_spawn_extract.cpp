@@ -214,7 +214,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
     xir::CoroTokenAllocator &token_allocator,
     const xir::XIRPassVerificationTransaction *verification_transaction,
     bool verify_intermediate_xir,
-    size_t &next_site_global_id) noexcept {
+    bool fuse_tasks, size_t &next_site_global_id) noexcept {
 
     DomainSpawnLoweringResult result;
     if (module == nullptr || coro_func == nullptr) {
@@ -280,7 +280,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
 
         // Recollect regions after coalescing: formerly shared temporaries
         // may now be local to one component. Do not allocate a site ID yet.
-        if (coalesce_shared_lvalue_tasks(site_desc, job_accesses)) {
+        if (coalesce_tasks(site_desc, capture_leaves, job_accesses, fuse_tasks)) {
             lower_adopted_tasks();
             adopted = true;
             continue;

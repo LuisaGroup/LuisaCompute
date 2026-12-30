@@ -50,7 +50,7 @@ constexpr std::array<std::byte, 8u> kCacheMagic{
 constexpr uint32_t kCacheFormatVersion = 5u;
 // Invalidate materialized continuations when lowering semantics change,
 // independently of the serialized graph representation.
-constexpr uint32_t kCoroLoweringRevision = 17u;
+constexpr uint32_t kCoroLoweringRevision = 18u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
@@ -428,11 +428,12 @@ public:
 }
 
 [[nodiscard]] bool compute_coro_cache_key(
-    const FunctionBuilder &source, uint64_t &out_hi, uint64_t &out_lo) noexcept {
+    const FunctionBuilder &source, bool fuse_tasks, uint64_t &out_hi, uint64_t &out_lo) noexcept {
     KeyHasher hasher;
     hasher.add_u64(kCacheFormatVersion);
     hasher.add_u64(xir::pipeline_revision);
     hasher.add_u64(kCoroLoweringRevision);
+    hasher.add_u64(fuse_tasks);
     hasher.add_u64(static_cast<uint64_t>(LUISA_COMPUTE_VERSION));
     hasher.add_u64(static_cast<uint64_t>(sizeof(size_t)));
     hasher.add_u64(static_cast<uint64_t>(sizeof(void *)));
@@ -1469,7 +1470,7 @@ bool coro_compile_cache_should_retain_xir(
 
 CoroCompileCacheLookup coro_compile_cache_try_load(
     const FunctionBuilder &source_builder,
-    CoroutineCompileResult &out_result) noexcept {
+    CoroutineCompileResult &out_result, bool fuse_tasks) noexcept {
 
     CoroCompileCacheLookup lookup{};
     if (!coro_compile_cache_detail::cache_enabled() ||
@@ -1477,7 +1478,7 @@ CoroCompileCacheLookup coro_compile_cache_try_load(
         return lookup;
     }
     if (!coro_compile_cache_detail::compute_coro_cache_key(
-            source_builder, lookup.key_hi, lookup.key_lo)) {
+            source_builder, fuse_tasks, lookup.key_hi, lookup.key_lo)) {
         return lookup;
     }
     lookup.store_allowed = true;

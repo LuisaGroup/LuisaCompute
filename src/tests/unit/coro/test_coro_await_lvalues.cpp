@@ -345,6 +345,118 @@ void test_await_lvalues(Device &device, Stream &stream) {
         }
     };
 
+    "wide_shared_inputs_stay_in_the_ready_prefix"_test = [&] {
+        constexpr uint count = 79u;
+        for (auto both_suspend : {false, true}) {
+            auto program = [both_suspend] {
+                Callable<uint(uint)> through = [both_suspend](UInt v) {
+                    if (both_suspend) { $suspend("inside_first"); }
+                    return v + 5u;
+                };
+                return Coroutine<void(Buffer<uint>)>{[&](BufferUInt out) {
+                    UInt lane = dispatch_id().x;
+                    Local<uint> table{73u};
+                    for (uint k = 0u; k < 73u; ++k) {
+                        table[k] = (lane + 2u) * (k + 3u);
+                    }
+                    UInt a = 0u;
+                    UInt b = 0u;
+                    $await {
+                        $async("ready") {
+                            a = through(table[lane % 73u]);
+                            out.atomic(lane).fetch_add(1u);
+                        };
+                        $async("delayed") {
+                            b = table[(lane + 11u) % 73u];
+                            $if((lane & 1u) != 0u) {
+                                $suspend("inside_second");
+                                b += 13u;
+                            };
+                            out.atomic(lane).fetch_add(2u);
+                        };
+                    };
+                    out.atomic(lane).fetch_add(a + b);
+                }};
+            };
+            // Exercise both compilation orders, including cache hits.
+            for (bool separate : {false, true, true, false}) {
+                ScopedEnvVar mode{"LUISA_CORO_DISABLE_TASK_FUSION", separate ? "1" : "0"};
+                auto task = program();
+                const auto &graph = task.graph();
+                const bool split = separate || both_suspend;
+                expect(split ? graph.frame_domain_count() == 2u : graph.frame_domain_count() <= 1u);
+                expect(graph.spawn_edge_count() == (split ? 1u : 0u));
+                expect(!graph.nodes_by_name("inside_second").empty());
+                auto output = device.create_buffer<uint>(count);
+                luisa::vector<uint> data(count, 0u);
+                WavefrontCoroScheduler wave{
+                    device, task,
+                    WavefrontCoroSchedulerConfig{.thread_count = 13u, .child_frame_capacity = 3u}};
+                expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+                stream << output.copy_from(data.data());
+                stream << wave(output).dispatch(count);
+                stream << output.copy_to(data.data()) << synchronize();
+                for (uint i = 0u; i < count; ++i) {
+                    const uint a = (i + 2u) * (i % 73u + 3u) + 5u;
+                    const uint b = (i + 2u) * ((i + 11u) % 73u + 3u) + (i & 1u) * 13u;
+                    expect(data[i] == a + b + 3u);
+                }
+            }
+        }
+    };
+
+
+    "await_uses_shared_projections_to_estimate_fusion"_test = [&] {
+        using Packet = std::array<uint, 72u>;
+        constexpr uint count = 13u;
+        ScopedEnvVar mode{"LUISA_CORO_DISABLE_TASK_FUSION", "0"};
+        for (uint overlap : {0u, 1u, 2u}) {
+            Coroutine<void(Buffer<Packet>, Buffer<uint>)> parts =
+                [overlap](BufferVar<Packet> input, BufferUInt out) {
+                    UInt tid = dispatch_id().x;
+                    auto values = input.read(tid);
+                    UInt a = 0u;
+                    UInt b = 0u;
+                    $await {
+                        $async("left") {
+                            for (uint k = 0u; k < 36u; ++k) { a += values[k]; }
+                        };
+                        $async("right") {
+                            $suspend("before_projection");
+                            if (overlap == 2u) {
+                                b = values[(tid * 5u) % 72u];
+                            } else {
+                                const uint base = overlap == 1u ? 0u : 36u;
+                                for (uint k = 0u; k < 36u; ++k) { b += values[k + base]; }
+                            }
+                        };
+                    };
+                    out.write(tid, a + b);
+                };
+            const auto &graph = parts.graph();
+            expect(graph.spawn_edge_count() == size_t(overlap != 1u)) << overlap;
+            auto input = device.create_buffer<Packet>(count);
+            auto output = device.create_buffer<uint>(count);
+            luisa::vector<Packet> packets(count);
+            luisa::vector<uint> data(count, 0u);
+            for (uint i = 0u; i < count; ++i) {
+                for (uint k = 0u; k < 72u; ++k) { packets[i][k] = i * 73u + k + 1u; }
+            }
+            WavefrontCoroScheduler wave{
+                device, parts,
+                WavefrontCoroSchedulerConfig{.thread_count = 7u, .child_frame_capacity = 2u}};
+            stream << input.copy_from(packets.data());
+            stream << wave(input, output).dispatch(count);
+            stream << output.copy_to(data.data()) << synchronize();
+            for (uint i = 0; i < count; ++i) {
+                const uint a = 36u * i * 73u + 666u;
+                const uint b = overlap == 2u ? packets[i][i * 5u % 72u] :
+                               overlap == 1u ? a : a + 36u * 36u;
+                expect(data[i] == a + b) << i << overlap;
+            }
+        }
+    };
+
     "await_admission_shares_readonly_leaves_with_the_parent_task"_test = [&] {
         constexpr uint count = 79u;
         constexpr uint width = 19u;

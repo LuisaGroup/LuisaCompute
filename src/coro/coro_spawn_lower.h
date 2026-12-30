@@ -112,7 +112,7 @@ struct CompiledCoroDomainData {
     xir::CoroTokenAllocator &token_allocator,
     const xir::XIRPassVerificationTransaction *verification_transaction,
     bool verify_intermediate_xir,
-    size_t &next_site_global_id) noexcept;
+    bool fuse_tasks, size_t &next_site_global_id) noexcept;
 
 // Keep `shared_read` loads strictly local to each continuation basic block so
 // Wavefront can lazily load omitted columns from the parent SOA domain without

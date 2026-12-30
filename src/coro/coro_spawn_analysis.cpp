@@ -84,15 +84,15 @@ void collect_scalar_leaves_impl(
 void mark_matching_leaves(
     luisa::span<const ScalarLeafDesc> leaves,
     luisa::span<const uint32_t> prefix,
-    luisa::vector<uint8_t> &flags) noexcept {
+    luisa::vector<uint8_t> &flags, uint8_t bits = 1u) noexcept {
     for (size_t i = 0u; i < leaves.size(); ++i) {
         const auto &lp = leaves[i].access_chain;
         if (prefix.size() <= lp.size() &&
             std::equal(prefix.begin(), prefix.end(), lp.begin())) {
-            flags[i] = 1u;
+            flags[i] |= bits;
         } else if (lp.size() <= prefix.size() &&
                    std::equal(lp.begin(), lp.end(), prefix.begin())) {
-            flags[i] = 1u;
+            flags[i] |= bits;
         }
     }
 }
@@ -415,6 +415,7 @@ void analyze_job_capture_accesses(
         worklist.pop_back();
         auto &acc = out_access_by_capture[item.cap_idx];
         const auto &leaves = capture_leaves[item.cap_idx];
+        const auto read_kind = item.exact ? CaptureLeafAccess::projected : CaptureLeafAccess::indexed;
 
         for (auto *use : item.val->use_list()) {
             auto *user = use == nullptr ? nullptr : use->user();
@@ -441,20 +442,20 @@ void analyze_job_capture_accesses(
                 enqueue_track(item.fn, gep, item.cap_idx, std::move(next_path), next_exact);
             } else if (inst->isa<xir::LoadInst>() &&
                        static_cast<xir::LoadInst *>(inst)->variable() == item.val) {
-                mark_matching_leaves(leaves, item.path, acc.read_leaves);
+                mark_matching_leaves(leaves, item.path, acc.read_leaves, read_kind);
             } else if (inst->isa<xir::StoreInst>() &&
                        static_cast<xir::StoreInst *>(inst)->variable() == item.val) {
                 mark_matching_leaves(leaves, item.path, acc.write_leaves);
             } else if (inst->isa<xir::AtomicInst>() &&
                        static_cast<xir::AtomicInst *>(inst)->base() == item.val) {
-                mark_matching_leaves(leaves, item.path, acc.read_leaves);
+                mark_matching_leaves(leaves, item.path, acc.read_leaves, read_kind);
                 mark_matching_leaves(leaves, item.path, acc.write_leaves);
             } else if (inst->isa<xir::CallInst>()) {
                 auto *call = static_cast<xir::CallInst *>(inst);
                 auto *callee = call->callee();
                 auto *callee_def = callee ? callee->definition() : nullptr;
                 if (callee_def == nullptr) {
-                    mark_matching_leaves(leaves, item.path, acc.read_leaves);
+                    mark_matching_leaves(leaves, item.path, acc.read_leaves, read_kind);
                     mark_matching_leaves(leaves, item.path, acc.write_leaves);
                     continue;
                 }
@@ -465,26 +466,130 @@ void analyze_job_capture_accesses(
                         if (formal->is_reference()) {
                             enqueue_track(callee, formal, item.cap_idx, item.path, item.exact);
                         } else {
-                            mark_matching_leaves(leaves, item.path, acc.read_leaves);
+                            mark_matching_leaves(leaves, item.path, acc.read_leaves, read_kind);
                         }
                     }
                 }
             } else {
-                mark_matching_leaves(leaves, item.path, acc.read_leaves);
+                mark_matching_leaves(leaves, item.path, acc.read_leaves, read_kind);
                 mark_matching_leaves(leaves, item.path, acc.write_leaves);
             }
         }
     }
 }
 
+// A ready prefix with substantial shared input can run on the parent
+// immediately before the final task. The final task retains all cuts.
+// Never serialize independently suspending walks for this optimization.
+namespace {
+
+[[nodiscard]] bool prefix_may_yield(const SpawnSiteDesc &site) noexcept {
+    luisa::unordered_set<const xir::Function *> seen;
+    luisa::vector<xir::BasicBlock *> pending;
+    for (size_t i = 0; i + 1u < site.jobs.size(); ++i) {
+        for (auto *bb : site.jobs[i].blocks) { pending.emplace_back(bb); }
+    }
+    while (!pending.empty()) {
+        auto *bb = pending.back();
+        pending.pop_back();
+        for (auto *inst : bb->instructions()) {
+            if (inst->isa<xir::CoroSuspendInst>() || inst->isa<xir::CoroResumeInst>() ||
+                inst->isa<xir::SpawnInst>() || inst->isa<xir::AwaitInst>()) {
+                return true;
+            }
+            if (!inst->isa<xir::CallInst>()) { continue; }
+            auto *callee = static_cast<xir::CallInst *>(inst)->callee();
+            if (seen.emplace(callee).second) {
+                if (auto *def = callee->definition()) {
+                    for (auto *block : def->basic_blocks()) { pending.emplace_back(block); }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// A snapshot is copied as a whole for correctness. Charge a shared SSA
+// projection only for the parts consumed by the task. Unknown subscripts
+// do not prove reuse of any particular part of the value.
+void mark_snapshot_reads(
+    const SpawnJobDesc &job, const xir::Value *value,
+    luisa::span<const ScalarLeafDesc> leaves,
+    luisa::vector<uint32_t> &path, luisa::vector<uint8_t> &read) noexcept {
+    for (auto *use : value->use_list()) {
+        auto *user = use->user();
+        if (!user || !user->isa<xir::Instruction>()) { continue; }
+        auto *inst = static_cast<const xir::Instruction *>(user);
+        if (!job.members.contains(inst->parent_block())) { continue; }
+        if (inst->isa<xir::ArithmeticInst>() &&
+            static_cast<const xir::ArithmeticInst *>(inst)->op() == xir::ArithmeticOp::EXTRACT &&
+            inst->operand(0u) == value) {
+            auto depth = path.size();
+            for (size_t i = 1u; i < inst->operand_count(); ++i) {
+                uint64_t index = 0u;
+                if (!xir::try_decode_constant_nonnegative_integer(inst->operand(i), index) ||
+                    index > std::numeric_limits<uint32_t>::max()) { break; }
+                path.emplace_back(static_cast<uint32_t>(index));
+            }
+            if (path.size() - depth + 1u == inst->operand_count()) {
+                mark_snapshot_reads(job, inst, leaves, path, read);
+            }
+            path.resize(depth);
+        } else {
+            mark_matching_leaves(leaves, path, read);
+            return;
+        }
+    }
+}
+
+[[nodiscard]] bool share_wide_inputs(
+    const SpawnSiteDesc &site,
+    luisa::span<const luisa::vector<ScalarLeafDesc>> leaves,
+    luisa::span<const luisa::vector<CaptureLeafAccess>> access) noexcept {
+    // Non-replayable storage needed by all tasks. Count each carrier
+    // once, even if it is referenced by several projections in one task.
+    constexpr size_t min_shared_bytes = 128u;
+    size_t common = 0u;
+    luisa::vector<uint32_t> path;
+    luisa::vector<uint8_t> use;
+    for (auto c : site.jobs.front().capture_indices) {
+        if (leaves[c].empty()) { continue; }
+        auto shared = access.front()[c].read_leaves;
+        const auto &capture = site.captures[c];
+        for (size_t j = 0; j < site.jobs.size(); ++j) {
+            const auto &mask = access[j][c];
+            auto projected = !capture.is_lvalue && leaves[c].size() > 1u;
+            if (projected) {
+                use.assign(shared.size(), 0u);
+                mark_snapshot_reads(site.jobs[j], capture.value, leaves[c], path, use);
+            }
+            for (size_t i = 0; i < shared.size(); ++i) {
+                // A dynamic lookup materializes a table. It does not
+                // prove reuse of all another task's constant projections.
+                shared[i] &= mask.read_leaves[i];
+                if (mask.write_leaves[i] || (projected && !use[i])) { shared[i] = 0u; }
+            }
+        }
+        for (size_t i = 0; i < shared.size(); ++i) {
+            if (shared[i]) { common += leaves[c][i].carrier_type->size(); }
+        }
+        if (common >= min_shared_bytes) { return !prefix_may_yield(site); }
+    }
+    return false;
+}
+
+}// namespace
+
 // Alloca identity is local to a parent activation. Tasks that access the
 // same scalar, with at least one writer, cannot use independent seed and
 // writeback slots. Keep each such component on a single continuation chain.
 // This is one legal interleaving of the task bodies. A suspension still
 // suspends the chain and nested groups retain their own completion edges.
-bool coalesce_shared_lvalue_tasks(
+bool coalesce_tasks(
     const SpawnSiteDesc &site,
-    luisa::span<const luisa::vector<CaptureLeafAccess>> access) noexcept {
+    luisa::span<const luisa::vector<ScalarLeafDesc>> leaves,
+    luisa::span<const luisa::vector<CaptureLeafAccess>> access,
+    bool fuse_tasks) noexcept {
     const auto n = site.jobs.size();
     if (n < 2u) { return false; }
     luisa::vector<size_t> groups(n);
@@ -544,7 +649,9 @@ bool coalesce_shared_lvalue_tasks(
         if (keep_in_parent) { break; }
         peers.emplace_back(Projection{std::move(target), writes});
     }
-    if (keep_in_parent) { std::fill(groups.begin(), groups.end(), 0u); }
+    if (keep_in_parent || (fuse_tasks && share_wide_inputs(site, leaves, access))) {
+        std::fill(groups.begin(), groups.end(), 0u);
+    }
 
     // Chain arrivals within each component. Only the last member arrives
     // at the original join. Redirect no arrivals from inner task groups.

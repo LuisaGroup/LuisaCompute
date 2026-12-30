@@ -25,7 +25,7 @@ struct CoroCompileCacheLookup {
 
 [[nodiscard]] CoroCompileCacheLookup coro_compile_cache_try_load(
     const FunctionBuilder &source_builder,
-    CoroutineCompileResult &out_result) noexcept;
+    CoroutineCompileResult &out_result, bool fuse_tasks) noexcept;
 
 void coro_compile_cache_store(
     uint64_t key_hi,

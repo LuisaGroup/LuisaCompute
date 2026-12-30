@@ -577,7 +577,12 @@ int main(int argc, char *argv[]) {
         using namespace lc::vk::detail;
         auto header = make_compute_semantic_header();
         expect(valid_shader_semantic_header(header));
-        expect(header.semantic_header_md5.to_string(false) ==
+        expect(header.pipeline_ver == luisa::compute::xir::pipeline_revision);
+        // Keep the golden byte vector independent of pipeline cache invalidation.
+        // Exercise the live revision in all field mutation checks below.
+        auto canonical = header;
+        canonical.pipeline_ver = 13u;
+        expect(shader_semantic_header_md5(canonical).to_string(false) ==
                "66ecf29091d7a7223e47a01a240d31b0"sv)
             << "the compute semantic header must retain its canonical "
                "little-endian field order";
@@ -641,7 +646,12 @@ int main(int argc, char *argv[]) {
         using namespace lc::vk::detail;
         auto header = make_raster_semantic_header();
         expect(valid_raster_semantic_header(header));
-        expect(header.semantic_header_md5.to_string(false) ==
+        expect(header.pipeline_ver == luisa::compute::xir::pipeline_revision);
+        // Keep the golden byte vector independent of pipeline cache invalidation.
+        // Exercise the live revision in all field mutation checks below.
+        auto canonical = header;
+        canonical.pipeline_ver = 13u;
+        expect(raster_semantic_header_md5(canonical).to_string(false) ==
                "7b860db71b656c75933ae324aa4cd0cd"sv)
             << "the raster semantic header must retain its canonical "
                "little-endian field order";

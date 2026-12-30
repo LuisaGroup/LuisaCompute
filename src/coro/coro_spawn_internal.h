@@ -93,6 +93,10 @@ struct ResolvedLvalueTarget {
 [[nodiscard]] ResolvedLvalueTarget resolve_lvalue_target(xir::Value *val) noexcept;
 
 struct CaptureLeafAccess {
+    // Any nonzero bit requires a seed. Only matching bits indicate the
+    // same kind of materialization in different tasks.
+    static constexpr uint8_t projected = 1u;
+    static constexpr uint8_t indexed = 2u;
     luisa::vector<uint8_t> read_leaves;
     luisa::vector<uint8_t> write_leaves;
 };
@@ -103,9 +107,11 @@ void analyze_job_capture_accesses(
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves,
     luisa::vector<CaptureLeafAccess> &out_access_by_capture) noexcept;
 
-[[nodiscard]] bool coalesce_shared_lvalue_tasks(
+[[nodiscard]] bool coalesce_tasks(
     const SpawnSiteDesc &site,
-    luisa::span<const luisa::vector<CaptureLeafAccess>> access) noexcept;
+    luisa::span<const luisa::vector<ScalarLeafDesc>> leaves,
+    luisa::span<const luisa::vector<CaptureLeafAccess>> access,
+    bool fuse_tasks) noexcept;
 
 struct PostSpawnUsage {
     luisa::unordered_map<const xir::AllocaInst *, luisa::vector<uint8_t>> leaf_used_after;
