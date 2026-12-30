@@ -775,6 +775,67 @@ int main(int argc, char *argv[]) {
             << "both read/write calls must remain outlined";
     };
 
+    "spirv_pointer_legalization_preserves_convergence_per_descriptor_tuple"_test = [] {
+        Callable update = [](BufferUInt dst, BufferUInt src, UInt i) noexcept {
+            $if ((i & 1u) == 0u) {
+                dst.write(i, src.read(i) + 13u);
+                $return();
+            };
+            $if ((i & 2u) == 0u) {
+                dst.write(i, 1u);
+                $return();
+            };
+            dst.write(i, dst.read(i) + src.read(i));
+        };
+        Kernel1D kernel = [&update](BufferUInt a, BufferUInt b, BufferUInt output) noexcept {
+            auto i = dispatch_x();
+            update(a, b, i);
+            update(b, a, i);
+            update(a, a, i);
+            update(a, b, i);
+            output.write(i, warp_active_sum(a.read(i) + b.read(i)));
+        };
+        auto module = ast_to_xir_translate(kernel.function()->function(), {});
+        auto destructured = destructure_cfg_pass_run_on_module(module.get());
+        expect(destructured.succeeded());
+        auto legalized = lc::spirv::legalize_spirv_pointer_arguments(module.get());
+        expect(legalized.succeeded()) << legalized.diagnostic;
+        expect(eq(legalized.specialized_binding_count, 2u));
+        expect(eq(legalized.remaining_pointer_call_count, 0u));
+        expect(eq(count_call_instructions(module.get()), 4u));
+        expect(xir_verify_module(module.get()).succeeded());
+
+        lc::spirv::SpirvFunctionCallSiteList sites;
+        auto usage = lc::spirv::analyze_spirv_function_argument_usage(
+            module.get(), nullptr, {}, &sites);
+        auto origins = lc::spirv::analyze_spirv_unique_resource_origins_from_call_sites(
+            usage, luisa::span{sites});
+        expect(eq(sites.size(), 4u));
+        for (auto *call : sites) {
+            size_t index = 0u;
+            for (auto *formal : call->callee()->arguments()) {
+                if (formal->is_resource()) {
+                    expect(origins.contains(formal));
+                    if (origins.contains(formal)) {
+                        expect(origins.at(formal) == call->argument(index));
+                    }
+                }
+                ++index;
+            }
+        }
+        auto again = lc::spirv::legalize_spirv_pointer_arguments(module.get());
+        expect(again.succeeded());
+        expect(eq(again.planned_pointer_call_count, 0u));
+        expect(eq(again.specialized_binding_count, 0u));
+        restore_structured_codegen_boundary(module.get());
+        auto compiled = compile_exact_xir(
+            kernel.function()->function(), module.get(),
+            {.subgroup_basic = true, .subgroup_arithmetic = true});
+        expect(validates(luisa::span{compiled.spv_bin}));
+        expect(eq(count_opcode(luisa::span{compiled.spv_bin}, spv::Op::OpFunctionCall), 4u));
+        expect(eq(count_opcode(luisa::span{compiled.spv_bin}, spv::Op::OpGroupNonUniformIAdd), 1u));
+    };
+
     "spirv_pointer_legalization_specializes_conflicting_read_write_buffer_origins"_test = [] {
         Callable update = [](BufferUInt values, UInt index) noexcept {
             values.write(index, values.read(index) + 1u);

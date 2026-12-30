@@ -307,7 +307,13 @@ int main(int argc, char *argv[]) {
         expect_complete_matrix(
             RayQueryObjectWriteOp::RAY_QUERY_OBJECT_PROCEED, 0u);
         expect_complete_matrix(DerivedSpecialRegisterTag::WARP_LANE_MASK_LT, 4u);
-        expect_complete_matrix(DerivedInstructionTag::INDEXED_BRANCH, 13u, 1u);
+        expect_complete_matrix(DerivedInstructionTag::JOIN, 17u, 1u);
+        // Structured and destructured task groups must both go through
+        // coroutine lowering before a shader reaches the native emitter.
+        for (auto op : {DerivedInstructionTag::AWAIT, DerivedInstructionTag::ASYNC,
+                        DerivedInstructionTag::SPAWN, DerivedInstructionTag::JOIN}) {
+            expect_unsupported(op, "coroutine tasks and suspension");
+        }
 
     };
 

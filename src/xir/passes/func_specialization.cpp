@@ -1,3 +1,4 @@
+#include <luisa/xir/clone_callable.h>
 #include <luisa/xir/passes/func_specialization.h>
 #include <luisa/xir/passes/pass_pipeline.h>
 #include <luisa/xir/passes/sccp.h>
@@ -227,93 +228,6 @@ struct SpecializationGroup {
     luisa::vector<CallInst *> calls;
 };
 
-[[nodiscard]] static CallableFunction *clone_callable_function(
-    Module *module,
-    CallableFunction *source,
-    size_t clone_index,
-    luisa::unordered_map<const Value *, Value *> &mapping) noexcept {
-    struct MapCloneResolver final : InstructionCloneValueResolver {
-        luisa::unordered_map<const Value *, Value *> *map;
-        [[nodiscard]] Value *resolve(const Value *value) noexcept override {
-            if (value == nullptr) { return nullptr; }
-            if (auto iter = map->find(value); iter != map->end()) {
-                return iter->second;
-            }
-            return const_cast<Value *>(value);
-        }
-    };
-    auto *cloned = module->create_callable(source->type());
-    if (auto name = source->name()) {
-        cloned->set_name(luisa::format("{}_spec{}", *name, clone_index));
-    } else {
-        cloned->set_name(luisa::format("callable_spec{}", clone_index));
-    }
-    for (auto *metadata : source->metadata_list()) {
-        cloned->metadata_list().push_front(metadata->clone());
-    }
-    MapCloneResolver resolver;
-    resolver.map = &mapping;
-    for (auto *arg : source->arguments()) {
-        Argument *new_arg = nullptr;
-        if (arg->is_reference()) {
-            new_arg = cloned->create_reference_argument(arg->type());
-        } else if (arg->is_resource()) {
-            new_arg = cloned->create_resource_argument(arg->type());
-        } else {
-            new_arg = cloned->create_value_argument(arg->type());
-        }
-        if (auto name = arg->name()) { new_arg->set_name(*name); }
-        for (auto *metadata : arg->metadata_list()) {
-            new_arg->metadata_list().push_front(metadata->clone());
-        }
-        mapping.try_emplace(arg, new_arg);
-    }
-    luisa::vector<BasicBlock *> source_blocks;
-    for (auto *block : source->basic_blocks()) {
-        auto *new_block = cloned->create_basic_block();
-        if (auto name = block->name()) { new_block->set_name(*name); }
-        for (auto *metadata : block->metadata_list()) {
-            new_block->metadata_list().push_front(metadata->clone());
-        }
-        mapping.try_emplace(block, new_block);
-        source_blocks.emplace_back(block);
-    }
-    if (auto *body = source->body_block()) {
-        if (auto *new_body = resolver.resolve(body)) {
-            cloned->set_body_block(static_cast<BasicBlock *>(new_body));
-        }
-    }
-    // Pass 1: clone every instruction in block order. Backward value references
-    // and all block references resolve immediately; forward references (e.g.
-    // loop-carried PHI backedge values) temporarily keep the source value.
-    XIRBuilder builder;
-    for (auto *block : source_blocks) {
-        auto *new_block = static_cast<BasicBlock *>(resolver.resolve(block));
-        builder.set_insertion_point(new_block);
-        for (auto *inst : block->instructions()) {
-            auto *new_inst = inst->clone_with_metadata(builder, resolver);
-            if (auto name = inst->name()) { new_inst->set_name(*name); }
-            mapping.try_emplace(inst, new_inst);
-        }
-    }
-    // Pass 2: rewrite operands that still point at source instructions to the
-    // cloned instructions. This makes forward references and PHIs exact.
-    for (auto *block : source_blocks) {
-        auto *new_block = static_cast<BasicBlock *>(resolver.resolve(block));
-        for (auto *new_inst : new_block->instructions()) {
-            for (size_t i = 0u; i < new_inst->operand_count(); ++i) {
-                auto *operand = new_inst->operand(i);
-                if (operand == nullptr) { continue; }
-                if (auto iter = mapping.find(operand);
-                    iter != mapping.end() && iter->second != operand) {
-                    new_inst->set_operand(i, iter->second);
-                }
-            }
-        }
-    }
-    return cloned;
-}
-
 [[nodiscard]] static bool validate_call_sites_and_collect(
     CallableFunction *function,
     luisa::vector<CallInst *> &call_sites) noexcept {
@@ -446,7 +360,7 @@ FuncSpecializationInfo func_specialization_pass_run_on_module(
 
                 luisa::unordered_map<const Value *, Value *> mapping;
                 ++clone_index;
-                auto *cloned = clone_callable_function(module, function, clone_index, mapping);
+                auto *cloned = clone_callable_function(module, function, luisa::format("spec{}", clone_index), mapping);
                 for (auto &[arg_index, constant] : group.pattern.args) {
                     if (arg_index >= arguments.size()) { continue; }
                     auto *source_arg = arguments[arg_index];

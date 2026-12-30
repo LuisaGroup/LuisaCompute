@@ -812,6 +812,7 @@ void add_promote_readonly_ref_args(xir::PassPipeline &pipeline) noexcept {
                        auto i = lc::spirv::legalize_spirv_pointer_arguments(m, true);
                      r.set("planned_pointer_call",
                            i.planned_pointer_call_count);
+                     r.set("specialized_binding", i.specialized_binding_count);
                      r.set("blocking_function",
                            i.blocking_function_count);
                      r.set("destructured_blocking_function",

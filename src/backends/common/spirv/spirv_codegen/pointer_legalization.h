@@ -40,6 +40,7 @@ struct SpirvPointerLegalizationInfo {
     SpirvPointerLegalizationStatus status{
         SpirvPointerLegalizationStatus::SUCCESS};
     size_t planned_pointer_call_count{0u};
+    size_t specialized_binding_count{0u};
     size_t blocking_function_count{0u};
     size_t destructured_blocking_function_count{0u};
     size_t destructured_switch_count{0u};
@@ -67,7 +68,8 @@ validate_spirv_callable_reference_actual(
   // `preserve_invocation_convergence` defaults to true: inlining a multi-block
   // callee that can exit early into a caller containing subgroup collectives,
   // barriers or quad derivatives would break invocation convergence, so the
-  // retry fails closed with a diagnostic unless the caller is convergence-free.
+  // retry specializes proven distinct descriptor origins while preserving
+  // call boundaries. Any unrepresentable pointer still fails closed.
   [[nodiscard]] SpirvPointerLegalizationInfo
   legalize_spirv_pointer_arguments(
       luisa::compute::xir::Module *module, bool preserve_invocation_convergence = true) noexcept;

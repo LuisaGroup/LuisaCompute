@@ -1,3 +1,5 @@
+#include <luisa/xir/clone_callable.h>
+#include <algorithm>
 #include "pointer_legalization.h"
 #include "argument_usage.h"
 #include "structural_closure.h"
@@ -62,6 +64,20 @@ struct StructuredInventory {
             luisa::to_underlying(expected)) != 0u;
 }
 
+[[nodiscard]] bool requires_descriptor_binding(
+    const SpirvFunctionArgumentAnalysisMap &usage,
+    const xir::Function *callee, const xir::Argument *formal) noexcept {
+    auto argument_usage = spirv_function_argument_usage_of(usage, callee, formal);
+    if (argument_usage == Usage::NONE) { return false; }
+    auto *type = formal->type();
+    return type->is_buffer() || type->is_bindless_array() ||
+           (type->is_accel() &&
+            (ptr_usage_contains(argument_usage, Usage::WRITE) ||
+             spirv_function_argument_requires_accel_instance_buffer(usage, callee, formal))) ||
+           (type->is_texture() && ptr_usage_contains(argument_usage, Usage::READ) &&
+            ptr_usage_contains(argument_usage, Usage::WRITE));
+}
+
 [[nodiscard]] bool call_requires_specialization(
     const xir::CallInst *call, const xir::Function *callee,
     const SpirvFunctionArgumentAnalysisMap &usage,
@@ -80,29 +96,8 @@ struct StructuredInventory {
         }
         auto *type = formal->type();
         if (is_indirect_dispatch_ptr_type(type)) { return true; }
-        if (formal->is_resource()) {
-            auto argument_usage = spirv_function_argument_usage_of(
-                usage, callee, formal);
-            if (argument_usage == Usage::NONE) { continue; }
-            // A complete equal-origin proof specializes every descriptor and
-            // resource-specific side channel to the same kernel binding. The
-            // resource therefore does not cross the callable ABI at all.
-            if (unique_resource_origins.contains(formal)) { continue; }
-            if (type->is_buffer() || type->is_bindless_array()) {
-                return true;
-            }
-            if (type->is_accel() &&
-                (ptr_usage_contains(argument_usage, Usage::WRITE) ||
-                 spirv_function_argument_requires_accel_instance_buffer(
-                     usage, callee, formal))) {
-                return true;
-            }
-            if (type->is_texture() &&
-                ptr_usage_contains(argument_usage, Usage::READ) &&
-                ptr_usage_contains(argument_usage, Usage::WRITE)) {
-                return true;
-            }
-        }
+        if (formal->is_resource() && !unique_resource_origins.contains(formal) &&
+            requires_descriptor_binding(usage, callee, formal)) { return true; }
         if (formal->is_reference() &&
             !validate_spirv_callable_reference_actual(actual)) {
             return true;
@@ -138,6 +133,88 @@ struct StructuredInventory {
         }
     }
     return calls;
+}
+
+// Preserve the call as a reconvergence point when different invocations of
+// one callable use different descriptors. Partition *sites*, never threads.
+// Every descriptor that would cross the ABI must resolve at the caller to a
+// kernel or stage argument. A fresh whole-graph analysis proves the clones
+// before emission. No resource is converted into a pointer parameter.
+[[nodiscard]] const xir::Argument *binding_origin(
+    const xir::Value *value, const SpirvUniqueResourceOriginMap &origins) noexcept {
+    if (!value || !value->isa<xir::Argument>()) { return nullptr; }
+    auto *arg = static_cast<const xir::Argument *>(value);
+    if (!arg->is_resource() || !arg->parent_function()) { return nullptr; }
+    auto tag = arg->parent_function()->derived_function_tag();
+    if (tag == xir::DerivedFunctionTag::KERNEL ||
+        tag == xir::DerivedFunctionTag::RASTER_STAGE) { return arg; }
+    auto it = origins.find(arg);
+    return it == origins.end() ? nullptr : it->second;
+}
+
+[[nodiscard]] size_t specialize_pointer_origins(
+    xir::Module *module, luisa::span<const PointerCall> calls,
+    const SpirvFunctionArgumentAnalysisMap &usage,
+    const SpirvUniqueResourceOriginMap &origins) noexcept {
+    struct BindingGroup {
+        luisa::vector<const xir::Argument *> bindings;
+        luisa::vector<xir::CallInst *> calls;
+    };
+    struct Partition {
+        xir::Function *callee;
+        bool valid{true};
+        luisa::vector<BindingGroup> groups;
+    };
+    // Preserve encounter order for stable code generation.
+    luisa::vector<Partition> partitions;
+    luisa::unordered_map<xir::Function *, size_t> indices;
+    for (auto [call, callee] : calls) {
+        auto [it, added] = indices.try_emplace(callee, partitions.size());
+        if (added) { partitions.emplace_back(Partition{.callee = callee}); }
+        auto &p = partitions[it->second];
+        if (!p.valid) { continue; }
+        size_t index = 0u;
+        luisa::vector<const xir::Argument *> key;
+        for (auto *formal : callee->arguments()) {
+            auto *actual = call->argument(index++);
+            if (is_indirect_dispatch_ptr_type(formal->type()) ||
+                (formal->is_reference() && !validate_spirv_callable_reference_actual(actual))) {
+                p.valid = false;
+                break;
+            }
+            if (!formal->is_resource() || origins.contains(formal) ||
+                !requires_descriptor_binding(usage, callee, formal)) { continue; }
+            auto *origin = binding_origin(actual, origins);
+            if (origin == nullptr || origin->type() != formal->type()) {
+                p.valid = false;
+                break;
+            }
+            key.emplace_back(origin);
+        }
+        if (!p.valid || key.empty()) { continue; }
+        auto group = std::find_if(p.groups.begin(), p.groups.end(),
+                                  [&](auto &&g) noexcept { return g.bindings == key; });
+        if (group == p.groups.end()) {
+            p.groups.emplace_back(BindingGroup{std::move(key), {call}});
+        } else {
+            group->calls.emplace_back(call);
+        }
+    }
+    size_t created = 0u;
+    for (auto &&p : partitions) {
+        if (!p.valid || p.groups.size() < 2u) { continue; }
+        auto *source = static_cast<xir::CallableFunction *>(p.callee->definition());
+        // Keep the first binding tuple on the original definition. Additional
+        // clones are bounded by distinct proven tuples, not by call count.
+        for (size_t i = 1u; i < p.groups.size(); ++i) {
+            luisa::unordered_map<const xir::Value *, xir::Value *> mapping;
+            auto *clone = xir::clone_callable_function(
+                module, source, luisa::format("binding{}", i), mapping);
+            for (auto *site : p.groups[i].calls) { site->set_callee(clone); }
+            ++created;
+        }
+    }
+    return created;
 }
 
 [[nodiscard]] StructuredInventory inspect_structured_control_flow(
@@ -557,15 +634,31 @@ legalize_spirv_pointer_arguments(xir::Module *module, bool preserve_invocation_c
              .override_noinline = true,
              .preserve_invocation_convergence = preserve_invocation_convergence});
         accumulate_inline_info(result.inline_info, inline_info);
-        if (inline_info.inlined_call_count == 0u ||
+        const bool rejected =
             inline_info.skipped_structured_call_count != 0u ||
-            inline_info.skipped_convergence_call_count != 0u ||
             inline_info.skipped_constrained_call_count != 0u ||
             inline_info.skipped_noinline_call_count != 0u ||
             inline_info.skipped_metadata_call_count != 0u ||
             inline_info.skipped_declaration_call_count != 0u ||
             inline_info.rejected_malformed_call_count != 0u ||
-            inline_info.skipped_recursive_callable_count != 0u) {
+            inline_info.skipped_recursive_callable_count != 0u;
+        if (!rejected && inline_info.skipped_convergence_call_count != 0u) {
+            // The inline pass may have changed both callers and the set of
+            // reachable sites. Never use stale pointers or partial origins.
+            auto remaining = analyze_argument_flow();
+            auto sites = collect_pointer_calls(luisa::span{remaining.call_sites},
+                                               remaining.usage, remaining.unique_resource_origins);
+            auto created = specialize_pointer_origins(
+                module, luisa::span{sites}, remaining.usage, remaining.unique_resource_origins);
+            if (created != 0u || sites.empty()) {
+                result.specialized_binding_count += created;
+                auto pruned = xir::unused_callable_removal_pass_run_on_module(module);
+                result.pruned_unreachable_callable_count += pruned.removed_callable_count;
+                continue;
+            }
+        }
+        if (rejected || inline_info.inlined_call_count == 0u ||
+            inline_info.skipped_convergence_call_count != 0u) {
             auto remaining = analyze_argument_flow();
             result.remaining_pointer_call_count =
                 collect_pointer_calls(

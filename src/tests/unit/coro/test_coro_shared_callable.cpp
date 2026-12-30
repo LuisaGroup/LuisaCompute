@@ -139,6 +139,30 @@ int main(int argc, char *argv[]) {
             data_b[i] = i * 2u + 5u;
         }
         stream << source_a.copy_from(luisa::span{data_a}) << source_b.copy_from(luisa::span{data_b});
+        // A resumed continuation reaches a collective after the same
+        // early-return function has read from different buffer bindings.
+        Callable<uint(uint, Buffer<uint>)> gather = [](UInt i, BufferUInt values) {
+            luisa::compute::detail::FunctionBuilder::current()->mark_noinline();
+            auto v = values.read(i);
+            $if ((i & 1u) != 0u) { $return(v + 3u); };
+            $if ((i & 2u) != 0u) { $return(v + 5u); };
+            return v + 11u;
+        };
+        Coroutine<void(Buffer<uint>, Buffer<uint>, Buffer<uint>)> collect =
+            [&](BufferUInt out, BufferUInt a, BufferUInt b) {
+                auto i = dispatch_x();
+                $suspend("gather");
+                auto width = warp_active_sum(def(1u));
+                auto x = gather(i, a);
+                auto y = gather(i, b);
+                auto count_valid = warp_active_sum(cast<uint>(y > x));
+                out.write(i, select(0u, x * 7u + y, count_valid == width));
+            };
+        run(collect, [&](uint i) {
+            auto delta = (i & 1u) ? 3u : (i & 2u) ? 5u : 11u;
+            return (data_a[i] + delta) * 7u + data_b[i] + delta;
+        }, output, source_a, source_b);
+
         Callable<uint32_t(uint32_t &, uint32_t &, Buffer<uint32_t>, uint32_t)> access =
             [](UInt &a, UInt &b, BufferUInt source, UInt index) {
                 a += source.read(index);
