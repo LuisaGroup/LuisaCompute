@@ -51,7 +51,7 @@ namespace {
 // Bump this whenever a Metal AIR lowering or ABI change can alter generated
 // code without changing the source AST, ShaderOption, or target tuple.
 constexpr auto metal_air_compute_cache_revision =
-    0x4c55495341414922ull;
+    0x4c55495341414923ull;
 
 [[nodiscard]] uint64_t pack_air_version(
     MetalAIRVersion version) noexcept {
@@ -68,7 +68,7 @@ constexpr auto metal_air_compute_cache_revision =
         if (auto env = std::getenv("LUISA_METAL4_RESPECT_NOINLINE")) {
             return luisa::string_view{env} != "0" ? 1u : 0u;
         }
-        return 0u;
+        return 2u;
     }();
     const uint64_t enable_lsv = []() noexcept -> uint64_t {
         if (auto env = std::getenv("LUISA_METAL4_ENABLE_LSV")) {
@@ -375,28 +375,25 @@ MetalDevice::MetalDevice(Context &&ctx, const DeviceConfig *config) noexcept
 
     builtin_library->release();
 
+    _shared_buffer_heap_pool.storage_mode = MTL::StorageModeShared;
+    _shared_buffer_heap_pool.chunk_size = 32ull * 1024ull * 1024ull;
+    _private_buffer_heap_pool.storage_mode = MTL::StorageModePrivate;
+    _private_buffer_heap_pool.chunk_size = 64ull * 1024ull * 1024ull;
+    _accel_heap_pool.storage_mode = MTL::StorageModePrivate;
+    _accel_heap_pool.chunk_size = 64ull * 1024ull * 1024ull;
+
     {
-        auto residency_desc = NS::TransferPtr(
-            MTL::ResidencySetDescriptor::alloc()->init());
-        residency_desc->setInitialCapacity(256u);
-        residency_desc->setLabel(MTLSTR("LuisaCompute Metal 4 Device ResidencySet"));
-        error = nullptr;
-        _residency_set = _handle->newResidencySet(residency_desc.get(), &error);
-        if (error != nullptr) {
-            LUISA_WARNING_WITH_LOCATION(
-                "Failed to create Metal 4 device residency set: {}.",
-                error->localizedDescription()->utf8String());
+        {
+            std::scoped_lock lock{_residency_mutex};
+            auto first_shard = _create_residency_shard_locked();
+            _residency_set = _residency_shards[first_shard].set;
         }
-        LUISA_ASSERT(_residency_set != nullptr,
-                     "Failed to create Metal 4 device residency set.");
-        _residency_refcounts.reserve(512u);
         register_residency(_builtin_update_bindless_slots);
         register_residency(_builtin_update_accel_instances);
         register_residency(_builtin_prepare_indirect_dispatches);
         register_residency(_builtin_swapchain_present_ldr);
         register_residency(_builtin_swapchain_present_hdr);
         commit_residency_if_needed();
-        _residency_set->requestResidency();
     }
 
     LUISA_INFO("Created Metal 4 device '{}' at index {}.",
@@ -410,24 +407,47 @@ MetalDevice::~MetalDevice() noexcept {
     unregister_residency(_builtin_prepare_indirect_dispatches);
     unregister_residency(_builtin_swapchain_present_ldr);
     unregister_residency(_builtin_swapchain_present_hdr);
-    if (_residency_set != nullptr) {
-        {
-            std::scoped_lock lock{_residency_mutex};
-            for (auto &[alloc, count] : _residency_refcounts) {
-                static_cast<void>(count);
-                _residency_set->removeAllocation(alloc);
-                _pending_residency_releases.emplace_back(alloc);
+    auto release_heap_pool = [](BufferHeapPool &pool) noexcept {
+        std::scoped_lock lock{pool.mutex};
+        for (auto &chunk : pool.chunks) {
+            if (chunk.heap != nullptr) {
+                chunk.heap->release();
+                chunk.heap = nullptr;
             }
-            _residency_refcounts.clear();
-            _residency_set->commit();
-            _residency_set->endResidency();
-            for (auto *alloc : _pending_residency_releases) {
-                const_cast<MTL::Allocation *>(alloc)->release();
-            }
-            _pending_residency_releases.clear();
-            _residency_dirty.store(false, std::memory_order_relaxed);
         }
-        _residency_set->release();
+        pool.chunks.clear();
+        pool.heap_to_index.clear();
+    };
+    release_heap_pool(_shared_buffer_heap_pool);
+    release_heap_pool(_private_buffer_heap_pool);
+    release_heap_pool(_accel_heap_pool);
+    if (_residency_set != nullptr) {
+        std::scoped_lock lock{_residency_mutex};
+        for (auto &[alloc, entry] : _residency_refcounts) {
+            auto shard_idx = entry.second;
+            if (shard_idx < _residency_shards.size() &&
+                _residency_shards[shard_idx].set != nullptr) {
+                _residency_shards[shard_idx].set->removeAllocation(alloc);
+                _residency_shards[shard_idx].dirty = true;
+            }
+            _pending_residency_releases.emplace_back(alloc);
+        }
+        _residency_refcounts.clear();
+        for (auto &shard : _residency_shards) {
+            if (shard.set != nullptr) {
+                shard.set->commit();
+                shard.set->endResidency();
+                shard.set->release();
+                shard.set = nullptr;
+            }
+        }
+        _residency_shards.clear();
+        _residency_shard_count.store(0u, std::memory_order_release);
+        for (auto *alloc : _pending_residency_releases) {
+            const_cast<MTL::Allocation *>(alloc)->release();
+        }
+        _pending_residency_releases.clear();
+        _residency_dirty.store(false, std::memory_order_release);
         _residency_set = nullptr;
     }
     _builtin_update_bindless_slots->release();
@@ -439,6 +459,51 @@ MetalDevice::~MetalDevice() noexcept {
     _handle->release();
 }
 
+const MTL::Allocation *MetalDevice::residency_allocation_for(
+    const MTL::Resource *resource) noexcept {
+    if (resource == nullptr) { return nullptr; }
+    if (auto *heap = const_cast<MTL::Resource *>(resource)->heap()) {
+        return heap;
+    }
+    return resource;
+}
+
+size_t MetalDevice::_create_residency_shard_locked() noexcept {
+    auto residency_desc = NS::TransferPtr(
+        MTL::ResidencySetDescriptor::alloc()->init());
+    residency_desc->setInitialCapacity(residency_shard_capacity);
+    residency_desc->setLabel(MTLSTR("LuisaCompute Metal 4 Device ResidencySet"));
+    NS::Error *error = nullptr;
+    auto *set = _handle->newResidencySet(residency_desc.get(), &error);
+    if (error != nullptr) {
+        LUISA_WARNING_WITH_LOCATION(
+            "Failed to create Metal 4 device residency set shard: {}.",
+            error->localizedDescription()->utf8String());
+    }
+    LUISA_ASSERT(set != nullptr,
+                 "Failed to create Metal 4 device residency set shard.");
+    set->commit();
+    set->requestResidency();
+    auto idx = _residency_shards.size();
+    _residency_shards.push_back(ResidencyShard{.set = set, .count = 0u, .dirty = false});
+    _residency_shard_count.store(_residency_shards.size(), std::memory_order_release);
+    return idx;
+}
+
+void MetalDevice::_commit_dirty_residency_shards_locked() noexcept {
+    for (auto &shard : _residency_shards) {
+        if (shard.dirty && shard.set != nullptr) {
+            shard.set->commit();
+            shard.dirty = false;
+        }
+    }
+    for (auto *alloc : _pending_residency_releases) {
+        const_cast<MTL::Allocation *>(alloc)->release();
+    }
+    _pending_residency_releases.clear();
+    _residency_dirty.store(false, std::memory_order_release);
+}
+
 void MetalDevice::register_residency(const MTL::Allocation *allocation) noexcept {
     if (allocation == nullptr) { return; }
     register_residency(luisa::span{&allocation, 1u});
@@ -448,20 +513,56 @@ void MetalDevice::register_residency(
     luisa::span<const MTL::Allocation *const> allocations) noexcept {
     if (allocations.empty() || _residency_set == nullptr) { return; }
     std::scoped_lock lock{_residency_mutex};
-    luisa::fixed_vector<const MTL::Allocation *, 64u> newly_added;
+    luisa::fixed_vector<const MTL::Allocation *, 64u> batch;
+    size_t batch_shard = ~size_t{0u};
+    auto flush_batch = [&]() noexcept {
+        if (!batch.empty() && batch_shard < _residency_shards.size()) {
+            auto &shard = _residency_shards[batch_shard];
+            shard.set->addAllocations(batch.data(), batch.size());
+            shard.count += batch.size();
+            shard.dirty = true;
+            batch.clear();
+        }
+    };
+    bool any_dirty = false;
     for (auto *allocation : allocations) {
         if (allocation == nullptr) { continue; }
-        auto [it, inserted] = _residency_refcounts.try_emplace(allocation, 0u);
-        static_cast<void>(inserted);
-        if (++it->second == 1u) {
+        auto [it, inserted] = _residency_refcounts.try_emplace(allocation, std::pair<size_t, size_t>{0u, 0u});
+        if (++it->second.first == 1u) {
             const_cast<MTL::Allocation *>(allocation)->retain();
-            newly_added.emplace_back(allocation);
+            auto target_shard = _residency_shards.size() - 1u;
+            if (_residency_shards.size() < max_residency_shards &&
+                _residency_shards[target_shard].count + (batch_shard == target_shard ? batch.size() : 0u) >=
+                    residency_shard_capacity) {
+                flush_batch();
+                target_shard = _create_residency_shard_locked();
+            }
+            if (batch_shard != target_shard) {
+                flush_batch();
+                batch_shard = target_shard;
+            }
+            it->second.second = target_shard;
+            batch.emplace_back(allocation);
+            any_dirty = true;
         }
     }
-    if (!newly_added.empty()) {
-        _residency_set->addAllocations(newly_added.data(), newly_added.size());
+    flush_batch();
+    if (any_dirty) {
         _residency_dirty.store(true, std::memory_order_release);
     }
+}
+
+void MetalDevice::register_resource_residency(
+    luisa::span<const MTL::Allocation *const> resources) noexcept {
+    if (resources.empty() || _residency_set == nullptr) { return; }
+    luisa::fixed_vector<const MTL::Allocation *, 64u> resolved;
+    resolved.reserve(resources.size());
+    for (auto *alloc : resources) {
+        if (alloc == nullptr) { continue; }
+        resolved.emplace_back(residency_allocation_for(
+            static_cast<const MTL::Resource *>(alloc)));
+    }
+    register_residency(resolved);
 }
 
 void MetalDevice::unregister_residency(const MTL::Allocation *allocation) noexcept {
@@ -473,29 +574,54 @@ void MetalDevice::unregister_residency(
     luisa::span<const MTL::Allocation *const> allocations) noexcept {
     if (allocations.empty() || _residency_set == nullptr) { return; }
     std::scoped_lock lock{_residency_mutex};
-    luisa::fixed_vector<const MTL::Allocation *, 64u> newly_removed;
+    luisa::fixed_vector<const MTL::Allocation *, 64u> batch;
+    size_t batch_shard = ~size_t{0u};
+    auto flush_batch = [&]() noexcept {
+        if (!batch.empty() && batch_shard < _residency_shards.size()) {
+            auto &shard = _residency_shards[batch_shard];
+            shard.set->removeAllocations(batch.data(), batch.size());
+            shard.count = shard.count > batch.size() ? shard.count - batch.size() : 0u;
+            shard.dirty = true;
+            batch.clear();
+        }
+    };
+    bool any_dirty = false;
     for (auto *allocation : allocations) {
         if (allocation == nullptr) { continue; }
         if (auto it = _residency_refcounts.find(allocation);
-            it != _residency_refcounts.end() && --it->second == 0u) {
+            it != _residency_refcounts.end() && --it->second.first == 0u) {
+            auto shard_idx = it->second.second;
             _residency_refcounts.erase(it);
-            newly_removed.emplace_back(allocation);
+            if (batch_shard != shard_idx) {
+                flush_batch();
+                batch_shard = shard_idx;
+            }
+            batch.emplace_back(allocation);
             _pending_residency_releases.emplace_back(allocation);
+            any_dirty = true;
         }
     }
-    if (!newly_removed.empty()) {
-        _residency_set->removeAllocations(newly_removed.data(), newly_removed.size());
-        if (_pending_residency_releases.size() >= 64u) {
-            _residency_set->commit();
-            for (auto *alloc : _pending_residency_releases) {
-                const_cast<MTL::Allocation *>(alloc)->release();
-            }
-            _pending_residency_releases.clear();
-            _residency_dirty.store(false, std::memory_order_release);
+    flush_batch();
+    if (any_dirty) {
+        if (_pending_residency_releases.size() >= 1024u) {
+            _commit_dirty_residency_shards_locked();
         } else {
             _residency_dirty.store(true, std::memory_order_release);
         }
     }
+}
+
+void MetalDevice::unregister_resource_residency(
+    luisa::span<const MTL::Allocation *const> resources) noexcept {
+    if (resources.empty() || _residency_set == nullptr) { return; }
+    luisa::fixed_vector<const MTL::Allocation *, 64u> resolved;
+    resolved.reserve(resources.size());
+    for (auto *alloc : resources) {
+        if (alloc == nullptr) { continue; }
+        resolved.emplace_back(residency_allocation_for(
+            static_cast<const MTL::Resource *>(alloc)));
+    }
+    unregister_residency(resolved);
 }
 
 void MetalDevice::commit_residency_if_needed() noexcept {
@@ -504,12 +630,232 @@ void MetalDevice::commit_residency_if_needed() noexcept {
     }
     std::scoped_lock lock{_residency_mutex};
     if (!_residency_dirty.load(std::memory_order_relaxed)) { return; }
-    _residency_set->commit();
-    for (auto *alloc : _pending_residency_releases) {
-        const_cast<MTL::Allocation *>(alloc)->release();
+    _commit_dirty_residency_shards_locked();
+}
+
+void MetalDevice::attach_stream_residency(
+    MTL4::CommandQueue *queue, size_t &attached_shards) noexcept {
+    if (queue == nullptr || _residency_set == nullptr) { return; }
+    std::scoped_lock lock{_residency_mutex};
+    if (_residency_shards.size() > attached_shards) {
+        luisa::fixed_vector<const MTL::ResidencySet *, 16u> sets;
+        sets.reserve(_residency_shards.size() - attached_shards);
+        for (size_t i = attached_shards; i < _residency_shards.size(); ++i) {
+            sets.emplace_back(_residency_shards[i].set);
+        }
+        queue->addResidencySets(sets.data(), sets.size());
+        attached_shards = _residency_shards.size();
     }
-    _pending_residency_releases.clear();
-    _residency_dirty.store(false, std::memory_order_release);
+}
+
+void MetalDevice::commit_and_sync_residency(
+    MTL4::CommandQueue *queue, size_t &attached_shards) noexcept {
+    if (_residency_set == nullptr) { return; }
+    auto dirty = _residency_dirty.load(std::memory_order_acquire);
+    auto shard_count = _residency_shard_count.load(std::memory_order_acquire);
+    if (!dirty && attached_shards == shard_count) { return; }
+    std::scoped_lock lock{_residency_mutex};
+    if (_residency_dirty.load(std::memory_order_relaxed)) {
+        _commit_dirty_residency_shards_locked();
+    }
+    if (queue != nullptr && _residency_shards.size() > attached_shards) {
+        luisa::fixed_vector<const MTL::ResidencySet *, 16u> sets;
+        sets.reserve(_residency_shards.size() - attached_shards);
+        for (size_t i = attached_shards; i < _residency_shards.size(); ++i) {
+            sets.emplace_back(_residency_shards[i].set);
+        }
+        queue->addResidencySets(sets.data(), sets.size());
+        attached_shards = _residency_shards.size();
+    }
+}
+
+void MetalDevice::detach_stream_residency(
+    MTL4::CommandQueue *queue, size_t &attached_shards) noexcept {
+    if (queue == nullptr || attached_shards == 0u || _residency_set == nullptr) { return; }
+    std::scoped_lock lock{_residency_mutex};
+    auto count = std::min(attached_shards, _residency_shards.size());
+    if (count > 0u) {
+        luisa::fixed_vector<const MTL::ResidencySet *, 16u> sets;
+        sets.reserve(count);
+        for (size_t i = 0u; i < count; ++i) {
+            sets.emplace_back(_residency_shards[i].set);
+        }
+        queue->removeResidencySets(sets.data(), sets.size());
+    }
+    attached_shards = 0u;
+}
+
+MTL::Buffer *MetalDevice::_allocate_pooled_buffer(size_t size) noexcept {
+    static constexpr size_t max_pooled_buffer_size = 1024ull * 1024ull;
+    if (size == 0u || size > max_pooled_buffer_size) { return nullptr; }
+    const bool use_shared = _handle->hasUnifiedMemory() && size <= 65536u;
+    auto &pool = use_shared ? _shared_buffer_heap_pool : _private_buffer_heap_pool;
+    const auto options =
+        (use_shared ? MTL::ResourceStorageModeShared : MTL::ResourceStorageModePrivate) |
+        MTL::ResourceCPUCacheModeDefaultCache |
+        MTL::ResourceHazardTrackingModeUntracked;
+    std::scoped_lock lock{pool.mutex};
+    auto try_alloc = [&](BufferHeapPool::Chunk &chunk) noexcept -> MTL::Buffer * {
+        if (chunk.heap == nullptr) { return nullptr; }
+        auto *buf = chunk.heap->newBuffer(size, options);
+        if (buf != nullptr) {
+            chunk.live_count++;
+            chunk.allocated_bytes += static_cast<size_t>(buf->allocatedSize());
+        }
+        return buf;
+    };
+    if (!pool.chunks.empty()) {
+        if (auto *buf = try_alloc(pool.chunks.back())) { return buf; }
+        size_t scanned = 0u;
+        for (size_t i = pool.chunks.size() - 1u; i-- > 0u && scanned < 4u;) {
+            auto &chunk = pool.chunks[i];
+            if (chunk.allocated_bytes + size <= chunk.capacity_bytes) {
+                ++scanned;
+                if (auto *buf = try_alloc(chunk)) { return buf; }
+            }
+        }
+    }
+    auto desc = NS::TransferPtr(MTL::HeapDescriptor::alloc()->init());
+    desc->setType(MTL::HeapTypeAutomatic);
+    desc->setStorageMode(pool.storage_mode);
+    desc->setCpuCacheMode(MTL::CPUCacheModeDefaultCache);
+    desc->setHazardTrackingMode(MTL::HazardTrackingModeUntracked);
+    desc->setSize(pool.chunk_size);
+    auto *heap = _handle->newHeap(desc.get());
+    if (heap == nullptr) { return nullptr; }
+    auto idx = pool.chunks.size();
+    pool.chunks.push_back(BufferHeapPool::Chunk{
+        .heap = heap,
+        .live_count = 0u,
+        .allocated_bytes = 0u,
+        .capacity_bytes = static_cast<size_t>(heap->size())});
+    pool.heap_to_index.emplace(heap, idx);
+    auto *buf = try_alloc(pool.chunks.back());
+    if (buf == nullptr) {
+        pool.heap_to_index.erase(heap);
+        pool.chunks.pop_back();
+        heap->release();
+    }
+    return buf;
+}
+
+void MetalDevice::_release_pooled_buffer_heap(
+    MTL::Heap *heap, MTL::StorageMode storage_mode, size_t allocated_bytes) noexcept {
+    if (heap == nullptr) { return; }
+    auto &pool = (storage_mode == MTL::StorageModeShared) ?
+                     _shared_buffer_heap_pool :
+                     _private_buffer_heap_pool;
+    MTL::Heap *to_release = nullptr;
+    {
+        std::scoped_lock lock{pool.mutex};
+        if (auto it = pool.heap_to_index.find(heap); it != pool.heap_to_index.end()) {
+            auto idx = it->second;
+            auto &chunk = pool.chunks[idx];
+            if (chunk.live_count > 0u) { chunk.live_count--; }
+            chunk.allocated_bytes = chunk.allocated_bytes > allocated_bytes ?
+                                        chunk.allocated_bytes - allocated_bytes :
+                                        0u;
+            if (chunk.live_count == 0u && pool.chunks.size() > 1u) {
+                to_release = chunk.heap;
+                pool.heap_to_index.erase(it);
+                auto last_idx = pool.chunks.size() - 1u;
+                if (idx != last_idx) {
+                    pool.chunks[idx] = pool.chunks[last_idx];
+                    pool.heap_to_index[pool.chunks[idx].heap] = idx;
+                }
+                pool.chunks.pop_back();
+            }
+        }
+    }
+    if (to_release != nullptr) {
+        to_release->release();
+    }
+}
+
+MTL::AccelerationStructure *MetalDevice::allocate_acceleration_structure(size_t size) noexcept {
+    static constexpr size_t max_pooled_accel_size = 4ull * 1024ull * 1024ull;
+    if (size == 0u || size > max_pooled_accel_size) {
+        return _handle->newAccelerationStructure(size);
+    }
+    auto &pool = _accel_heap_pool;
+    std::scoped_lock lock{pool.mutex};
+    auto try_alloc = [&](BufferHeapPool::Chunk &chunk) noexcept -> MTL::AccelerationStructure * {
+        if (chunk.heap == nullptr) { return nullptr; }
+        auto *accel = chunk.heap->newAccelerationStructure(size);
+        if (accel != nullptr) {
+            chunk.live_count++;
+            chunk.allocated_bytes += static_cast<size_t>(accel->allocatedSize());
+        }
+        return accel;
+    };
+    if (!pool.chunks.empty()) {
+        if (auto *accel = try_alloc(pool.chunks.back())) { return accel; }
+        size_t scanned = 0u;
+        for (size_t i = pool.chunks.size() - 1u; i-- > 0u && scanned < 4u;) {
+            auto &chunk = pool.chunks[i];
+            if (chunk.allocated_bytes + size <= chunk.capacity_bytes) {
+                ++scanned;
+                if (auto *accel = try_alloc(chunk)) { return accel; }
+            }
+        }
+    }
+    auto desc = NS::TransferPtr(MTL::HeapDescriptor::alloc()->init());
+    desc->setType(MTL::HeapTypeAutomatic);
+    desc->setStorageMode(pool.storage_mode);
+    desc->setCpuCacheMode(MTL::CPUCacheModeDefaultCache);
+    desc->setHazardTrackingMode(MTL::HazardTrackingModeUntracked);
+    desc->setSize(pool.chunk_size);
+    auto *heap = _handle->newHeap(desc.get());
+    if (heap != nullptr) {
+        auto idx = pool.chunks.size();
+        pool.chunks.push_back(BufferHeapPool::Chunk{
+            .heap = heap,
+            .live_count = 0u,
+            .allocated_bytes = 0u,
+            .capacity_bytes = static_cast<size_t>(heap->size())});
+        pool.heap_to_index.emplace(heap, idx);
+        if (auto *accel = try_alloc(pool.chunks.back())) {
+            return accel;
+        }
+        pool.heap_to_index.erase(heap);
+        pool.chunks.pop_back();
+        heap->release();
+    }
+    return _handle->newAccelerationStructure(size);
+}
+
+void MetalDevice::release_acceleration_structure(MTL::AccelerationStructure *accel) noexcept {
+    if (accel == nullptr) { return; }
+    auto *heap = accel->heap();
+    auto alloc_bytes = static_cast<size_t>(accel->allocatedSize());
+    accel->release();
+    if (heap == nullptr) { return; }
+    auto &pool = _accel_heap_pool;
+    MTL::Heap *to_release = nullptr;
+    {
+        std::scoped_lock lock{pool.mutex};
+        if (auto it = pool.heap_to_index.find(heap); it != pool.heap_to_index.end()) {
+            auto idx = it->second;
+            auto &chunk = pool.chunks[idx];
+            if (chunk.live_count > 0u) { chunk.live_count--; }
+            chunk.allocated_bytes = chunk.allocated_bytes > alloc_bytes ?
+                                        chunk.allocated_bytes - alloc_bytes :
+                                        0u;
+            if (chunk.live_count == 0u && pool.chunks.size() > 1u) {
+                to_release = chunk.heap;
+                pool.heap_to_index.erase(it);
+                auto last_idx = pool.chunks.size() - 1u;
+                if (idx != last_idx) {
+                    pool.chunks[idx] = pool.chunks[last_idx];
+                    pool.heap_to_index[pool.chunks[idx].heap] = idx;
+                }
+                pool.chunks.pop_back();
+            }
+        }
+    }
+    if (to_release != nullptr) {
+        to_release->release();
+    }
 }
 
 void *MetalDevice::native_handle() const noexcept {
@@ -565,13 +911,30 @@ BufferCreationInfo MetalDevice::create_buffer(const Type *element,
                                               size_t elem_count,
                                               void *external_memory) noexcept {
     return with_autorelease_pool([=, this] {
-        if (element == Type::of<void>()) {
-            auto info = create_device_buffer(_handle, 1u, elem_count, external_memory);
-            register_residency(static_cast<MTL::Buffer *>(info.native_handle));
+        auto make_normal_buffer = [&](size_t stride, size_t count) noexcept {
+            auto total_size = stride * count;
+            if (external_memory == nullptr) {
+                if (auto *pooled = _allocate_pooled_buffer(total_size)) {
+                    auto *buffer = new_with_allocator<MetalBuffer>(pooled);
+                    pooled->release();
+                    BufferCreationInfo info{};
+                    info.handle = reinterpret_cast<uint64_t>(buffer);
+                    info.native_handle = buffer->handle();
+                    info.element_stride = stride;
+                    info.total_size_bytes = total_size;
+                    register_residency(residency_allocation_for(buffer->handle()));
+                    return info;
+                }
+            }
+            auto info = create_device_buffer(_handle, stride, count, external_memory);
+            register_residency(residency_allocation_for(
+                static_cast<MTL::Buffer *>(info.native_handle)));
             return info;
+        };
+        if (element == Type::of<void>()) {
+            return make_normal_buffer(1u, elem_count);
         }
         if (element->is_custom()) {
-            // special handling of the indirect dispatch buffer
             if (element == Type::of<IndirectKernelDispatch>()) {
                 LUISA_ASSERT(external_memory == nullptr,
                              "External memory is not supported "
@@ -589,11 +952,7 @@ BufferCreationInfo MetalDevice::create_buffer(const Type *element,
             LUISA_ERROR_WITH_LOCATION("Invalid custom buffer type: {}",
                                       element->description());
         }
-        // normal buffer
-        auto elem_size = element->size();
-        auto info = create_device_buffer(_handle, elem_size, elem_count, external_memory);
-        register_residency(static_cast<MTL::Buffer *>(info.native_handle));
-        return info;
+        return make_normal_buffer(element->size(), elem_count);
     });
 }
 
@@ -604,11 +963,19 @@ void MetalDevice::destroy_buffer(uint64_t handle) noexcept {
             auto indirect = static_cast<MetalIndirectDispatchBuffer *>(buffer);
             unregister_residency(indirect->dispatch_buffer());
             unregister_residency(indirect->command_buffer());
+            delete_with_allocator(buffer);
         } else {
             auto normal = static_cast<MetalBuffer *>(buffer);
-            unregister_residency(normal->handle());
+            auto *mtl_buf = normal->handle();
+            auto *heap = mtl_buf->heap();
+            auto storage_mode = mtl_buf->storageMode();
+            auto alloc_bytes = static_cast<size_t>(mtl_buf->allocatedSize());
+            unregister_residency(residency_allocation_for(mtl_buf));
+            delete_with_allocator(buffer);
+            if (heap != nullptr) {
+                _release_pooled_buffer_heap(heap, storage_mode, alloc_bytes);
+            }
         }
-        delete_with_allocator(buffer);
     });
 }
 

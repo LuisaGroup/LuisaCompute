@@ -8,6 +8,7 @@
 namespace luisa::compute::metal {
 
 class MetalCommandEncoder;
+class MetalDevice;
 
 class MetalPrimitiveBase {
 
@@ -40,6 +41,7 @@ public:
     static constexpr auto max_motion_keyframe_count = 64u;
 
 private:
+    MetalDevice *_owner_device{nullptr};
     MTL::AccelerationStructure *_handle{nullptr};
     MTL::Buffer *_update_buffer{nullptr};
     NS::String *_name{nullptr};

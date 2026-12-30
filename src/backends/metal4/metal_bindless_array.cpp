@@ -73,7 +73,7 @@ MetalBindlessArray::~MetalBindlessArray() noexcept {
     });
     if (_device != nullptr && _device->residency_set() != nullptr) {
         tracked_allocations.emplace_back(_array);
-        _device->unregister_residency(tracked_allocations);
+        _device->unregister_resource_residency(tracked_allocations);
         tracked_allocations.pop_back();
     }
     if (_residency_set != nullptr) {
@@ -226,10 +226,10 @@ void MetalBindlessArray::update(MetalCommandEncoder &encoder,
     if (residency_dirty) {
         if (_device != nullptr && _device->residency_set() != nullptr) {
             if (!added_allocations.empty()) {
-                _device->register_residency(added_allocations);
+                _device->register_resource_residency(added_allocations);
             }
             if (!removed_allocations.empty()) {
-                _device->unregister_residency(removed_allocations);
+                _device->unregister_resource_residency(removed_allocations);
             }
         } else if (_residency_set != nullptr) {
             if (!added_allocations.empty()) {

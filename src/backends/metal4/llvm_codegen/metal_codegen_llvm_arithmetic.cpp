@@ -776,11 +776,32 @@ llvm::Value *MetalCodegenLLVMImpl::_translate_arithmetic(IB &builder, FunctionCo
                 return builder.CreateExtractValue(source, static_cast<unsigned>(index));
             }
             auto memory = _reg_to_mem(builder, source, inst->operand(0u)->type());
-            auto temporary = _temporary(function, memory->getType(), inst->operand(0u)->type()->alignment());
-            builder.CreateStore(memory, temporary);
-            auto [pointer, type] = _access_chain(builder, function, temporary, inst->operand(0u)->type(), indices);
+            llvm::Value *base_ptr = nullptr;
+            bool is_const_global = false;
+            if (auto *const_mem = llvm::dyn_cast<llvm::Constant>(memory)) {
+                auto &global = _constant_globals[const_mem];
+                if (global == nullptr) {
+                    global = new llvm::GlobalVariable(
+                        _module, const_mem->getType(), true,
+                        llvm::GlobalValue::InternalLinkage, const_mem,
+                        "luisa.const", nullptr,
+                        llvm::GlobalVariable::NotThreadLocal,
+                        air_address_space_constant);
+                    global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+                    auto align = std::max<size_t>(
+                        _type_alignment(inst->operand(0u)->type()), 16u);
+                    global->setAlignment(llvm::Align{align});
+                }
+                base_ptr = global;
+                is_const_global = true;
+            } else {
+                auto temporary = _temporary(function, memory->getType(), inst->operand(0u)->type()->alignment());
+                builder.CreateStore(memory, temporary);
+                base_ptr = temporary;
+            }
+            auto [pointer, type] = _access_chain(builder, function, base_ptr, inst->operand(0u)->type(), indices);
             LUISA_ASSERT(type == inst->type(), "XIR extract type mismatch.");
-            return _load(builder, pointer, type);
+            return _load(builder, pointer, type, false, is_const_global);
         }
         case xir::ArithmeticOp::INSERT: {
             auto source = _value(builder, function, inst->operand(0u));

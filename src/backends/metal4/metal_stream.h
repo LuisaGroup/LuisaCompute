@@ -57,6 +57,7 @@ private:
     MTL4::CommandQueue *_queue{nullptr};
     MTL::SharedEvent *_completion_event{nullptr};
     MTL::ResidencySet *_stream_residency_set{nullptr};
+    size_t _attached_device_residency_shards{0u};
     MTL::CommandQueue *_acceleration_structure_compatibility_queue{nullptr};
     MTL::LogState *_log_state{nullptr};
     MTL4::CommandBufferOptions *_command_buffer_options{nullptr};
@@ -125,6 +126,7 @@ public:
     MetalStream(MTL::Device *device, size_t max_commands,
                 MetalDevice *owner_device = nullptr) noexcept;
     virtual ~MetalStream() noexcept;
+    [[nodiscard]] auto owner_device() const noexcept { return _owner_device; }
     [[nodiscard]] auto has_device_residency() const noexcept { return _owner_device != nullptr; }
     [[nodiscard]] auto has_stream_residency() const noexcept { return _stream_residency_set != nullptr; }
     virtual void signal(MetalEvent *event, uint64_t value) noexcept;

@@ -37,11 +37,36 @@ private:
     luisa::unique_ptr<DefaultBinaryIO> _default_io{nullptr};
     const BinaryIO *_io{nullptr};
     luisa::unique_ptr<MetalCompiler> _compiler{nullptr};
+    static constexpr size_t residency_shard_capacity = 2048u;
+    static constexpr size_t max_residency_shards = 4u;
+    struct ResidencyShard {
+        MTL::ResidencySet *set{nullptr};
+        size_t count{0u};
+        bool dirty{false};
+    };
+    struct BufferHeapPool {
+        struct Chunk {
+            MTL::Heap *heap{nullptr};
+            size_t live_count{0u};
+            size_t allocated_bytes{0u};
+            size_t capacity_bytes{0u};
+        };
+        spin_mutex mutex;
+        MTL::StorageMode storage_mode{MTL::StorageModePrivate};
+        size_t chunk_size{64ull * 1024ull * 1024ull};
+        luisa::vector<Chunk> chunks;
+        luisa::unordered_map<const MTL::Heap *, size_t> heap_to_index;
+    };
     MTL::ResidencySet *_residency_set{nullptr};
+    luisa::vector<ResidencyShard> _residency_shards;
+    std::atomic_size_t _residency_shard_count{0u};
     spin_mutex _residency_mutex;
     std::atomic_bool _residency_dirty{false};
-    luisa::unordered_map<const MTL::Allocation *, size_t> _residency_refcounts;
+    luisa::unordered_map<const MTL::Allocation *, std::pair<size_t, size_t>> _residency_refcounts;
     luisa::vector<const MTL::Allocation *> _pending_residency_releases;
+    BufferHeapPool _shared_buffer_heap_pool{};
+    BufferHeapPool _private_buffer_heap_pool{};
+    BufferHeapPool _accel_heap_pool{};
     bool _inqueue_buffer_limit;
 
 private:
@@ -69,11 +94,25 @@ public:
     [[nodiscard]] auto builtin_swapchain_present_ldr() const noexcept { return _builtin_swapchain_present_ldr; }
     [[nodiscard]] auto builtin_swapchain_present_hdr() const noexcept { return _builtin_swapchain_present_hdr; }
     [[nodiscard]] auto residency_set() const noexcept { return _residency_set; }
+    [[nodiscard]] static const MTL::Allocation *residency_allocation_for(const MTL::Resource *resource) noexcept;
     void register_residency(const MTL::Allocation *allocation) noexcept;
     void register_residency(luisa::span<const MTL::Allocation *const> allocations) noexcept;
+    void register_resource_residency(luisa::span<const MTL::Allocation *const> resources) noexcept;
     void unregister_residency(const MTL::Allocation *allocation) noexcept;
     void unregister_residency(luisa::span<const MTL::Allocation *const> allocations) noexcept;
+    void unregister_resource_residency(luisa::span<const MTL::Allocation *const> resources) noexcept;
     void commit_residency_if_needed() noexcept;
+    void attach_stream_residency(MTL4::CommandQueue *queue, size_t &attached_shards) noexcept;
+    void commit_and_sync_residency(MTL4::CommandQueue *queue, size_t &attached_shards) noexcept;
+    void detach_stream_residency(MTL4::CommandQueue *queue, size_t &attached_shards) noexcept;
+    [[nodiscard]] MTL::AccelerationStructure *allocate_acceleration_structure(size_t size) noexcept;
+    void release_acceleration_structure(MTL::AccelerationStructure *accel) noexcept;
+
+private:
+    [[nodiscard]] size_t _create_residency_shard_locked() noexcept;
+    void _commit_dirty_residency_shards_locked() noexcept;
+    [[nodiscard]] MTL::Buffer *_allocate_pooled_buffer(size_t size) noexcept;
+    void _release_pooled_buffer_heap(MTL::Heap *heap, MTL::StorageMode storage_mode, size_t allocated_bytes) noexcept;
 
 public:
     MetalDevice(Context &&ctx, const DeviceConfig *config) noexcept;

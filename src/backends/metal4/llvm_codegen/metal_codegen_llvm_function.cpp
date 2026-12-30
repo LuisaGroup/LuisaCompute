@@ -132,13 +132,7 @@ llvm::Function *MetalCodegenLLVMImpl::_declare_callable(const xir::CallableFunct
     auto function_type = llvm::FunctionType::get(return_type, arguments, false);
     auto llvm_function = llvm::Function::Create(function_type, llvm::GlobalValue::PrivateLinkage,
                                                 function->name().value_or("callable"), _module);
-    const auto respect_noinline = []() noexcept {
-        if (auto env = std::getenv("LUISA_METAL4_RESPECT_NOINLINE")) {
-            return luisa::string_view{env} != "0";
-        }
-        return false;
-    }();
-    if (!is_ray_query_pipeline_handler && respect_noinline &&
+    if (!is_ray_query_pipeline_handler && _respect_noinline &&
         function->find_metadata<xir::NoInlineMD>() != nullptr) {
         llvm_function->addFnAttr(llvm::Attribute::NoInline);
     } else {

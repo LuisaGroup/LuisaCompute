@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "metal_codegen_llvm_impl.h"
 
 namespace luisa::compute::metal::detail {
@@ -341,6 +342,22 @@ MetalCodegenLLVMResult MetalCodegenLLVMImpl::generate(const xir::Module &xir_mod
                 });
         }
     }
+    _respect_noinline = [&]() noexcept {
+        if (auto env = std::getenv("LUISA_METAL4_RESPECT_NOINLINE")) {
+            return luisa::string_view{env} != "0";
+        }
+        size_t inst_count = 0u;
+        constexpr size_t auto_noinline_inst_threshold = 32768u;
+        for (auto *fn : xir_module.function_list()) {
+            if (auto *def = fn->definition()) {
+                def->traverse_instructions([&](const xir::Instruction *) noexcept {
+                    ++inst_count;
+                });
+                if (inst_count >= auto_noinline_inst_threshold) { break; }
+            }
+        }
+        return inst_count >= auto_noinline_inst_threshold;
+    }();
     for (auto function : xir_module.function_list()) {
         if (function->derived_function_tag() == xir::DerivedFunctionTag::CALLABLE) {
             static_cast<void>(_translate_callable(static_cast<const xir::CallableFunction *>(function)));

@@ -881,6 +881,32 @@ void optimize_llvm_module(llvm::Module &module) noexcept {
         llvm::OptimizationLevel::O2);
     pipeline.run(module, module_analysis);
     lower_llvm_post_opt_for_air(module);
+    // Normalize non-entry helpers surviving optimization (e.g. NoInline callables):
+    // LLVM O2 promotes private helpers to fastcc and may attach fast-math flags to
+    // aggregate-returning calls, both of which LLVM 14 / Metal AIR rejects.
+    for (auto &function : module) {
+        if (function.isDeclaration()) { continue; }
+        if (function.getCallingConv() != llvm::CallingConv::C) {
+            function.setCallingConv(llvm::CallingConv::C);
+        }
+        if (function.hasPrivateLinkage()) {
+            function.setLinkage(llvm::GlobalValue::InternalLinkage);
+        }
+        for (auto &block : function) {
+            for (auto &inst : block) {
+                if (auto *call = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+                    if (call->getCallingConv() != llvm::CallingConv::C) {
+                        call->setCallingConv(llvm::CallingConv::C);
+                    }
+                }
+                if (llvm::isa<llvm::FPMathOperator>(&inst) &&
+                    !inst.getType()->isFPOrFPVectorTy() &&
+                    inst.getFastMathFlags().any()) {
+                    inst.copyFastMathFlags(llvm::FastMathFlags{});
+                }
+            }
+        }
+    }
     module.setDataLayout(original_data_layout);
 }
 

@@ -495,6 +495,8 @@ private:
     const xir::RasterStageFunction *_raster_stage{nullptr};
     AIRRasterDepthMode _raster_depth_mode{AIRRasterDepthMode::NONE};
     llvm::GlobalVariable *_sampler_table{nullptr};
+    llvm::DenseMap<llvm::Constant *, llvm::GlobalVariable *> _constant_globals;
+    bool _respect_noinline{false};
     luisa::vector<PrintFormat> _print_formats;
     llvm::DenseMap<const xir::PrintInst *, uint32_t> _print_tokens;
     luisa::vector<RayQueryPipeline> _ray_query_pipelines;

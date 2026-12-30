@@ -14,7 +14,7 @@ constexpr auto metal_accel_default_instance_limit = 1u << 24u;
 
 MetalAccel::ResidencySnapshot::~ResidencySnapshot() noexcept {
     if (owner_device != nullptr && !device_allocations.empty()) {
-        owner_device->unregister_residency(device_allocations);
+        owner_device->unregister_resource_residency(device_allocations);
     }
     if (residency_set != nullptr) {
         residency_set->endResidency();
@@ -555,7 +555,7 @@ void MetalAccel::_rebuild_residency_snapshot(MTL::Device *device) noexcept {
     if (_device != nullptr && _device->residency_set() != nullptr) {
         snapshot->owner_device = _device;
         snapshot->device_allocations = std::move(allocations);
-        _device->register_residency(snapshot->device_allocations);
+        _device->register_resource_residency(snapshot->device_allocations);
     } else {
         auto residency_desc = NS::TransferPtr(
             MTL::ResidencySetDescriptor::alloc()->init());

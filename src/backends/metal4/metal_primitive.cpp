@@ -1,3 +1,4 @@
+#include "metal_device.h"
 #include <luisa/core/logging.h>
 #include "metal_command_encoder.h"
 #include "metal_acceleration_structure_build.h"
@@ -10,7 +11,13 @@ MetalPrimitive::MetalPrimitive(MTL::Device *device [[maybe_unused]],
     : MetalPrimitiveBase{Kind::PRIMITIVE}, _option{option} {}
 
 MetalPrimitive::~MetalPrimitive() noexcept {
-    if (_handle) { _handle->release(); }
+    if (_handle) {
+        if (_owner_device != nullptr) {
+            _owner_device->release_acceleration_structure(_handle);
+        } else {
+            _handle->release();
+        }
+    }
     if (_update_buffer) { _update_buffer->release(); }
 }
 
@@ -50,8 +57,17 @@ void MetalPrimitive::_do_build(MetalCommandEncoder &encoder,
             }
         }
     }
-    if (_handle != nullptr) { _handle->release(); }
-    _handle = device->newAccelerationStructure(sizes.accelerationStructureSize);
+    if (_handle != nullptr) {
+        if (_owner_device != nullptr) {
+            _owner_device->release_acceleration_structure(_handle);
+        } else {
+            _handle->release();
+        }
+    }
+    _owner_device = encoder.stream()->owner_device();
+    _handle = _owner_device != nullptr ?
+                  _owner_device->allocate_acceleration_structure(sizes.accelerationStructureSize) :
+                  device->newAccelerationStructure(sizes.accelerationStructureSize);
     _handle->setLabel(_name);
     auto build_buffer = device->newBuffer(sizes.buildScratchBufferSize,
                                           MTL::ResourceHazardTrackingModeTracked |
@@ -91,7 +107,9 @@ void MetalPrimitive::_do_build(MetalCommandEncoder &encoder,
             }));
         });
         encoder.submit_and_wait();
-        auto compacted_handle = device->newAccelerationStructure(compacted_size);
+        auto compacted_handle = _owner_device != nullptr ?
+                                    _owner_device->allocate_acceleration_structure(compacted_size) :
+                                    device->newAccelerationStructure(compacted_size);
         compacted_handle->setLabel(_name);
         auto compact_encoder = encoder.compute_encoder();
         compacted_handle->retain();
@@ -99,9 +117,14 @@ void MetalPrimitive::_do_build(MetalCommandEncoder &encoder,
         encoder.use_resource(_handle);
         encoder.use_resource(compacted_handle);
         compact_encoder->endEncoding();
-        encoder.add_callback(FunctionCallbackContext::create([old_handle = _handle,
+        encoder.add_callback(FunctionCallbackContext::create([owner_device = _owner_device,
+                                                              old_handle = _handle,
                                                               compacted_handle] {
-            old_handle->release();
+            if (owner_device != nullptr) {
+                owner_device->release_acceleration_structure(old_handle);
+            } else {
+                old_handle->release();
+            }
             compacted_handle->release();
         }));
         _handle = compacted_handle;

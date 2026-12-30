@@ -238,7 +238,7 @@ MetalStream::MetalStream(MTL::Device *device,
         }
     }
     if (_owner_device != nullptr && _owner_device->residency_set() != nullptr) {
-        _queue->addResidencySet(_owner_device->residency_set());
+        _owner_device->attach_stream_residency(_queue, _attached_device_residency_shards);
     }
     if (!device->supportsFamily(MTL::GPUFamilyApple9)) {
         _acceleration_structure_compatibility_queue =
@@ -315,7 +315,7 @@ MetalStream::~MetalStream() noexcept {
         if (bundle.allocator != nullptr) { bundle.allocator->release(); }
     }
     if (_owner_device != nullptr && _owner_device->residency_set() != nullptr) {
-        _queue->removeResidencySet(_owner_device->residency_set());
+        _owner_device->detach_stream_residency(_queue, _attached_device_residency_shards);
     }
     if (_stream_residency_set != nullptr) {
         _queue->removeResidencySet(_stream_residency_set);
@@ -785,7 +785,7 @@ MetalStream::SubmissionHandle MetalStream::submit(
     LUISA_ASSERT(command_buffer != nullptr && allocator_bundle.allocator != nullptr,
                  "Invalid Metal4 command-buffer submission.");
     if (_owner_device != nullptr) {
-        _owner_device->commit_residency_if_needed();
+        _owner_device->commit_and_sync_residency(_queue, _attached_device_residency_shards);
     }
     auto profile_cb = metal_command_buffer_profiling_enabled();
     if (!timing.session && !profile_cb) {
