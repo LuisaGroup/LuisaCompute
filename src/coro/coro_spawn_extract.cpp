@@ -321,10 +321,6 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         }
 
         const size_t first_child_idx = steal_first ? 1u : 0u;
-        auto *join_counter_alloca = create_dedicated_alloca(
-            def, Type::of<uint32_t>(), luisa::format("__spawn_{}_join_counter", site_idx));
-        site_out.join_counter_alloca = join_counter_alloca;
-
         const luisa::string site_label = luisa::format("spawn{}", site_idx);
         auto make_job_label = [&](size_t raw_idx, luisa::string_view job_name) noexcept -> luisa::string {
             if (!job_name.empty()) {
@@ -333,7 +329,6 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             return luisa::format("{}.job{}", site_label, raw_idx);
         };
 
-        const auto init_join_count = static_cast<uint32_t>(num_jobs);
         for (size_t jm = first_child_idx; jm < num_jobs; ++jm) {
             const size_t ci = jm - first_child_idx;
             auto &jp = site_out.jobs.emplace_back();
@@ -341,8 +336,6 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             jp.job_name = site_desc.jobs[jm].name;
             jp.domain_name = make_job_label(jm, jp.job_name);
         }
-        pre_b.store(join_counter_alloca, module->create_constant(Type::of<uint32_t>(), &init_join_count));
-
         struct ParentLeafSlot {
             xir::AllocaInst *in_alloca{nullptr};
             xir::AllocaInst *wb_alloca{nullptr};
@@ -432,36 +425,34 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             if (site_desc.captures[c].is_resource) { continue; }
             for (size_t li = 0u; li < capture_leaves[c].size(); ++li) {
                 auto &pls = parent_leaf_slots[c][li];
-                if (!pls.needed_as_input && !pls.needed_as_writeback) { continue; }
+                if (!pls.needed_as_input) { continue; }
                 const auto &leaf = capture_leaves[c][li];
                 auto *ptr = make_leaf_pointer(module, pre_b, parent_lvalue_ptrs[c], leaf);
                 auto *val = pre_b.load(leaf.logical_type, ptr);
                 auto *carrier = encode_leaf_to_carrier(module, pre_b, val, leaf.widened_bool);
-                if (pls.needed_as_input) {
-                    pre_b.store(pls.in_alloca, carrier);
-                }
-                if (pls.needed_as_writeback) {
-                    pre_b.store(pls.wb_alloca, carrier);
-                }
+                pre_b.store(pls.in_alloca, carrier);
             }
         }
 
-        auto make_parent_bridge_slots = [&]() {
+        // Admission publishes each input once. Children initialize writable
+        // captures from their seeds and always publish their final values,
+        // including the original seed when a conditional write was skipped.
+        // A stolen task must not replay either snapshot at its join.
+        auto make_parent_bridge_slots = [&](bool admit, bool join) {
             luisa::vector<xir::CoroSuspendBridgeAccess> accesses;
             luisa::vector<xir::Value *> values;
             auto append = [&](xir::Value *val, xir::CoroSuspendBridgeAccess acc) {
                 accesses.emplace_back(acc);
                 values.emplace_back(val);
             };
-            append(join_counter_alloca, xir::CoroSuspendBridgeAccess::READ_WRITE);
             for (size_t c = 0u; c < num_caps; ++c) {
                 for (size_t li = 0u; li < parent_leaf_slots[c].size(); ++li) {
                     auto &pls = parent_leaf_slots[c][li];
-                    if (pls.in_alloca != nullptr) {
-                        append(pls.in_alloca, xir::CoroSuspendBridgeAccess::READ_WRITE);
+                    if (admit && pls.in_alloca != nullptr) {
+                        append(pls.in_alloca, xir::CoroSuspendBridgeAccess::READ);
                     }
-                    if (pls.wb_alloca != nullptr) {
-                        append(pls.wb_alloca, xir::CoroSuspendBridgeAccess::READ_WRITE);
+                    if (join && pls.wb_alloca != nullptr) {
+                        append(pls.wb_alloca, xir::CoroSuspendBridgeAccess::WRITE);
                     }
                 }
             }
@@ -500,7 +491,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         {
             xir::XIRBuilder sb;
             sb.set_insertion_point(admit_suspend_bb);
-            auto [bacc, bvals] = make_parent_bridge_slots();
+            auto [bacc, bvals] = make_parent_bridge_slots(true, !steal_first);
             sb.coro_suspend(admit_token, site_out.admit_suspend_name, nullptr,
                             {}, {}, {}, {}, bacc, bvals);
         }
@@ -549,7 +540,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             {
                 xir::XIRBuilder jsb;
                 jsb.set_insertion_point(join_suspend_bb);
-                auto [bacc, bvals] = make_parent_bridge_slots();
+                auto [bacc, bvals] = make_parent_bridge_slots(false, true);
                 jsb.coro_suspend(join_token, site_out.join_suspend_name, nullptr,
                                  {}, {}, {}, {}, bacc, bvals);
             }

@@ -45,18 +45,12 @@ namespace coro_compile_cache_detail {
 constexpr std::array<std::byte, 8u> kCacheMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'C'}, std::byte{'O'},
     std::byte{'R'}, std::byte{'O'}, std::byte{'C'}, std::byte{0u}};
-constexpr uint32_t kCacheFormatVersion = 4u;
-// Also key on lowering semantics. The file format did not change, but
-// cached subroutines from earlier lowering passes must not be reused after
-// semantic fixes (merge-phi normalization, loop-redefined SSA spilling,
-// default full-XIR retention, xir2ast structured exit lowering,
-// scope-local return-dispatch reachability pruning, AST coro-feature propagation,
-// structured $await multi-domain CoroGraph, per-capture/path reference alias
-// tracking inside $await capture analysis, dominance-checked replayable
-// value resolution across in-scope loop back-edges in coro-split, and
-// callable cloning through token-only resume edges and reservation of
-// shared callable IDs before assigning spawn tokens, and structured joins).
-constexpr uint32_t kCoroLoweringRevision = 15u;
+// v5 removes the redundant parent-frame join counter. Real join
+// counters belong to the scheduler, keyed by dynamic group instance.
+constexpr uint32_t kCacheFormatVersion = 5u;
+// Invalidate materialized continuations when lowering semantics change,
+// independently of the serialized graph representation.
+constexpr uint32_t kCoroLoweringRevision = 16u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
@@ -980,7 +974,6 @@ struct CoroCompileCacheCodec {
             write_opt_u64(se.stolen_entry_token);
             write_opt_u64(se.join_token);
             body.write<uint8_t>(se.has_stolen_job ? 1u : 0u);
-            write_opt_u64(se.join_counter_field);
             body.write<uint32_t>(static_cast<uint32_t>(se.jobs.size()));
             for (auto const &j : se.jobs) {
                 body.write<uint64_t>(static_cast<uint64_t>(j.job_index));
@@ -1410,7 +1403,6 @@ struct CoroCompileCacheCodec {
                 !read_opt_u64(se.stolen_entry_token) ||
                 !read_opt_u64(se.join_token) ||
                 !r.read(has_st) ||
-                !read_opt_u64(se.join_counter_field) ||
                 !r.read(job_count) || job_count > coro_compile_cache_detail::kMaxMetaCount) {
                 return false;
             }

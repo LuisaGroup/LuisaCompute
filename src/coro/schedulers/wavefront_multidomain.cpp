@@ -257,8 +257,7 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
     plan.d0_needed_reserved = plan.domains[0].needed_reserved;
     plan.d0_needed_reserved[6u] = true;
 
-    // Collect domain 0 standalone fields (read/written by child domains) and
-    // stolen-job preserved fields (shared_read + sibling writebacks).
+    // Cross-domain accesses require standalone columns.
     for (size_t r = 0u; r < CoroFrameDesc::reserved_field_count; ++r) {
         if (plan.d0_needed_reserved[r]) {
             md_append_unique(plan.d0_extra_standalone_fields, r);
@@ -267,15 +266,9 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
     for (size_t se_i = 0u; se_i < graph.spawn_edge_count(); ++se_i) {
         const auto &se = graph.spawn_edge(se_i);
         if (se.parent_domain_id != 0u) { continue; }
-        if (se.join_counter_field) {
-            md_append_unique(plan.d0_extra_standalone_fields, *se.join_counter_field);
-        }
         for (const auto &jg : se.jobs) {
             for (const auto &m : jg.shared_read_mappings) {
                 md_append_unique(plan.d0_extra_standalone_fields, m.parent_field_index);
-                if (se.has_stolen_job) {
-                    md_append_unique(plan.d0_stolen_preserve_fields, m.parent_field_index);
-                }
             }
             for (const auto &m : jg.seed_mappings) {
                 md_append_unique(plan.d0_extra_standalone_fields, m.parent_field_index);
@@ -287,12 +280,10 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
         if (je.parent_domain_id == 0u) {
             for (const auto &wb : je.writeback_mappings) {
                 md_append_unique(plan.d0_extra_standalone_fields, wb.parent_field_index);
-                md_append_unique(plan.d0_stolen_preserve_fields, wb.parent_field_index);
             }
         }
     }
     md_sort_unique(plan.d0_extra_standalone_fields);
-    md_sort_unique(plan.d0_stolen_preserve_fields);
 
     // Build child-domain (d >= 1) omitted shared_read flags and storage layouts.
     // Domain 0's layout is constructed in WavefrontCoroScheduler alongside hint
@@ -353,7 +344,6 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
         for (size_t se_i = 0u; se_i < graph.spawn_edge_count(); ++se_i) {
             const auto &se = graph.spawn_edge(se_i);
             if (se.parent_domain_id != d) { continue; }
-            if (se.join_counter_field) { md_append_unique(standalone, *se.join_counter_field); }
             for (const auto &jg : se.jobs) {
                 for (const auto &m : jg.shared_read_mappings) {
                     md_append_unique(standalone, m.parent_field_index);
@@ -479,9 +469,6 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
         for (size_t r = 0u; r < CoroFrameDesc::reserved_field_count - 1u; ++r) {
             if (plan.d0_needed_reserved[r]) { md_append_unique(reloc_fields, r); }
         }
-        for (size_t f : plan.d0_stolen_preserve_fields) {
-            md_append_unique(reloc_fields, f);
-        }
         md_sort_unique(reloc_fields);
         plan.d0_spawn_queue_relocation_fields.emplace_back(std::move(reloc_fields));
         return qid;
@@ -534,7 +521,6 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
                                             site.after_spawn_node_index;
             luisa::vector<size_t> admit_reloc =
                 plan.domains[0].io_plan.relocation_fields[admit_target];
-            if (se.join_counter_field) { md_append_unique(admit_reloc, *se.join_counter_field); }
             for (const auto &jg : se.jobs) {
                 for (const auto &m : jg.shared_read_mappings) {
                     md_append_unique(admit_reloc, m.parent_field_index);
@@ -724,11 +710,6 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
                                 frame_io_plan.transition_output_fields[0u][t].end());
                 }
                 coro_frame_append_unique(frame_io_plan.relocation_fields[t], r);
-            }
-        }
-        for (size_t f : md_plan.d0_stolen_preserve_fields) {
-            for (size_t t = 1u; t < nc; ++t) {
-                coro_frame_append_unique(frame_io_plan.relocation_fields[t], f);
             }
         }
         for (size_t t = 1u; t < nc; ++t) {

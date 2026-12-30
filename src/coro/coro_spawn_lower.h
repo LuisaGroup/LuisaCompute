@@ -70,8 +70,6 @@ struct LoweredSpawnSite {
     uint32_t spawn_token{0u};
     uint32_t join_token{0u};
     bool has_stolen_job{false};
-    xir::AllocaInst *join_counter_alloca{nullptr};
-    luisa::optional<size_t> join_counter_field;
     size_t admit_from_node_index{static_cast<size_t>(-1)};
     size_t admit_to_node_index{static_cast<size_t>(-1)};
     size_t join_from_node_index{static_cast<size_t>(-1)};

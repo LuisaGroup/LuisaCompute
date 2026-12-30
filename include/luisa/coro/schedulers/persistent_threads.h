@@ -199,6 +199,7 @@ private:
         _frame_io_plan = coro_frame_make_io_plan(
             coro.graph(), coro.frame().frame_field_count(),
             {.externalize_target_token = false}, 0u);
+        detail::plan_register_spawn_inputs(coro.graph(), 0u, _frame_io_plan);
         auto relocation_partition =
             coro_frame_partition_relocation_fields(
                 _frame_io_plan, nullptr, &coro.graph(), 0u);

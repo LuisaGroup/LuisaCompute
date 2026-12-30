@@ -357,10 +357,12 @@ int main(int argc, char *argv[]) {
 
 
     "await_nested_side_effects_are_visible_through_another_view"_test = [&] {
+        ScopedEnvVar verify_dataflow{"LUISA_CORO_VERIFY_DENSE_DATAFLOW", "1"};
         constexpr uint count = 53u;
         constexpr uint offset = 64u;
-        Coroutine<void(Buffer<uint>, Buffer<uint>, Buffer<uint>)> tasks =
-            [offset](BufferUInt writer, BufferUInt reader, BufferUInt observed) {
+        Coroutine<void(Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>, Buffer<uint>)> tasks =
+            [offset](BufferUInt writer, BufferUInt reader, BufferUInt observed,
+                     BufferUInt inner, BufferUInt outer) {
                 UInt lane = dispatch_id().x;
                 $await {
                     $async("outer") {
@@ -368,10 +370,12 @@ int main(int argc, char *argv[]) {
                             $async("write") {
                                 $suspend("before_write");
                                 writer.atomic(lane).fetch_add(1u);
+                                inner.atomic(lane).fetch_add(1u);
                             };
                         };
                         $suspend("after_write");
                         writer.atomic(lane).fetch_add(2u);
+                        outer.atomic(lane).fetch_add(1u);
                     };
                 };
                 observed.write(lane, reader.read(lane + offset));
@@ -384,14 +388,24 @@ int main(int argc, char *argv[]) {
         }
         auto data = device.create_buffer<uint>(offset + count);
         auto out = device.create_buffer<uint>(count);
+        // Independent resources keep the two job counts distinguishable
+        // even when a corrupt capture redirects every lane to index zero.
+        auto inner = device.create_buffer<uint>(count);
+        auto outer = device.create_buffer<uint>(count);
         auto verify = [&](auto &scheduler) {
+            luisa::vector<uint> inner_count(count, 0u), outer_count(count, 0u);
+            stream << inner.copy_from(inner_count.data()) << outer.copy_from(outer_count.data());
             luisa::vector<uint> host(offset + count, 0u), observed(count, ~0u);
             stream << data.copy_from(host.data()) << out.copy_from(observed.data());
-            stream << scheduler(data.view(offset, count), data.view(), out).dispatch(count);
+            stream << scheduler(data.view(offset, count), data.view(), out, inner, outer).dispatch(count);
+            stream << inner.copy_to(inner_count.data()) << outer.copy_to(outer_count.data());
             stream << out.copy_to(observed.data()) << data.copy_to(host.data()) << synchronize();
+            for (uint i = 0u; i < offset; ++i) { expect(host[i] == 0u); }
             for (uint i = 0u; i < count; ++i) {
                 expect(observed[i] == 3u) << "early parent resume in lane " << i;
                 expect(host[i + offset] == 3u) << "incorrect side effect in lane " << i;
+                expect(inner_count[i] == 1u) << "inner job count in lane " << i;
+                expect(outer_count[i] == 1u) << "outer job count in lane " << i;
             }
         };
         WavefrontCoroScheduler wf{
@@ -756,18 +770,21 @@ int main(int argc, char *argv[]) {
             return Coroutine<void(Buffer<uint>, uint)>{[](BufferUInt out, UInt n) {
                 UInt tid = dispatch_id().x;
                 UInt s1 = 0u;
+                UInt seed = tid + 7u;
+                UInt shared = tid + 17u;
                 $await {
                     $async("cached_s1") {
                         $suspend("child_step");
                         s1 = tid + 10u;
                     };
                     $async("cached_loop") {
+                        $if((tid & 1u) != 0u) { seed += shared; };
                         $for (k, 0u, n) {
                             out.atomic(tid).fetch_add(k + 1u);
                         };
                     };
                 };
-                out.atomic(tid).fetch_add(s1);
+                out.atomic(tid).fetch_add(s1 + seed);
             }};
         };
 
@@ -789,6 +806,43 @@ int main(int argc, char *argv[]) {
             expect(warm.graph().frame_domain(di).name == cold.graph().frame_domain(di).name);
         }
         expect(warm.subroutine_count() == cold.subroutine_count());
+        for (auto *graph : {&cold.graph(), &warm.graph()}) {
+            expect(graph->spawn_edge_count() == 1u) << fatal;
+            const auto &site = graph->spawn_edge(0u);
+            expect(site.has_stolen_job && site.jobs.size() == 1u) << fatal;
+            const auto &job = site.jobs.front();
+            const auto &after = graph->node(site.after_spawn_node_index);
+            const auto *admit = graph->edge(site.from_node_index, *site.stolen_entry_node_index);
+            const auto *join = graph->edge(*site.join_wait_node_index, site.after_spawn_node_index);
+            const auto *step = graph->node_by_name("child_step", 0u);
+            expect(admit != nullptr && join != nullptr && step != nullptr) << fatal;
+            auto has = [](const auto &fields, size_t field) noexcept {
+                return std::find(fields.begin(), fields.end(), field) != fields.end();
+            };
+            // The child borrows one capture and seeds another. Neither
+            // snapshot is reread or re-published by the stolen branch.
+            expect(!job.shared_read_mappings.empty() && !job.seed_mappings.empty());
+            auto check = [&](const auto &captures, bool borrowed) {
+                for (const auto &mapping : captures) {
+                    auto f = mapping.parent_field_index;
+                    expect(has(admit->store_fields, f));
+                    expect(!has(join->store_fields, f));
+                    expect(!has(step->input_fields, f));
+                    expect(has(step->relocation_fields, f) == borrowed);
+                    expect(!has(after.input_fields, f));
+                    expect(!has(after.relocation_fields, f));
+                }
+            };
+            check(job.shared_read_mappings, true);
+            check(job.seed_mappings, false);
+            for (const auto &mapping : graph->join_edge(0u).writeback_mappings) {
+                auto f = mapping.parent_field_index;
+                expect(!has(admit->store_fields, f));
+                expect(!has(join->store_fields, f));
+                expect(has(step->relocation_fields, f));
+                expect(has(after.input_fields, f));
+            }
+        }
 
         auto run_once = [&](const auto &coro, uint dynamic_n) {
             ScopedEnvVar verify_queues{"LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", "1"};
@@ -807,7 +861,8 @@ int main(int argc, char *argv[]) {
             stream << sm(out_buf, dynamic_n).dispatch(N)
                    << out_buf.copy_to(host.data()) << synchronize();
             for (uint t = 0u; t < N; ++t) {
-                uint expected = (t + 10u) + (dynamic_n * (dynamic_n + 1u)) / 2u;
+                uint expected = (t + 10u) + (t + 7u) + ((t & 1u) ? t + 17u : 0u) +
+                                (dynamic_n * (dynamic_n + 1u)) / 2u;
                 expect(host[t] == expected);
             }
             host.fill(0u);
@@ -815,7 +870,8 @@ int main(int argc, char *argv[]) {
             stream << pt(out_buf, dynamic_n).dispatch(N)
                    << out_buf.copy_to(host.data()) << synchronize();
             for (uint t = 0u; t < N; ++t) {
-                uint expected = (t + 10u) + (dynamic_n * (dynamic_n + 1u)) / 2u;
+                uint expected = (t + 10u) + (t + 7u) + ((t & 1u) ? t + 17u : 0u) +
+                                (dynamic_n * (dynamic_n + 1u)) / 2u;
                 expect(host[t] == expected);
             }
             host.fill(0u);
@@ -823,7 +879,8 @@ int main(int argc, char *argv[]) {
             stream << wf(out_buf, dynamic_n).dispatch(N)
                    << out_buf.copy_to(host.data()) << synchronize();
             for (uint t = 0u; t < N; ++t) {
-                uint expected = (t + 10u) + (dynamic_n * (dynamic_n + 1u)) / 2u;
+                uint expected = (t + 10u) + (t + 7u) + ((t & 1u) ? t + 17u : 0u) +
+                                (dynamic_n * (dynamic_n + 1u)) / 2u;
                 expect(host[t] == expected);
             }
         };

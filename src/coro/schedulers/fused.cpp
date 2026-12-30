@@ -254,12 +254,6 @@ FusedCoroPlan build_fused_coro_plan(
         }
         if (dom.parent_slot_field) { fused_append_unique(standalone, *dom.parent_slot_field); }
         for (size_t f : dom.preserved_fields) { fused_append_unique(standalone, f); }
-        for (size_t se_i = 0u; se_i < graph.spawn_edge_count(); ++se_i) {
-            const auto &se = graph.spawn_edge(se_i);
-            if (se.parent_domain_id == d && se.join_counter_field) {
-                fused_append_unique(standalone, *se.join_counter_field);
-            }
-        }
         if (owner_jg != nullptr) {
             for (const auto &m : owner_jg->seed_mappings) {
                 fused_append_unique(standalone, m.child_field_index);

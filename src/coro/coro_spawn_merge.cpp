@@ -345,8 +345,6 @@ void coro_spawn_resolve_domain_slots(
             ls.join_from_node_index = admit_from;
             ls.join_to_node_index = admit_to;
         }
-        ls.join_counter_field = resolve_dedicated_alloca_field(
-            cfg, ls.join_counter_alloca, "join_counter");
         for (auto &lj : ls.jobs) {
             for (auto &fb : lj.shared_read_bindings) {
                 fb.parent_field_index = resolve_dedicated_alloca_field(
@@ -496,7 +494,6 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
                 se.after_spawn_token = ls.spawn_token;
                 se.after_spawn_node_index = p_offset + ls.admit_to_node_index;
             }
-            se.join_counter_field = ls.join_counter_field;
 
             se.jobs.reserve(ls.jobs.size());
             for (auto &lj : ls.jobs) {
@@ -546,55 +543,24 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
                 map_fields(lj.writeback_bindings, je.writeback_mappings);
             }
 
-            auto append_uniq = [](luisa::vector<size_t> &vec, size_t v) noexcept {
-                if (std::find(vec.begin(), vec.end(), v) == vec.end()) {
-                    vec.emplace_back(v);
-                }
-            };
-            luisa::vector<size_t> parent_spawn_fields;
-            if (se.join_counter_field) { parent_spawn_fields.emplace_back(*se.join_counter_field); }
-            for (auto &jg : se.jobs) {
-                for (auto &m : jg.shared_read_mappings) { append_uniq(parent_spawn_fields, m.parent_field_index); }
-                for (auto &m : jg.seed_mappings) { append_uniq(parent_spawn_fields, m.parent_field_index); }
+            // A child borrows its immutable inputs from the parent and can
+            // complete before the stolen branch does. These slots must
+            // survive relocation, but do not become inputs or outputs of
+            // the stolen task or of the post-join continuation.
+            if (!se.has_stolen_job) { continue; }
+            luisa::vector<size_t> borrowed;
+            for (auto &lj : ls.jobs) {
+                for (auto &m : lj.shared_read_bindings) { borrowed.emplace_back(m.parent_field_index); }
+                for (auto &m : lj.writeback_bindings) { borrowed.emplace_back(m.parent_field_index); }
             }
-            const size_t admit_target_idx = se.has_stolen_job ?
-                                                *se.stolen_entry_node_index :
-                                                se.after_spawn_node_index;
-            auto &after_node = dst_nodes[se.after_spawn_node_index];
-            luisa::vector<size_t> touched_from_nodes;
-            append_uniq(touched_from_nodes, se.from_node_index);
-            if (se.join_wait_node_index) {
-                append_uniq(touched_from_nodes, *se.join_wait_node_index);
-            }
-            for (auto &e : dst_edges) {
-                if (e.to_index != admit_target_idx && e.to_index != se.after_spawn_node_index) {
-                    continue;
-                }
-                append_uniq(touched_from_nodes, e.from_index);
-                for (size_t f : parent_spawn_fields) {
-                    append_uniq(dst_nodes[e.from_index].output_fields, f);
-                    append_uniq(e.store_fields, f);
-                    if (e.to_index == se.after_spawn_node_index) {
-                        append_uniq(e.load_fields, f);
-                    }
-                }
-                luisa::sort(e.store_fields.begin(), e.store_fields.end());
-                luisa::sort(e.load_fields.begin(), e.load_fields.end());
-            }
-            for (size_t f : parent_spawn_fields) {
-                append_uniq(dst_nodes[se.from_node_index].output_fields, f);
-                if (se.join_wait_node_index) {
-                    append_uniq(dst_nodes[*se.join_wait_node_index].output_fields, f);
-                }
-                append_uniq(after_node.input_fields, f);
-                append_uniq(after_node.relocation_fields, f);
-            }
-            for (size_t from_ni : touched_from_nodes) {
-                luisa::sort(dst_nodes[from_ni].output_fields.begin(),
-                            dst_nodes[from_ni].output_fields.end());
-            }
-            luisa::sort(after_node.input_fields.begin(), after_node.input_fields.end());
-            luisa::sort(after_node.relocation_fields.begin(), after_node.relocation_fields.end());
+            if (borrowed.empty()) { continue; }
+            se.visit_stolen_continuations(dst_nodes, [&](size_t ni) noexcept {
+                auto &node = dst_nodes[ni];
+                auto &fields = node.relocation_fields;
+                fields.insert(fields.end(), borrowed.begin(), borrowed.end());
+                luisa::sort(fields.begin(), fields.end());
+                fields.erase(std::unique(fields.begin(), fields.end()), fields.end());
+            });
         }
     }
 

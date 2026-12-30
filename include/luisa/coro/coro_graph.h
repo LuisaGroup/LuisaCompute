@@ -123,8 +123,25 @@ public:
         luisa::optional<size_t> stolen_entry_token;
         luisa::optional<size_t> join_token;
         bool has_stolen_job{false};
-        luisa::optional<size_t> join_counter_field;
         luisa::vector<SpawnJobGroup> jobs;
+
+        /// Visit only parent continuations between admission and join.
+        /// The group may contain loops and nested groups. Its own join
+        /// ends the lifetime even if a loop immediately re-enters it.
+        template<typename F>
+        void visit_stolen_continuations(luisa::span<const Node> nodes, F &&visit) const noexcept {
+            if (!stolen_entry_node_index) { return; }
+            luisa::vector<uint8_t> visited(nodes.size(), 0u);
+            luisa::vector<size_t> pending{*stolen_entry_node_index};
+            while (!pending.empty()) {
+                auto i = pending.back();
+                pending.pop_back();
+                if (i == after_spawn_node_index || visited[i]) { continue; }
+                visited[i] = 1u;
+                visit(i);
+                for (auto next : nodes[i].targets) { pending.emplace_back(next); }
+            }
+        }
     };
 
     /// Cross-domain many-to-1 join edge carrying disjoint writebacks back to parent.

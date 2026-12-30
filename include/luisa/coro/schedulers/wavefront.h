@@ -984,11 +984,6 @@ private:
                     coro_frame_append_unique(_frame_io_plan.relocation_fields[t], r);
                 }
             }
-            for (size_t f : _md_plan.d0_stolen_preserve_fields) {
-                for (size_t t = 1u; t < nc; ++t) {
-                    coro_frame_append_unique(_frame_io_plan.relocation_fields[t], f);
-                }
-            }
             for (size_t t = 1u; t < nc; ++t) {
                 luisa::sort(_frame_io_plan.relocation_fields[t].begin(),
                             _frame_io_plan.relocation_fields[t].end());

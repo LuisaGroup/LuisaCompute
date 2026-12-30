@@ -1778,7 +1778,11 @@ static void analyze_live_variables(
 
         auto transfer_oracle_extension_stages_backward =
             [&](size_t edge_index, const auto &target_live) noexcept {
-                auto live = target_live;
+                // The scheduler reads the input snapshots and defines the
+                // writebacks after the last external stage on this edge.
+                auto live = difference(
+                    target_live, to_pointer_set(edge_data[edge_index].bridge_def));
+                append(live, to_pointer_set(edge_data[edge_index].bridge_use));
                 auto &stages =
                     oracle_edge_extension_stages[edge_index];
                 for (size_t reverse = 0u;
@@ -1845,6 +1849,8 @@ static void analyze_live_variables(
                        oracle_edge_designated[edge_index]);
                 append(oracle_edge_live[edge_index],
                        oracle_edge_extension_live[edge_index]);
+                append(oracle_edge_live[edge_index],
+                       to_pointer_set(edge_data[edge_index].bridge_live));
                 oracle_edge_store[edge_index] = intersection(
                     edge_live_in,
                     oracle_edge_touched[edge_index]);

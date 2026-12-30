@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <type_traits>
 
 #include <luisa/core/logging.h>
@@ -14,6 +15,43 @@
 #include <luisa/dsl/sugar.h>
 
 namespace luisa::compute::coro::detail {
+
+/// A scheduler that spills its parent between continuations but runs the
+/// children in registers at join needs the admission snapshots until then.
+/// The children produce the writebacks locally before the next callable.
+inline void plan_register_spawn_inputs(const CoroGraph &graph, size_t domain,
+                                       CoroFrameIOPlan &plan) noexcept {
+    for (const auto &site : graph.spawn_edges()) {
+        if (site.parent_domain_id != domain) { continue; }
+        const auto join = site.after_spawn_node_index;
+        auto &inputs = plan.input_fields[join];
+        luisa::vector<size_t> captures;
+        for (const auto &job : site.jobs) {
+            for (const auto &m : job.shared_read_mappings) {
+                coro_frame_append_unique(captures, m.parent_field_index);
+            }
+            for (const auto &m : job.seed_mappings) {
+                coro_frame_append_unique(captures, m.parent_field_index);
+            }
+        }
+        for (const auto &edge : graph.join_edges()) {
+            if (edge.parent_domain_id != domain || edge.site_index != site.site_index) { continue; }
+            for (const auto &m : edge.writeback_mappings) {
+                auto f = m.parent_field_index;
+                inputs.erase(std::remove(inputs.begin(), inputs.end(), f), inputs.end());
+            }
+        }
+        for (auto f : captures) { coro_frame_append_unique(inputs, f); }
+        luisa::sort(inputs.begin(), inputs.end());
+        auto retain = [&](size_t i) noexcept {
+            auto &fields = plan.relocation_fields[i];
+            for (auto f : captures) { coro_frame_append_unique(fields, f); }
+            luisa::sort(fields.begin(), fields.end());
+        };
+        retain(join);
+        site.visit_stolen_continuations(graph.nodes(), retain);
+    }
+}
 
 /// Execute all child domains of one SpawnEdge synchronously in registers,
 /// supporting nested $await inside child jobs and writing disjoint JoinEdge

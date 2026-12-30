@@ -125,10 +125,9 @@ struct WavefrontMultiDomainPlan {
     luisa::vector<uint32_t> d0_spawn_queue_join_arrive_site;
     luisa::vector<luisa::vector<size_t>> d0_spawn_queue_relocation_fields;
 
-    // Extra fields that domain 0 must keep as standalone SOA columns and
-    // preserve across entry/relocation for live children.
+    // Child accesses require independently addressable parent columns.
+    // Relocation is specified separately by each continuation or queue.
     luisa::vector<size_t> d0_extra_standalone_fields;
-    luisa::vector<size_t> d0_stolen_preserve_fields;
     std::array<bool, CoroFrameDesc::reserved_field_count> d0_needed_reserved{};
 
     // Direct joined child domains of domain 0 (parent_domain_id == 0 && parent_slot_field).
