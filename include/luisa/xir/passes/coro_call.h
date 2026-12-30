@@ -41,6 +41,7 @@ struct CoroCallInfo {
 // After source optimization, preserve dynamic definitions when a resume scope
 // can re-enter a shared region. Unlike ordinary reg2mem, dominance is not a
 // reason to keep an SSA use crossing this continuation ownership boundary.
+// Values the splitter can reconstruct from dispatch inputs keep their SSA form.
 LUISA_XIR_API void coro_call_demote_cross_block_values(Function *root);
 // Structure a PHI-free, materialized continuation without duplicating regions.
 // The local block selector is not a suspend token and never enters the frame.

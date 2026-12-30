@@ -23,6 +23,14 @@ struct AsyncArrays {
 };
 LUISA_STRUCT(AsyncArrays, a, b) {};
 
+struct AsyncTransform {
+    float4x4 transform;
+    float4x4 inverse;
+    float4 offset;
+    uint limit;
+};
+LUISA_STRUCT(AsyncTransform, transform, inverse, offset, limit) {};
+
 static bool continuation_reads_lane(Function fn) {
     for (auto var : fn.builtin_variables()) {
         if (var.tag() == Variable::Tag::WARP_LANE_ID) { return true; }
@@ -635,6 +643,79 @@ void test_await_lvalues(Device &device, Stream &stream) {
         }
     };
 
+    "await_replays_dispatch_values_in_suspended_callables"_test = [&] {
+        constexpr uint count = 53u;
+        const AsyncTransform inputs{
+            make_float4x4(2.0f), make_float4x4(0.5f), make_float4(4.0f), 37u};
+        for (bool mutate : {false, true}) {
+            Callable<float(AsyncTransform)> read = [](Var<AsyncTransform> p) {
+                return p.offset.x + cast<float>(p.limit);
+            };
+            Coroutine<void(Buffer<float>, AsyncTransform)> task =
+                [&](BufferFloat output, Var<AsyncTransform> p) {
+                    UInt lane = dispatch_x();
+                    Float extra = 0.0f;
+                    Float result = 0.0f;
+                    if (mutate) { p.offset.x += cast<float>(lane); }
+                    $suspend("classify");
+                    Callable<float(uint)> consume = [&](UInt id) {
+                        $suspend("consume");
+                        Float v = 0.0f;
+                        $if (id < p.limit) {
+                            v = read(p);
+                            $suspend("transform");
+                            v += p.transform[0][0] + p.inverse[1][1];
+                        };
+                        return v;
+                    };
+                    UInt turn = 0u;
+                    $while (turn < 2u) {
+                        $await {
+                            $async("local") { extra = cast<float>(lane); };
+                            $async("uniform") { result += consume(lane); };
+                        };
+                        turn += 1u;
+                    };
+                    output.write(lane, result + extra);
+                };
+            const auto &graph = task.graph();
+            expect(graph.spawn_edges().size() == 1u) << fatal;
+            const auto &edge = graph.spawn_edges().front();
+            expect(edge.jobs.size() == 1u) << fatal;
+            const auto &job = edge.jobs.front();
+            const auto &desc = graph.frame_domain(job.child_domain_id).frame_desc;
+            if (!mutate) {
+                expect(job.shared_read_mappings.empty());
+                for (auto name : {"consume", "transform"}) {
+                    const auto *node = graph.node_by_name(name, job.child_domain_id);
+                    expect(node != nullptr) << fatal;
+                    for (auto field : node->input_fields) {
+                        expect(!desc.frame_field_type(field)->is_matrix()) << name << field;
+                    }
+                }
+            }
+            auto out = device.create_buffer<float>(count);
+            auto check = [&](auto &scheduler) {
+                luisa::vector<float> host(count, -1.0f);
+                stream << out.copy_from(host.data());
+                stream << scheduler(out, inputs).dispatch(count);
+                stream << out.copy_to(host.data()) << synchronize();
+                for (uint t = 0u; t < count; ++t) {
+                    auto id = static_cast<float>(t);
+                    auto value = t < inputs.limit ? 43.5f + (mutate ? id : 0.0f) : 0.0f;
+                    expect(host[t] == 2.0f * value + id) << t;
+                }
+            };
+            WavefrontCoroScheduler wave{
+                device, task,
+                WavefrontCoroSchedulerConfig{.thread_count = 17u, .child_frame_capacity = 3u}};
+            expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+            check(wave);
+            StateMachineCoroScheduler serial{device, task};
+            check(serial);
+        }
+    };
+
     "wide_shared_inputs_stay_in_the_ready_prefix"_test = [&] {
         constexpr uint count = 79u;
         for (auto both_suspend : {false, true}) {
@@ -1051,11 +1132,21 @@ void test_await_lvalues(Device &device, Stream &stream) {
             for (auto field : use->input_fields) {
                 if (field >= CoroFrameDesc::reserved_field_count) { ++spills; }
             }
-            // Compare the snapshot payload separately from a callable
-            // return selector or the link to the suspended parent.
-            auto control_fields = size_t(mode <= async_wrap || mode == child_copy);
+            // A single call site returns to a fixed block. The root can
+            // reconstruct the output index from coro_id.x. Only a child
+            // needs a separate link to its parent across this suspension.
+            const auto &inputs = use->input_fields;
+            const bool child = mode == async_wrap || mode == child_copy;
+            expect((use->domain_id != 0u) == child) << fatal;
+            if (child) {
+                const auto &domain = graph.frame_domain(use->domain_id);
+                expect(domain.parent_slot_field.has_value()) << fatal;
+                expect(std::find(inputs.begin(), inputs.end(), *domain.parent_slot_field) != inputs.end()) << mode;
+            } else {
+                expect(std::find(inputs.begin(), inputs.end(), 0u) != inputs.end()) << mode;
+            }
             auto snapshots = reads_live ? 0u : mode == two_copies ? 2u : 1u;
-            expect(spills == control_fields + snapshots) << mode;
+            expect(spills == size_t{child} + snapshots) << mode;
             if (mode == conditional || mode == two_copies) {
                 const auto *middle = graph.node_by_name("intermediate");
                 expect(middle != nullptr) << fatal;
