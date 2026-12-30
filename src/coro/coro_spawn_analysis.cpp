@@ -17,6 +17,7 @@
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/load.h>
+#include <luisa/xir/instructions/phi.h>
 #include <luisa/xir/instructions/ray_query.h>
 #include <luisa/xir/instructions/resource.h>
 #include <luisa/xir/instructions/store.h>
@@ -497,16 +498,16 @@ void analyze_job_capture_accesses(
     }
 }
 
-// A ready prefix with substantial shared input can run on the parent
-// immediately before the final task. The final task retains all cuts.
-// Never serialize independently suspending walks for this optimization.
 namespace {
 
-[[nodiscard]] bool prefix_may_yield(const SpawnSiteDesc &site) noexcept {
+// Inspect callees as well. A true cut keeps the parent schedulable
+// alongside its siblings until this activation reaches the group join.
+
+[[nodiscard]] bool tasks_may_yield(luisa::span<const SpawnJobDesc> jobs) noexcept {
     luisa::unordered_set<const xir::Function *> seen;
     luisa::vector<xir::BasicBlock *> pending;
-    for (size_t i = 0; i + 1u < site.jobs.size(); ++i) {
-        for (auto *bb : site.jobs[i].blocks) { pending.emplace_back(bb); }
+    for (auto &job : jobs) {
+        for (auto *bb : job.blocks) { pending.emplace_back(bb); }
     }
     while (!pending.empty()) {
         auto *bb = pending.back();
@@ -592,9 +593,48 @@ void mark_snapshot_reads(
         for (size_t i = 0; i < shared.size(); ++i) {
             if (shared[i]) { common += leaves[c][i].carrier_type->size(); }
         }
-        if (common >= min_shared_bytes) { return !prefix_may_yield(site); }
+        if (common >= min_shared_bytes) {
+            return !tasks_may_yield({site.jobs.data(), site.jobs.size() - 1u});
+        }
     }
     return false;
+}
+
+// Once aliasing jobs form one component, a ready parent component can
+// finish in the producer. Suspending before it would spill its private
+// inputs just to resume immediately. Do not cross a real cut or move an
+// entry phi to a different predecessor. Recollect captures after rewiring.
+[[nodiscard]] bool inline_ready_task(const SpawnSiteDesc &site, size_t index) noexcept {
+    LUISA_ASSERT(site.jobs.size() > 1u && index < site.jobs.size(), "Invalid inline task.");
+    const auto &parent = site.jobs[index];
+    if (tasks_may_yield({&parent, 1u})) { return false; }
+    for (auto &job : site.jobs) {
+        if (job.entry->instructions().front()->isa<xir::PhiInst>()) { return false; }
+    }
+    auto *group = site.group;
+    auto *merge = group->merge_block();
+    auto *admit = group->parent_block()->parent_function()->create_basic_block();
+    xir::XIRBuilder b;
+    b.set_insertion_point(group->prev());
+    b.br(parent.entry);
+    for (auto *bb : parent.blocks) {
+        auto *term = bb->terminator();
+        if (term->isa<xir::JoinInst>() &&
+            static_cast<xir::JoinInst *>(term)->target_block() == merge) {
+            b.set_insertion_point(term->prev());
+            b.br(admit);
+            term->remove_self();
+        }
+    }
+    b.set_insertion_point(admit);
+    auto *remaining = b.spawn();
+    remaining->set_merge_block(merge);
+    for (size_t i = 0; i < site.jobs.size(); ++i) {
+        if (i == index) { continue; }
+        remaining->add_task(site.jobs[i].name, site.jobs[i].entry);
+    }
+    group->remove_self();
+    return true;
 }
 
 }// namespace
@@ -696,7 +736,9 @@ bool coalesce_tasks(
         next[i] = head;
         head = i;
     }
-    if (components == n && !keep_in_parent) { return false; }
+    if (components == n && !keep_in_parent) {
+        return pinned != n && inline_ready_task(site, pinned);
+    }
     auto *group = site.group;
     auto *merge = group->merge_block();
     xir::XIRBuilder b;

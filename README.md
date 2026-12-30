@@ -472,7 +472,10 @@ Use `$async_inline("name")` to keep a task in its parent frame. Multiple
 marked tasks run in source order in that frame. Unmarked independent
 siblings may still run in child frames. An overlapping local access can
 bring a dependent sibling into the same ordered chain. If every task is
-inline, the group needs no child frame. Each `$suspend`, including one
+inline, the group needs no child frame. When the marked chain cannot
+suspend, it can finish in the current continuation before the remaining
+tasks are admitted. This keeps its temporary inputs out of the frame.
+Each `$suspend`, including one
 inside a callable or nested group, retains its usual meaning.
 
 ```cpp

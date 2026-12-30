@@ -65,6 +65,73 @@ void test_await_lvalues(Device &device, Stream &stream) {
         }
     };
 
+    "await_ready_inline_prefix_does_not_spill_across_admission"_test = [&] {
+        // Match an explicitly sequenced producer, including its input set.
+        // The independent child must still suspend and publish once.
+        auto build = [](uint mode) {
+            return Coroutine<void(Buffer<uint>, Buffer<uint>)>{[mode](BufferUInt in, BufferUInt out) {
+                UInt lane = dispatch_id().x;
+                Local<uint> table{19u};
+                for (uint i = 0u; i < 19u; ++i) { table[i] = in.read(lane) + i; }
+                UInt value = 0u, side = 0u;
+                auto commit = [&] {
+                    value = table[lane % 19u];
+                    $if ((lane & 1u) != 0u) { value += 3u; };
+                };
+                if (mode == 0u) { commit(); value += 2u; }
+                $await {
+                    if (mode == 1u || mode == 3u) {
+                        $async_inline("commit") {
+                            commit();
+                            if (mode == 1u) { value += 2u; }
+                        };
+                    }
+                    $async("other") {
+                        $suspend("visibility");
+                        out.atomic(lane).fetch_add(1u);
+                        side = lane * 5u;
+                    };
+                    if (mode == 2u) { $async_inline("commit") { commit(); value += 2u; }; }
+                    if (mode == 3u) { $async_inline("finish") { value += 2u; }; }
+                };
+                out.write(lane, value + side + out.read(lane));
+            }};
+        };
+        constexpr uint count = 59u;
+        auto inputs = device.create_buffer<uint>(count);
+        auto outputs = device.create_buffer<uint>(count);
+        luisa::vector<uint> input(count), output(count);
+        for (uint i = 0u; i < count; ++i) { input[i] = i * 13u + 7u; }
+        size_t spills = 0u;
+        for (uint mode : {0u, 1u, 2u, 3u}) {
+            auto task = build(mode);
+            const auto &graph = task.graph();
+            expect(graph.spawn_edge_count() == 1u) << fatal;
+            const auto &site = graph.spawn_edge(0u);
+            expect(site.jobs.size() == 1u && site.jobs.front().name == "other") << fatal;
+            expect(graph.node_by_name("visibility", site.jobs.front().child_domain_id) != nullptr);
+            expect(!site.has_stolen_job) << mode;
+            const auto *edge = graph.edge(site.from_node_index, site.after_spawn_node_index);
+            expect(edge != nullptr) << mode;
+            if (edge != nullptr) {
+                if (mode == 0u) { spills = edge->store_fields.size(); }
+                expect(edge->store_fields.size() == spills) << mode;
+                expect(spills < 19u);
+            }
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 7u;
+            cfg.child_frame_capacity = 2u;
+            WavefrontCoroScheduler wave{device, task, cfg};
+            std::fill(output.begin(), output.end(), 0u);
+            stream << inputs.copy_from(input.data()) << outputs.copy_from(output.data());
+            stream << wave(inputs, outputs).dispatch(count);
+            stream << outputs.copy_to(output.data()) << synchronize();
+            for (uint i = 0u; i < count; ++i) {
+                expect(output[i] == input[i] + i % 19u + (i & 1u) * 3u + 5u * i + 3u) << mode << i;
+            }
+        }
+    };
+
     "await_inline_keeps_marked_components_in_the_parent"_test = [&] {
         // The unmarked task is first. The two pinned tasks have disjoint
         // outputs. Neither source order nor a data dependency pins them.
