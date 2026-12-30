@@ -32,6 +32,8 @@ struct TopRootArgumentSpec {
 };
 
 struct LoweredFieldBinding {
+    size_t capture_index{};
+    size_t leaf_index{};
     xir::AllocaInst *parent_alloca{nullptr};
     xir::AllocaInst *child_alloca{nullptr};
     size_t parent_field_index{static_cast<size_t>(-1)};

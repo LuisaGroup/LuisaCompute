@@ -83,11 +83,14 @@ public:
 
 }// namespace
 
+void test_await_lvalues(Device &device, Stream &stream);
+
 int main(int argc, char *argv[]) {
     auto options = luisa::test::coro_test::parse_options(argc, argv);
     auto dc = luisa::test::coro_test::create_device(options);
     auto &device = dc.device;
     auto stream = device.create_stream();
+    test_await_lvalues(device, stream);
 
     "spawn_ast_and_callable_library_roundtrip"_test = [] {
         ScopedEnvVar disable_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
@@ -173,7 +176,9 @@ int main(int argc, char *argv[]) {
         Coroutine<void(Buffer<uint>, Buffer<float>)> joined_coro =
             [](BufferUInt out_u, BufferFloat out_f) {
                 UInt tid = dispatch_id().x;
-                UInt shared_val = tid + 10u;
+                // A resource snapshot must survive admission, even when
+                // inexpensive dispatch arithmetic can be replayed.
+                UInt shared_val = out_u.read(tid) + 10u;
                 Bool flag_a = false;
                 Bool3 flag3 = make_bool3(false, false, false);
                 Var<SpawnPair> pair;
@@ -738,7 +743,9 @@ int main(int argc, char *argv[]) {
                 UInt tid = dispatch_id().x;
                 UInt s1 = 0u;
                 UInt seed = tid + 7u;
-                UInt shared = tid + 17u;
+                // Read the zeroed buffer before the child's atomics. This
+                // value must be relocated and cannot be replayed.
+                UInt shared = out.read(tid) + tid + 17u;
                 $await {
                     $async("cached_s1") {
                         $suspend("child_step");
@@ -1171,10 +1178,18 @@ int main(int argc, char *argv[]) {
                 .child_frame_capacity = child_cap}};
 
         const auto &child_layout = wf.domain_frame_layout(child_d);
+        // total_size() describes the user payload only. Both sides of
+        // this comparison must include the seven logical header fields.
+        const auto full = CoroFrameStorageLayout::make_runtime_soa(
+            g.frame_domain(child_d).frame_desc, child_cap);
+        size_t borrowed = 0u;
         for (const auto &m : se.jobs[0].shared_read_mappings) {
             expect(child_layout.field_strides[m.child_field_index] == 0u);
+            borrowed += full.field_strides[m.child_field_index];
         }
-        expect(child_layout.frame_stride < g.frame_domain(child_d).frame_desc.total_size());
+        expect(borrowed > 0u);
+        expect(child_layout.frame_stride + borrowed <= full.frame_stride);
+        expect(child_layout.size_bytes < full.size_bytes);
 
         struct ChildExtStats {
             uint prepare_calls{0u};

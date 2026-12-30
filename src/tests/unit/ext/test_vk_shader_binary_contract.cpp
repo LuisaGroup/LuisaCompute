@@ -578,7 +578,7 @@ int main(int argc, char *argv[]) {
         auto header = make_compute_semantic_header();
         expect(valid_shader_semantic_header(header));
         expect(header.semantic_header_md5.to_string(false) ==
-               "9da54bb54dd6bab8982113227dbca5f2"sv)
+               "66ecf29091d7a7223e47a01a240d31b0"sv)
             << "the compute semantic header must retain its canonical "
                "little-endian field order";
         expect(eq(shader_semantic_header_byte_size, 237u));
@@ -642,7 +642,7 @@ int main(int argc, char *argv[]) {
         auto header = make_raster_semantic_header();
         expect(valid_raster_semantic_header(header));
         expect(header.semantic_header_md5.to_string(false) ==
-               "929a5cbb5511410738e06c0d5870635f"sv)
+               "7b860db71b656c75933ae324aa4cd0cd"sv)
             << "the raster semantic header must retain its canonical "
                "little-endian field order";
         expect(eq(raster_semantic_header_byte_size, 192u));

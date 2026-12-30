@@ -15,7 +15,6 @@ class Module;
 struct CoroMaterializeInfo;
 struct CoroCfgDistillResult;
 struct CoroSplitInfo;
-class CallableFunction;
 }// namespace luisa::compute::xir
 
 namespace luisa::compute::detail {
@@ -41,6 +40,9 @@ class LUISA_CORO_API CoroGraph {
 
 public:
     /// A node in the coroutine graph — one per continuation scope.
+    // The lowering module is temporary. Nodes retain only stable
+    // identifiers. Coroutine::operator[](node.index) owns the executable
+    // continuation both on a fresh compile and on a cache hit.
     struct Node {
         enum class Role : uint8_t {
             continuation = 0u,
@@ -55,7 +57,6 @@ public:
         size_t depth{0u};                              // static $await nesting depth (0 = root)
         Role role{Role::continuation};                 // execution role in multi-domain scheduler
         bool is_terminal{false};                       // terminal scope (no outgoing transitions)
-        const xir::CallableFunction *callable{nullptr};// pointer to the continuation callable
         luisa::vector<size_t> input_fields;
         luisa::vector<size_t> output_fields;
         // Physical frame fields in live_begin(scope). Unlike input_fields,

@@ -501,10 +501,18 @@ int main(int argc, char *argv[]) {
 
         // Verify shared_read omission on child domain SOA layout.
         const auto &child_layout = fused.domain_frame_layout(child_d);
+        // total_size() describes the user payload only. Both sides of
+        // this comparison must include the seven logical header fields.
+        const auto full = CoroFrameStorageLayout::make_runtime_soa(
+            g.frame_domain(child_d).frame_desc, child_cap);
+        size_t borrowed = 0u;
         for (const auto &m : cut_se.jobs[0].shared_read_mappings) {
             expect(child_layout.field_strides[m.child_field_index] == 0u);
+            borrowed += full.field_strides[m.child_field_index];
         }
-        expect(child_layout.frame_stride < g.frame_domain(child_d).frame_desc.total_size());
+        expect(borrowed > 0u);
+        expect(child_layout.frame_stride + borrowed <= full.frame_stride);
+        expect(child_layout.size_bytes < full.size_bytes);
 
         WavefrontCoroScheduler wf{
             device, coro,

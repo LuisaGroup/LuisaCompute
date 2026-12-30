@@ -77,7 +77,17 @@ void reg_coro_graph() {
         expect(n0.token == 0u);// entry token
         expect(n0.name.empty());
         expect(!n0.is_terminal);
-        expect(n0.callable != nullptr);
+        // The temporary XIR module owns the callables. Only the stable
+        // scope index and token are retained in the public graph.
+        auto has_subroutine = [&](const CoroGraph::Node &node) {
+            for (const auto &sub : split.subroutines) {
+                if (sub.scope_index == node.index) {
+                    return sub.callable != nullptr && sub.trigger_token == node.token;
+                }
+            }
+            return false;
+        };
+        expect(has_subroutine(n0));
 
         // scope 1 node
         auto &n1 = graph.node(1u);
@@ -85,7 +95,7 @@ void reg_coro_graph() {
         expect(n1.token == 1u);
         expect(n1.name == "checkpoint");
         expect(!n1.is_terminal);
-        expect(n1.callable != nullptr);
+        expect(has_subroutine(n1));
 
         // edge from 0 → 1
         auto *e = graph.edge(0u, 1u);

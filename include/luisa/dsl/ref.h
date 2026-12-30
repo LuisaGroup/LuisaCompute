@@ -58,6 +58,9 @@ struct RefEnableGetAddress {
 };
 
 /// Ref class common definition
+/// The swizzles of a vector Ref are Var proxies. Rebind them on copy:
+/// copying each Var would record a load from the target (even when it is
+/// still uninitialized) and redirect writes into detached temporaries.
 #define LUISA_REF_COMMON(...)                                              \
 private:                                                                   \
     const Expression *_expression;                                         \
@@ -68,7 +71,9 @@ public:                                                                    \
     Ref(Ref &&) noexcept = default;                                        \
     Ref(Var<__VA_ARGS__> &&other) noexcept                                 \
         : Ref{static_cast<Ref &&>(other)} {}                               \
-    Ref(const Ref &) noexcept = default;                                   \
+    Ref(const Ref &) noexcept requires(!is_vector_v<__VA_ARGS__>) = default; \
+    Ref(const Ref &r) noexcept requires(is_vector_v<__VA_ARGS__>)            \
+        : Ref{r._expression} {}                                              \
     template<typename Rhs>                                                 \
     void operator=(Rhs &&rhs) & noexcept {                                 \
         dsl::assign(*this, std::forward<Rhs>(rhs));                        \

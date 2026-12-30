@@ -21,12 +21,35 @@ namespace luisa::compute::coro::detail {
 /// The children produce the writebacks locally before the next callable.
 inline void plan_register_spawn_inputs(const CoroGraph &graph, size_t domain,
                                        CoroFrameIOPlan &plan) noexcept {
+    if (graph.spawn_edge_count() == 0u) { return; }
+    // When a child replays dispatch_id/size the compiler needs no user
+    // capture. The register implementation starts it at the parent's join,
+    // so the corresponding logical launch fields have to reach that point.
+    constexpr auto identity_count = CoroFrameDesc::reserved_field_count - 1u;
+    luisa::vector<uint32_t> required(graph.frame_domain_count(), 0u);
+    for (const auto &node : graph.nodes()) {
+        for (auto f : node.input_fields) {
+            if (f < identity_count) { required[node.domain_id] |= 1u << f; }
+        }
+    }
+    // Nested register jobs inherit the same identity.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto &site : graph.spawn_edges()) {
+            auto &mask = required[site.parent_domain_id];
+            const auto old = mask;
+            for (const auto &job : site.jobs) { mask |= required[job.child_domain_id]; }
+            changed |= old != mask;
+        }
+    }
+    luisa::vector<uint32_t> live(graph.node_count(), 0u);
     for (const auto &site : graph.spawn_edges()) {
         if (site.parent_domain_id != domain) { continue; }
         const auto join = site.after_spawn_node_index;
         auto &inputs = plan.input_fields[join];
         luisa::vector<size_t> captures;
         for (const auto &job : site.jobs) {
+            live[join] |= required[job.child_domain_id];
             for (const auto &m : job.shared_read_mappings) {
                 coro_frame_append_unique(captures, m.parent_field_index);
             }
@@ -41,6 +64,9 @@ inline void plan_register_spawn_inputs(const CoroGraph &graph, size_t domain,
                 inputs.erase(std::remove(inputs.begin(), inputs.end(), f), inputs.end());
             }
         }
+        for (auto f = 0u; f < identity_count; ++f) {
+            if (live[join] & (1u << f)) { coro_frame_append_unique(inputs, f); }
+        }
         for (auto f : captures) { coro_frame_append_unique(inputs, f); }
         luisa::sort(inputs.begin(), inputs.end());
         auto retain = [&](size_t i) noexcept {
@@ -50,6 +76,34 @@ inline void plan_register_spawn_inputs(const CoroGraph &graph, size_t domain,
         };
         retain(join);
         site.visit_stolen_continuations(graph.nodes(), retain);
+    }
+    // The launch identity is immutable. Store once at entry and keep it
+    // through intermediate relocations, including alternative join paths.
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (const auto &edge : graph.edges()) {
+            auto &from = live[edge.from_index];
+            const auto old = from;
+            from |= live[edge.to_index];
+            changed |= old != from;
+        }
+    }
+    const auto entry = graph.frame_domain(domain).entry_node_index;
+    auto retain_identity = [&](auto &fields, size_t target) {
+        if (!live[target]) { return; }
+        for (auto f = 0u; f < identity_count; ++f) {
+            if (live[target] & (1u << f)) { coro_frame_append_unique(fields, f); }
+        }
+        luisa::sort(fields.begin(), fields.end());
+    };
+    for (const auto &node : graph.nodes()) {
+        if (node.domain_id != domain || node.index == entry) { continue; }
+        retain_identity(plan.relocation_fields[node.index], node.index);
+    }
+    for (const auto &edge : graph.edges()) {
+        if (edge.from_index == entry) {
+            retain_identity(plan.transition_output_fields[entry][edge.to_index], edge.to_index);
+        }
     }
 }
 

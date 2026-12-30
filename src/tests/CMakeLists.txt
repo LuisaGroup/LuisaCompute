@@ -2090,7 +2090,9 @@ if(TEST test_coro_replayable_merge_branch_vk)
         "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
 endif()
 luisa_compute_add_test(test_coro_spawn_lowering unit/coro/test_coro_spawn_lowering.cpp)
-target_sources(test_coro_spawn_lowering PRIVATE unit/coro/test_coro_spawn_desugar.cpp)
+target_sources(test_coro_spawn_lowering PRIVATE
+        unit/coro/test_coro_spawn_desugar.cpp
+        unit/coro/test_coro_await_lvalues.cpp)
 target_compile_options(test_coro_spawn_lowering PRIVATE
         $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(_spawn_lower_backend IN ITEMS fallback vk)

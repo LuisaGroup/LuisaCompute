@@ -1,17 +1,31 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 #include <luisa/core/dll_export.h>
+#include <luisa/core/stl/memory.h>
+#include <luisa/core/stl/vector.h>
 
 namespace luisa::compute::xir {
 
 class Function;
+class Value;
+
+// A batch uses the same expression classifier and per-type cost ceiling as
+// coroutine dataflow and splitting. Only stable values can cross domains
+// without a slot. The caller retains responsibility for binding root args.
+[[nodiscard]] LUISA_XIR_API luisa::vector<uint8_t>
+coro_replayable_inputs(luisa::span<Value *const> values) noexcept;
 
 struct CoroRematerializeOptions {
     // Expensive semantic oracle for compiler validation. The production
     // solver is compared load-by-load with the full-CFG product dataflow.
     bool verify_dense_reaching_values{false};
+    // Before extraction all siblings execute. Keep writable state in
+    // memory until its shared effects have been resolved. Only forward a
+    // single replayable definition that dominates every use.
+    bool preserve_task_storage{false};
 };
 
 // Promotes coroutine local state back to exact SSA values. Replayable values

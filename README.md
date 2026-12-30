@@ -449,13 +449,30 @@ Coroutine<void(Buffer<luisa::uint>)> kernel = [&](BufferUInt out) {
 };
 ```
 
-Finish preparing shared inputs before entering the group. Each task should own
-its outputs. At the end of the group the parent lane waits for every task it
-started, including nested work and tasks that only write buffers. When the
-parent resumes, all writebacks are visible. Other parent lanes can continue
-independently. The compiler can execute the first task in the parent when
-safe. A group can be nested inside a task. A
-recording-time loop can generate names with `luisa::format("shift_{}", i)`.
+An outer local variable belongs to one parent invocation. Tasks in its group
+share that variable. For example, two tasks doing `radiance += 2.0f` and
+`radiance += 3.0f` on an initial value of 10 leave 15 after the group.
+A value computed before the group keeps its original value. To take a
+snapshot of a variable, copy it into a separate `Var` before the group.
+A direct `warp_lane_id()` inside a resumed task observes its current worker.
+Use a parent snapshot when the task needs the original worker ID.
+A coroutine or any of its callees cannot use workgroup shared storage,
+block or subgroup barriers, quad operations, cluster synchronization, split
+barriers or collective register reallocation. Warp
+votes and reductions describe the currently active lanes. Never rely on the
+same active lanes across a suspension.
+
+Sibling order is unspecified. The compiler can run independent tasks
+concurrently, execute a task in the parent, or serialize tasks with
+overlapping accesses to a local. A read and a write separated by a suspension
+are separate operations. Sharing a local within a group gives no protection
+against concurrent updates to a buffer by other lanes.
+
+At the end of the group the parent lane waits for every task it started,
+including nested work and tasks that only write buffers. When the parent
+resumes, all writebacks are visible. Other parent lanes can continue
+independently. A recording-time loop can generate names with
+`luisa::format("shift_{}", i)`.
 
 With `LUISA_COMPUTE_DESUGAR`, the same group has two equivalent spellings.
 

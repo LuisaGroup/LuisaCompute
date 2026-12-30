@@ -522,7 +522,6 @@ const CoroGraph::Node *CoroGraph::node_by_name(luisa::string_view name) const no
         Node node;
         node.index = i;
         node.is_terminal = scope.is_terminal;
-        node.callable = (i < callables.size()) ? callables[i] : nullptr;
         node.token = scope.trigger_token;
         node.name = scope.trigger_name.has_value() ? *scope.trigger_name : luisa::string{};
 

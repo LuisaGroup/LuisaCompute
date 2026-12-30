@@ -1,0 +1,658 @@
+// Shared parent storage, value snapshots and projected references.
+#include "ut/ut.hpp"
+#include "coro_test_env.h"
+
+#include <algorithm>
+#include <array>
+#include <luisa/luisa-compute.h>
+#include <luisa/coro/schedulers/persistent_threads.h>
+#include <luisa/coro/schedulers/state_machine.h>
+#include <luisa/coro/schedulers/wavefront.h>
+#include <luisa/dsl/coro_func.h>
+#include <luisa/dsl/sugar.h>
+
+using namespace luisa;
+using namespace luisa::compute;
+using namespace luisa::compute::coro;
+using namespace boost::ut;
+using namespace boost::ut::literals;
+
+struct AsyncArrays {
+    std::array<uint, 4u> a;
+    std::array<uint, 4u> b;
+};
+LUISA_STRUCT(AsyncArrays, a, b) {};
+
+static bool continuation_reads_lane(Function fn) {
+    for (auto var : fn.builtin_variables()) {
+        if (var.tag() == Variable::Tag::WARP_LANE_ID) { return true; }
+    }
+    for (const auto &callee : fn.custom_callables()) {
+        if (continuation_reads_lane(callee->function())) { return true; }
+    }
+    return false;
+}
+
+void test_await_lvalues(Device &device, Stream &stream) {
+    using luisa::test::coro_test::ScopedEnvVar;
+
+    "await_shared_alloca_serializes_only_overlapping_components"_test = [&] {
+        ScopedEnvVar verify{"LUISA_CORO_VERIFY_DENSE_DATAFLOW", "1"};
+        constexpr uint count = 103u;
+        Coroutine<void(Buffer<uint>)> shared =
+            [](BufferUInt output) {
+                UInt tid = dispatch_id().x;
+                Float radiance = 10.0f;
+                UInt independent = 0u;
+                const Float before = radiance;
+                $await {
+                    $async("histogram") {
+                        $suspend("gather_histogram");
+                        independent = tid * 11u;
+                    };
+                    $async("direct") {
+                        $suspend("direct_visible");
+                        radiance += 2.0f;
+                    };
+                    $async("indirect") {
+                        $suspend("light_visible");
+                        $if((tid % 3u) != 0u) { radiance += 3.0f; };
+                    };
+                };
+                $suspend("present");
+                output.write(tid, independent + cast<uint>(radiance) * 2048u +
+                                     cast<uint>(before) * 65536u);
+            };
+        const auto &graph = shared.graph();
+        expect(graph.spawn_edges().size() == 1u) << fatal;
+        const auto &site = graph.spawn_edges().front();
+        expect(site.has_stolen_job && site.jobs.size() == 1u);
+        expect(graph.frame_domain_count() == 2u);
+        auto output = device.create_buffer<uint>(count);
+        auto verify_output = [&](auto &scheduler) {
+            luisa::vector<uint> data(count, ~0u);
+            stream << output.copy_from(luisa::span{data});
+            stream << scheduler(output).dispatch(count);
+            stream << output.copy_to(luisa::span{data}) << synchronize();
+            for (uint i = 0u; i < count; ++i) {
+                const auto radiance = i % 3u == 0u ? 12u : 15u;
+                expect(data[i] == i * 11u + radiance * 2048u + 10u * 65536u)
+                    << "shared RMW or private snapshot changed in lane " << i;
+            }
+        };
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = 11u;
+        cfg.child_frame_capacity = 2u;
+        WavefrontCoroScheduler wave{device, shared, cfg};
+        expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+        verify_output(wave);
+        StateMachineCoroScheduler machine{device, shared};
+        verify_output(machine);
+        PersistentThreadsCoroScheduler persistent{
+            device, shared, PersistentThreadsCoroSchedulerConfig{.thread_count = 64u, .block_size = 64u}};
+        verify_output(persistent);
+    };
+
+    "await_dynamic_indices_keep_disjoint_aggregate_prefixes"_test = [&] {
+        constexpr uint count = 53u;
+        for (auto alias : {false, true}) {
+            Coroutine<void(Buffer<uint>)> arrays =
+                [alias](BufferUInt output) {
+                    UInt tid = dispatch_id().x;
+                    Var<AsyncArrays> v;
+                    for (auto i = 0u; i < 4u; i++) {
+                        v.a[i] = tid + 10u + i;
+                        v.b[i] = 100u + i;
+                    }
+                    UInt i = tid & 3u;
+                    UInt j = (tid >> 1u) & 3u;
+                    $await {
+                        $async("a") {
+                            $suspend("a_index");
+                            v.a[i] += 2u;
+                        };
+                        $async("b") {
+                            $suspend("b_index");
+                            if (alias) {
+                                v.a[j] += 3u;
+                            } else {
+                                v.b[j] += 3u;
+                            }
+                        };
+                    };
+                    UInt sum = 0u;
+                    for (auto k = 0u; k < 4u; ++k) {
+                        sum += v.a[k] * (k + 1u) + v.b[k] * (10u + k);
+                    }
+                    output.write(tid, sum);
+                };
+            const auto &graph = arrays.graph();
+            expect(graph.spawn_edges().size() == (alias ? 0u : 1u)) << fatal;
+            if (!alias) {
+                const auto &edge = graph.spawn_edges().front();
+                expect(edge.has_stolen_job && edge.jobs.size() == 1u) << fatal;
+                expect(edge.jobs.front().seed_mappings.size() == 4u);
+                expect(graph.join_edge(0u).writeback_mappings.size() == 4u);
+            }
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 11u;
+            cfg.child_frame_capacity = 3u;
+            WavefrontCoroScheduler wave{device, arrays, cfg};
+            auto output = device.create_buffer<uint>(count);
+            luisa::vector<uint> data(count, ~0u);
+            stream << output.copy_from(luisa::span{data});
+            stream << wave(output).dispatch(count);
+            stream << output.copy_to(luisa::span{data}) << synchronize();
+            for (auto t = 0u; t < count; t++) {
+                uint expected = 0u;
+                for (auto k = 0u; k < 4u; k++) {
+                    auto a = t + 10u + k + ((t & 3u) == k ? 2u : 0u);
+                    auto b = 100u + k;
+                    if (((t >> 1u) & 3u) == k) { (alias ? a : b) += 3u; }
+                    expected += a * (k + 1u) + b * (10u + k);
+                }
+                expect(data[t] == expected) << "dynamic index mutated another lane " << t;
+            }
+        }
+    };
+
+    "await_nested_shared_updates_once_per_dynamic_group"_test = [&] {
+        constexpr uint count = 57u;
+        Coroutine<void(Buffer<uint>)> nested = [](BufferUInt output) {
+            UInt tid = dispatch_id().x;
+            UInt value = 10u;
+            $for(step, 3u) {
+                $await {
+                    $async("nested") {
+                        $await {
+                            $async("inner_left") {
+                                $suspend("inner_value");
+                                value += 2u;
+                            };
+                            $async("inner_right") { value += 3u; };
+                        };
+                    };
+                    $async("outer") {
+                        $suspend("outer_value");
+                        value += tid + step;
+                    };
+                };
+            };
+            output.write(tid, value);
+        };
+        auto output = device.create_buffer<uint>(count);
+        luisa::vector<uint> data(count, ~0u);
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = 13u;
+        cfg.child_frame_capacity = 2u;
+        WavefrontCoroScheduler wave{device, nested, cfg};
+        stream << output.copy_from(luisa::span{data});
+        stream << wave(output).dispatch(count);
+        stream << output.copy_to(luisa::span{data}) << synchronize();
+        for (auto t = 0u; t < count; t++) {
+            expect(data[t] == 28u + 3u * t);
+        }
+    };
+
+    "await_callable_and_plain_updates_alias_the_same_parent"_test = [&] {
+        constexpr uint count = 97u;
+        for (bool suspends : {false, true}) {
+            Callable<void(uint &, uint)> add = [suspends](UInt &operand, UInt increment) {
+                if (suspends) { $suspend("before_update"); }
+                operand += increment;
+            };
+            Coroutine<void(Buffer<uint>)> transfer = [&](BufferUInt out) {
+                UInt lane = dispatch_id().x;
+                UInt2 pair = make_uint2(lane + 10u, 100u);
+                const UInt snapshot = pair.x;
+                UInt observed = 0u;
+                $await {
+                    $async("left") { add(pair.x, 2u); };
+                    $async("right") { add(pair.x, 3u); };
+                    $async("observe") { observed = pair.x; };
+                    $async("independent") { pair.y += snapshot; };
+                };
+                out.write(3u * lane, pair.x);
+                out.write(3u * lane + 1u, pair.y);
+                out.write(3u * lane + 2u, observed);
+            };
+            auto buffer = device.create_buffer<uint>(3u * count);
+            auto run = [&](auto &scheduler) {
+                luisa::vector<uint> values(3u * count, ~0u);
+                stream << buffer.copy_from(values.data());
+                stream << scheduler(buffer).dispatch(count);
+                stream << buffer.copy_to(values.data()) << synchronize();
+                for (uint t = 0u; t < count; ++t) {
+                    expect(values[3u * t] == t + 15u);
+                    expect(values[3u * t + 1u] == t + 110u);
+                    auto r = values[3u * t + 2u] - (t + 10u);
+                    // No sibling order is part of the contract.
+                    expect(r == 0u || r == 2u || r == 3u || r == 5u);
+                }
+            };
+            StateMachineCoroScheduler serial{device, transfer};
+            run(serial);
+            WavefrontCoroScheduler wave{
+                device, transfer,
+                WavefrontCoroSchedulerConfig{.thread_count = 17u, .child_frame_capacity = 3u}};
+            run(wave);
+        }
+    };
+
+    "reference_projections_bind_to_the_original_lvalue"_test = [&] {
+        Kernel1D record = [](BufferUInt out) {
+            auto scope = luisa::compute::detail::FunctionBuilder::current()->current_scope();
+            UInt3 v = make_uint3(1u, 2u, 3u);
+            Var<AsyncArrays> arrays;
+            using luisa::compute::detail::Ref;
+            const Ref<luisa::uint3> &components = v;
+            const Ref<AsyncArrays> &fields = arrays;
+            const auto before = scope->statements().size();
+            auto alias = components;
+            auto view = fields;
+            // Copying a reference must not load a possibly uninitialized
+            // destination. Array-to-vector assignment (e.g. Ray::origin)
+            // also takes a Ref by value.
+            expect(scope->statements().size() == before);
+            UInt3 saved = v;
+            alias.x = 8u;
+            view.a[1u] = v.x;
+            out.write(0u, saved.x * 100u + v.x * 10u + arrays.a[1u]);
+        };
+        auto shader = device.compile(record);
+        auto out = device.create_buffer<uint>(1u);
+        uint observed = ~0u;
+        stream << shader(out).dispatch(1u) << out.copy_to(&observed) << synchronize();
+        expect(observed == 188u);
+    };
+
+    "await_all_conflicts_lower_suspending_calls_in_parent"_test = [&] {
+        constexpr uint count = 37u;
+        Callable<void(uint &, uint)> increment = [](UInt &v, UInt n) {
+            $suspend("shared_increment");
+            v += n;
+        };
+        Coroutine<void(Buffer<uint>)> both = [&](BufferUInt result) {
+            UInt tid = dispatch_id().x;
+            UInt total = 10u;
+            $await {
+                $async("a") { increment(total, 2u); };
+                $async("b") { increment(total, tid + 3u); };
+            };
+            result.write(tid, total);
+        };
+        expect(both.graph().spawn_edges().empty());
+        expect(both.graph().node_by_name("shared_increment") != nullptr);
+        auto out = device.create_buffer<uint>(count);
+        luisa::vector<uint> values(count, ~0u);
+        WavefrontCoroScheduler wave{device, both, WavefrontCoroSchedulerConfig{.thread_count = 7u}};
+        stream << out.copy_from(values.data());
+        stream << wave(out).dispatch(count);
+        stream << out.copy_to(values.data()) << synchronize();
+        for (auto t = 0u; t < count; ++t) { expect(values[t] == 15u + t); }
+    };
+
+    "await_reuses_only_immutable_dispatch_arguments"_test = [&] {
+        constexpr uint count = 53u;
+        const AsyncArrays inputs{{20u, 5u, 7u, 1u}, {11u, 13u, 17u, 19u}};
+        for (bool mutate : {false, true}) {
+            Callable<uint(AsyncArrays)> sum = [](Var<AsyncArrays> parameters) {
+                UInt result = 0u;
+                for (uint i = 0u; i < 4u; ++i) {
+                    result += parameters.a[i] + parameters.b[i];
+                }
+                return result;
+            };
+            Coroutine<void(Buffer<uint>, AsyncArrays)> task =
+                [&](BufferUInt output, Var<AsyncArrays> parameters) {
+                    UInt tid = dispatch_id().x;
+                    UInt extra = 0u;
+                    UInt result = 0u;
+                    if (mutate) { parameters.a[tid % 4u] += tid; }
+                    $suspend("classify");
+                    $await {
+                        $async("local") { extra = tid * 3u; };
+                        $async("uniform") {
+                            $suspend("consume");
+                            result = sum(parameters);
+                        };
+                    };
+                    output.write(tid, result + extra);
+                };
+            const auto &g = task.graph();
+            expect(g.spawn_edges().size() == 1u) << fatal;
+            const auto &e = g.spawn_edges().front();
+            expect(e.has_stolen_job && e.jobs.size() == 1u) << fatal;
+            const auto &input = e.jobs.front().shared_read_mappings;
+            expect(input.size() == (mutate ? 8u : 0u)) << input.size();
+            auto out = device.create_buffer<uint>(count);
+            auto check = [&](auto &scheduler) {
+                luisa::vector<uint> h(count, ~0u);
+                stream << out.copy_from(h.data());
+                stream << scheduler(out, inputs).dispatch(count);
+                stream << out.copy_to(h.data()) << synchronize();
+                for (uint t = 0u; t < count; ++t) {
+                    expect(h[t] == 93u + t * (mutate ? 4u : 3u)) << t;
+                }
+            };
+            WavefrontCoroScheduler wave{
+                device, task,
+                WavefrontCoroSchedulerConfig{.thread_count = 17u, .child_frame_capacity = 3u}};
+            expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+            check(wave);
+            StateMachineCoroScheduler serial{device, task};
+            check(serial);
+        }
+    };
+
+    "await_admission_shares_readonly_leaves_with_the_parent_task"_test = [&] {
+        constexpr uint count = 79u;
+        constexpr uint width = 19u;
+        Coroutine<void(Buffer<uint>)> together = [](BufferUInt out) {
+            UInt lane = dispatch_id().x;
+            Local<uint> table{19u};
+            for (uint i = 0u; i < 19u; ++i) {
+                table[i] = (lane + 1u) * (i + 7u);
+            }
+            UInt first = 0u;
+            UInt second = 0u;
+            $await {
+                $async("lookup_first") {
+                    first = table[lane % 19u];
+                    $suspend("after_read");
+                };
+                $async("lookup_second") {
+                    $suspend("before_read");
+                    second = table[(lane + 3u) % 19u];
+                };
+            };
+            out.write(lane, first + second);
+        };
+        auto &graph = together.graph();
+        expect(graph.spawn_edges().size() == 1u) << fatal;
+        auto &site = graph.spawn_edges().front();
+        expect(site.has_stolen_job && site.jobs.size() == 1u) << fatal;
+        const auto &reads = site.jobs.front().shared_read_mappings;
+        const auto &parent = graph.node(*site.stolen_entry_node_index);
+        const auto *admit = graph.edge(site.from_node_index, *site.stolen_entry_node_index);
+        expect(admit != nullptr) << fatal;
+        expect(reads.size() >= width);
+        for (const auto &m : reads) {
+            auto &fields = parent.input_fields;
+            expect(std::find(fields.begin(), fields.end(), m.parent_field_index) != fields.end());
+        }
+        // One shared table, not a second copy live across the same edge.
+        expect(admit->store_fields.size() < 2u * width);
+        auto out = device.create_buffer<uint>(count);
+        luisa::vector<uint> h(count, ~0u);
+        WavefrontCoroScheduler wave{
+            device, together,
+            WavefrontCoroSchedulerConfig{.thread_count = 13u, .child_frame_capacity = 2u}};
+        expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+        stream << out.copy_from(h.data());
+        stream << wave(out).dispatch(count);
+        stream << out.copy_to(h.data()) << synchronize();
+        for (uint t = 0u; t < count; ++t) {
+            expect(h[t] == (t + 1u) * (t % width + (t + 3u) % width + 14u));
+        }
+    };
+
+    "await_and_suspend_use_the_same_replay_budget"_test = [&] {
+        constexpr uint count = 61u;
+        for (uint mode = 0u; mode < 4u; ++mode) {
+            for (bool parallel : {false, true}) {
+                Coroutine<void(Buffer<uint>, Buffer<uint>, AsyncArrays)> compute =
+                    [mode, parallel](BufferUInt input, BufferUInt output, Var<AsyncArrays> p) {
+                        UInt tid = dispatch_id().x;
+                        auto prepare = [&]() -> UInt {
+                            switch (mode) {
+                                case 0u: return p.b[0u] + 7u;
+                                case 1u: return ((p.b[0u] ^ 13u) + p.b[1u]) * p.b[2u];
+                                case 2u: return input.read(tid);
+                                default: return p.a[0u];
+                            }
+                        };
+                        UInt saved = prepare();
+                        if (mode == 2u) { input.write(tid, 0x123456u); }
+                        $suspend("prepared");
+                        auto work = [&] {
+                            $suspend("use_value");
+                            if (mode != 3u) {
+                                output.write(tid, saved);
+                            } else {
+                                // Eliminate a captured read with no live user.
+                                UInt unused = saved + 4u;
+                                static_cast<void>(unused);
+                                output.write(tid, 42u);
+                            }
+                        };
+                        if (parallel) {
+                            $await {
+                                $async("first") { $suspend("independent"); };
+                                $async("replay") { work(); };
+                            };
+                        } else {
+                            work();
+                        }
+                    };
+                const auto &graph = compute.graph();
+                const auto *use = graph.node_by_name("use_value");
+                expect(use != nullptr) << fatal;
+                size_t spill_count = 0u;
+                for (auto field : use->input_fields) {
+                    if (field >= CoroFrameDesc::reserved_field_count) { ++spill_count; }
+                }
+                const auto expected_spills = size_t(mode == 1u || mode == 2u);
+                if (parallel) {
+                    expect(graph.spawn_edges().size() == 1u) << fatal;
+                    const auto &job = graph.spawn_edge(0u).jobs.front();
+                    const auto retained = job.shared_read_mappings.size();
+                    expect(retained == expected_spills) << mode;
+                    const auto &domain = graph.frame_domain(job.child_domain_id);
+                    expect(domain.parent_slot_field.has_value()) << fatal;
+                    const auto &fields = use->input_fields;
+                    expect(std::find(fields.begin(), fields.end(), *domain.parent_slot_field) != fields.end());
+                }
+                // Child suspension retains its parent link in addition to
+                // exactly the same user values as an ordinary suspension.
+                expect(spill_count == expected_spills + size_t(parallel)) << mode;
+                auto x = device.create_buffer<uint>(count);
+                auto y = device.create_buffer<uint>(count);
+                const AsyncArrays p{{5u, 12u, 3u, 4u}, {11u, 13u, 17u, 19u}};
+                luisa::vector<uint> input(count);
+                luisa::vector<uint> result(count, ~0u);
+                for (uint t = 0u; t < count; ++t) { input[t] = t * 7u + 31u; }
+                WavefrontCoroScheduler wave{
+                    device, compute,
+                    WavefrontCoroSchedulerConfig{.thread_count = 17u, .child_frame_capacity = 2u}};
+                stream << x.copy_from(input.data()) << y.copy_from(result.data());
+                stream << wave(x, y, p).dispatch(count);
+                stream << y.copy_to(result.data()) << x.copy_to(input.data()) << synchronize();
+                for (uint t = 0u; t < count; ++t) {
+                    uint expected[] = {18u, ((11u ^ 13u) + 13u) * 17u, t * 7u + 31u, 42u};
+                    expect(result[t] == expected[mode]) << mode << t;
+                    if (mode == 2u) { expect(input[t] == 0x123456u); }
+                }
+            }
+        }
+    };
+
+    "await_preserves_a_snapshot_but_reads_the_worker_at_the_use_site"_test = [&] {
+        ScopedEnvVar no_cache{"LUISA_CORO_COMPILE_CACHE", "0"};
+        for (bool snapshot : {false, true}) {
+            Coroutine<void(Buffer<uint>)> compute = [snapshot](BufferUInt out) {
+                UInt tid = dispatch_id().x;
+                UInt saved = warp_lane_id();
+                $await {
+                    $async("first") {
+                        $suspend("resume_first");
+                        out.write(tid * 2u, warp_lane_id());
+                    };
+                    $async("second") {
+                        $suspend("resume_second");
+                        UInt current = warp_lane_id();
+                        if (snapshot) { current += saved * 128u; }
+                        out.write(tid * 2u + 1u, current);
+                    };
+                };
+            };
+            const auto &graph = compute.graph();
+            const auto *first = graph.node_by_name("resume_first");
+            const auto *second = graph.node_by_name("resume_second");
+            expect(first != nullptr && second != nullptr) << fatal;
+            expect(graph.spawn_edge_count() == 1u) << fatal;
+            const auto &job = graph.spawn_edge(0u).jobs.front();
+            expect(job.shared_read_mappings.size() == size_t(snapshot));
+            expect(continuation_reads_lane(compute[first->index].function()));
+            expect(continuation_reads_lane(compute[second->index].function()));
+        }
+    };
+
+    "coroutines_check_workgroup_requirements_in_nested_callables"_test = [&] {
+        Callable<void()> barrier = [] { sync_block(); };
+        Callable<void()> subgroup = [] { sync_subgroup(); };
+        Callable<uint(uint)> quad = [](UInt v) { return quad_swap_x(v); };
+        Callable<void()> nested = [&] { barrier(); };
+        Callable<void()> split = [] {
+            split_barrier_arrive();
+            split_barrier_wait();
+        };
+        Callable<uint()> shared = [] {
+            Shared<uint> values{64u};
+            values[thread_id().x] = 7u;
+            return values[thread_id().x];
+        };
+        Callable<uint(uint)> active = [](UInt v) {
+            return warp_active_sum(v) + warp_lane_id();
+        };
+        using luisa::compute::detail::coro_workgroup_violation;
+        expect(coro_workgroup_violation(barrier.function()) != nullptr);
+        expect(coro_workgroup_violation(subgroup.function()) != nullptr);
+        expect(coro_workgroup_violation(quad.function()) != nullptr);
+        expect(coro_workgroup_violation(nested.function()) != nullptr);
+        expect(coro_workgroup_violation(split.function()) != nullptr);
+        expect(coro_workgroup_violation(shared.function()) != nullptr);
+        expect(coro_workgroup_violation(active.function()) == nullptr);
+    };
+
+    "suspending_callables_observe_builtins_at_their_use_site"_test = [&] {
+        enum Case : uint {
+            direct, wrapped, explicit_argument, local_copy, async_wrap,
+            parent_copy, conditional, child_copy, parent_read, two_copies
+        };
+        for (uint mode = direct; mode <= two_copies; ++mode) {
+            Callable<uint(uint)> suspended = [mode](UInt explicit_lane) {
+                UInt saved = warp_lane_id();
+                $suspend("read_builtin");
+                if (mode == explicit_argument) { return explicit_lane; }
+                if (mode == local_copy) { return saved; }
+                return UInt{warp_lane_id()};
+            };
+            Callable<uint(uint)> wrap = [&](UInt lane) { return suspended(lane); };
+            Coroutine<void(Buffer<uint>)> compute = [&](BufferUInt out) {
+                UInt i = dispatch_id().x;
+                UInt lane = warp_lane_id();
+                UInt value = 0u;
+                if (mode == async_wrap) {
+                    $await {
+                        $async("first") { $suspend("sibling"); };
+                        $async("second") { value = wrap(lane); };
+                    };
+                } else if (mode == parent_copy) {
+                    $suspend("read_builtin");
+                    value = lane;
+                } else if (mode == conditional) {
+                    $suspend("intermediate");
+                    $if ((i & 1u) != 0u) { lane = warp_lane_id(); };
+                    $suspend("read_builtin");
+                    value = lane;
+                } else if (mode == child_copy) {
+                    $await {
+                        $async("first") { $suspend("sibling"); };
+                        $async("second") {
+                            UInt local = warp_lane_id();
+                            $suspend("read_builtin");
+                            value = local;
+                        };
+                    };
+                } else if (mode == parent_read) {
+                    $suspend("read_builtin");
+                    value = warp_lane_id();
+                } else if (mode == two_copies) {
+                    $suspend("intermediate");
+                    UInt other = warp_lane_id();
+                    $suspend("read_builtin");
+                    value = lane ^ (other << 8u);
+                } else if (mode == direct) {
+                    value = suspended(lane);
+                } else {
+                    value = wrap(lane);
+                }
+                out.write(i, value);
+            };
+            const auto &graph = compute.graph();
+            const auto *use = graph.node_by_name("read_builtin");
+            expect(use != nullptr) << fatal;
+            auto reads_live = mode == direct || mode == wrapped ||
+                              mode == async_wrap || mode == parent_read;
+            expect(continuation_reads_lane(compute[use->index].function()) == reads_live) << mode;
+            size_t spills = 0u;
+            for (auto field : use->input_fields) {
+                if (field >= CoroFrameDesc::reserved_field_count) { ++spills; }
+            }
+            // Compare the snapshot payload separately from a callable
+            // return selector or the link to the suspended parent.
+            auto control_fields = size_t(mode <= async_wrap || mode == child_copy);
+            auto snapshots = reads_live ? 0u : mode == two_copies ? 2u : 1u;
+            expect(spills == control_fields + snapshots) << mode;
+            if (mode == conditional || mode == two_copies) {
+                const auto *middle = graph.node_by_name("intermediate");
+                expect(middle != nullptr) << fatal;
+                expect(continuation_reads_lane(compute[middle->index].function())) << mode;
+            }
+        }
+    };
+
+    "persistent_join_retains_launch_identity_used_only_by_grandchildren"_test = [&] {
+        constexpr uint width = 19u, height = 7u, depth = 3u;
+        constexpr uint count = width * height * depth;
+        Coroutine<void(Buffer<uint>)> compute = [](BufferUInt output) {
+            $suspend("before_await");
+            $await {
+                $async("root_side") { $suspend("root_pause"); };
+                $async("nested") {
+                    $await {
+                        $async("nested_side") { $suspend("nested_pause"); };
+                        $async("writer") {
+                            $suspend("writer_pause");
+                            auto id = dispatch_id();
+                            auto size = dispatch_size();
+                            UInt i = id.x + size.x * (id.y + size.y * id.z);
+                            output.atomic(i).fetch_add(size.z + 1u);
+                        };
+                    };
+                };
+            };
+        };
+        const auto &graph = compute.graph();
+        expect(graph.spawn_edge_count() == 2u) << fatal;
+        auto out = device.create_buffer<uint>(count);
+        for (bool global : {false, true}) {
+            PersistentThreadsCoroScheduler pt{device, compute,
+                PersistentThreadsCoroSchedulerConfig{
+                    .thread_count = 128u, .block_size = 64u, .global_memory_frames = global}};
+            for (const auto &site : graph.spawn_edges()) {
+                if (site.parent_domain_id != 0u) { continue; }
+                auto &inputs = pt.frame_io_plan().input_fields[site.after_spawn_node_index];
+                for (size_t field = 0; field + 1u < CoroFrameDesc::reserved_field_count; ++field) {
+                    expect(std::find(inputs.begin(), inputs.end(), field) != inputs.end());
+                }
+            }
+            luisa::vector<uint> data(count, 0u);
+            stream << out.copy_from(luisa::span{data});
+            stream << pt(out).dispatch(make_uint3(width, height, depth));
+            stream << out.copy_to(luisa::span{data}) << synchronize();
+            for (auto actual : data) { expect(actual == depth + 1u); }
+        }
+    };
+}

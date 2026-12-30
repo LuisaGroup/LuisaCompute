@@ -50,7 +50,7 @@ constexpr std::array<std::byte, 8u> kCacheMagic{
 constexpr uint32_t kCacheFormatVersion = 5u;
 // Invalidate materialized continuations when lowering semantics change,
 // independently of the serialized graph representation.
-constexpr uint32_t kCoroLoweringRevision = 16u;
+constexpr uint32_t kCoroLoweringRevision = 17u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
@@ -1141,7 +1141,6 @@ struct CoroCompileCacheCodec {
             node.domain_id = static_cast<size_t>(dom_id);
             node.depth = static_cast<size_t>(dep);
             node.is_terminal = is_term != 0u;
-            node.callable = nullptr;
             out_result.graph._nodes.push_back(std::move(node));
             auto &stored = out_result.graph._nodes.back();
             if (!out_result.graph._token_to_index.emplace(stored.token, i).second) {

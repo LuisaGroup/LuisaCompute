@@ -31,6 +31,7 @@ struct SpawnCaptureDesc {
     const Type *type{nullptr};
     bool is_lvalue{false};
     bool is_resource{false};
+    bool replayable{false};
 };
 
 struct SpawnJobDesc {
@@ -87,7 +88,6 @@ struct SpawnSiteDesc {
 struct ResolvedLvalueTarget {
     xir::AllocaInst *alloca{nullptr};
     luisa::vector<uint32_t> path;
-    bool exact_path{true};
 };
 
 [[nodiscard]] ResolvedLvalueTarget resolve_lvalue_target(xir::Value *val) noexcept;
@@ -102,6 +102,10 @@ void analyze_job_capture_accesses(
     luisa::span<const SpawnCaptureDesc> site_captures,
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves,
     luisa::vector<CaptureLeafAccess> &out_access_by_capture) noexcept;
+
+[[nodiscard]] bool coalesce_shared_lvalue_tasks(
+    const SpawnSiteDesc &site,
+    luisa::span<const luisa::vector<CaptureLeafAccess>> access) noexcept;
 
 struct PostSpawnUsage {
     luisa::unordered_map<const xir::AllocaInst *, luisa::vector<uint8_t>> leaf_used_after;

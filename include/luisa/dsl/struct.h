@@ -23,6 +23,8 @@ struct luisa_compute_extension {};
         this->_expression,                        \
         _member_index(#m)))
 
+// Like vector swizzles, Var members alias their owner's expression.
+// Copying a Ref must rebuild these proxies and must not read the members.
 #define LUISA_STRUCT_MAKE_MEMBER_REF_DECL(m) \
     Var<member_type_##m> m;
 
@@ -128,7 +130,7 @@ struct luisa_compute_extension {};
               LUISA_MAP_LIST(LUISA_STRUCT_MAKE_MEMBER_INIT, __VA_ARGS__) {}                   \
         [[nodiscard]] auto expression() const noexcept { return this->_expression; }          \
         Ref(Ref &&another) noexcept = default;                                                \
-        Ref(const Ref &another) noexcept = default;                                           \
+        Ref(const Ref &r) noexcept : Ref{r._expression} {}                                    \
         [[nodiscard]] operator Expr<S>() const noexcept {                                     \
             return Expr<S>{this->expression()};                                               \
         }                                                                                     \
@@ -380,7 +382,7 @@ struct luisa_compute_extension {};
             return this->_expression;                                                                            \
         }                                                                                                        \
         Ref(Ref &&another) noexcept = default;                                                                   \
-        Ref(const Ref &another) noexcept = default;                                                              \
+        Ref(const Ref &r) noexcept : Ref{r._expression} {}                                                       \
         [[nodiscard]] operator Expr<LUISA_MACRO_EVAL(S())>() const noexcept {                                    \
             return Expr<LUISA_MACRO_EVAL(S())>{this->expression()};                                              \
         }                                                                                                        \

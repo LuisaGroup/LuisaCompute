@@ -299,7 +299,7 @@ void verify_coro_xir_or_error(
 }
 
 [[nodiscard]] xir::PassPipeline create_coro_pre_distill_pipeline(
-    xir::Function *coroutine) noexcept {
+    xir::Function *coroutine, bool preserve_tasks = false) noexcept {
     LUISA_ASSERT(coroutine != nullptr && coroutine->definition() != nullptr,
                  "Coroutine pre-distill optimization requires a definition.");
     xir::PassPipeline p;
@@ -383,85 +383,111 @@ void verify_coro_xir_or_error(
                     i.removed_aggregate_load_count);
               return i.changed();
           });
-    p.add("coro-rematerialize-local-state",
-          [coroutine](xir::Module *, xir::PassReport &r) {
-              xir::CoroRematerializeOptions options;
-              options.verify_dense_reaching_values =
-                  environment_flag_enabled(
-                      "LUISA_CORO_VERIFY_DENSE_REACHING_VALUES");
-              auto i = xir::
-                  coro_rematerialize_local_state_pass_run_on_function(
-                      coroutine, options);
-              r.set("semantic_block", i.semantic_block_count);
-              r.set("semantic_edge", i.semantic_edge_count);
-              r.set("scanned_alloca", i.scanned_alloca_count);
-              r.set("replayable_single_store",
-                    i.replayable_single_store_count);
-              r.set("replayable_multi_store",
-                    i.replayable_multi_store_count);
-              r.set("nonreplayable_candidate",
-                    i.nonreplayable_candidate_count);
-              r.set("reaching_dataflow_alloca",
-                    i.reaching_dataflow_alloca_count);
-              r.set("reaching_dataflow_active_block",
-                    i.reaching_dataflow_active_block_count);
-              r.set("reaching_dataflow_block_evaluation",
-                    i.reaching_dataflow_block_evaluation_count);
-              r.set("promoted_multi_store_alloca",
-                    i.promoted_multi_store_alloca_count);
-              r.set("unresolved_load",
-                    i.unresolved_load_count);
-              r.set("rejected_projected_replay_cost",
-                    i.rejected_projected_replay_cost_count);
-              r.set("rejected_nonreplayable_projection",
-                    i.rejected_nonreplayable_projection_count);
-              r.set("rejected_nonreplayable_scope_local",
-                    i.rejected_nonreplayable_scope_local_count);
-              r.set("rejected_forwarding_cycle",
-                    i.rejected_forwarding_cycle_count);
-              r.set("promoted_alloca", i.promoted_alloca_count);
-              r.set("promoted_nonreplayable_alloca",
-                    i.promoted_nonreplayable_alloca_count);
-              r.set("replaced_load", i.replaced_load_count);
-              r.set("inserted_extract", i.inserted_extract_count);
-              r.set("initializer_replay_instruction_cost",
-                    i.initializer_replay_instruction_cost);
-              r.set("promoted_state_bytes", i.promoted_state_bytes);
-              r.set("invalid_semantic_cfg",
-                    i.invalid_semantic_cfg_count);
-              if (environment_flag_enabled(
-                      "LUISA_CORO_PROFILE_COMPILATION")) {
-                  LUISA_INFO(
-                      "Coroutine local-state rematerialization: "
-                      "allocas={} single_store={} multi_store={} "
-                      "nonreplayable_candidates={} "
-                      "dataflow_allocas={} active_blocks={} "
-                      "block_evaluations={} "
-                      "unresolved_loads={} rejected_nonreplayable_projection={} "
-                      "rejected_nonreplayable_scope_local={} "
-                      "rejected_forwarding_cycles={} promoted_allocas={} "
-                      "promoted_multi_store={} "
-                      "promoted_nonreplayable={} replaced_loads={} "
-                      "promoted_bytes={}.",
-                      i.scanned_alloca_count,
-                      i.replayable_single_store_count,
-                      i.replayable_multi_store_count,
-                      i.nonreplayable_candidate_count,
-                      i.reaching_dataflow_alloca_count,
-                      i.reaching_dataflow_active_block_count,
-                      i.reaching_dataflow_block_evaluation_count,
-                      i.unresolved_load_count,
-                      i.rejected_nonreplayable_projection_count,
-                      i.rejected_nonreplayable_scope_local_count,
-                      i.rejected_forwarding_cycle_count,
-                      i.promoted_alloca_count,
-                      i.promoted_multi_store_alloca_count,
-                      i.promoted_nonreplayable_alloca_count,
-                      i.replaced_load_count,
-                      i.promoted_state_bytes);
-              }
-              return i.changed();
-          });
+    if (preserve_tasks) {
+        // Forward only invariant initializers. Each successful round
+        // removes at least one load, potentially exposing a new replayable
+        // initializer. No allocation is split while siblings can alias it.
+        p.add("coro-replay-task-inputs",
+              [coroutine](xir::Module *, xir::PassReport &r) {
+                  xir::CoroRematerializeOptions options;
+                  options.preserve_task_storage = true;
+                  size_t rounds = 0u;
+                  size_t replaced = 0u;
+                  size_t projected = 0u;
+                  for (;;) {
+                      auto i = xir::coro_rematerialize_local_state_pass_run_on_function(
+                          coroutine, options);
+                      if (!i.changed()) { break; }
+                      ++rounds;
+                      replaced += i.replaced_load_count;
+                      projected += i.inserted_extract_count;
+                  }
+                  r.set("rounds", rounds);
+                  r.set("replaced_load", replaced);
+                  r.set("inserted_extract", projected);
+                  return replaced != 0u;
+              });
+    } else {
+        p.add("coro-rematerialize-local-state",
+              [coroutine](xir::Module *, xir::PassReport &r) {
+                  xir::CoroRematerializeOptions options;
+                  options.verify_dense_reaching_values =
+                      environment_flag_enabled(
+                          "LUISA_CORO_VERIFY_DENSE_REACHING_VALUES");
+                  auto i = xir::
+                      coro_rematerialize_local_state_pass_run_on_function(
+                          coroutine, options);
+                  r.set("semantic_block", i.semantic_block_count);
+                  r.set("semantic_edge", i.semantic_edge_count);
+                  r.set("scanned_alloca", i.scanned_alloca_count);
+                  r.set("replayable_single_store",
+                        i.replayable_single_store_count);
+                  r.set("replayable_multi_store",
+                        i.replayable_multi_store_count);
+                  r.set("nonreplayable_candidate",
+                        i.nonreplayable_candidate_count);
+                  r.set("reaching_dataflow_alloca",
+                        i.reaching_dataflow_alloca_count);
+                  r.set("reaching_dataflow_active_block",
+                        i.reaching_dataflow_active_block_count);
+                  r.set("reaching_dataflow_block_evaluation",
+                        i.reaching_dataflow_block_evaluation_count);
+                  r.set("promoted_multi_store_alloca",
+                        i.promoted_multi_store_alloca_count);
+                  r.set("unresolved_load",
+                        i.unresolved_load_count);
+                  r.set("rejected_projected_replay_cost",
+                        i.rejected_projected_replay_cost_count);
+                  r.set("rejected_nonreplayable_projection",
+                        i.rejected_nonreplayable_projection_count);
+                  r.set("rejected_nonreplayable_scope_local",
+                        i.rejected_nonreplayable_scope_local_count);
+                  r.set("rejected_forwarding_cycle",
+                        i.rejected_forwarding_cycle_count);
+                  r.set("promoted_alloca", i.promoted_alloca_count);
+                  r.set("promoted_nonreplayable_alloca",
+                        i.promoted_nonreplayable_alloca_count);
+                  r.set("replaced_load", i.replaced_load_count);
+                  r.set("inserted_extract", i.inserted_extract_count);
+                  r.set("initializer_replay_instruction_cost",
+                        i.initializer_replay_instruction_cost);
+                  r.set("promoted_state_bytes", i.promoted_state_bytes);
+                  r.set("invalid_semantic_cfg",
+                        i.invalid_semantic_cfg_count);
+                  if (environment_flag_enabled(
+                          "LUISA_CORO_PROFILE_COMPILATION")) {
+                      LUISA_INFO(
+                          "Coroutine local-state rematerialization: "
+                          "allocas={} single_store={} multi_store={} "
+                          "nonreplayable_candidates={} "
+                          "dataflow_allocas={} active_blocks={} "
+                          "block_evaluations={} "
+                          "unresolved_loads={} rejected_nonreplayable_projection={} "
+                          "rejected_nonreplayable_scope_local={} "
+                          "rejected_forwarding_cycles={} promoted_allocas={} "
+                          "promoted_multi_store={} "
+                          "promoted_nonreplayable={} replaced_loads={} "
+                          "promoted_bytes={}.",
+                          i.scanned_alloca_count,
+                          i.replayable_single_store_count,
+                          i.replayable_multi_store_count,
+                          i.nonreplayable_candidate_count,
+                          i.reaching_dataflow_alloca_count,
+                          i.reaching_dataflow_active_block_count,
+                          i.reaching_dataflow_block_evaluation_count,
+                          i.unresolved_load_count,
+                          i.rejected_nonreplayable_projection_count,
+                          i.rejected_nonreplayable_scope_local_count,
+                          i.rejected_forwarding_cycle_count,
+                          i.promoted_alloca_count,
+                          i.promoted_multi_store_alloca_count,
+                          i.promoted_nonreplayable_alloca_count,
+                          i.replaced_load_count,
+                          i.promoted_state_bytes);
+                  }
+                  return i.changed();
+              });
+    }
     p.add("post-rematerialize-dce",
           [coroutine](xir::Module *, xir::PassReport &r) {
               auto i = xir::dce_pass_run_on_function(coroutine);
@@ -474,6 +500,9 @@ void verify_coro_xir_or_error(
                     i.dead_code_worklist_pop_count);
               return i.changed();
           });
+    // Storage scalarization and memory-value optimizations operate on
+    // one execution domain. A multi-arrival join is not a branch merge.
+    if (preserve_tasks) { return p; }
     p.add("sroa", [coroutine](xir::Module *, xir::PassReport &r) {
         auto i = xir::sroa_pass_run_on_function(
             coroutine, {.decompose_vectors = true});
@@ -765,6 +794,27 @@ void verify_coro_xir_or_error(
             destructure_info.error_count, destructure_info.leaked_block_count);
     }
 
+    // Keep task bodies in their parent CFG for expression simplification,
+    // dead-use removal, projection and replay. Form capture slots only from
+    // the surviving accesses. The per-domain pipeline below cleans up the
+    // generated unpack/pack code before layout and splitting.
+    auto has_tasks = [&]() noexcept {
+        for (auto *bb : coro_func->definition()->basic_blocks()) {
+            if (bb->is_terminated() && bb->terminator()->isa<xir::SpawnInst>()) { return true; }
+        }
+        return false;
+    };
+    if (has_tasks()) {
+        auto prepare = create_coro_pre_distill_pipeline(coro_func, true);
+        auto stats = prepare.run(module.get());
+        if (domain_id == 0u) {
+            stats.log("Coroutine task preparation");
+            profiler.checkpoint("task input replay");
+        }
+        if (verify_intermediate_xir) {
+            verify_coro_xir_or_error(module.get(), "task input replay");
+        }
+    }
     auto spawn_lowering = coro_spawn_lower_domain_sites(
         module.get(), coro_func, top_root_arguments,
         token_allocator, nested_pass_verification_transaction,
@@ -1171,12 +1221,49 @@ void verify_coro_xir_or_error(
 
 }// namespace
 
+const char *coro_workgroup_violation(Function root) noexcept {
+    // Inspect the recorded functions once, including calls inside async
+    // bodies. Scheduler implementation kernels have their own physical
+    // workgroup contract and never enter this check.
+    luisa::unordered_set<const FunctionBuilder *> seen;
+    auto visit = [&](auto &&self, Function fn) noexcept -> const char * {
+        if (!fn.shared_variables().empty()) { return "workgroup shared storage"; }
+        auto ops = fn.direct_builtin_callables();
+        if (ops.test(CallOp::SYNCHRONIZE_SUBGROUP)) { return "sync_subgroup"; }
+        if (ops.test(CallOp::QUAD_READ_LANE_AT) ||
+            ops.test(CallOp::QUAD_SWAP_X) ||
+            ops.test(CallOp::QUAD_SWAP_Y) ||
+            ops.test(CallOp::QUAD_SWAP_DIAGONAL) ||
+            ops.test(CallOp::QUAD_ALL) ||
+            ops.test(CallOp::QUAD_ANY) ||
+            ops.test(CallOp::DDX) ||
+            ops.test(CallOp::DDY)) { return "quad operation"; }
+        if (ops.uses_cluster_launch_control()) { return "cluster synchronization"; }
+        if (ops.test(CallOp::SYNCHRONIZE_BLOCK)) { return "sync_block"; }
+        if (ops.test(CallOp::SPLIT_BARRIER_ARRIVE)) { return "split_barrier_arrive"; }
+        if (ops.test(CallOp::SPLIT_BARRIER_WAIT)) { return "split_barrier_wait"; }
+        if (ops.test(CallOp::CUDA_SET_MAX_NREG)) { return "set_max_nreg"; }
+        for (const auto &callee : fn.custom_callables()) {
+            if (seen.emplace(callee.get()).second) {
+                if (auto *error = self(self, callee->function())) { return error; }
+            }
+        }
+        return nullptr;
+    };
+    return visit(visit, root);
+}
+
 CoroutineCompileResult compile_coroutine_pipeline(
     const luisa::shared_ptr<const FunctionBuilder> &builder) {
 
     CoroutineCompileResult result{};
     CoroutineCompilePhaseProfiler profiler;
 
+    auto ast_func = Function{builder.get()};
+    if (auto *error = coro_workgroup_violation(ast_func)) {
+        LUISA_ERROR_WITH_LOCATION(
+            "Coroutine cannot use {}. A continuation has no fixed workgroup.", error);
+    }
     auto cache_lookup = coro_compile_cache_try_load(*builder, result);
     if (cache_lookup.hit) {
         profiler.checkpoint("disk cache load");
@@ -1184,7 +1271,6 @@ CoroutineCompileResult compile_coroutine_pipeline(
         return result;
     }
 
-    auto ast_func = Function{builder.get()};
     xir::AST2XIRConfig config{};
     auto *translation = xir::ast_to_xir_translate_begin(config);
     auto *coro_func = xir::ast_to_xir_translate_add_function(

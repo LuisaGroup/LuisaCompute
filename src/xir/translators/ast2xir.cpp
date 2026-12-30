@@ -2323,6 +2323,12 @@ private:
         // convert the arguments
         for (auto ast_arg : _current.ast->arguments()) {
             auto arg = _current.f->create_argument(ast_arg.type(), ast_arg.is_reference());
+            // Callable builtins have implicit ABI arguments. A suspending
+            // function can resume on another worker, so resolve builtin
+            // references at each use via _translate_builtin_variable.
+            // Keep the formal argument for call signatures. An explicit
+            // value argument or local copy still observes its saved value.
+            if (ast_arg.is_builtin() && _current.ast->has_coro_features()) { continue; }
             if (arg->is_value()) {
                 // AST allows update of the argument, so we need to copy it to a local variable
                 auto local = b.alloca_local(arg->type());

@@ -12,6 +12,7 @@
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/store.h>
 #include <luisa/xir/op.h>
+#include <luisa/xir/special_register.h>
 #include <luisa/xir/passes/coro_rematerialize.h>
 #include <luisa/core/stl/algorithm.h>
 
@@ -785,6 +786,17 @@ struct ReachingValueWorkspace {
 
 }// namespace detail
 
+luisa::vector<uint8_t> coro_replayable_inputs(
+    luisa::span<Value *const> values) noexcept {
+    detail::CoroReplayableValueAnalysis analysis;
+    luisa::vector<uint8_t> result;
+    result.reserve(values.size());
+    for (auto *value : values) {
+        result.emplace_back(value && !value->is_lvalue() && analysis.detect(value));
+    }
+    return result;
+}
+
 CoroRematerializeInfo
 coro_rematerialize_local_state_pass_run_on_function(
     Function *function,
@@ -836,6 +848,10 @@ coro_rematerialize_local_state_pass_run_on_function(
                 all_store_values_replayable = false;
                 break;
             }
+        }
+        if (options.preserve_task_storage &&
+            (!all_store_values_replayable || candidate.stores.size() != 1u)) {
+            continue;
         }
         candidate.replay_stored_values =
             all_store_values_replayable;
@@ -912,6 +928,14 @@ coro_rematerialize_local_state_pass_run_on_function(
         // across the suspension, whereas the original access-path analysis can
         // carry only the observed leaf.
         if (!candidate.replay_stored_values) {
+            // A physical worker register has no SSA definition to spill.
+            // Forwarding the operand itself would read it on the new
+            // worker. Keep its original store as the snapshot boundary.
+            if (std::any_of(candidate.stores.begin(), candidate.stores.end(),
+                            [&](auto *store) noexcept {
+                                auto *value = store->value();
+                                return value->isa<SpecialRegister>() && !replayable.detect(value);
+                            })) { continue; }
             auto crosses_suspend = std::any_of(
                 candidate.loads.begin(), candidate.loads.end(),
                 [](const auto &projection) noexcept {

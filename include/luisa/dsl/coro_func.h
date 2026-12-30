@@ -72,6 +72,10 @@ struct CoroutineCompileResult {
 ///   AST → XIR → coro-cfg-distill → coro-split → coro-materialize →
 ///   coro-reg2mem → extract CoroGraph + CoroFrameDesc + continuations.
 /// Reports pipeline failures through LUISA_ERROR.
+// A logical continuation can resume in another workgroup. Return the
+// offending operation for a user coroutine, or nullptr if none is present.
+[[nodiscard]] LUISA_CORO_API const char *coro_workgroup_violation(Function root) noexcept;
+
 [[nodiscard]] LUISA_CORO_API CoroutineCompileResult
 compile_coroutine_pipeline(
     const luisa::shared_ptr<const FunctionBuilder> &builder);

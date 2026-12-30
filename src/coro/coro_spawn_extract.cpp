@@ -9,6 +9,7 @@
 #include <luisa/xir/basic_block.h>
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/passes/coro_call.h>
+#include <luisa/xir/passes/coro_rematerialize.h>
 #include <luisa/xir/passes/destructure_cfg.h>
 
 namespace luisa::compute::detail {
@@ -21,7 +22,7 @@ static void build_child_domain(
     LoweredJobPlan &jp,
     xir::BasicBlock *continuation,
     luisa::span<const TopRootArgumentSpec> top_root_arguments,
-    luisa::span<const size_t> resource_root_arg_index,
+    luisa::span<xir::Argument *const> source_arguments,
     luisa::span<const luisa::vector<ScalarLeafDesc>> capture_leaves,
     xir::CoroTokenAllocator &token_allocator) noexcept {
     auto child_mod = luisa::make_unique<xir::Module>();
@@ -63,14 +64,11 @@ static void build_child_domain(
     jp.parent_slot_alloca = parent_slot_alloca;
     add_entry_bridge(parent_slot_alloca);
 
-    // Map (cap_idx, leaf_idx) via logical_name -> child bridge alloca for input/writeback unpacking.
-    luisa::unordered_map<luisa::string, xir::AllocaInst *> child_in_allocas_by_logical;
     for (size_t bi = 0u; bi < jp.shared_read_bindings.size(); ++bi) {
         auto &fb = jp.shared_read_bindings[bi];
         auto *a = create_dedicated_alloca(
             child_def, fb.carrier_type, luisa::format("__child_sr_{}", bi), true);
         fb.child_alloca = a;
-        child_in_allocas_by_logical.emplace(fb.logical_name, a);
         add_entry_bridge(a);
     }
     for (size_t bi = 0u; bi < jp.seed_bindings.size(); ++bi) {
@@ -78,7 +76,6 @@ static void build_child_domain(
         auto *a = create_dedicated_alloca(
             child_def, fb.carrier_type, luisa::format("__child_seed_{}", bi), false);
         fb.child_alloca = a;
-        child_in_allocas_by_logical.emplace(fb.logical_name, a);
         add_entry_bridge(a);
     }
     for (size_t bi = 0u; bi < jp.writeback_bindings.size(); ++bi) {
@@ -91,7 +88,7 @@ static void build_child_domain(
     luisa::unordered_map<size_t, xir::AllocaInst *> cap_local_aggs;
     for (uint32_t cap_idx : job_rec.capture_indices) {
         const auto &cap = site_rec.captures[cap_idx];
-        if (cap.is_resource || cap_local_aggs.contains(cap_idx)) { continue; }
+        if (cap.is_resource || cap.replayable || cap_local_aggs.contains(cap_idx)) { continue; }
         auto *agg = create_local_alloca(child_def, cap.type, cap.name);
         cap_local_aggs.emplace(cap_idx, agg);
     }
@@ -114,23 +111,17 @@ static void build_child_domain(
     rb.set_insertion_point(res_bb);
     rb.coro_resume(jp.child_entry_token, nullptr);
 
-    for (auto &[cidx, agg] : cap_local_aggs) {
-        const auto &cap = site_rec.captures[cidx];
-        const auto &leaves = capture_leaves[cidx];
-        for (size_t li = 0u; li < leaves.size(); ++li) {
-            const auto &leaf = leaves[li];
-            luisa::string logical_name = cap.name;
-            for (uint32_t ch : leaf.access_chain) {
-                logical_name.append(luisa::format(".{}", ch));
-            }
-            auto it = child_in_allocas_by_logical.find(logical_name);
-            if (it == child_in_allocas_by_logical.end()) { continue; }
-            auto *carrier = rb.load(leaf.carrier_type, it->second);
-            auto *val = decode_carrier_to_leaf(child_mod.get(), rb, carrier, leaf.widened_bool);
-            auto *ptr = make_leaf_pointer(child_mod.get(), rb, agg, leaf);
-            rb.store(ptr, val);
-        }
-    }
+    // Use typed coordinates in the capture layout. Debug names play no
+    // part in reconstructing or writing back a task's state.
+    auto unpack = [&](const LoweredFieldBinding &binding) noexcept {
+        const auto &leaf = capture_leaves[binding.capture_index][binding.leaf_index];
+        auto *parent = cap_local_aggs.at(binding.capture_index);
+        auto *carrier = rb.load(leaf.carrier_type, binding.child_alloca);
+        auto *value = decode_carrier_to_leaf(child_mod.get(), rb, carrier, leaf.widened_bool);
+        rb.store(make_leaf_pointer(child_mod.get(), rb, parent, leaf), value);
+    };
+    for (auto &binding : jp.shared_read_bindings) { unpack(binding); }
+    for (auto &binding : jp.seed_bindings) { unpack(binding); }
 
     XIRModuleCloneContext child_clone_ctx{
         .src_module = module,
@@ -138,11 +129,27 @@ static void build_child_domain(
         .token_allocator = &token_allocator};
     LocalCloneResolver child_res;
     child_res.ctx = &child_clone_ctx;
+    for (size_t i = 0u; i < source_arguments.size(); ++i) {
+        child_res.value_map.emplace(source_arguments[i], child_root_args[i]);
+    }
+    // Clone the approved pure DAG at the resumed child entry. Sharing the
+    // resolver memoizes common operands and keeps dispatch arguments bound.
+    auto replay = [&](auto &&self, xir::Value *v) noexcept -> void {
+        if (!v || child_res.value_map.contains(v) || !v->isa<xir::Instruction>()) { return; }
+        auto *inst = static_cast<xir::Instruction *>(v);
+        for (auto *operand : inst->operand_uses()) { self(self, operand->value()); }
+        child_res.value_map.emplace(inst, inst->clone_with_metadata(rb, child_res));
+    };
     for (auto idx : job_rec.capture_indices) {
         const auto &cap = site_rec.captures[idx];
         xir::Value *value = nullptr;
         if (cap.is_resource) {
-            value = child_root_args[resource_root_arg_index[idx]];
+            LUISA_ASSERT(child_res.value_map.contains(cap.value),
+                         "$await resource does not trace to a dispatch argument.");
+            continue;
+        } else if (cap.replayable) {
+            replay(replay, cap.value);
+            continue;
         } else if (cap.is_lvalue) {
             value = cap_local_aggs.at(idx);
         } else {
@@ -163,21 +170,10 @@ static void build_child_domain(
 
     xir::XIRBuilder eb;
     eb.set_insertion_point(exit_bb);
-    luisa::unordered_map<luisa::string, std::pair<size_t, size_t>> wb_coords;
-    for (size_t c = 0u; c < site_rec.captures.size(); ++c) {
-        const auto &cap = site_rec.captures[c];
-        for (size_t li = 0u; li < capture_leaves[c].size(); ++li) {
-            luisa::string logical_name = cap.name;
-            for (uint32_t ch : capture_leaves[c][li].access_chain) {
-                logical_name.append(luisa::format(".{}", ch));
-            }
-            wb_coords.emplace(std::move(logical_name), std::pair{c, li});
-        }
-    }
     for (auto &fb : jp.writeback_bindings) {
-        auto [cidx, li] = wb_coords.at(fb.logical_name);
-        const auto &leaf = capture_leaves[cidx][li];
-        auto *ptr = make_leaf_pointer(child_mod.get(), eb, cap_local_aggs.at(cidx), leaf);
+        const auto &leaf = capture_leaves[fb.capture_index][fb.leaf_index];
+        auto *local = cap_local_aggs.at(fb.capture_index);
+        auto *ptr = make_leaf_pointer(child_mod.get(), eb, local, leaf);
         auto *val = eb.load(leaf.logical_type, ptr);
         auto *carrier = encode_leaf_to_carrier(child_mod.get(), eb, val, leaf.widened_bool);
         eb.store(fb.child_alloca, carrier);
@@ -228,42 +224,48 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
     LUISA_ASSERT(def != nullptr && def->body_block() != nullptr,
                  "Invalid coroutine function in spawn lowering.");
 
-    luisa::unordered_map<const xir::Value *, size_t> arg_to_root_idx;
-    size_t cur_arg_idx = 0u;
+    luisa::vector<xir::Argument *> source_arguments;
     for (auto *arg : coro_func->arguments()) {
-        if (cur_arg_idx < top_root_arguments.size()) {
-            arg_to_root_idx.emplace(arg, cur_arg_idx);
-        }
-        ++cur_arg_idx;
+        source_arguments.emplace_back(arg);
     }
+    LUISA_ASSERT(source_arguments.size() == top_root_arguments.size(),
+                 "Dispatch signature mismatch before task extraction.");
 
+    // The initial callable pass excludes task regions. Whenever a region
+    // becomes part of this domain, lower its suspending calls before
+    // looking for another group, including calls with nested awaits.
+    auto lower_adopted_tasks = [&] {
+        auto sub_call_info = xir::coro_call_pass_run_on_function(coro_func, token_allocator);
+        result.extra_coro_call_count += sub_call_info.callable_count;
+        auto destr_info = xir::destructure_cfg_pass_run_on_function(
+            coro_func,
+            {.verification_transaction =
+                 verify_intermediate_xir ? nullptr : verification_transaction});
+        result.nested_pass_boundary_verifier_count += destr_info.boundary_verifier_count;
+        LUISA_ASSERT(destr_info.succeeded(),
+                     "Destructuring adopted $async task inside coroutine failed.");
+    };
+
+    bool adopted = false;
     for (;;) {
         auto site_desc = find_spawn_site(def);
         auto *spawn = site_desc.group;
         if (!spawn) { break; }
         auto *after_spawn_bb = spawn->merge_block();
-        const size_t site_idx = next_site_global_id++;
-        auto &site_out = result.sites.emplace_back();
-        site_out.site_index = site_idx;
 
         const size_t num_caps = site_desc.captures.size();
         const size_t num_jobs = site_desc.jobs.size();
         luisa::vector<xir::Value *> parent_ops(num_caps, nullptr);
-        luisa::vector<size_t> res_root_arg_idx(num_caps, static_cast<size_t>(-1));
         for (size_t c = 0u; c < num_caps; ++c) {
             parent_ops[c] = site_desc.captures[c].value;
-            if (site_desc.captures[c].is_resource) {
-                auto it = arg_to_root_idx.find(parent_ops[c]);
-                LUISA_ASSERT(it != arg_to_root_idx.end(),
-                             "$await captured resource '{}' does not trace to a coroutine root argument.",
-                             site_desc.captures[c].name);
-                res_root_arg_idx[c] = it->second;
-            }
         }
+        const auto replay = xir::coro_replayable_inputs(parent_ops);
 
         luisa::vector<luisa::vector<ScalarLeafDesc>> capture_leaves(num_caps);
         for (size_t c = 0u; c < num_caps; ++c) {
-            if (!site_desc.captures[c].is_resource) {
+            auto &cap = site_desc.captures[c];
+            cap.replayable = replay[c] != 0u;
+            if (!cap.is_resource && !cap.replayable) {
                 capture_leaves[c] = flatten_type_leaves(site_desc.captures[c].type);
             }
         }
@@ -276,31 +278,24 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                 capture_leaves, job_accesses[m]);
         }
 
+        // Recollect regions after coalescing: formerly shared temporaries
+        // may now be local to one component. Do not allocate a site ID yet.
+        if (coalesce_shared_lvalue_tasks(site_desc, job_accesses)) {
+            lower_adopted_tasks();
+            adopted = true;
+            continue;
+        }
+        const size_t site_idx = next_site_global_id++;
+        auto &site_out = result.sites.emplace_back();
+        site_out.site_index = site_idx;
         auto post_usage = analyze_post_spawn_usage(
             def, after_spawn_bb, site_desc.captures, parent_ops, capture_leaves);
 
         // Every launched task arrives at this parent lane's join. Post-group
         // liveness only prunes unused scalar writebacks. In particular, two
         // different XIR resources may be overlapping views of the same buffer.
-        bool steal_first = num_jobs >= 2u;
-        if (steal_first) {
-            for (size_t c = 0u; c < num_caps && steal_first; ++c) {
-                if (!site_desc.captures[c].is_lvalue) { continue; }
-                for (size_t li = 0u; li < capture_leaves[c].size(); ++li) {
-                    const bool j0_touches =
-                        job_accesses[0][c].read_leaves[li] != 0u ||
-                        job_accesses[0][c].write_leaves[li] != 0u;
-                    if (!j0_touches) { continue; }
-                    for (size_t k = 1u; k < num_jobs; ++k) {
-                        if (job_accesses[k][c].write_leaves[li] != 0u) {
-                            steal_first = false;
-                            break;
-                        }
-                    }
-                    if (!steal_first) { break; }
-                }
-            }
-        }
+        // No other component writes a scalar observed by the first task.
+        const bool steal_first = num_jobs >= 2u;
         site_out.has_stolen_job = steal_first;
 
         xir::XIRBuilder pre_b;
@@ -309,7 +304,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         luisa::vector<xir::Value *> parent_lvalue_ptrs(num_caps, nullptr);
         for (size_t c = 0u; c < num_caps; ++c) {
             const auto &cap = site_desc.captures[c];
-            if (cap.is_resource) { continue; }
+            if (cap.is_resource || cap.replayable) { continue; }
             if (cap.is_lvalue) {
                 parent_lvalue_ptrs[c] = parent_ops[c];
             } else {
@@ -378,16 +373,14 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                         }
                         if (used_after) {
                             pls.needed_as_writeback = true;
-                            if (pls.wb_alloca == nullptr) {
-                                pls.wb_alloca = create_dedicated_alloca(
-                                    def, leaf.carrier_type,
-                                    luisa::format("__spawn_{}_wb_{}_{}", site_idx, cap_idx, li));
-                            } else {
-                                LUISA_ERROR_WITH_LOCATION(
-                                    "Static sibling $async bodies inside the same $await site cannot both write back to parent scalar '{}'.",
-                                    logical_name);
-                            }
+                            LUISA_ASSERT(pls.wb_alloca == nullptr,
+                                         "Uncoalesced shared task result '{}'.", logical_name);
+                            pls.wb_alloca = create_dedicated_alloca(
+                                def, leaf.carrier_type,
+                                luisa::format("__spawn_{}_wb_{}_{}", site_idx, cap_idx, li));
                             jp.writeback_bindings.emplace_back(LoweredFieldBinding{
+                                .capture_index = cap_idx,
+                                .leaf_index = li,
                                 .parent_alloca = pls.wb_alloca,
                                 .logical_name = logical_name,
                                 .logical_type = leaf.logical_type,
@@ -405,6 +398,8 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                                 luisa::format("__spawn_{}_in_{}_{}", site_idx, cap_idx, li));
                         }
                         LoweredFieldBinding fb{
+                            .capture_index = cap_idx,
+                            .leaf_index = li,
                             .parent_alloca = pls.in_alloca,
                             .logical_name = logical_name,
                             .logical_type = leaf.logical_type,
@@ -519,6 +514,24 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             // The first task can stay in place. Only its arrivals are
             // redirected. Nested joins still refer to their own group.
             const auto &first = site_desc.jobs.front();
+            // Immutable inputs already have one authoritative parent slot
+            // while children borrow it. Reload those same slots on the
+            // parent continuation instead of spilling the original again
+            // across admission. Keep child-only inputs out of parent I/O.
+            for (auto c : first.capture_indices) {
+                const auto &cap = site_desc.captures[c];
+                if (!cap.is_lvalue || !cap.value->isa<xir::AllocaInst>()) { continue; }
+                const auto &mask = job_accesses.front()[c];
+                for (size_t li = 0; li < parent_leaf_slots[c].size(); ++li) {
+                    auto *slot = parent_leaf_slots[c][li].in_alloca;
+                    if (!slot || !mask.read_leaves[li] || mask.write_leaves[li]) { continue; }
+                    const auto &leaf = capture_leaves[c][li];
+                    auto *carrier = rb.load(leaf.carrier_type, slot);
+                    auto *value = decode_carrier_to_leaf(module, rb, carrier, leaf.widened_bool);
+                    auto *ptr = make_leaf_pointer(module, rb, parent_lvalue_ptrs[c], leaf);
+                    rb.store(ptr, value);
+                }
+            }
             rb.br(first.entry);
             for (auto *bb : first.blocks) {
                 auto *term = bb->terminator();
@@ -558,7 +571,7 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         for (size_t jm = first_child_idx; jm < num_jobs; ++jm) {
             build_child_domain(module, site_desc, site_desc.jobs[jm],
                                site_out.site_index, site_out.jobs[jm - first_child_idx],
-                               after_spawn_bb, top_root_arguments, res_root_arg_idx,
+                               after_spawn_bb, top_root_arguments, source_arguments,
                                capture_leaves, token_allocator);
         }
         spawn->remove_self();
@@ -574,20 +587,10 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
             }
         }
 
-        if (steal_first) {
-            auto sub_call_info = xir::coro_call_pass_run_on_function(coro_func, token_allocator);
-            result.extra_coro_call_count += sub_call_info.callable_count;
-            auto destr_info = xir::destructure_cfg_pass_run_on_function(
-                coro_func,
-                {.verification_transaction =
-                     verify_intermediate_xir ? nullptr : verification_transaction});
-            result.nested_pass_boundary_verifier_count += destr_info.boundary_verifier_count;
-            LUISA_ASSERT(destr_info.succeeded(),
-                         "Destructuring stolen $await job inside coroutine failed.");
-        }
+        if (steal_first) { lower_adopted_tasks(); }
     }
 
-    if (!result.sites.empty()) { erase_dead_callables(module, coro_func); }
+    if (adopted || !result.sites.empty()) { erase_dead_callables(module, coro_func); }
     return result;
 }
 
