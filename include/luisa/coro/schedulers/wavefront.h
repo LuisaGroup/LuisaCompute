@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <utility>
+#include <luisa/core/stl/deque.h>
 
 #include <luisa/coro/coro_frame_storage.h>
 #include <luisa/coro/schedulers/detail/token_index.h>
@@ -192,6 +194,9 @@ struct WavefrontCoroContinuationStats {
     uint64_t executed_count{0u};
     uint peak_queued_count{0u};
     uint64_t hint_sort_count{0u};
+    // Subset of dispatch_count whose work size is obtained from a
+    // device gather. The launch bound is never charged to executed_count.
+    uint64_t gpu_counted_dispatch_count{0u};
 };
 
 struct WavefrontCoroAuxiliaryStats {
@@ -3341,6 +3346,35 @@ private:
 
         SideDispatchRuntime side_rt;
         auto pending_commands = CommandList::create(16u);
+        auto resumed_count = uint64_t{0u};
+
+        // A chained resume reads its true work count from the gather
+        // ping-pong slot. Snapshot it before reuse in the same command
+        // list. The next normal synchronization completes all snapshots.
+        // deque keeps download addresses stable across batch growth.
+        struct CountedWork {
+            size_t node;
+            uint count;
+        };
+        std::optional<luisa::deque<CountedWork>> counted;
+        auto observe_counted = [&](size_t node, uint slot) noexcept {
+            if (!counted) { counted.emplace(); }
+            auto &work = counted->emplace_back(CountedWork{node, 0u});
+            pending_commands << _global_buffer.view().subview(slot, 1u)
+                                    .copy_to(luisa::span{&work.count, 1u});
+        };
+        auto collect_counted = [&]() noexcept {
+            if (!counted) { return; }
+            for (auto &&work : *counted) {
+                auto &stat = _last_dispatch_stats.continuations[work.node];
+                ++stat.dispatch_count;
+                ++stat.gpu_counted_dispatch_count;
+                stat.executed_count += work.count;
+                stat.peak_queued_count = std::max(stat.peak_queued_count, work.count);
+                resumed_count += work.count;
+            }
+            counted->clear();
+        };
         auto flush_pending_raw = [&]() noexcept {
             if (!pending_commands.empty()) {
                 stream << pending_commands.commit();
@@ -3386,6 +3420,7 @@ private:
             }
             flush_pending_raw();
             stream.synchronize();
+            collect_counted();
             side_rt.pending_uploads.clear();
             side_rt.retired_async_buffers.clear();
             if (online_timing_active) {
@@ -3472,6 +3507,7 @@ private:
         for (auto &continuation : _last_dispatch_stats.continuations) {
             continuation.dispatch_count = 0u;
             continuation.hint_sort_count = 0u;
+            continuation.gpu_counted_dispatch_count = 0u;
             continuation.executed_count = 0u;
             continuation.peak_queued_count = 0u;
         }
@@ -3693,7 +3729,6 @@ private:
         auto gather_scan_count = uint64_t{0u};
         auto compact_scan_count = uint64_t{0u};
         auto generated_count = uint64_t{0u};
-        auto resumed_count = uint64_t{0u};
         auto max_scan_count = 0u;
         auto max_active_count = 0u;
         luisa::vector<uint> logical_count(nq, 0u);
@@ -4321,6 +4356,7 @@ private:
                     side_rt.tails_dirty = false;
                 }
                 _encode_sort_token_buckets(pending_commands, stream, scan_count);
+                collect_counted();
                 side_rt.pending_uploads.clear();
                 side_rt.retired_async_buffers.clear();
                 if (verify_queues && scan_count != 0u) {
@@ -4593,6 +4629,7 @@ private:
                 if (_config.gather_by_sorting) {
                     if (!buckets_materialized_this_iter && cur_scan_count != 0u) {
                         _encode_sort_token_buckets(pending_commands, stream, cur_scan_count);
+                        collect_counted();
                         buckets_materialized_this_iter = true;
                     }
                     return _resume_index.view().subview(_host_offset[q], count);
@@ -5790,7 +5827,7 @@ private:
                                                         .dispatch(active_count);
                                 ++continuation_dispatch_seq;
                                 if (report_stats) {
-                                    _last_dispatch_stats.continuations[cont].dispatch_count++;
+                                    observe_counted(cont, count_slot);
                                 }
                                 may_be_nonempty[q] = 0u;
                                 for (const size_t dst_q : cont_dst_queues[cont]) {
@@ -6484,7 +6521,7 @@ private:
                                                             .dispatch(f.bound);
                                     ++continuation_dispatch_seq;
                                     if (report_stats) {
-                                        _last_dispatch_stats.continuations[f.queue_index].dispatch_count++;
+                                        observe_counted(f.queue_index, count_slot);
                                     }
                                 }
                             } else if (pingpong_chain_steps > 0u) {
@@ -6614,7 +6651,7 @@ private:
                                                             .dispatch(best_bound);
                                     ++continuation_dispatch_seq;
                                     if (report_stats) {
-                                        _last_dispatch_stats.continuations[best_fq].dispatch_count++;
+                                        observe_counted(best_fq, count_slot);
                                     }
                                     std::fill(fed_by_prev.begin(), fed_by_prev.end(), 0u);
                                     q_bound[best_fq] = 0u;
@@ -7199,6 +7236,7 @@ private:
             }
         }
         if (report_stats) {
+            LUISA_ASSERT(!counted || counted->empty(), "Uncollected GPU-counted work.");
             _last_dispatch_stats.iteration_count = iteration_count;
             _last_dispatch_stats.generated_count = generated_count;
             _last_dispatch_stats.resumed_count = resumed_count;

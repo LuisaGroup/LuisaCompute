@@ -4,6 +4,7 @@
 
 #include "ut/ut.hpp"
 #include "coro_test_utils.h"
+#include "coro_test_env.h"
 
 #include <luisa/core/logging.h>
 #include <luisa/dsl/coro_func.h>
@@ -958,6 +959,74 @@ void reg_coro_wavefront(luisa::test::coro_test::Options options) {
         LUISA_INFO("Dispatch complete");
         expect(scheduler.config().thread_count == N)
             << "the multi-suspend smoke test should use a bounded frame pool";
+    };
+
+    "wavefront_gpu_counted_launches_report_exact_visits"_test = [options] {
+        using luisa::test::coro_test::ScopedEnvVar;
+        auto dc = luisa::test::coro_test::create_device(options);
+        auto &device = dc.device;
+        Stream stream = device.create_stream();
+        constexpr uint n = 5501u;
+        constexpr uint tail = (n + 16u) / 17u;
+        constexpr uint visits = n + 5u * tail;
+        auto output = device.create_buffer<uint>(n);
+        Coroutine<void(Buffer<uint>)> task = [](BufferUInt out) {
+            auto lane = dispatch_x();
+            UInt left = select(1u, 6u, lane % 17u == 0u);
+            UInt work = 0u;
+            $loop {
+                $suspend("begin_step");
+                work += 1u;
+                $suspend("end_step");
+                work += 2u;
+                left -= 1u;
+                $if(left == 0u) { $break; };
+            };
+            $suspend("complete");
+            out.write(lane, work);
+        };
+        // The three GPU-counted paths use an upper bound for the launch.
+        // Most lanes finish at the first step. None of the paths should
+        // bill a sparse or empty launch for its entire dispatch bound.
+        for (uint mode = 0u; mode < 4u; ++mode) {
+            ScopedEnvVar threshold{"LUISA_CORO_WAVEFRONT_TAIL_UNROLL_THRESHOLD", mode == 1u ? "512" : "0"};
+            ScopedEnvVar post{"LUISA_CORO_WAVEFRONT_POST_BATCH_CHAIN", mode >= 2u ? "1" : "0"};
+            ScopedEnvVar chains{"LUISA_CORO_WAVEFRONT_PINGPONG_CHAIN", mode == 3u ? "3" : "0"};
+            ScopedEnvVar batch{"LUISA_CORO_WAVEFRONT_BATCH_QUEUES", "1"};
+            ScopedEnvVar verify{"LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", nullptr};
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 6143u;
+            cfg.gather_by_sorting = false;
+            cfg.largest_continuation_first = true;
+            cfg.incremental_continuation_counts = true;
+            cfg.fused_continuation_counts = true;
+            cfg.report_stats = true;
+            WavefrontCoroScheduler wave{device, task, cfg};
+            expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+            for (uint repeat = 0u; repeat < 2u; ++repeat) {
+                luisa::vector<uint> data(n, 0u);
+                stream << output.copy_from(data.data());
+                stream << wave(output).dispatch(n);
+                stream << output.copy_to(data.data()) << synchronize();
+                auto &&stats = wave.last_dispatch_stats();
+                expect(stats.generated_count == n);
+                expect(stats.resumed_count == 2u * visits + n) << mode << stats.resumed_count;
+                uint64_t counted = 0u;
+                for (auto &&node : stats.continuations) {
+                    const auto step = node.name == "begin_step" || node.name == "end_step";
+                    expect(node.executed_count == (step ? visits : n)) << mode << node.index << node.executed_count;
+                    expect(node.gpu_counted_dispatch_count <= node.dispatch_count);
+                    counted += node.gpu_counted_dispatch_count;
+                }
+                const auto backend = device.backend_name();
+                const auto supports_counted = backend == "cuda" || backend == "dx" ||
+                                              backend == "vk" || backend == "metal";
+                expect((counted > 0u) == (supports_counted && mode != 0u)) << mode;
+                for (uint i = 0u; i < n; ++i) {
+                    expect(data[i] == (i % 17u == 0u ? 18u : 3u));
+                }
+            }
+        }
     };
 
     "wavefront_reports_semantic_continuation_work"_test = [options] {
