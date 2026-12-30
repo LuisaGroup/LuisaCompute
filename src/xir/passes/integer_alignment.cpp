@@ -750,7 +750,7 @@ void AlignmentAnalysis::analyze(
         uint32_t position = 0u;
         for (auto *inst : block->instructions()) {
             _instruction_positions.emplace(inst, position++);
-            if (is_scalar_integer_type(inst->type())) {
+            if (alignment_analysis_detail::is_scalar_integer_type(inst->type())) {
                 switch (inst->derived_instruction_tag()) {
                     case DerivedInstructionTag::ARITHMETIC:
                     case DerivedInstructionTag::CAST:
@@ -934,7 +934,7 @@ bool AlignmentAnalysis::_assume_applies(
 size_t AlignmentAnalysis::_known_bits_alignment_of(
     const Value *value, size_t maximum_alignment) const noexcept {
     using namespace alignment_analysis_detail;
-    if (!is_scalar_integer_type(value == nullptr ? nullptr : value->type())) {
+    if (!alignment_analysis_detail::is_scalar_integer_type(value == nullptr ? nullptr : value->type())) {
         return 1u;
     }
     auto known = compute_known_bits(value);
@@ -944,7 +944,7 @@ size_t AlignmentAnalysis::_known_bits_alignment_of(
 size_t AlignmentAnalysis::_base_alignment_of(
     const Value *value, size_t maximum_alignment) const noexcept {
     using namespace alignment_analysis_detail;
-    if (!is_scalar_integer_type(value == nullptr ? nullptr : value->type())) {
+    if (!alignment_analysis_detail::is_scalar_integer_type(value == nullptr ? nullptr : value->type())) {
         return 1u;
     }
     if (value->isa<Constant>()) {
@@ -1128,7 +1128,7 @@ size_t AlignmentAnalysis::guaranteed_alignment(
     using namespace alignment_analysis_detail;
     maximum_alignment = std::bit_floor(maximum_alignment);
     if (maximum_alignment == 0u) { maximum_alignment = 1u; }
-    if (!is_scalar_integer_type(value == nullptr ? nullptr : value->type())) {
+    if (!alignment_analysis_detail::is_scalar_integer_type(value == nullptr ? nullptr : value->type())) {
         return 1u;
     }
     if (!_analyzed || _definition == nullptr) {
