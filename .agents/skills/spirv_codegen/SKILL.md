@@ -94,12 +94,17 @@ The compile sequence is:
 4. Generate descriptor properties, the internal argument block, global heaps,
    and per-argument resource globals from those immutable plans.
 5. Emit reachable functions through immutable control-flow plans.
-6. Dump the module and validate it for `SPV_ENV_VULKAN_1_2`.
-7. Run the selected SPIRV-Tools optimizer preset and commit its output only if
-   optimization and validation both succeed.
-8. Validate the selected final binary, reconcile capability-owned target bits,
-   then return the exact properties, argument usage/roles, and feature mask
-   that serialization and runtime binding consume.
+6. Dump the module; validate it for `SPV_ENV_VULKAN_1_2` before optimization
+   only when `LUISA_SPIRV_OPT_LEVEL <= 0` or
+   `LUISA_SPIRV_VALIDATE_ALL`/`LUISA_DUMP_SPV` is set.
+7. Run the selected SPIRV-Tools optimizer preset; `optimize_spirv` validates
+   the final candidate transactionally before commit, rolling back to the
+   original bytes on failure.
+8. Validate the module as `post-optimization` when neither the pre-optimization
+   module nor the committed optimizer candidate was validated (or full
+   validation is requested); reconcile capability-owned target bits, then
+   return the exact properties, argument usage/roles, and feature mask that
+   serialization and runtime binding consume.
 
 The pre-optimization module must be valid. The optimizer is never a repair
 step for malformed SPIR-V.
@@ -696,19 +701,29 @@ one- or two-word case encoding required by the selector width.
 
 ## Validation and optimization
 
-`validate_spirv` uses SPIRV-Tools with `SPV_ENV_VULKAN_1_2`. Validation runs
-before and after optimization. Every optimizing preset conditionally ends
-with the grammar-aware trim-capabilities pass when the input module satisfies
-the locally audited capability contract. Optimizer output is validated before
-it is committed; optimizer failure or invalid output retains the already
-validated input binary. Final feature reconciliation always uses the binary
-that will actually be persisted.
+`validate_spirv` uses SPIRV-Tools with `SPV_ENV_VULKAN_1_2`. Entry-level
+validation is not unconditional. The emitted module is validated as
+`pre-optimization` only when `level <= 0` or
+`LUISA_SPIRV_VALIDATE_ALL`/`LUISA_DUMP_SPV` is set. With the default level 2,
+pre-validation is skipped and the one strict validation is the transactional
+candidate check inside `optimize_spirv` (`validate_and_commit_spirv_transform`):
+a valid candidate commits; optimizer failure or invalid output restores the
+caller's original binary byte-exactly and entry then validates that restored
+module as `post-optimization`. If an earlier check validated the final binary
+(pre-optimization or committed candidate), entry skips the post check unless
+full validation is forced. Each preset conditionally
+registers the grammar-aware trim-capabilities pass (before optional custom pass
+flags) when the input module satisfies the locally audited capability contract.
+Final feature reconciliation always uses the binary that will actually be
+persisted.
 
-`LUISA_SPIRV_OPT_LEVEL` selects the optimizer preset:
+`LUISA_SPIRV_OPT_LEVEL` selects the optimizer preset (`LUISA_SPIRV_OPT_PASSES`
+overrides the preset name; `LUISA_SPIRV_OPT_PASS_FLAGS` appends explicit
+`--pass` flags and fails closed if any flag is invalid):
 - Level 0 (`none`): disables optimization.
 - Level 1 (`lightweight`): minimal cleanup (`adce`, `block-merge`, `simplification`, `dead-branch-elim`).
-- Level 2 (default, `compute`): runs `register_compute_passes()`, which mirrors value/memory optimization without XIR-redundant or high-blowup whole-module transforms (`inline-exhaustive`, `merge-return`, `wrap-op-kill`, `eliminate-dead-functions`, `loop-unswitch`, or automatic `CreateLoopUnrollPass(false, 0)` on `LoopControl None`). `CreateLoopUnrollPass(true)` is registered only when the input module carries an explicit `Unroll` `OpLoopMerge` bit; `ScalarReplacement` is bounded by `LUISA_SPIRV_OPT_SROA_LIMIT` (default 100); value passes (`strength-reduction`, `boolean-simplify`, fast-math `float-div-opt`, cleanup) iterate up to `LUISA_SPIRV_OPT_MAX_ITERATIONS` (default 5), followed once post-convergence by FMA contraction under fast math.
-- Level 3+ (`full`): runs stock `RegisterPerformancePasses(false)` plus a safe value-level tail (omitting default `loop-unswitch` and automatic unroll), plus post-convergence FMA contraction under fast math. `--loop-unswitch` remains opt-in via `LUISA_SPIRV_OPT_PASS_FLAGS`.
+- Level 2 (default, `compute`): runs `register_compute_passes()`, which mirrors value/memory optimization without XIR-redundant or high-blowup whole-module transforms (`inline-exhaustive`, `merge-return`, `wrap-op-kill`, `loop-unswitch`, LICM `loop-invariant-code-motion`, or automatic `CreateLoopUnrollPass(false, 0)` on `LoopControl None`); `eliminate-dead-functions` still runs once in the tail. `CreateLoopUnrollPass(true)` is registered only when the input module carries an explicit `Unroll` `OpLoopMerge` bit; `ScalarReplacement` is bounded by `LUISA_SPIRV_OPT_SROA_LIMIT` (default 100); value passes iterate up to `LUISA_SPIRV_OPT_MAX_ITERATIONS` (default 5), followed once post-convergence by FMA contraction under fast math.
+- Level 3+ (`full`): uses the hand-maintained convergence-safe sequence `register_full_convergence_safe_passes` (47 registration sites, with `loop-unroll` conditional on explicit `Unroll` control) plus `register_full_safe_tail` (14 registration sites, with fast-math `float-div-opt` conditional), not stock `RegisterPerformancePasses(false)`. It omits `wrap-op-kill`, `merge-return`, `inline-exhaustive`, `loop-invariant-code-motion` (LICM), default `loop-unswitch`, and automatic unroll, and adds the fork's optimization passes (`load-cse`, `bit-tracking-dce`, `gvn-hoist`, `load-store-motion`, `dead-store-elim`) plus the safe value/cleanup tail (`private-to-local`, `copy-propagate-arrays`, `strength-reduction`, `boolean-simplify`, `insert-extract-elim`, `strip-dead-prototypes`, `unify-const`, `nonwritable-propagation`, `spread-volatile-semantics`, `infer-alignment`, `compact-ids`, etc.), plus post-convergence FMA contraction under fast math. `full` keeps unlimited `ScalarReplacement`; `--loop-unswitch`, `--loop-invariant-code-motion`, and exhaustive inlining remain opt-in via `LUISA_SPIRV_OPT_PASS_FLAGS`.
 Use level 0 to isolate emission, never as a fix.
 
 Useful diagnostics:
@@ -718,18 +733,28 @@ LUISA_DUMP_SOURCE=1             # dump XIR stages and Vulkan SPIR-V disassembly
 # Optional: LUISA_DUMP_ON_ERROR=0 suppresses only the failure artifacts; it never enables dumping.
 LUISA_DUMP_SPV=1                # dump pre-optimization binary
 LUISA_SPIRV_OPT_LEVEL=0         # isolate native emission
+LUISA_SPIRV_VALIDATE_ALL=1      # force entry pre- and post-optimization validation
 LUISA_SPIRV_LOOP_HINTS=0 # keep every OpLoopMerge at MaskNone (A/B; hashed into the shader cache key)
 LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1 # reject any user-shader HLSL fallback
 ```
 
-A failed validation or optimizer stage writes the rejected module through
-`dump.cpp` (only when `LUISA_DUMP_SOURCE` is set; `LUISA_DUMP_ON_ERROR=0` suppresses):
-`spv_error_<name>.<hash16>.<stage>.spvasm` plus the exact words as `.spv`, where
-`<stage>` is `pre-optimization`, `post-optimization`, `optimizer-input`,
-`optimizer-candidate`, `post-fma-input`, `post-fma-candidate` or
-`commit-candidate`. The fatal `LUISA_ERROR` and the optimizer report both name
-the written path. The disassembler runs only for a well-formed header (>= 5
-words, magic `0x07230203`, consistent instruction stream); anything else is
+A failed validation or optimizer stage writes the module through `dump.cpp`
+(only when `LUISA_DUMP_SOURCE` is set; `LUISA_DUMP_ON_ERROR=0` suppresses):
+`spv_error_<name>.<hash16>.<stage>.spvasm` plus the exact words as `.spv`. The
+stages that actually write non-empty dumps are `pre-optimization`,
+`post-optimization`, `optimizer-input`, `post-fma-input`, and
+`commit-candidate`. `optimizer-candidate` and `post-fma-candidate` are never
+written: SPIRV-Tools `Optimizer::Run` leaves its output vector untouched on
+failure, and `optimized.clear()` after each `words.swap(optimized)` keeps it
+empty, so the empty-module guard skips them. Only `commit-candidate` holds the
+real rejected candidate bytes on a commit-validation failure; `optimizer-input`
+and `post-fma-input` hold the failing stage's input (on iteration > 1,
+`optimizer-input` is the last accepted intermediate module). Stage validation
+failure is fatal for compute (`LUISA_ERROR` via `_reject_stage`; raster returns
+diagnostics) and names the written path; optimizer failure is a non-fatal
+warning/fallback whose report names the written path. The disassembler runs
+only for a well-formed header (>= 5 words, magic `0x07230203`, consistent
+instruction stream); anything else is
 written as a hex listing, so a dump never crashes the process it is diagnosing.
 The directory is the `LUISA_DUMP_SOURCE` path, or the current working directory
 when it is `1`/`true`/`on`; `LUISA_DUMP_SOURCE` unset or falsey means no dump.
@@ -952,7 +977,8 @@ Before handing off a native SPIR-V change:
    every subsystem boundary.
 4. Update dialect classification and diagnostics.
 5. Add planner rejection tests and validator-backed accepted tests.
-6. Validate pre- and post-optimization SPIR-V.
+6. Validate optimized SPIR-V transactionally; use `LUISA_SPIRV_VALIDATE_ALL=1`
+   to also exercise entry pre- and post-optimization validation.
 7. Run Vulkan validation layers for runtime layout/descriptor changes.
 8. Exercise the Vulkan XIR -> SPIR-V path, not an LLVM/HLSL fallback.
 9. Keep cached artifact and logical-device feature contracts in sync.
