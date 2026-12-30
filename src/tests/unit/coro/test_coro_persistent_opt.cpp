@@ -720,6 +720,12 @@ void reg_coro_persistent_opt(luisa::test::coro_test::Options options) {
                "must change frame representation instead of naming a backend";
         expect(automatic.static_shared_memory_size_bytes() <=
                automatic_config.shared_memory_limit_bytes);
+        expect(PersistentThreadsCoroScheduler<Buffer<uint>>::quote_device_memory(
+                   coro, shared_config) == shared.device_memory_usage());
+        expect(PersistentThreadsCoroScheduler<Buffer<uint>>::quote_device_memory(
+                   coro, automatic_config) == automatic.device_memory_usage())
+            << "quote_device_memory must remain exact when shared-memory fit "
+               "promotes global_memory_frames";
 
         luisa::vector<uint> zero(output_count);
         stream << output.copy_from(luisa::span{zero});

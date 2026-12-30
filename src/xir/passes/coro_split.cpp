@@ -27,6 +27,7 @@
 #include <luisa/xir/passes/coro_cfg_distill.h>
 #include <luisa/xir/passes/coro_split.h>
 #include <luisa/xir/special_register.h>
+#include <luisa/core/platform.h>
 #include <luisa/core/stl/algorithm.h>
 
 namespace luisa::compute::xir {
@@ -34,10 +35,8 @@ namespace luisa::compute::xir {
 namespace detail {
 
 [[nodiscard]] static bool verify_intermediate_xir_enabled() noexcept {
-    if (auto value = std::getenv("LUISA_XIR_VERIFY_INTERMEDIATE")) {
-        return luisa::string_view{value} == "1";
-    }
-    return false;
+    auto value = luisa::get_environment_variable("LUISA_XIR_VERIFY_INTERMEDIATE");
+    return value.has_value() && *value == "1";
 }
 
 static constexpr uint32_t FRAME_FIELD_ID_X = 0u;

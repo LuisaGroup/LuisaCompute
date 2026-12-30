@@ -1341,9 +1341,14 @@ private:
         for (size_t idx = _control_scope_stack.size(); idx-- > 0u;) {
             const auto scope = _control_scope_stack[idx];
             if (scope.kind == ControlScopeKind::SWITCH) {
-                if (!crossed_switch && target == scope.merge) {
-                    _current_builder()->break_();
-                    return true;
+                if (target == scope.merge) {
+                    if (!crossed_switch) {
+                        _current_builder()->break_();
+                        return true;
+                    }
+                    LUISA_ERROR_WITH_LOCATION(
+                        "XIR-to-AST cannot lower an exit from a nested switch "
+                        "to an enclosing switch merge.");
                 }
                 crossed_switch = true;
             } else {
@@ -1453,6 +1458,7 @@ private:
                 }
                 case DerivedInstructionTag::SWITCH: {
                     auto *sw = static_cast<const SwitchInst *>(term);
+                    if (enqueue_edge(sw->merge_block(), sw_depth)) { return true; }
                     if (sw->merge_block() != nullptr) {
                         known_switch_merges.emplace(sw->merge_block());
                     }
@@ -1460,7 +1466,6 @@ private:
                         if (enqueue_edge(sw->case_block(i), sw_depth + 1u)) { return true; }
                     }
                     if (enqueue_edge(sw->default_block(), sw_depth + 1u)) { return true; }
-                    if (enqueue_edge(sw->merge_block(), sw_depth)) { return true; }
                     break;
                 }
                 case DerivedInstructionTag::LOOP: {
@@ -1735,6 +1740,30 @@ private:
                     }
                     _predeclare_allocas(sw->default_block(), visited);
                     _predeclare_allocas(sw->merge_block(), visited);
+                    break;
+                }
+                case DerivedInstructionTag::INDEXED_BRANCH: {
+                    auto *ib = static_cast<const IndexedBranchInst *>(inst);
+                    for (size_t i = 0u; i < ib->case_count(); ++i) {
+                        _predeclare_allocas(ib->case_block(i), visited);
+                    }
+                    _predeclare_allocas(ib->default_block(), visited);
+                    break;
+                }
+                case DerivedInstructionTag::SPAWN: {
+                    auto *group = static_cast<const SpawnInst *>(inst);
+                    for (auto i = 0u; i < group->task_count(); ++i) {
+                        _predeclare_allocas(group->task_block(i), visited);
+                    }
+                    _predeclare_allocas(group->merge_block(), visited);
+                    break;
+                }
+                case DerivedInstructionTag::ASYNC:
+                case DerivedInstructionTag::JOIN:
+                case DerivedInstructionTag::BREAK:
+                case DerivedInstructionTag::CONTINUE: {
+                    auto *br = static_cast<const BranchTerminatorInstruction *>(inst);
+                    _predeclare_allocas(br->target_block(), visited);
                     break;
                 }
                 default: break;

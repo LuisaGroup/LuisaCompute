@@ -516,6 +516,13 @@ static void promote_alloca_instructions_in_function(Function *f, Mem2RegInfo &in
     if (f == nullptr) { return; }
     if (auto def = f->definition()) {
         if (def->body_block() == nullptr) { return; }
+        for (auto *block : def->basic_blocks()) {
+            for (auto *inst : block->instructions()) {
+                if (is_task_region_control_flow(inst->derived_instruction_tag())) {
+                    return;
+                }
+            }
+        }
 
         // run the transpose GEP pass first so we can possibly handle more aggregates (EDIT: disabled for better performance on CUDA)
         // if (auto transpose_gep_info = transpose_gep_pass_run_on_function(def);

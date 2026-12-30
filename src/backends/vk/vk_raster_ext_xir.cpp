@@ -101,6 +101,14 @@ ResourceCreationInfo VkRasterExt::create_raster_shader(const MeshFormat &mesh_fo
                       plan.diagnostic_stage == raster::Stage::vertex ? "vertex" : "fragment", plan.diagnostic);
         return ResourceCreationInfo::make_invalid();
     }
+    if (vert.subgroup_config().mode == SubgroupSizeMode::Required ||
+        pixel.subgroup_config().mode == SubgroupSizeMode::Required) {
+        LUISA_ERROR(
+            "Vulkan raster shader '{}' specifies a required subgroup size, "
+            "which cannot be enforced on raster stages.",
+            shader_option.name);
+        return ResourceCreationInfo::make_invalid();
+    }
         auto target = spirv::SpirvTargetFeatures::from_enabled_mask(
             _device->enabled_spirv_artifact_features(), RasterShader::enabled_raster_features(*_device));
         target.apply_enabled_mask2(enabled_spirv_artifact_features2(_device));

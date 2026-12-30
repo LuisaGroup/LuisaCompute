@@ -48,6 +48,7 @@
 #include <luisa/xir/translators/coro_xir2ast.h>
 #include <luisa/xir/verifier.h>
 
+#include <luisa/core/platform.h>
 #include <cstdlib>
 
 namespace luisa::compute::detail {
@@ -62,10 +63,8 @@ struct OrdinaryCallableSnapshot {
 };
 
 [[nodiscard]] bool environment_flag_enabled(const char *name) noexcept {
-    if (auto value = std::getenv(name)) {
-        return luisa::string_view{value} == "1";
-    }
-    return false;
+    auto value = luisa::get_environment_variable(name);
+    return value.has_value() && *value == "1";
 }
 
 [[nodiscard]] bool verify_coro_pass_domain_enabled() noexcept {

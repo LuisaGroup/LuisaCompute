@@ -1,6 +1,7 @@
 #include "ut/ut.hpp"
 #include <luisa/ast/statement.h>
 #include <luisa/coro/coro_graph.h>
+#include <luisa/coro/coro_frame_storage.h>
 #include <luisa/dsl/coro_frame.h>
 #include <luisa/dsl/func.h>
 #include <luisa/xir/basic_block.h>
@@ -862,6 +863,32 @@ void reg_coro_graph() {
         // Nonexistent name returns nullptr
         auto *missing = graph.node_by_name("third_half");
         expect(missing == nullptr);
+    };
+
+    "visit_stolen_continuations_bounds_and_aos_reloc_skips_omitted_fields"_test = [] {
+        // Out-of-range stolen_entry_node_index must be ignored safely.
+        luisa::vector<CoroGraph::Node> nodes(2u);
+        CoroGraph::SpawnEdge edge;
+        edge.after_spawn_node_index = 1u;
+        edge.stolen_entry_node_index = 99u;
+        size_t visited = 0u;
+        edge.visit_stolen_continuations(nodes, [&](size_t) noexcept { ++visited; });
+        expect(visited == 0u);
+
+        // AoS relocation table plan must skip omitted fields just like SoA.
+        CoroFrameDesc desc;
+        for (size_t i = 0u; i < CoroFrameDesc::reserved_field_count + 2u; ++i) {
+            desc.add_field(luisa::format("f{}", i), Type::of<uint32_t>());
+        }
+        const size_t omitted_idx = CoroFrameDesc::reserved_field_count + 1u;
+        luisa::vector<size_t> omitted{omitted_idx};
+        auto aos = CoroFrameStorageLayout::make_aos(desc, 8u, omitted);
+        expect(aos.is_field_omitted(omitted_idx));
+        luisa::vector<luisa::vector<size_t>> residual(2u);
+        residual[1u].push_back(omitted_idx);
+        auto plan = coro_frame_make_relocation_table_plan(&desc, aos, false, residual);
+        expect(!plan.has_ops());
+        expect(plan.table.size() == 2u && plan.table[1u].y == 0u);
     };
 }
 

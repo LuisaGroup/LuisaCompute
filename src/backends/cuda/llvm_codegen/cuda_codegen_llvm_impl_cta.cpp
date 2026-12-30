@@ -912,20 +912,38 @@ llvm::Value *CUDACodegenLLVMImpl::_translate_thread_group_inst(IB &b, FunctionCo
         }
         case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB: {
             auto *mask_vector = _get_llvm_value(b, func_ctx, inst->operand(0));
-            auto *x = extract_mask_word0(mask_vector);
-            auto *clz = b.CreateBinaryIntrinsic(llvm::Intrinsic::ctlz, x, b.getInt1(false));
-            auto *msb = b.CreateSub(b.getInt32(31), clz);
-            auto *is_zero = b.CreateICmpEQ(x, b.getInt32(0));
-            return b.CreateSelect(is_zero, b.getInt32(0), msb);
+            auto extract_word = [&](uint32_t idx) noexcept -> llvm::Value * {
+                return as_i32(b.CreateExtractElement(mask_vector, b.getInt64(idx)));
+            };
+            auto word_msb = [&](llvm::Value *word, uint32_t base_bit) noexcept -> llvm::Value * {
+                auto *clz = b.CreateBinaryIntrinsic(llvm::Intrinsic::ctlz, word, b.getInt1(false));
+                return b.CreateSub(b.getInt32(base_bit + 31u), clz);
+            };
+            auto *w0 = extract_word(0u);
+            auto *w1 = extract_word(1u);
+            auto *w2 = extract_word(2u);
+            auto *w3 = extract_word(3u);
+            auto *res = b.CreateSelect(b.CreateICmpNE(w0, b.getInt32(0u)), word_msb(w0, 0u), b.getInt32(0u));
+            res = b.CreateSelect(b.CreateICmpNE(w1, b.getInt32(0u)), word_msb(w1, 32u), res);
+            res = b.CreateSelect(b.CreateICmpNE(w2, b.getInt32(0u)), word_msb(w2, 64u), res);
+            res = b.CreateSelect(b.CreateICmpNE(w3, b.getInt32(0u)), word_msb(w3, 96u), res);
+            return res;
         }
         case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT: {
             auto *mask_vector = _get_llvm_value(b, func_ctx, inst->operand(0));
-            auto *x = extract_mask_word0(mask_vector);
             auto *lane = as_i32(_get_llvm_value(b, func_ctx, inst->operand(1)));
+            auto *word_idx = b.CreateLShr(lane, b.getInt32(5u));
+            auto *w0 = as_i32(b.CreateExtractElement(mask_vector, b.getInt64(0)));
+            auto *w1 = as_i32(b.CreateExtractElement(mask_vector, b.getInt64(1)));
+            auto *w2 = as_i32(b.CreateExtractElement(mask_vector, b.getInt64(2)));
+            auto *w3 = as_i32(b.CreateExtractElement(mask_vector, b.getInt64(3)));
+            auto *word = b.CreateSelect(b.CreateICmpEQ(word_idx, b.getInt32(2u)), w2, w3);
+            word = b.CreateSelect(b.CreateICmpEQ(word_idx, b.getInt32(1u)), w1, word);
+            word = b.CreateSelect(b.CreateICmpEQ(word_idx, b.getInt32(0u)), w0, word);
             auto *safe_lane = b.CreateAnd(lane, b.getInt32(31u));
-            auto *bit = b.CreateAnd(b.CreateLShr(x, safe_lane), b.getInt32(1u));
-            auto *pred = b.CreateICmpNE(bit, b.getInt32(0));
-            auto *in_range = b.CreateICmpULT(lane, b.getInt32(32u));
+            auto *bit = b.CreateAnd(b.CreateLShr(word, safe_lane), b.getInt32(1u));
+            auto *pred = b.CreateICmpNE(bit, b.getInt32(0u));
+            auto *in_range = b.CreateICmpULT(lane, b.getInt32(128u));
             return b.CreateAnd(in_range, pred);
         }
         case xir::ThreadGroupOp::WARP_INVERSE_BALLOT: {

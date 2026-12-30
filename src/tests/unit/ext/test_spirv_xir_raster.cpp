@@ -455,16 +455,44 @@ int main(int argc, char **argv) {
         check_pair(SpirvCodegenEntry::compile_raster(plan, {}));
     };
     "spirv_raster_reports_pointer_convergence_failure"_test = [&] {
-        // Two buffer origins require pointer specialization. The early
-        // return prevents safe inlining before a quad derivative.
+        // Two buffer origins can now be specialized per binding tuple without
+        // inlining, preserving invocation convergence before a quad derivative.
         Callable read = [](BufferVar<float> data, Float x) noexcept {
             $if (x < 1.f) { $return(x); };
             return data.read(0u);
         };
         RasterStageKernel vs = [](Var<AppData> v) noexcept { return make_float4(v.position, 1.f); };
-        RasterStageKernel ps = [&](Float4 p, BufferVar<float> a, BufferVar<float> b) noexcept {
+        RasterStageKernel specialized_ps = [&](Float4 p, BufferVar<float> a, BufferVar<float> b) noexcept {
             auto x = read(a, p.x) + read(b, p.y);
             return make_float4(ddx(x));
+        };
+        RasterKernel<decltype(vs), decltype(specialized_ps)> specialized_kernel{vs, specialized_ps};
+        auto specialized_plan = lc::raster::make_plan(mesh, specialized_kernel.vert(), specialized_kernel.pixel(), {});
+        auto specialized = SpirvCodegenEntry::compile_raster(specialized_plan, {});
+        if (check_pair(specialized)) {
+            Program pixel{specialized.fragment().spv_bin};
+            expect(pixel.count(spv::Op::OpFunctionCall) >= 2u);
+        }
+
+        // A GEP-derived reference parameter still requires inlining. Early
+        // returns prevent safe inlining before a quad derivative.
+        Callable update_ref = [](Float &slot, Float x) noexcept {
+            $if (x < 1.f) {
+                slot = x;
+                $return();
+            };
+            $if (x < 2.f) {
+                slot += x;
+                $return();
+            };
+            slot += 3.f;
+        };
+        RasterStageKernel ps = [&](Float4 p) noexcept {
+            ArrayFloat<2> values;
+            values[0u] = p.x;
+            values[1u] = p.y;
+            update_ref(values[1u], p.w);
+            return make_float4(ddx(values[1u]));
         };
         RasterKernel<decltype(vs), decltype(ps)> kernel{vs, ps};
         auto plan = lc::raster::make_plan(mesh, kernel.vert(), kernel.pixel(), {});

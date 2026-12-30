@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <luisa/core/logging.h>
+#include <luisa/core/platform.h>
 #include <luisa/core/stl/algorithm.h>
 
 namespace luisa::compute::coro::detail {
@@ -679,10 +680,9 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
     bool assume_filtered_advance,
     bool assume_side_blocking_async,
     const CoroExtensionMemoryBindings *bindings) noexcept {
-    const auto *disable_packed_env = std::getenv("LUISA_CORO_DISABLE_PACKED_SOA");
+    const auto disable_packed_env = luisa::get_environment_variable("LUISA_CORO_DISABLE_PACKED_SOA");
     const bool disable_packed =
-        disable_packed_env != nullptr &&
-        disable_packed_env[0] == '1' && disable_packed_env[1] == '\0';
+        disable_packed_env.has_value() && *disable_packed_env == "1";
 
     size_t d0_ext_stage_count = 0u;
     for (const auto &b : graph.boundaries()) {
@@ -755,10 +755,10 @@ CoroSchedulerDeviceMemoryUsage quote_wavefront_coro_device_memory(
     const bool has_d0_ext = d0_ext_stage_count != 0u;
     const bool has_side_ext = has_spawn && !md_plan.side_ext_stages.empty();
     uint effective_async_slots = config.max_async_in_flight_batches;
-    if (const auto *raw_slots = std::getenv("LUISA_CORO_ASYNC_MAX_SLOTS")) {
+    if (const auto raw_slots = luisa::get_environment_variable("LUISA_CORO_ASYNC_MAX_SLOTS")) {
         char *end = nullptr;
-        const auto parsed = std::strtoul(raw_slots, &end, 10);
-        if (end != raw_slots && *end == '\0' && parsed >= 1ul && parsed <= 8ul) {
+        const auto parsed = std::strtoul(raw_slots->c_str(), &end, 10);
+        if (end != raw_slots->c_str() && *end == '\0' && parsed >= 1ul && parsed <= 8ul) {
             effective_async_slots = static_cast<uint>(parsed);
         }
     }

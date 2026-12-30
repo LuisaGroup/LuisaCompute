@@ -70,7 +70,7 @@ int main(int argc, char *argv[]) {
     auto &device = dc.device;
     auto stream = device.create_stream();
     "shared_suspending_callable_execution"_test = [&] {
-        constexpr uint32_t count = 256u;
+        static constexpr uint32_t count = 256u;
         auto output = device.create_buffer<uint32_t>(count);
         Callable<uint32_t(uint32_t)> leaf = [](UInt x) {
             luisa::compute::detail::FunctionBuilder::current()->mark_noinline();
@@ -328,7 +328,7 @@ int main(int argc, char *argv[]) {
     };
 
     "shared_callable_dynamic_alias_depth_scaling"_test = [&] {
-        constexpr uint32_t count = 37u;
+        static constexpr uint32_t count = 37u;
         using Access = Callable<uint32_t(uint32_t &, uint32_t)>;
         luisa::vector<Access> chain;
         chain.emplace_back([](UInt &value, UInt seed) {

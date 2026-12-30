@@ -494,6 +494,11 @@ private:
         luisa::vector<luisa::vector<uint32_t>> pending_uploads;
         luisa::vector<uint> *domain_async_in_flight{nullptr};
         luisa::vector<luisa::vector<uint8_t>> *domain_slot_busy{nullptr};
+        luisa::vector<uint> filtered_zero_streak;
+        size_t pending_filtered_stage{0u};
+        bool has_pending_filtered_stage{false};
+        uint32_t pending_filtered_next_queue{0u};
+        uint32_t pending_filtered_prev_next_tail{0u};
         const size_t *d0_in_flight_async_count{nullptr};
     };
     luisa::vector<SideExtStage> _side_extension_stages;
@@ -3486,7 +3491,14 @@ private:
                 luisa::span{_compact_reloc_table});
             _compact_reloc_uploaded = true;
         }
-        uint N = dispatch_size.x * dispatch_size.y * dispatch_size.z;
+        const uint64_t total_n64 =
+            static_cast<uint64_t>(dispatch_size.x) *
+            static_cast<uint64_t>(dispatch_size.y) *
+            static_cast<uint64_t>(dispatch_size.z);
+        LUISA_ASSERT(total_n64 <= std::numeric_limits<uint>::max(),
+                     "WavefrontCoroScheduler logical dispatch size ({} x {} x {}) exceeds uint32 capacity.",
+                     dispatch_size.x, dispatch_size.y, dispatch_size.z);
+        uint N = static_cast<uint>(total_n64);
         auto report_stats = _config.report_stats ||
                             std::getenv("LUISA_CORO_WAVEFRONT_STATS") != nullptr;
         _last_dispatch_stats.collected = report_stats;
@@ -4399,18 +4411,34 @@ private:
                 sync_pending();
             }
 
-            if (pending_filtered_stage < _extension_stages.size()) {
-                const uint new_next =
-                    pending_filtered_next_queue < nq ?
-                        _host_count[pending_filtered_next_queue] :
-                        0u;
-                if (new_next <= pending_filtered_prev_next_count) {
-                    ++filtered_zero_streak[pending_filtered_stage];
-                } else {
-                    filtered_zero_streak[pending_filtered_stage] = 0u;
+                if (pending_filtered_stage < _extension_stages.size()) {
+                    const uint new_next =
+                        pending_filtered_next_queue < nq ?
+                            _host_count[pending_filtered_next_queue] :
+                            0u;
+                    if (new_next <= pending_filtered_prev_next_count) {
+                        ++filtered_zero_streak[pending_filtered_stage];
+                    } else {
+                        filtered_zero_streak[pending_filtered_stage] = 0u;
+                    }
+                    pending_filtered_stage = _extension_stages.size();
                 }
-                pending_filtered_stage = _extension_stages.size();
-            }
+                if (side_rt.has_pending_filtered_stage &&
+                    side_rt.pending_filtered_stage < _side_extension_stages.size()) {
+                    if (side_rt.filtered_zero_streak.size() < _side_extension_stages.size()) {
+                        side_rt.filtered_zero_streak.resize(_side_extension_stages.size(), 0u);
+                    }
+                    const uint32_t new_next_tail =
+                        side_rt.pending_filtered_next_queue < side_rt.tails.size() ?
+                            side_rt.tails[side_rt.pending_filtered_next_queue] :
+                            0u;
+                    if (new_next_tail <= side_rt.pending_filtered_prev_next_tail) {
+                        ++side_rt.filtered_zero_streak[side_rt.pending_filtered_stage];
+                    } else {
+                        side_rt.filtered_zero_streak[side_rt.pending_filtered_stage] = 0u;
+                    }
+                    side_rt.has_pending_filtered_stage = false;
+                }
 
             auto active_count = 0u;
             std::fill(logical_count.begin(), logical_count.end(), 0u);
@@ -4702,10 +4730,7 @@ private:
                 auto &reg = _extension_stages[slot.stage_index];
                 const uint parked_tok = slot.parked_token;
                 const uint count = _host_count[parked_tok];
-                BufferView<uint> indices;
-                if (reg.modifies_frame) {
-                    indices = gather_queue_indices(parked_tok, count, cur_scan_count);
-                }
+                BufferView<uint> indices = gather_queue_indices(parked_tok, count, cur_scan_count);
                 {
                     auto pub_snap = snap;
                     pub_snap.in_flight_async_batches =
@@ -4722,9 +4747,6 @@ private:
                         .stage = reg.stage,
                         .scheduler_snapshot = pub_snap,
                         .async_ticket = ticket});
-                }
-                if (!reg.modifies_frame) {
-                    indices = gather_queue_indices(parked_tok, count, cur_scan_count);
                 }
                 bool use_filtered = false;
                 if (count != 0u &&
@@ -6225,13 +6247,16 @@ private:
                             continue;
                         }
                     }
-                    LUISA_ASSERT(in_flight_async_count > 0u,
+                    LUISA_ASSERT(in_flight_async_count > 0u ||
+                                     (_md_plan.has_spawn && !side_rt.in_flight_async.empty()),
                                  "Wavefront scheduler has no eligible ready queue at iteration {} "
                                  "(active={}, aux={}, side={}).",
                                  iteration_count, active_count, auxiliary_active_count,
                                  side_active_count);
-                    wait_and_complete_one_async(
-                        scan_count, scheduler_snapshot, _async_domain_names.size());
+                    if (in_flight_async_count > 0u) {
+                        wait_and_complete_one_async(
+                            scan_count, scheduler_snapshot, _async_domain_names.size());
+                    }
                     continue;
                 }
                 const bool try_main_batch =
@@ -6991,14 +7016,8 @@ private:
                             }
                             continue;
                         }
-                        handled_blocking_async = true;
-                        if (report_stats) {
-                            auto &stat = _last_dispatch_stats.extensions[stage_index];
-                            stat.dispatch_count++;
-                            stat.executed_count += count;
-                            stat.peak_queued_count = std::max(stat.peak_queued_count, count);
-                        }
-                        _last_dispatch_stats.extension_count += count;
+                        // Handler declined async submission; fall through to the
+                        // synchronous dispatch_queue fallback below.
                     }
                     if (!handled_blocking_async) {
                         bool ungathered_head = fused_extension_gather && (i == selected);

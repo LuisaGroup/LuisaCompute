@@ -423,39 +423,43 @@ inline void set_block_size(uint x, uint y = 1u, uint z = 1u) noexcept {
 inline void set_warp_size(uint8_t warp_size) noexcept {
     detail::luisa_compute_validate_warp_size(warp_size);
     detail::FunctionBuilder::current()->set_allowed_warp_size(warp_size);
-  }
+}
 
-  // Strict version of set_warp_size(): shader creation fails if the device
-  // cannot honor the requested subgroup/warp size exactly.
-  inline void set_required_warp_size(uint8_t warp_size) noexcept {
-      detail::luisa_compute_validate_warp_size(warp_size);
-      auto builder = detail::FunctionBuilder::current();
-      auto config = builder->subgroup_config();
-      config.mode = SubgroupSizeMode::Required;
-      config.min_lanes = warp_size;
-      config.max_lanes = warp_size;
-      config.preferred_lanes = warp_size;
-      builder->set_subgroup_config(config);
-  }
+// Strict version of set_warp_size(): shader creation fails if the device
+// cannot honor the requested subgroup/warp size exactly.
+inline void set_required_warp_size(uint8_t warp_size) noexcept {
+    detail::luisa_compute_validate_warp_size(warp_size);
+    auto builder = detail::FunctionBuilder::current();
+    auto config = builder->subgroup_config();
+    config.mode = SubgroupSizeMode::Required;
+    config.min_lanes = warp_size;
+    config.max_lanes = warp_size;
+    config.preferred_lanes = warp_size;
+    builder->set_subgroup_config(config);
+}
 
-  // Request a subgroup/warp size range [min_lanes, max_lanes]. When required is
-  // false (the default), the range is a hint and the backend may run at its
-  // native subgroup size.
-  inline void set_warp_size_range(uint8_t min_lanes, uint8_t max_lanes,
-                                  uint8_t preferred_lanes = 0u,
-                                  bool required = false) noexcept {
-      detail::luisa_compute_validate_warp_size_range(min_lanes, max_lanes, preferred_lanes);
-      auto builder = detail::FunctionBuilder::current();
-      auto config = builder->subgroup_config();
-      config.mode = required ? SubgroupSizeMode::Required : SubgroupSizeMode::Hint;
-      config.min_lanes = min_lanes;
-      config.max_lanes = max_lanes;
-      config.preferred_lanes = preferred_lanes;
-      builder->set_subgroup_config(config);
-  }
+// Request a subgroup/warp size range [min_lanes, max_lanes]. When required is
+// false (the default), the range is a hint and the backend may run at its
+// native subgroup size.
+inline void set_warp_size_range(uint8_t min_lanes, uint8_t max_lanes,
+                                uint8_t preferred_lanes = 0u,
+                                bool required = false) noexcept {
+    detail::luisa_compute_validate_warp_size_range(min_lanes, max_lanes, preferred_lanes);
+    auto builder = detail::FunctionBuilder::current();
+    auto config = builder->subgroup_config();
+    config.mode = required ? SubgroupSizeMode::Required : SubgroupSizeMode::Hint;
+    config.min_lanes = min_lanes;
+    config.max_lanes = max_lanes;
+    config.preferred_lanes = preferred_lanes;
+    builder->set_subgroup_config(config);
+}
 
-  inline void set_require_full_subgroups(bool required = true) noexcept {
-      detail::FunctionBuilder::current()->set_require_full_subgroups(required);
+// Require every subgroup in the compute workgroup to be fully populated.
+// Block thread count must be a multiple of the effective subgroup size.
+// On Vulkan, the device must also enable computeFullSubgroups via
+// VulkanDeviceConfigExt::enable_compute_full_subgroups().
+inline void set_require_full_subgroups(bool required = true) noexcept {
+    detail::FunctionBuilder::current()->set_require_full_subgroups(required);
 }
 
 inline void set_block_size(uint3 size) noexcept {
@@ -2956,6 +2960,8 @@ template<typename Y>
 }
 
 /// Explicit subgroup barrier (synchronizes the active lanes of the subgroup).
+/// Note: on DirectX (HLSL/DXIL) where no wave-only barrier instruction exists,
+/// this lowers to an execution/reconvergence marker without a subgroup memory fence.
 inline void sync_subgroup() noexcept {
     detail::FunctionBuilder::current()->call(CallOp::SYNCHRONIZE_SUBGROUP, {});
 }

@@ -115,14 +115,13 @@ private:
             auto total_queue_size =
                 static_cast<uint64_t>(config.block_size) * subroutine_count;
             auto global_frame_capacity =
-                static_cast<uint64_t>(config.thread_count) *
-                (subroutine_count - (config.global_memory_frames ? 0u : 1u));
+                static_cast<uint64_t>(config.thread_count) * subroutine_count;
             LUISA_ASSERT(total_queue_size <= uint_max,
                          "Persistent coroutine block queue size ({} * {}) overflows uint.",
                          config.block_size, subroutine_count);
             LUISA_ASSERT(global_frame_capacity <= uint_max,
                          "Persistent coroutine global frame capacity ({} * {}) overflows uint.",
-                         config.thread_count, subroutine_count - 1u);
+                         config.thread_count, subroutine_count);
         }
         return config;
     }
@@ -165,10 +164,11 @@ private:
         _global = device.create_buffer<uint>(1u);
         const auto domain0_subroutine_count = _domain0_subroutine_count(coro);
         auto update_global_frame_layout = [&]() noexcept {
-            auto shared_queue_factor =
-                _config.global_memory_frames ? 0u : 1u;
+            // Reserve the full subroutine_count capacity whenever global_memory_ext
+            // is active so shared-memory promotion to global_memory_frames preserves
+            // the static quote_device_memory() == device_memory_usage() contract.
             auto global_queue_factor = _config.global_memory_ext ?
-                                           static_cast<uint>(domain0_subroutine_count) - shared_queue_factor :
+                                           static_cast<uint>(domain0_subroutine_count) :
                                            0u;
             auto global_frame_capacity_u64 = _config.global_memory_ext ?
                                                  static_cast<uint64_t>(_config.thread_count) * global_queue_factor :
@@ -835,10 +835,9 @@ public:
     quote_device_memory(const Coro &coro, const Config &raw_config = Config{}) noexcept {
         const auto domain0_subroutine_count = _domain0_subroutine_count(coro);
         const auto cfg = _normalize_config(raw_config, domain0_subroutine_count);
-        const auto shared_queue_factor = cfg.global_memory_frames ? 0u : 1u;
         const auto global_queue_factor =
             cfg.global_memory_ext ?
-                static_cast<uint>(domain0_subroutine_count) - shared_queue_factor :
+                static_cast<uint>(domain0_subroutine_count) :
                 0u;
         const auto global_frame_capacity_u64 =
             cfg.global_memory_ext ?

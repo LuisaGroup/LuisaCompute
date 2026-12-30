@@ -448,6 +448,7 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
         auto resume_count = 0u;
         for (auto *inst : block->instructions()) {
             if (inst->isa<PhiInst>()) { return false; }
+            if (is_task_region_control_flow(inst->derived_instruction_tag())) { return false; }
             if (inst->isa<CoroResumeInst>()) { ++resume_count; }
             if (inst->isa<CoroSuspendInst>()) {
                 auto *suspend =

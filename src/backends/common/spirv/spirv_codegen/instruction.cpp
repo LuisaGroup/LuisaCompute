@@ -8512,22 +8512,75 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
             break;
         }
         case xir::ThreadGroupOp::WARP_BALLOT_FIND_MSB: {
-            enable_subgroup_ballot();
+            // OpGroupNonUniformBallotFindMSB only examines bits < SubgroupSize
+            // and is undefined on zero masks; evaluate all 128 bits directly so
+            // external uint4 masks match CUDA/DX/HLSL across every subgroup size.
             auto mask = _emit_value(inst->operand(0));
-            id = _builder.createOp(
-                spv::Op::OpGroupNonUniformBallotFindMSB,
-                _convert_type(inst->type(), Usage::READ),
-                {subgroup_scope, mask});
+            auto uint_type = _builder.makeUintType(32u);
+            auto bool_type = _builder.makeBoolType();
+            auto zero = _builder.makeUintConstant(0u);
+            auto word_msb = [&](uint32_t word_idx) noexcept -> spv::Id {
+                auto w = _builder.createCompositeExtract(mask, uint_type, word_idx);
+                auto msb = _builder.createBuiltinCall(
+                    uint_type, _glsl450, GLSLstd450FindUMsb, {w});
+                return word_idx == 0u ?
+                           msb :
+                           _builder.createBinOp(
+                               spv::Op::OpIAdd, uint_type, msb,
+                               _builder.makeUintConstant(word_idx * 32u));
+            };
+            auto w0 = _builder.createCompositeExtract(mask, uint_type, 0u);
+            auto w1 = _builder.createCompositeExtract(mask, uint_type, 1u);
+            auto w2 = _builder.createCompositeExtract(mask, uint_type, 2u);
+            auto w3 = _builder.createCompositeExtract(mask, uint_type, 3u);
+            auto nz0 = _builder.createBinOp(spv::Op::OpINotEqual, bool_type, w0, zero);
+            auto nz1 = _builder.createBinOp(spv::Op::OpINotEqual, bool_type, w1, zero);
+            auto nz2 = _builder.createBinOp(spv::Op::OpINotEqual, bool_type, w2, zero);
+            auto nz3 = _builder.createBinOp(spv::Op::OpINotEqual, bool_type, w3, zero);
+            auto res = _builder.createTriOp(
+                spv::Op::OpSelect, uint_type, nz0, word_msb(0u), zero);
+            res = _builder.createTriOp(
+                spv::Op::OpSelect, uint_type, nz1, word_msb(1u), res);
+            res = _builder.createTriOp(
+                spv::Op::OpSelect, uint_type, nz2, word_msb(2u), res);
+            id = _builder.createTriOp(
+                spv::Op::OpSelect, uint_type, nz3, word_msb(3u), res);
             break;
         }
         case xir::ThreadGroupOp::WARP_BALLOT_BIT_EXTRACT: {
-            enable_subgroup_ballot();
+            // OpGroupNonUniformBallotBitExtract is undefined for lane >= SubgroupSize;
+            // index all 128 bits directly and return false for lane >= 128.
             auto mask = _emit_value(inst->operand(0));
             auto lane = _emit_value(inst->operand(1));
-            id = _builder.createOp(
-                spv::Op::OpGroupNonUniformBallotBitExtract,
-                _convert_type(inst->type(), Usage::READ),
-                {subgroup_scope, mask, lane});
+            auto uint_type = _builder.makeUintType(32u);
+            auto bool_type = _builder.makeBoolType();
+            auto w0 = _builder.createCompositeExtract(mask, uint_type, 0u);
+            auto w1 = _builder.createCompositeExtract(mask, uint_type, 1u);
+            auto w2 = _builder.createCompositeExtract(mask, uint_type, 2u);
+            auto w3 = _builder.createCompositeExtract(mask, uint_type, 3u);
+            auto word_idx = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, uint_type, lane,
+                _builder.makeUintConstant(5u));
+            auto is_w0 = _builder.createBinOp(
+                spv::Op::OpIEqual, bool_type, word_idx, _builder.makeUintConstant(0u));
+            auto is_w1 = _builder.createBinOp(
+                spv::Op::OpIEqual, bool_type, word_idx, _builder.makeUintConstant(1u));
+            auto is_w2 = _builder.createBinOp(
+                spv::Op::OpIEqual, bool_type, word_idx, _builder.makeUintConstant(2u));
+            auto word = _builder.createTriOp(spv::Op::OpSelect, uint_type, is_w2, w2, w3);
+            word = _builder.createTriOp(spv::Op::OpSelect, uint_type, is_w1, w1, word);
+            word = _builder.createTriOp(spv::Op::OpSelect, uint_type, is_w0, w0, word);
+            auto bit_idx = _builder.createBinOp(
+                spv::Op::OpBitwiseAnd, uint_type, lane, _builder.makeUintConstant(31u));
+            auto shifted = _builder.createBinOp(
+                spv::Op::OpShiftRightLogical, uint_type, word, bit_idx);
+            auto bit = _builder.createBinOp(
+                spv::Op::OpBitwiseAnd, uint_type, shifted, _builder.makeUintConstant(1u));
+            auto nonzero = _builder.createBinOp(
+                spv::Op::OpINotEqual, bool_type, bit, _builder.makeUintConstant(0u));
+            auto in_range = _builder.createBinOp(
+                spv::Op::OpULessThan, bool_type, lane, _builder.makeUintConstant(128u));
+            id = _builder.createBinOp(spv::Op::OpLogicalAnd, bool_type, in_range, nonzero);
             break;
         }
         case xir::ThreadGroupOp::WARP_INVERSE_BALLOT: {
@@ -8541,16 +8594,36 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
         }
         case xir::ThreadGroupOp::SYNCHRONIZE_SUBGROUP: {
             enable_subgroup_basic();
+            auto is_writable = [](Usage usage) noexcept {
+                return usage == Usage::WRITE || usage == Usage::READ_WRITE;
+            };
+            auto has_writable_image = std::ranges::any_of(
+                _kernel_resource_bindings,
+                [&](const KernelResourceBinding &binding) noexcept {
+                    return binding.type_tag == Type::Tag::TEXTURE &&
+                           is_writable(binding.usage);
+                });
+            if (!has_writable_image) {
+                has_writable_image = std::ranges::any_of(
+                    _properties, [](const Property &property) noexcept {
+                        return property.type ==
+                               ShaderVariableType::UAVTextureHeap;
+                    });
+            }
             // VUID-StandaloneSpirv-MemorySemantics-10870: non-relaxed barrier
             // semantics in Vulkan must include at least one Vulkan-supported
             // storage-class bit (UniformMemory/WorkgroupMemory/ImageMemory/
             // OutputMemory), not just SubgroupMemory.
+            auto semantics = spv::MemorySemanticsMask::AcquireRelease |
+                             spv::MemorySemanticsMask::SubgroupMemory |
+                             spv::MemorySemanticsMask::UniformMemory |
+                             spv::MemorySemanticsMask::WorkgroupMemory;
+            if (has_writable_image) {
+                semantics = semantics |
+                            spv::MemorySemanticsMask::ImageMemory;
+            }
             _builder.createControlBarrier(
-                spv::Scope::Subgroup, spv::Scope::Subgroup,
-                spv::MemorySemanticsMask::AcquireRelease |
-                    spv::MemorySemanticsMask::SubgroupMemory |
-                    spv::MemorySemanticsMask::UniformMemory |
-                    spv::MemorySemanticsMask::WorkgroupMemory);
+                spv::Scope::Subgroup, spv::Scope::Subgroup, semantics);
             break;
         }
         case xir::ThreadGroupOp::WARP_MATCH_ANY: {
@@ -8578,10 +8651,13 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                 break;
             }
             enable_subgroup_ballot();
+            enable_subgroup_shuffle();
             auto bool_type = _builder.makeBoolType();
             auto uint_type = _builder.makeUintType(32u);
             auto ballot_type = _builder.makeVectorType(uint_type, 4u);
             auto size = _load_builtin(spv::BuiltIn::SubgroupSize, uint_type);
+            auto lid = _load_builtin(
+                spv::BuiltIn::SubgroupLocalInvocationId, uint_type);
             auto true_value = _builder.makeBoolConstant(true);
             auto active_mask = _builder.createOp(
                 spv::Op::OpGroupNonUniformBallot, ballot_type,
@@ -8622,14 +8698,36 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
             _builder.createConditionalBranch(in_range, body, merge);
 
             _set_current_tail(body);
+            auto active = _builder.createOp(
+                spv::Op::OpGroupNonUniformBallotBitExtract, bool_type,
+                std::vector<spv::Id>{subgroup_scope, active_mask, index});
+            auto read_lane = _builder.createTriOp(
+                spv::Op::OpSelect, uint_type, active, index, lid);
             auto broadcast = _builder.createOp(
-                spv::Op::OpGroupNonUniformBroadcast, op_spv_type,
-                std::vector<spv::Id>{subgroup_scope, value, index});
+                spv::Op::OpGroupNonUniformShuffle, op_spv_type,
+                std::vector<spv::Id>{subgroup_scope, value, read_lane});
             auto scalar_compare = [&](spv::Id a, spv::Id b,
                                       const Type *elem) noexcept -> spv::Id {
                 if (elem->is_bool()) {
                     return _builder.createBinOp(
                         spv::Op::OpLogicalEqual, bool_type, a, b);
+                }
+                if (elem->is_float16()) {
+                    // Pack into vec2<f16> and bitcast to uint32 so raw-bit
+                    // comparison works without requiring Int16 capability.
+                    auto f16_type = _convert_type(elem, Usage::READ);
+                    auto f16_vec2 = _builder.makeVectorType(f16_type, 2u);
+                    auto zero_f16 = _builder.makeNullConstant(f16_type);
+                    auto a_pair = _builder.createCompositeConstruct(
+                        f16_vec2, {a, zero_f16});
+                    auto b_pair = _builder.createCompositeConstruct(
+                        f16_vec2, {b, zero_f16});
+                    auto a_bits = _builder.createUnaryOp(
+                        spv::Op::OpBitcast, uint_type, a_pair);
+                    auto b_bits = _builder.createUnaryOp(
+                        spv::Op::OpBitcast, uint_type, b_pair);
+                    return _builder.createBinOp(
+                        spv::Op::OpIEqual, bool_type, a_bits, b_bits);
                 }
                 if (elem->is_float32() || elem->is_float64()) {
                     // Match operations compare the raw representation so that
@@ -8668,9 +8766,6 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
             } else {
                 equal = scalar_compare(value, broadcast, op_value_type);
             }
-            auto active = _builder.createOp(
-                spv::Op::OpGroupNonUniformBallotBitExtract, bool_type,
-                std::vector<spv::Id>{subgroup_scope, active_mask, index});
             auto take = _builder.createBinOp(
                 spv::Op::OpLogicalAnd, bool_type, active, equal);
             auto eq_ballot = _builder.createOp(
@@ -8740,10 +8835,50 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                 return _builder.createBinOp(
                     bin_op, compute_spv_type, a, b);
             };
+            enable_subgroup_ballot();
+            auto bool_type = _builder.makeBoolType();
+            auto uint_type = _builder.makeUintType(32u);
+            auto ballot_type = _builder.makeVectorType(uint_type, 4u);
+            auto lid = _load_builtin(
+                spv::BuiltIn::SubgroupLocalInvocationId, uint_type);
+            auto self_in_mask = _builder.createOp(
+                spv::Op::OpGroupNonUniformBallotBitExtract, bool_type,
+                std::vector<spv::Id>{subgroup_scope, mask, lid});
+            spv::Id identity = spv::NoResult;
+            switch (op) {
+                case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
+                    identity = _builder.makeNullConstant(compute_spv_type);
+                    break;
+                case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT: {
+                    spv::Id scalar_identity = is_float ?
+                                                  _builder.makeFpConstant(
+                                                      compute_scalar_spv,
+                                                      1.0) :
+                                                  make_scalar_int_constant(
+                                                      compute_scalar_spv,
+                                                      1u);
+                    identity = make_splat_constant(
+                        compute_spv_type, scalar_identity);
+                    break;
+                }
+                case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
+                    identity = _builder.createUnaryOp(
+                        spv::Op::OpNot, compute_spv_type,
+                        _builder.makeNullConstant(compute_spv_type));
+                    break;
+                default:
+                    identity = _builder.makeNullConstant(compute_spv_type);
+                    break;
+            }
             spv::Id result = spv::NoResult;
             if (_target_features.shader_subgroup_partitioned) {
                 enable_subgroup_arithmetic();
                 enable_subgroup_partitioned();
+                auto lane_mask_eq = _load_builtin(
+                    spv::BuiltIn::SubgroupEqMask, ballot_type);
+                auto safe_mask = _builder.createTriOp(
+                    spv::Op::OpSelect, ballot_type, self_in_mask, mask,
+                    lane_mask_eq);
                 spv::Op group_op_native = spv::Op::OpNop;
                 switch (op) {
                     case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
@@ -8769,52 +8904,24 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                             spv::Op::OpGroupNonUniformBitwiseXor;
                         break;
                 }
-                result = _builder.createOp(
+                auto raw_res = _builder.createOp(
                     group_op_native, compute_spv_type,
                     std::vector<spv::IdImmediate>{
                         {true, subgroup_scope},
                         {false, group_op_partitioned_exclusive_scan},
                         {true, value},
-                        {true, mask}});
+                        {true, safe_mask}});
+                result = _builder.createTriOp(
+                    spv::Op::OpSelect, compute_spv_type, self_in_mask, raw_res,
+                    identity);
             } else {
-                enable_subgroup_ballot();
-                auto bool_type = _builder.makeBoolType();
-                auto uint_type = _builder.makeUintType(32u);
-                auto ballot_type = _builder.makeVectorType(uint_type, 4u);
+                enable_subgroup_shuffle();
                 auto size =
                     _load_builtin(spv::BuiltIn::SubgroupSize, uint_type);
-                auto lid = _load_builtin(
-                    spv::BuiltIn::SubgroupLocalInvocationId, uint_type);
                 auto true_value = _builder.makeBoolConstant(true);
                 auto active_mask = _builder.createOp(
                     spv::Op::OpGroupNonUniformBallot, ballot_type,
                     {subgroup_scope, true_value});
-                spv::Id identity = spv::NoResult;
-                switch (op) {
-                    case xir::ThreadGroupOp::WARP_MULTI_PREFIX_SUM:
-                        identity = _builder.makeNullConstant(compute_spv_type);
-                        break;
-                    case xir::ThreadGroupOp::WARP_MULTI_PREFIX_PRODUCT: {
-                        spv::Id scalar_identity = is_float ?
-                                                      _builder.makeFpConstant(
-                                                          compute_scalar_spv,
-                                                          1.0) :
-                                                      make_scalar_int_constant(
-                                                          compute_scalar_spv,
-                                                          1u);
-                        identity = make_splat_constant(
-                            compute_spv_type, scalar_identity);
-                        break;
-                    }
-                    case xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND:
-                        identity = _builder.createUnaryOp(
-                            spv::Op::OpNot, compute_spv_type,
-                            _builder.makeNullConstant(compute_spv_type));
-                        break;
-                    default:
-                        identity = _builder.makeNullConstant(compute_spv_type);
-                        break;
-                }
                 auto *preheader = _builder.getBuildPoint();
                 LUISA_ASSERT(
                     preheader != nullptr && !preheader->isTerminated(),
@@ -8852,9 +8959,6 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                 _builder.createConditionalBranch(in_range, body, merge);
 
                 _set_current_tail(body);
-                auto broadcast = _builder.createOp(
-                    spv::Op::OpGroupNonUniformBroadcast, compute_spv_type,
-                    std::vector<spv::Id>{subgroup_scope, value, index});
                 auto active = _builder.createOp(
                     spv::Op::OpGroupNonUniformBallotBitExtract, bool_type,
                     std::vector<spv::Id>{subgroup_scope, active_mask, index});
@@ -8865,8 +8969,15 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                     spv::Op::OpULessThan, bool_type, index, lid);
                 auto take_mask = _builder.createBinOp(
                     spv::Op::OpLogicalAnd, bool_type, active, in_mask);
-                auto take = _builder.createBinOp(
+                auto take_before = _builder.createBinOp(
                     spv::Op::OpLogicalAnd, bool_type, take_mask, before);
+                auto take = _builder.createBinOp(
+                    spv::Op::OpLogicalAnd, bool_type, take_before, self_in_mask);
+                auto read_lane = _builder.createTriOp(
+                    spv::Op::OpSelect, uint_type, take, index, lid);
+                auto broadcast = _builder.createOp(
+                    spv::Op::OpGroupNonUniformShuffle, compute_spv_type,
+                    std::vector<spv::Id>{subgroup_scope, value, read_lane});
                 auto combined = combine(acc_phi, broadcast);
                 auto next_acc = _builder.createTriOp(
                     spv::Op::OpSelect, compute_spv_type, take, combined,
@@ -8996,16 +9107,73 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                     compute_spv_type, _glsl450, glsl_builtin, {a, b});
             };
             spv::Id result = spv::NoResult;
-            if (_target_features.subgroup_clustered) {
+            if (cluster_size == 1u) {
+                result = value;
+            } else if (_target_features.subgroup_clustered) {
                 enable_subgroup_arithmetic();
-                enable_subgroup_clustered();
-                result = _builder.createOp(
-                    group_op_native, compute_spv_type,
-                    std::vector<spv::IdImmediate>{
-                        {true, subgroup_scope},
-                        {false, group_op_clustered_reduce},
-                        {true, value},
-                        {true, _builder.makeUintConstant(cluster_size)}});
+                if (cluster_size >= 128u) {
+                    result = _builder.createOp(
+                        group_op_native, compute_spv_type,
+                        std::vector<spv::IdImmediate>{
+                            {true, subgroup_scope},
+                            {false, group_op_reduce},
+                            {true, value}});
+                } else {
+                    enable_subgroup_clustered();
+                    // SPIR-V ClusteredReduce requires ClusterSize <= SubgroupSize.
+                    // Dynamically fall back to full-subgroup Reduce when the
+                    // requested cluster exceeds the runtime SubgroupSize.
+                    auto bool_type = _builder.makeBoolType();
+                    auto uint_type = _builder.makeUintType(32u);
+                    auto size = _load_builtin(
+                        spv::BuiltIn::SubgroupSize, uint_type);
+                    auto use_clustered = _builder.createBinOp(
+                        spv::Op::OpULessThan, bool_type,
+                        _builder.makeUintConstant(cluster_size), size);
+                    auto *clustered_block = _create_physical_block();
+                    auto *full_block = _create_physical_block();
+                    auto *merge = _create_physical_block();
+                    auto selection_merge = luisa::make_unique<spv::Instruction>(
+                        spv::Op::OpSelectionMerge);
+                    selection_merge->reserveOperands(2u);
+                    selection_merge->addIdOperand(merge->getId());
+                    selection_merge->addImmediateOperand(
+                        spv::SelectionControlMask::MaskNone);
+                    _builder.getBuildPoint()->addInstruction(
+                        to_std_unique_ptr(std::move(selection_merge)));
+                    _builder.createConditionalBranch(
+                        use_clustered, clustered_block, full_block);
+                    _set_current_tail(clustered_block);
+                    auto clustered_res = _builder.createOp(
+                        group_op_native, compute_spv_type,
+                        std::vector<spv::IdImmediate>{
+                            {true, subgroup_scope},
+                            {false, group_op_clustered_reduce},
+                            {true, value},
+                            {true, _builder.makeUintConstant(cluster_size)}});
+                    _builder.createBranch(false, merge);
+                    _set_current_tail(full_block);
+                    auto full_res = _builder.createOp(
+                        group_op_native, compute_spv_type,
+                        std::vector<spv::IdImmediate>{
+                            {true, subgroup_scope},
+                            {false, group_op_reduce},
+                            {true, value}});
+                    _builder.createBranch(false, merge);
+                    _set_current_tail(merge);
+                    auto phi_uptr = luisa::make_unique<spv::Instruction>(
+                        _builder.getUniqueId(), compute_spv_type,
+                        spv::Op::OpPhi);
+                    auto *phi_inst = phi_uptr.get();
+                    phi_inst->reserveOperands(4u);
+                    phi_inst->addIdOperand(clustered_res);
+                    phi_inst->addIdOperand(clustered_block->getId());
+                    phi_inst->addIdOperand(full_res);
+                    phi_inst->addIdOperand(full_block->getId());
+                    result = phi_inst->getResultId();
+                    merge->addInstruction(
+                        to_std_unique_ptr(std::move(phi_uptr)));
+                }
             } else {
                 // Portable fallback: fold every active lane in the aligned
                 // cluster from the original value using a structured subgroup
@@ -9110,13 +9278,17 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
             auto lane_in_quad = _emit_value(inst->operand(1));
             if (_target_features.subgroup_quad) {
                 enable_subgroup_quad();
+                auto uint_type = _builder.makeUintType(32u);
+                auto masked_lane = _builder.createBinOp(
+                    spv::Op::OpBitwiseAnd, uint_type, lane_in_quad,
+                    _builder.makeUintConstant(3u));
                 id = emit_shaped_value(
                     emit_shaped_value, value_type, val,
                     [&](spv::Id leaf, const Type *leaf_type) noexcept {
                         return emit_bitshuffle_leaf(
                             leaf, leaf_type,
                             spv::Op::OpGroupNonUniformQuadBroadcast,
-                            {lane_in_quad});
+                            {masked_lane});
                     });
             } else {
                 enable_subgroup_shuffle();
@@ -9257,20 +9429,30 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
             auto use_native =
                 _target_features.subgroup_rotate &&
                 (!has_cluster ||
+                 cluster_size >= 128u ||
                  _target_features.subgroup_rotate_clustered);
             spv::Id src = spv::NoResult;
             if (use_native) {
-                enable_subgroup_rotate(has_cluster);
+                enable_subgroup_rotate(has_cluster && cluster_size < 128u);
             } else {
                 enable_subgroup_shuffle();
+                auto bool_type = _builder.makeBoolType();
                 auto uint_type = _builder.makeUintType(32u);
                 auto lid = _load_builtin(
                     spv::BuiltIn::SubgroupLocalInvocationId, uint_type);
+                auto size = _load_builtin(
+                    spv::BuiltIn::SubgroupSize, uint_type);
                 if (has_cluster) {
-                    auto cluster_mask =
-                        _builder.makeUintConstant(cluster_size - 1u);
-                    auto inverse_mask =
-                        _builder.makeUintConstant(~(cluster_size - 1u));
+                    auto cluster_const = _builder.makeUintConstant(cluster_size);
+                    auto fits = _builder.createBinOp(
+                        spv::Op::OpULessThan, bool_type, cluster_const, size);
+                    auto effective_cluster = _builder.createTriOp(
+                        spv::Op::OpSelect, uint_type, fits, cluster_const, size);
+                    auto cluster_mask = _builder.createBinOp(
+                        spv::Op::OpISub, uint_type, effective_cluster,
+                        _builder.makeUintConstant(1u));
+                    auto inverse_mask = _builder.createUnaryOp(
+                        spv::Op::OpNot, uint_type, cluster_mask);
                     auto base = _builder.createBinOp(
                         spv::Op::OpBitwiseAnd, uint_type, lid, inverse_mask);
                     auto local = _builder.createBinOp(
@@ -9283,31 +9465,81 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                     src = _builder.createBinOp(
                         spv::Op::OpBitwiseOr, uint_type, base, rotated_lane);
                 } else {
-                    auto size = _load_builtin(
-                        spv::BuiltIn::SubgroupSize, uint_type);
                     auto sum = _builder.createBinOp(
                         spv::Op::OpIAdd, uint_type, lid, delta);
                     src = _builder.createBinOp(
                         spv::Op::OpUMod, uint_type, sum, size);
                 }
             }
-            auto cluster_id = has_cluster ?
+            auto cluster_id = (has_cluster && cluster_size < 128u) ?
                                   _builder.makeUintConstant(cluster_size) :
                                   spv::NoResult;
-            id = emit_shaped_value(
-                emit_shaped_value, value_type, val,
-                [&](spv::Id leaf, const Type *leaf_type) noexcept {
-                    if (use_native) {
-                        std::vector<spv::Id> extra{delta};
-                        if (has_cluster) { extra.emplace_back(cluster_id); }
+            if (use_native && has_cluster && cluster_size < 128u) {
+                auto bool_type = _builder.makeBoolType();
+                auto uint_type = _builder.makeUintType(32u);
+                auto size = _load_builtin(
+                    spv::BuiltIn::SubgroupSize, uint_type);
+                auto use_clustered = _builder.createBinOp(
+                    spv::Op::OpULessThan, bool_type, cluster_id, size);
+                auto *clustered_block = _create_physical_block();
+                auto *full_block = _create_physical_block();
+                auto *merge = _create_physical_block();
+                auto selection_merge = luisa::make_unique<spv::Instruction>(
+                    spv::Op::OpSelectionMerge);
+                selection_merge->reserveOperands(2u);
+                selection_merge->addIdOperand(merge->getId());
+                selection_merge->addImmediateOperand(
+                    spv::SelectionControlMask::MaskNone);
+                _builder.getBuildPoint()->addInstruction(
+                    to_std_unique_ptr(std::move(selection_merge)));
+                _builder.createConditionalBranch(
+                    use_clustered, clustered_block, full_block);
+                _set_current_tail(clustered_block);
+                auto clustered_res = emit_shaped_value(
+                    emit_shaped_value, value_type, val,
+                    [&](spv::Id leaf, const Type *leaf_type) noexcept {
                         return emit_bitshuffle_leaf(
                             leaf, leaf_type,
-                            spv::Op::OpGroupNonUniformRotateKHR, extra);
-                    }
-                    return emit_bitshuffle_leaf(
-                        leaf, leaf_type,
-                        spv::Op::OpGroupNonUniformShuffle, {src});
-                });
+                            spv::Op::OpGroupNonUniformRotateKHR,
+                            {delta, cluster_id});
+                    });
+                _builder.createBranch(false, merge);
+                _set_current_tail(full_block);
+                auto full_res = emit_shaped_value(
+                    emit_shaped_value, value_type, val,
+                    [&](spv::Id leaf, const Type *leaf_type) noexcept {
+                        return emit_bitshuffle_leaf(
+                            leaf, leaf_type,
+                            spv::Op::OpGroupNonUniformRotateKHR, {delta});
+                    });
+                _builder.createBranch(false, merge);
+                _set_current_tail(merge);
+                auto out_spv_type = _convert_type(value_type, Usage::READ);
+                auto phi_uptr = luisa::make_unique<spv::Instruction>(
+                    _builder.getUniqueId(), out_spv_type, spv::Op::OpPhi);
+                auto *phi_inst = phi_uptr.get();
+                phi_inst->reserveOperands(4u);
+                phi_inst->addIdOperand(clustered_res);
+                phi_inst->addIdOperand(clustered_block->getId());
+                phi_inst->addIdOperand(full_res);
+                phi_inst->addIdOperand(full_block->getId());
+                id = phi_inst->getResultId();
+                merge->addInstruction(
+                    to_std_unique_ptr(std::move(phi_uptr)));
+            } else {
+                id = emit_shaped_value(
+                    emit_shaped_value, value_type, val,
+                    [&](spv::Id leaf, const Type *leaf_type) noexcept {
+                        if (use_native) {
+                            return emit_bitshuffle_leaf(
+                                leaf, leaf_type,
+                                spv::Op::OpGroupNonUniformRotateKHR, {delta});
+                        }
+                        return emit_bitshuffle_leaf(
+                            leaf, leaf_type,
+                            spv::Op::OpGroupNonUniformShuffle, {src});
+                    });
+            }
             break;
         }
         case xir::ThreadGroupOp::SHADER_EXECUTION_REORDER:

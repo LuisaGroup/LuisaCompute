@@ -2428,6 +2428,410 @@ void test_set_warp_size_hint(Device &device, const WarpConfig &cfg) {
     expect(mismatches == 0u) << test_name;
 }
 
+void test_ballot_helpers_128bit(Device &device, const WarpConfig &cfg) {
+    constexpr auto test_name = "ballot_helpers_128bit";
+    constexpr uint32_t field_count = 10u;
+    auto masks_buf = device.create_buffer<uint4>(5u);
+    luisa::vector<uint4> host_masks = {
+        make_uint4(0u, 0u, 0u, 0u),
+        make_uint4(0x00000104u, 0u, 0u, 0u),
+        make_uint4(0u, 0x00000008u, 0u, 0u),      // bit 35
+        make_uint4(0u, 0x00000001u, 0x80000000u, 0u), // bit 95
+        make_uint4(0x1u, 0u, 0u, 0x00000004u),    // bit 98
+    };
+    auto output = device.create_buffer<uint>(cfg.block_threads * field_count);
+    luisa::vector<uint> host(output.size(), sentinel_u32);
+    auto stream = device.create_stream();
+    copy_sentinel_u32(stream, output, host);
+
+    Kernel1D kernel = [cfg](BufferUInt4 masks, BufferUInt out) noexcept {
+        set_block_size(cfg.block_threads, 1u, 1u);
+        auto tid = thread_x();
+        auto m0 = masks.read(0u);
+        auto m1 = masks.read(1u);
+        auto m2 = masks.read(2u);
+        auto m3 = masks.read(3u);
+        auto m4 = masks.read(4u);
+        out.write(tid * 10u + 0u, warp_ballot_find_msb(m0));
+        out.write(tid * 10u + 1u, warp_ballot_find_msb(m1));
+        out.write(tid * 10u + 2u, warp_ballot_find_msb(m2));
+        out.write(tid * 10u + 3u, warp_ballot_find_msb(m3));
+        out.write(tid * 10u + 4u, warp_ballot_find_msb(m4));
+        out.write(tid * 10u + 5u, ite(warp_ballot_bit_extract(m2, 35u), 1u, 0u));
+        out.write(tid * 10u + 6u, ite(warp_ballot_bit_extract(m3, 95u), 1u, 0u));
+        out.write(tid * 10u + 7u, ite(warp_ballot_bit_extract(m4, 98u), 1u, 0u));
+        out.write(tid * 10u + 8u, ite(warp_ballot_bit_extract(m4, 97u), 1u, 0u));
+        out.write(tid * 10u + 9u, ite(warp_ballot_bit_extract(m4, 128u), 1u, 0u));
+    };
+    auto shader = device.compile(kernel);
+    stream << masks_buf.copy_from(luisa::span{host_masks})
+           << shader(masks_buf, output).dispatch(cfg.block_threads)
+           << output.copy_to(luisa::span{host})
+           << synchronize();
+
+    uint32_t mismatches = 0u;
+    for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+        check_u32_eq(host[tid * field_count + 0u], 0u, tid, "find_msb(0)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 1u], 8u, tid, "find_msb(word0)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 2u], 35u, tid, "find_msb(word1)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 3u], 95u, tid, "find_msb(word2)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 4u], 98u, tid, "find_msb(word3)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 5u], 1u, tid, "extract(35)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 6u], 1u, tid, "extract(95)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 7u], 1u, tid, "extract(98)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 8u], 0u, tid, "extract(97)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 9u], 0u, tid, "extract(128 OOB)", test_name, mismatches);
+    }
+    expect(mismatches == 0u) << test_name;
+}
+
+void test_warp_match_any_raw_bits(Device &device, const SubgroupCapabilities &caps,
+                                  const WarpConfig &cfg) {
+    constexpr auto test_name = "warp_match_any_raw_bits";
+    auto input_f32 = device.create_buffer<uint>(cfg.block_threads);
+    luisa::vector<uint> host_in(cfg.block_threads);
+    for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+        auto lane = tid % cfg.warp_size;
+        // 0: +0.0f, 1: -0.0f, 2: canonical qNaN, 3: 1.0f
+        uint bucket = lane & 3u;
+        host_in[tid] = bucket == 0u ? 0x00000000u :
+                       (bucket == 1u ? 0x80000000u :
+                        (bucket == 2u ? 0x7fc00000u : 0x3f800000u));
+    }
+    auto output = device.create_buffer<uint4>(cfg.block_threads * 2u);
+    luisa::vector<uint4> host_out(output.size(), make_uint4(sentinel_u32));
+    auto stream = device.create_stream();
+    Kernel1D kernel = [cfg](BufferUInt in_bits, BufferUInt4 out) noexcept {
+        set_block_size(cfg.block_threads, 1u, 1u);
+        auto tid = thread_x();
+        auto f = as<float>(in_bits.read(tid));
+        out.write(tid * 2u + 0u, warp_match_any(f));
+        auto sparse = def(make_uint4(0u));
+        $if ((warp_lane_id() % 3u) != 0u) {
+            sparse = warp_match_any(f);
+        };
+        out.write(tid * 2u + 1u, sparse);
+    };
+    auto shader = device.compile(kernel);
+    stream << input_f32.copy_from(luisa::span{host_in})
+           << shader(input_f32, output).dispatch(cfg.block_threads)
+           << output.copy_to(luisa::span{host_out})
+           << synchronize();
+
+    uint32_t mismatches = 0u;
+    for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+        auto lane = tid % cfg.warp_size;
+        auto bucket = lane & 3u;
+        std::array<uint32_t, 4u> exp_dense{};
+        std::array<uint32_t, 4u> exp_sparse{};
+        for (auto j = 0u; j < cfg.warp_size; ++j) {
+            if ((j & 3u) == bucket) {
+                exp_dense[j >> 5u] |= (1u << (j & 31u));
+                if ((lane % 3u) != 0u && (j % 3u) != 0u) {
+                    exp_sparse[j >> 5u] |= (1u << (j & 31u));
+                }
+            }
+        }
+        auto got_d = host_out[tid * 2u + 0u];
+        auto got_s = host_out[tid * 2u + 1u];
+        for (auto w = 0u; w < 4u; ++w) {
+            check_u32_eq(got_d[w], exp_dense[w], tid, "f32 dense raw-bit match", test_name, mismatches);
+            check_u32_eq(got_s[w], exp_sparse[w], tid, "f32 sparse raw-bit match", test_name, mismatches);
+        }
+    }
+    expect(mismatches == 0u) << test_name;
+
+    if (has_subgroup_feature(caps.features, SubgroupFeatureFlags::ExtendedTypesFloat16)) {
+        auto in_f16 = device.create_buffer<ushort>(cfg.block_threads);
+        luisa::vector<ushort> host_h(cfg.block_threads);
+        for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+            auto bucket = (tid % cfg.warp_size) & 3u;
+            host_h[tid] = static_cast<ushort>(
+                bucket == 0u ? 0x0000u :
+                (bucket == 1u ? 0x8000u :
+                 (bucket == 2u ? 0x7e00u : 0x3c00u)));
+        }
+        auto out_h = device.create_buffer<uint4>(cfg.block_threads);
+        luisa::vector<uint4> host_out_h(out_h.size(), make_uint4(sentinel_u32));
+        Kernel1D k_half = [cfg](BufferUShort in_bits, BufferUInt4 out) noexcept {
+            set_block_size(cfg.block_threads, 1u, 1u);
+            auto tid = thread_x();
+            auto h = as<half>(in_bits.read(tid));
+            out.write(tid, warp_match_any(h));
+        };
+        auto sh_half = device.compile(k_half);
+        stream << in_f16.copy_from(luisa::span{host_h})
+               << sh_half(in_f16, out_h).dispatch(cfg.block_threads)
+               << out_h.copy_to(luisa::span{host_out_h})
+               << synchronize();
+        uint32_t h_mismatches = 0u;
+        for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+            auto bucket = (tid % cfg.warp_size) & 3u;
+            std::array<uint32_t, 4u> exp{};
+            for (auto j = 0u; j < cfg.warp_size; ++j) {
+                if ((j & 3u) == bucket) {
+                    exp[j >> 5u] |= (1u << (j & 31u));
+                }
+            }
+            for (auto w = 0u; w < 4u; ++w) {
+                check_u32_eq(host_out_h[tid][w], exp[w], tid, "f16 raw-bit match", test_name, h_mismatches);
+            }
+        }
+        expect(h_mismatches == 0u) << "warp_match_any_raw_bits_half";
+    }
+}
+
+void test_warp_multi_prefix_caller_absent(Device &device, const WarpConfig &cfg) {
+    constexpr auto test_name = "warp_multi_prefix_caller_absent";
+    constexpr uint32_t field_count = 6u;
+    auto output = device.create_buffer<uint>(cfg.block_threads * field_count);
+    luisa::vector<uint> host(output.size(), sentinel_u32);
+    auto stream = device.create_stream();
+    copy_sentinel_u32(stream, output, host);
+
+    Kernel1D kernel = [cfg](BufferUInt out) noexcept {
+        set_block_size(cfg.block_threads, 1u, 1u);
+        auto tid = thread_x();
+        auto lane = warp_lane_id();
+        auto even_mask = warp_active_bit_mask((lane & 1u) == 0u);
+        // Every lane passes even_mask: odd lanes are NOT in mask and must get identity.
+        auto v = lane + 1u;
+        auto m_sum = warp_multi_prefix_sum(v, even_mask);
+        auto m_prod = warp_multi_prefix_product(ite(lane < 6u, 2u, 1u), even_mask);
+        auto m_and = warp_multi_prefix_bit_and(v, even_mask);
+        auto m_or = warp_multi_prefix_bit_or(v, even_mask);
+        auto m_xor = warp_multi_prefix_bit_xor(v, even_mask);
+        // Empty mask: every lane is absent and must get identity (0 for sum).
+        auto empty_sum = warp_multi_prefix_sum(v, make_uint4(0u));
+        out.write(tid * 6u + 0u, m_sum);
+        out.write(tid * 6u + 1u, m_prod);
+        out.write(tid * 6u + 2u, m_and);
+        out.write(tid * 6u + 3u, m_or);
+        out.write(tid * 6u + 4u, m_xor);
+        out.write(tid * 6u + 5u, empty_sum);
+    };
+    auto shader = device.compile(kernel);
+    stream << shader(output).dispatch(cfg.block_threads)
+           << output.copy_to(luisa::span{host})
+           << synchronize();
+
+    uint32_t mismatches = 0u;
+    for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+        auto lane = tid % cfg.warp_size;
+        uint32_t exp_sum = 0u;
+        uint32_t exp_prod = 1u;
+        uint32_t exp_and = ~0u;
+        uint32_t exp_or = 0u;
+        uint32_t exp_xor = 0u;
+        if ((lane & 1u) == 0u) {
+            for (auto j = 0u; j < lane; j += 2u) {
+                auto vj = j + 1u;
+                exp_sum += vj;
+                exp_prod *= (j < 6u ? 2u : 1u);
+                exp_and &= vj;
+                exp_or |= vj;
+                exp_xor ^= vj;
+            }
+        }
+        check_u32_eq(host[tid * field_count + 0u], exp_sum, tid, "caller_absent sum", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 1u], exp_prod, tid, "caller_absent product", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 2u], exp_and, tid, "caller_absent bit_and", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 3u], exp_or, tid, "caller_absent bit_or", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 4u], exp_xor, tid, "caller_absent bit_xor", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 5u], 0u, tid, "empty_mask sum", test_name, mismatches);
+    }
+    expect(mismatches == 0u) << test_name;
+}
+
+void test_cluster_exceeds_warp_and_quad_masking(Device &device, const WarpConfig &cfg) {
+    constexpr auto test_name = "cluster_exceeds_warp_and_quad_masking";
+    constexpr uint32_t field_count = 8u;
+    auto output = device.create_buffer<uint>(cfg.block_threads * field_count);
+    luisa::vector<uint> host(output.size(), sentinel_u32);
+    auto stream = device.create_stream();
+    copy_sentinel_u32(stream, output, host);
+
+    Kernel1D kernel = [cfg](BufferUInt out) noexcept {
+        set_block_size(cfg.block_threads, 1u, 1u);
+        auto tid = thread_x();
+        auto lane = warp_lane_id();
+        auto v = lane + 1u;
+        out.write(tid * 8u + 0u, warp_clustered_sum(v, 64u));
+        out.write(tid * 8u + 1u, warp_clustered_sum(v, 128u));
+        out.write(tid * 8u + 2u, warp_clustered_max(v, 64u));
+        out.write(tid * 8u + 3u, warp_rotate(v, 3u, 64u));
+        out.write(tid * 8u + 4u, warp_rotate(v, 5u, 128u));
+        out.write(tid * 8u + 5u, warp_rotate(v, 35u, 0u));
+        out.write(tid * 8u + 6u, quad_read_lane_at(v, 4u));
+        out.write(tid * 8u + 7u, quad_read_lane_at(v, 7u));
+    };
+    auto shader = device.compile(kernel);
+    stream << shader(output).dispatch(cfg.block_threads)
+           << output.copy_to(luisa::span{host})
+           << synchronize();
+
+    uint32_t mismatches = 0u;
+    for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+        auto lane = tid % cfg.warp_size;
+        auto eff64 = std::min<uint32_t>(64u, cfg.warp_size);
+        auto eff128 = std::min<uint32_t>(128u, cfg.warp_size);
+        auto base64 = lane & ~(eff64 - 1u);
+        auto base128 = lane & ~(eff128 - 1u);
+        uint32_t sum64 = 0u;
+        for (auto j = 0u; j < eff64; ++j) { sum64 += (base64 + j + 1u); }
+        uint32_t sum128 = 0u;
+        for (auto j = 0u; j < eff128; ++j) { sum128 += (base128 + j + 1u); }
+        auto max64 = base64 + eff64;
+        auto rot64 = base64 + ((lane + 3u) & (eff64 - 1u)) + 1u;
+        auto rot128 = base128 + ((lane + 5u) & (eff128 - 1u)) + 1u;
+        auto rot0 = ((lane + 35u) % cfg.warp_size) + 1u;
+        auto qbase = lane & ~3u;
+        check_u32_eq(host[tid * field_count + 0u], sum64, tid, "clustered_sum(64)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 1u], sum128, tid, "clustered_sum(128)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 2u], max64, tid, "clustered_max(64)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 3u], rot64, tid, "rotate(3, 64)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 4u], rot128, tid, "rotate(5, 128)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 5u], rot0, tid, "rotate(35, 0)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 6u], qbase + 0u + 1u, tid, "quad_read_lane_at(4)", test_name, mismatches);
+        check_u32_eq(host[tid * field_count + 7u], qbase + 3u + 1u, tid, "quad_read_lane_at(7)", test_name, mismatches);
+    }
+    expect(mismatches == 0u) << test_name;
+}
+
+void test_subgroup_config_apis(Device &device, const SubgroupCapabilities &caps, const WarpConfig &cfg) {
+    constexpr auto test_name = "subgroup_config_apis";
+    auto stream = device.create_stream();
+    auto output = device.create_buffer<uint>(cfg.block_threads * 3u);
+    luisa::vector<uint> host(output.size(), sentinel_u32);
+
+    // 1. set_required_warp_size(native)
+    copy_sentinel_u32(stream, output, host);
+    Kernel1D req_kernel = [cfg](BufferUInt out) noexcept {
+        set_block_size(cfg.block_threads, 1u, 1u);
+        set_required_warp_size(static_cast<uint8_t>(cfg.warp_size));
+        auto tid = thread_x();
+        out.write(tid * 3u + 0u, warp_lane_count());
+        out.write(tid * 3u + 1u, warp_lane_id());
+        out.write(tid * 3u + 2u, warp_active_sum(1u));
+    };
+    auto req_shader = device.compile(req_kernel);
+    stream << req_shader(output).dispatch(cfg.block_threads)
+           << output.copy_to(luisa::span{host})
+           << synchronize();
+    uint32_t mismatches = 0u;
+    for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+        check_u32_eq(host[tid * 3u + 0u], cfg.warp_size, tid, "required warp_lane_count", test_name, mismatches);
+        check_u32_eq(host[tid * 3u + 1u], tid % cfg.warp_size, tid, "required warp_lane_id", test_name, mismatches);
+        check_u32_eq(host[tid * 3u + 2u], cfg.warp_size, tid, "required active_sum(1)", test_name, mismatches);
+    }
+    expect(mismatches == 0u) << test_name << " required";
+
+    // 2. set_warp_size_range(min_r, max_r, preferred)
+    auto min_r = static_cast<uint8_t>(cfg.warp_size > 16u ? cfg.warp_size / 2u : cfg.warp_size);
+    auto max_r = static_cast<uint8_t>(cfg.warp_size < 64u ? cfg.warp_size * 2u : cfg.warp_size);
+    if (min_r < max_r) {
+        copy_sentinel_u32(stream, output, host);
+        Kernel1D range_kernel = [cfg, min_r, max_r](BufferUInt out) noexcept {
+            set_block_size(cfg.block_threads, 1u, 1u);
+            set_warp_size_range(min_r, max_r, static_cast<uint8_t>(cfg.warp_size));
+            auto tid = thread_x();
+            out.write(tid * 3u + 0u, warp_lane_count());
+            out.write(tid * 3u + 1u, warp_lane_id());
+            out.write(tid * 3u + 2u, warp_active_sum(1u));
+        };
+        auto range_shader = device.compile(range_kernel);
+        stream << range_shader(output).dispatch(cfg.block_threads)
+               << output.copy_to(luisa::span{host})
+               << synchronize();
+        uint32_t range_mismatches = 0u;
+        auto observed = host[0u];
+        expect(observed >= min_r && observed <= max_r)
+            << "set_warp_size_range observed " << observed << " outside ["
+            << static_cast<uint32_t>(min_r) << ", " << static_cast<uint32_t>(max_r) << "]";
+        for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+            check_u32_eq(host[tid * 3u + 0u], observed, tid, "range warp_lane_count", test_name, range_mismatches);
+            check_u32_eq(host[tid * 3u + 2u], observed, tid, "range active_sum(1)", test_name, range_mismatches);
+        }
+        expect(range_mismatches == 0u) << test_name << " range";
+    }
+
+    // 3. set_require_full_subgroups(true) on backends that support it by default or report FullSubgroups
+    auto backend = device.backend_name();
+    if (has_subgroup_feature(caps.features, SubgroupFeatureFlags::FullSubgroups) ||
+        backend == "cuda" || backend == "dx") {
+        copy_sentinel_u32(stream, output, host);
+        Kernel1D full_kernel = [cfg](BufferUInt out) noexcept {
+            set_block_size(cfg.block_threads, 1u, 1u);
+            set_required_warp_size(static_cast<uint8_t>(cfg.warp_size));
+            set_require_full_subgroups(true);
+            auto tid = thread_x();
+            out.write(tid * 3u + 0u, warp_lane_count());
+            out.write(tid * 3u + 1u, warp_active_count_bits(true));
+            out.write(tid * 3u + 2u, subgroup_count());
+        };
+        auto full_shader = device.compile(full_kernel);
+        stream << full_shader(output).dispatch(cfg.block_threads)
+               << output.copy_to(luisa::span{host})
+               << synchronize();
+        uint32_t full_mismatches = 0u;
+        for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+            check_u32_eq(host[tid * 3u + 0u], cfg.warp_size, tid, "full warp_lane_count", test_name, full_mismatches);
+            check_u32_eq(host[tid * 3u + 1u], cfg.warp_size, tid, "full active_count", test_name, full_mismatches);
+            check_u32_eq(host[tid * 3u + 2u], cfg.subgroups_per_block, tid, "full subgroup_count", test_name, full_mismatches);
+        }
+        expect(full_mismatches == 0u) << test_name << " full_subgroups";
+    }
+}
+
+void test_sync_subgroup_memory_visibility(Device &device, const SubgroupCapabilities &caps, const WarpConfig &cfg) {
+    if (!has_subgroup_feature(caps.features, SubgroupFeatureFlags::SubgroupBarrier)) {
+        LUISA_INFO("[sync_subgroup_memory_visibility] skipped: SubgroupBarrier not reported on '{}'",
+                   device.backend_name());
+        return;
+    }
+    constexpr auto test_name = "sync_subgroup_memory_visibility";
+    auto output = device.create_buffer<uint>(cfg.block_threads * 2u);
+    luisa::vector<uint> host(output.size(), sentinel_u32);
+    auto stream = device.create_stream();
+    copy_sentinel_u32(stream, output, host);
+
+    Kernel1D kernel = [cfg](BufferUInt out) noexcept {
+        set_block_size(cfg.block_threads, 1u, 1u);
+        Shared<uint> scratch{cfg.block_threads};
+        auto tid = thread_x();
+        auto lane = warp_lane_id();
+        auto base = tid - lane;
+        auto w = warp_lane_count();
+        scratch[tid] = tid * 17u + 3u;
+        sync_subgroup();
+        auto neighbor_rot = scratch[base + ((lane + 1u) % w)];
+        sync_subgroup();
+        scratch[tid] = neighbor_rot ^ 0x5a5au;
+        sync_subgroup();
+        auto neighbor_xor = scratch[base + (lane ^ 1u)];
+        out.write(tid * 2u + 0u, neighbor_rot);
+        out.write(tid * 2u + 1u, neighbor_xor);
+    };
+    auto shader = device.compile(kernel);
+    stream << shader(output).dispatch(cfg.block_threads)
+           << output.copy_to(luisa::span{host})
+           << synchronize();
+
+    uint32_t mismatches = 0u;
+    for (auto tid = 0u; tid < cfg.block_threads; ++tid) {
+        auto lane = tid % cfg.warp_size;
+        auto base = tid - lane;
+        auto rot_tid = base + ((lane + 1u) % cfg.warp_size);
+        auto expected_rot = rot_tid * 17u + 3u;
+        auto xor_lane = lane ^ 1u;
+        auto xor_rot_tid = base + ((xor_lane + 1u) % cfg.warp_size);
+        auto expected_xor = (xor_rot_tid * 17u + 3u) ^ 0x5a5au;
+        check_u32_eq(host[tid * 2u + 0u], expected_rot, tid, "shared rot visibility", test_name, mismatches);
+        check_u32_eq(host[tid * 2u + 1u], expected_xor, tid, "shared xor visibility", test_name, mismatches);
+    }
+    expect(mismatches == 0u) << test_name;
+}
+
 void test_subgroup_tier12(Device &device) {
     auto caps = device.query_subgroup_capabilities();
     test_subgroup_capability_query(device, caps);
@@ -2469,6 +2873,12 @@ void test_subgroup_tier12(Device &device) {
     test_non_uint_read_lane_index(device, cfg);
     test_float_all_equal_parity(device, cfg);
     test_set_warp_size_hint(device, cfg);
+    test_ballot_helpers_128bit(device, cfg);
+    test_warp_match_any_raw_bits(device, caps, cfg);
+    test_warp_multi_prefix_caller_absent(device, cfg);
+    test_cluster_exceeds_warp_and_quad_masking(device, cfg);
+    test_subgroup_config_apis(device, caps, cfg);
+    test_sync_subgroup_memory_visibility(device, caps, cfg);
 }
 
 }// namespace

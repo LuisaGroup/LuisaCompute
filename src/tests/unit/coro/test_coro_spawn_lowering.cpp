@@ -2318,5 +2318,160 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "side_domain_async_fallback_multi_handler_wait_and_progress"_test = [&] {
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        struct SideAsyncState {
+            uint fallback_calls{0u};
+            uint progress_calls{0u};
+            uint waiting_progress_calls{0u};
+            bool handler_a_unblocked{false};
+        };
+
+        struct SideAddAsyncHandler final : WavefrontCoroSchedulerExtensionHandler {
+            SideAsyncState &state;
+            bool decline_first;
+            bool block_until_progress;
+            uint delta;
+            uint submit_calls{0u};
+            Shader1D<ByteBuffer, Buffer<uint>, uint, uint> add_shader;
+            luisa::vector<WavefrontCoroAsyncBatchTicket> pending;
+
+            SideAddAsyncHandler(SideAsyncState &st, bool decline, bool block_prog, uint d,
+                                WavefrontCoroExtensionPrepareContext &ctx,
+                                const WavefrontCoroExtensionStage &stage) noexcept
+                : state{st}, decline_first{decline}, block_until_progress{block_prog}, delta{d} {
+                auto *desc = &ctx.frame_desc;
+                auto *val = &stage.binding("p");
+                auto fields = stage.dataflow->reconstruct_slots;
+                auto writes = stage.dataflow->required_def.slots;
+                Kernel1D k = [desc, val, d, fields, writes,
+                              layout = ctx.frame_layout,
+                              soa = ctx.global_memory_soa](
+                                 ByteBufferVar storage, BufferUInt indices,
+                                 UInt cap, UInt count) noexcept {
+                    auto i = dispatch_x();
+                    $if (i < count) {
+                        auto slot = indices.read(i);
+                        auto frame = CoroFrame::create(desc);
+                        coro_frame_load_into(frame, storage, slot, cap, layout, soa,
+                                             luisa::span{fields}, false, false);
+                        val->write<uint>(frame, val->read<uint>(frame) + d);
+                        coro_frame_store(storage, slot, cap, frame, layout, soa,
+                                         luisa::span{writes}, false, false);
+                    };
+                };
+                add_shader = ctx.device.compile(k);
+            }
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "side-async-probe"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] BufferView<uint> dispatch_queue(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                ++state.fallback_calls;
+                if (ctx.frame_count != 0u) {
+                    auto cmd = add_shader(ctx.frame_buffer, ctx.frame_indices, ctx.frame_capacity, ctx.frame_count)
+                                   .dispatch(ctx.frame_count);
+                    if (ctx.command_list != nullptr) { (*ctx.command_list) << std::move(cmd); }
+                    else { ctx.stream << std::move(cmd); }
+                }
+                return ctx.frame_indices;
+            }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                ++submit_calls;
+                if (decline_first && submit_calls == 1u) { return false; }
+                pending.push_back(ctx.async_ticket);
+                return true;
+            }
+            void on_async_scheduler_progress(const WavefrontCoroSchedulerSnapshot &,
+                                             bool waiting_for_progress) noexcept override {
+                ++state.progress_calls;
+                if (waiting_for_progress) {
+                    ++state.waiting_progress_calls;
+                    state.handler_a_unblocked = true;
+                }
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &) noexcept override {
+                return false;
+            }
+            [[nodiscard]] bool wait_async_any(WavefrontCoroAsyncBatchTicket &tk) noexcept override {
+                if (pending.empty()) { return false; }
+                if (block_until_progress && !state.handler_a_unblocked) { return false; }
+                tk = pending.front();
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                if (ctx.frame_count != 0u) {
+                    ctx.command_list << add_shader(ctx.frame_buffer, ctx.frame_indices, ctx.frame_capacity, ctx.frame_count)
+                                            .dispatch(ctx.frame_count);
+                }
+                if (!pending.empty() && pending.front() == ctx.async_ticket) {
+                    pending.erase(pending.begin());
+                }
+            }
+        };
+
+        constexpr uint N = 32u;
+        auto out_buf = device.create_buffer<uint>(N);
+        Coroutine<void(Buffer<uint>)> coro = [](BufferUInt out) {
+            UInt tid = dispatch_x();
+            UInt res = 0u;
+            $await {
+                $async("side_worker") {
+                    UInt p = tid;
+                    $if ((tid & 1u) == 0u) {
+                        $suspend("side_a", coro_stage("luisa.test.side.a")
+                                               .read_write("p", p)
+                                               .blocking_async()
+                                               .async_domain("luisa.test.side.dom_a"));
+                    } $else {
+                        $suspend("side_b", coro_stage("luisa.test.side.b")
+                                               .read_write("p", p)
+                                               .blocking_async()
+                                               .async_domain("luisa.test.side.dom_b"));
+                    };
+                    res = p;
+                };
+            };
+            out.write(tid, res);
+        };
+
+        SideAsyncState st{};
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = 16u;
+        cfg.child_frame_capacity = 8u;
+        cfg.execution_block_size = 32u;
+        cfg.max_async_in_flight_batches = 2u;
+        WavefrontCoroScheduler<Buffer<uint>> wf{device, coro, cfg};
+        wf.register_extension_handler(
+            stream, [&](WavefrontCoroExtensionPrepareContext &ctx,
+                        const WavefrontCoroExtensionStage &stage)
+                        -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                if (!stage.extension) { return nullptr; }
+                if (stage.extension->schema() == "luisa.test.side.a") {
+                    return luisa::make_unique<SideAddAsyncHandler>(st, true, true, 5u, ctx, stage);
+                }
+                if (stage.extension->schema() == "luisa.test.side.b") {
+                    return luisa::make_unique<SideAddAsyncHandler>(st, false, false, 9u, ctx, stage);
+                }
+                return nullptr;
+            });
+
+        luisa::vector<uint> got(N, 0u);
+        stream << out_buf.copy_from(luisa::span{got}) << synchronize();
+        stream << wf(out_buf).dispatch(N)
+               << out_buf.copy_to(luisa::span{got})
+               << synchronize();
+        expect(st.fallback_calls > 0u)
+            << "declined side submit_async must invoke synchronous dispatch_queue fallback";
+        expect(st.progress_calls > 0u)
+            << "side async handlers must receive on_async_scheduler_progress notifications";
+        for (uint t = 0u; t < N; ++t) {
+            const uint expected = (t & 1u) == 0u ? (t + 5u) : (t + 9u);
+            expect(got[t] == expected);
+        }
+    };
+
     return luisa::test::coro_test::run_tests(argc, argv);
 }

@@ -2270,6 +2270,165 @@ void reg_coro_wavefront(luisa::test::coro_test::Options options) {
                 expect(stats.extensions[3u].executed_count == N);
             }
         };
+
+    "wavefront_readonly_publish_async_indices_and_submit_fallback"_test = [options] {
+        auto dc = luisa::test::coro_test::create_device(options);
+        auto &device = dc.device;
+        Stream stream = device.create_stream();
+        constexpr uint N = 64u;
+        auto output = device.create_buffer<uint>(N);
+
+        struct ReadonlyPublishProbe final : WavefrontCoroSchedulerExtensionHandler {
+            uint publish_calls{0u};
+            uint empty_indices_seen{0u};
+            luisa::vector<WavefrontCoroAsyncBatchTicket> pending;
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "ro-publish-probe"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] BufferView<uint> dispatch_queue(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                return ctx.frame_indices;
+            }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                pending.push_back(ctx.async_ticket);
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &tk) noexcept override {
+                if (pending.empty()) { return false; }
+                tk = pending.front();
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                ++publish_calls;
+                if (ctx.frame_count == 0u || ctx.frame_indices.size() != ctx.frame_count) {
+                    ++empty_indices_seen;
+                }
+                if (!pending.empty() && pending.front() == ctx.async_ticket) {
+                    pending.erase(pending.begin());
+                }
+            }
+        };
+
+        struct FallbackAddHandler final : WavefrontCoroSchedulerExtensionHandler {
+            Shader1D<ByteBuffer, Buffer<uint>, uint, uint> add_shader;
+            uint submit_calls{0u};
+            uint fallback_calls{0u};
+            luisa::vector<WavefrontCoroAsyncBatchTicket> pending;
+
+            FallbackAddHandler(WavefrontCoroExtensionPrepareContext &prepare_ctx,
+                               const WavefrontCoroExtensionStage &stage) noexcept {
+                auto *desc = &prepare_ctx.frame_desc;
+                auto *val = &stage.binding("value");
+                auto fields = stage.dataflow->reconstruct_slots;
+                auto writes = stage.dataflow->required_def.slots;
+                Kernel1D k = [desc, val, fields, writes,
+                              layout = prepare_ctx.frame_layout,
+                              soa = prepare_ctx.global_memory_soa](
+                                 ByteBufferVar storage, BufferUInt indices,
+                                 UInt cap, UInt count) noexcept {
+                    auto i = dispatch_x();
+                    $if (i < count) {
+                        auto slot = indices.read(i);
+                        auto frame = CoroFrame::create(desc);
+                        coro_frame_load_into(frame, storage, slot, cap, layout, soa,
+                                             luisa::span{fields}, false, false);
+                        val->write<uint>(frame, val->read<uint>(frame) + 10u);
+                        coro_frame_store(storage, slot, cap, frame, layout, soa,
+                                         luisa::span{writes}, false, false);
+                    };
+                };
+                add_shader = prepare_ctx.device.compile(k);
+            }
+            [[nodiscard]] luisa::string_view name() const noexcept override { return "wf-submit-fallback"; }
+            [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                return WavefrontCoroExtensionExecution::blocking_async;
+            }
+            [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+            [[nodiscard]] BufferView<uint> dispatch_queue(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                ++fallback_calls;
+                if (ctx.frame_count != 0u) {
+                    auto cmd = add_shader(ctx.frame_buffer, ctx.frame_indices, ctx.frame_capacity, ctx.frame_count)
+                                   .dispatch(ctx.frame_count);
+                    if (ctx.command_list != nullptr) {
+                        (*ctx.command_list) << std::move(cmd);
+                    } else {
+                        ctx.stream << std::move(cmd);
+                    }
+                }
+                return ctx.frame_indices;
+            }
+            [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                ++submit_calls;
+                // Decline the first submission to exercise synchronous dispatch_queue fallback.
+                if (submit_calls == 1u) { return false; }
+                pending.push_back(ctx.async_ticket);
+                return true;
+            }
+            [[nodiscard]] bool poll_async_ready(WavefrontCoroAsyncBatchTicket &tk) noexcept override {
+                if (pending.empty()) { return false; }
+                tk = pending.front();
+                return true;
+            }
+            void publish_async(const WavefrontCoroAsyncPublishContext &ctx) noexcept override {
+                if (ctx.frame_count != 0u) {
+                    ctx.command_list << add_shader(ctx.frame_buffer, ctx.frame_indices, ctx.frame_capacity, ctx.frame_count)
+                                            .dispatch(ctx.frame_count);
+                }
+                if (!pending.empty() && pending.front() == ctx.async_ticket) {
+                    pending.erase(pending.begin());
+                }
+            }
+        };
+
+        auto coro = Coroutine<void(Buffer<uint>)>([](BufferUInt out) noexcept {
+            auto tid = dispatch_x();
+            auto v = tid + 1u;
+            $suspend("ro_probe", coro_stage("luisa.test.wf.ro_pub").read("v", v).blocking_async());
+            $suspend("fb_add", coro_stage("luisa.test.wf.fallback_add").read_write("value", v).blocking_async());
+            out.write(tid, v);
+        });
+
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = 32u;
+        cfg.execution_block_size = 32u;
+        cfg.max_async_in_flight_batches = 2u;
+        WavefrontCoroScheduler<Buffer<uint>> wf{device, coro, cfg};
+        ReadonlyPublishProbe *ro_ptr = nullptr;
+        FallbackAddHandler *fb_ptr = nullptr;
+        wf.register_extension_handler(
+            stream,
+            [&](WavefrontCoroExtensionPrepareContext &ctx,
+                const WavefrontCoroExtensionStage &stage)
+                -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                if (!stage.extension) { return nullptr; }
+                if (stage.extension->schema() == "luisa.test.wf.ro_pub") {
+                    auto h = luisa::make_unique<ReadonlyPublishProbe>();
+                    ro_ptr = h.get();
+                    return h;
+                }
+                if (stage.extension->schema() == "luisa.test.wf.fallback_add") {
+                    auto h = luisa::make_unique<FallbackAddHandler>(ctx, stage);
+                    fb_ptr = h.get();
+                    return h;
+                }
+                return nullptr;
+            });
+
+        luisa::vector<uint> host(N, 0u);
+        stream << output.copy_from(luisa::span{host}) << synchronize();
+        stream << wf(output).dispatch(N)
+               << output.copy_to(luisa::span{host})
+               << synchronize();
+        expect(ro_ptr != nullptr && ro_ptr->publish_calls > 0u);
+        expect(ro_ptr != nullptr && ro_ptr->empty_indices_seen == 0u)
+            << "read-only blocking-async publish_async must receive gathered frame_indices";
+        expect(fb_ptr != nullptr && fb_ptr->fallback_calls > 0u)
+            << "declined submit_async must invoke synchronous dispatch_queue fallback";
+        for (uint i = 0u; i < N; ++i) {
+            expect(host[i] == i + 11u);
+        }
+    };
 }
 
 int main(int argc, char *argv[]) {

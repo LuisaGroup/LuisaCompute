@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <luisa/core/logging.h>
 #include <luisa/coro/coro_frame_storage.h>
 #include <luisa/coro/coro_graph.h>
 #include <luisa/coro/radix_sort.h>

@@ -1335,9 +1335,9 @@ ResourceCreationInfo Device::create_procedural_primitive(
                 if (_numeric_features.shader_float16) {
                     features |= SubgroupFeatureFlags::ExtendedTypesFloat16;
                 }
-                if (_numeric_features.shader_float64) {
-                    features |= SubgroupFeatureFlags::ExtendedTypesFloat64;
-                }
+                // SPIR-V subgroup codegen does not yet lower float64 subgroup
+                // values (see spirv_codegen/dialect.cpp), so stay fail-closed
+                // and omit ExtendedTypesFloat64 until lowering is implemented.
                 if (_numeric_features.shader_bfloat16) {
                     features |= SubgroupFeatureFlags::ExtendedTypesBFloat16;
                 }
@@ -1553,6 +1553,14 @@ ResourceCreationInfo Device::create_procedural_primitive(
                       "({}, {}, {}) is not a multiple of the maximum subgroup size {}; "
                       "a larger subgroup size may leave partial subgroups.",
                       block_size.x, block_size.y, block_size.z, max_lanes);
+              }
+          } else {
+              auto check_size = size_control_compute ? device_min : native_size;
+              if (check_size != 0u && (block_threads % check_size) != 0u) [[unlikely]] {
+                  LUISA_ERROR(
+                      "Vulkan kernel requires full subgroups, but its block size "
+                      "({}, {}, {}) is not a multiple of the subgroup size {}.",
+                      block_size.x, block_size.y, block_size.z, check_size);
               }
           }
       }

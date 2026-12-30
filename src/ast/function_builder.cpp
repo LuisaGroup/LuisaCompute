@@ -765,6 +765,11 @@ void FunctionBuilder::pop_scope(const ScopeStmt *s) noexcept {
     auto in_vec = [](const luisa::vector<const ScopeStmt *> &v, const ScopeStmt *target) noexcept {
         return std::find(v.cbegin(), v.cend(), target) != v.cend();
     };
+    auto erase_scope = [](luisa::vector<const ScopeStmt *> &v, const ScopeStmt *target) noexcept {
+        if (auto it = std::find(v.begin(), v.end(), target); it != v.end()) {
+            v.erase(it);
+        }
+    };
     if (in_vec(_spawn_job_scopes, popped)) {
         LUISA_ASSERT(!_job_break_depth_stack.empty() && !_job_continue_depth_stack.empty(),
                      "Unbalanced $async scope depth.");
@@ -782,6 +787,9 @@ void FunctionBuilder::pop_scope(const ScopeStmt *s) noexcept {
             --_job_break_depth_stack.back();
         }
     }
+    erase_scope(_spawn_job_scopes, popped);
+    erase_scope(_loop_body_scopes, popped);
+    erase_scope(_switch_body_scopes, popped);
 }
 
 bool FunctionBuilder::inside_function_scope() const noexcept {

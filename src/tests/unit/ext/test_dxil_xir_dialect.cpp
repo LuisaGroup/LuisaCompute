@@ -1118,7 +1118,7 @@ int main(int argc, char *argv[]) {
 
     "dxil_dialect_classifies_every_instruction_tag"_test = [] {
         expect_contiguous_enum_coverage(xir::DerivedInstructionTag::IF,
-                                        xir::DerivedInstructionTag::INDEXED_BRANCH,
+                                        xir::DerivedInstructionTag::JOIN,
                                         &classify_instruction_tag, "DerivedInstructionTag");
         for (auto tag : {xir::DerivedInstructionTag::ALLOCA,
                            // M2b: validated aggregate pointer arithmetic and the
@@ -1166,7 +1166,11 @@ xir::DerivedInstructionTag::UNREACHABLE,
                          xir::DerivedInstructionTag::CONTINUE,
                          xir::DerivedInstructionTag::RAY_QUERY_LOOP,
 xir::DerivedInstructionTag::AUTODIFF_SCOPE,
-                           xir::DerivedInstructionTag::AUTODIFF_SCOPE}) {
+                           xir::DerivedInstructionTag::AUTODIFF_INTRINSIC,
+                           xir::DerivedInstructionTag::AWAIT,
+                           xir::DerivedInstructionTag::ASYNC,
+                           xir::DerivedInstructionTag::SPAWN,
+                           xir::DerivedInstructionTag::JOIN}) {
               auto info = classify_instruction_tag(tag);
             expect(info.support == DxilDialectSupport::UNSUPPORTED);
             expect(!info.reason.empty()) << "a rejection must be actionable";

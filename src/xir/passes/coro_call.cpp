@@ -326,6 +326,8 @@ public:
         });
         for (auto *call : calls) {
             auto &r = *_regions.at(call->callee());
+            auto owner = _call_owners.find(call);
+            const uint32_t owner_id = owner == _call_owners.end() ? 0u : owner->second;
             auto *before = call->parent_block();
             auto *after = _root->create_basic_block();
             luisa::vector<Instruction *> tail;
@@ -344,9 +346,7 @@ public:
             for (auto *inst : tail) { b.append(inst->remove_self()); }
             call->remove_self();
             r.return_dispatch->add_case(site, after);
-            auto owner = _call_owners.find(call);
-            _info.graph.edges.push_back({owner == _call_owners.end() ? 0u : owner->second,
-                                         static_cast<uint32_t>(r.id), site});
+            _info.graph.edges.push_back({owner_id, static_cast<uint32_t>(r.id), site});
         }
         // Single-call-site suspending callables always return to one fixed
         // continuation block, so collapse their return_dispatch directly to a

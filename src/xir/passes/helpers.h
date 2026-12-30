@@ -107,6 +107,16 @@ struct InstructionMemoryInfo {
     return count == expected;
 }
 
+[[nodiscard]] constexpr bool is_task_region_control_flow(DerivedInstructionTag tag) noexcept {
+    switch (tag) {
+        case DerivedInstructionTag::AWAIT:
+        case DerivedInstructionTag::ASYNC:
+        case DerivedInstructionTag::SPAWN:
+        case DerivedInstructionTag::JOIN: return true;
+        default: return false;
+    }
+}
+
 // Entering and completing a task can both move execution to another
 // continuation, even for an otherwise suspension-free group.
 [[nodiscard]] constexpr bool is_coro_control_flow(DerivedInstructionTag tag) noexcept {

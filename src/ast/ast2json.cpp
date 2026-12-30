@@ -770,21 +770,21 @@ private:
         // push the context
         auto old_ctx = std::exchange(_func_ctx, &ctx);
         // convert
-          ctx.j["tag"] = luisa::to_string(f.tag());
-          if (!f.name().empty()) { ctx.j["name"] = f.name(); }
-          if (auto warp_size = f.allowed_warp_size()) {
-              ctx.j["allowed_warp_size"] = static_cast<uint32_t>(*warp_size);
-          }
-          if (auto subgroup_config = f.subgroup_config();
-              subgroup_config != SubgroupConfig{}) {
-              JSON config;
-              config["mode"] = luisa::to_string(subgroup_config.mode);
-              config["min_lanes"] = static_cast<uint32_t>(subgroup_config.min_lanes);
-              config["max_lanes"] = static_cast<uint32_t>(subgroup_config.max_lanes);
-              config["preferred_lanes"] = static_cast<uint32_t>(subgroup_config.preferred_lanes);
-              config["require_full_subgroups"] = JSON{subgroup_config.require_full_subgroups};
-              ctx.j["subgroup_config"] = std::move(config);
-          }
+        ctx.j["tag"] = luisa::to_string(f.tag());
+        if (!f.name().empty()) { ctx.j["name"] = f.name(); }
+        if (auto warp_size = f.allowed_warp_size()) {
+            ctx.j["allowed_warp_size"] = static_cast<uint32_t>(*warp_size);
+        }
+        if (auto subgroup_config = f.subgroup_config();
+            subgroup_config != SubgroupConfig{}) {
+            JSON config;
+            config["mode"] = luisa::to_string(subgroup_config.mode);
+            config["min_lanes"] = static_cast<uint32_t>(subgroup_config.min_lanes);
+            config["max_lanes"] = static_cast<uint32_t>(subgroup_config.max_lanes);
+            config["preferred_lanes"] = static_cast<uint32_t>(subgroup_config.preferred_lanes);
+            config["require_full_subgroups"] = JSON{subgroup_config.require_full_subgroups};
+            ctx.j["subgroup_config"] = std::move(config);
+        }
         ctx.j["curve_bases"] = [bs = f.required_curve_bases()] {
             JSON::Array a;
             a.reserve(bs.count());

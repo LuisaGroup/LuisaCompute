@@ -1031,7 +1031,8 @@ inline void coro_frame_append_type_reloc_ranges(
                 field_index < desc->frame_field_count(),
                 "Coroutine relocation field {} is outside frame field count {}.",
                 field_index, desc->frame_field_count());
-            if (soa && layout.field_strides[field_index] == 0u) {
+            if (layout.is_field_omitted(field_index) ||
+                (soa && layout.field_strides[field_index] == 0u)) {
                 continue;
             }
             const size_t cap_stride =

@@ -306,6 +306,21 @@ plan_restore_memory_barrier(bool has_coalesced_buffers,
            (dst_access & VK_ACCESS_2_TRANSFER_READ_BIT) != 0u;
 }
 
+// Symmetric NVIDIA transfer-write workaround (observed on NVIDIA Vulkan
+// 1.4.329): a buffer barrier whose source scope is VK_PIPELINE_STAGE_2_COPY_BIT
+// / VK_ACCESS_2_TRANSFER_WRITE_BIT and whose destination scope is only a narrow
+// shader read (e.g. COMPUTE_SHADER_BIT / SHADER_READ_BIT) can let a subsequent
+// compute dispatch in the same command buffer observe the pre-copy contents of
+// the buffer when compute work ran concurrently in the upload's reorder layer.
+// Widening the destination scope to ALL_COMMANDS / MEMORY_READ (plus
+// MEMORY_WRITE if the destination writes) preserves read-only writeback for
+// read-only consumers while ensuring the copy is visible.
+[[nodiscard]] constexpr bool needs_nvidia_transfer_write_widening(
+    uint32_t vendor_id, VkAccessFlags2 src_access) noexcept {
+    return vendor_id == 0x10deu &&
+           (src_access & VK_ACCESS_2_TRANSFER_WRITE_BIT) != 0u;
+}
+
 enum class BarrierElisionBlocker : uint8_t {
     NONE,
     // oldLayout != newLayout: the barrier *is* a layout transition.

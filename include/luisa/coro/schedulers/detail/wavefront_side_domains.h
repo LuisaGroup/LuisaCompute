@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <luisa/core/logging.h>
+
 namespace luisa::compute::coro {
 
 template<typename... Args>
@@ -928,7 +930,19 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
                 .async_ticket = batch.ticket});
         }
         const auto &next_q = _md_plan.side_queues[reg.next_queue_id];
-        if (reg.handler->supports_filtered_advance() && _advance_ready_flags) {
+        if (rt.filtered_zero_streak.size() < _side_extension_stages.size()) {
+            rt.filtered_zero_streak.resize(_side_extension_stages.size(), 0u);
+        }
+        bool use_filtered = false;
+        if (batch.frame_count != 0u &&
+            reg.handler->supports_filtered_advance() && _advance_ready_flags) {
+            if (rt.filtered_zero_streak[batch.stage_idx] >= 2u) {
+                rt.filtered_zero_streak[batch.stage_idx] = 0u;
+            } else {
+                use_filtered = true;
+            }
+        }
+        if (use_filtered) {
             reg.handler->encode_advance_filter(WavefrontCoroAdvanceFilterContext{
                 .stream = stream,
                 .command_list = cmds,
@@ -945,6 +959,11 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
                         make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, batch.frame_count),
                         make_uint4(retry_q.ring_base, retry_q.ring_cap, retry_q.tail_index, batch.frame_count))
                         .dispatch(batch.frame_count);
+            rt.has_pending_filtered_stage = true;
+            rt.pending_filtered_stage = batch.stage_idx;
+            rt.pending_filtered_next_queue = reg.next_queue_id;
+            rt.pending_filtered_prev_next_tail =
+                reg.next_queue_id < rt.tails.size() ? rt.tails[reg.next_queue_id] : 0u;
         } else {
             cmds << _side_enqueue_contiguous_shader(
                         idx_view, _side_ring_slots, _side_tails,
@@ -971,7 +990,28 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
         rt.tails_dirty = true;
     };
 
+    auto notify_side_async_handlers = [&](bool waiting_for_progress) noexcept {
+        if (rt.in_flight_async.empty()) { return; }
+        auto prog_snap = snap;
+        prog_snap.in_flight_async_batches = static_cast<uint>(
+            (rt.d0_in_flight_async_count != nullptr ? *rt.d0_in_flight_async_count : 0u) +
+            rt.in_flight_async.size());
+        prog_snap.max_async_batch_slots = _global_async_max_slots;
+        luisa::vector<WavefrontCoroSchedulerExtensionHandler *> notified;
+        for (const auto &b : rt.in_flight_async) {
+            if (b.stage_idx >= _side_extension_stages.size()) { continue; }
+            auto *handler = _side_extension_stages[b.stage_idx].handler.get();
+            if (handler == nullptr) { continue; }
+            if (std::find(notified.begin(), notified.end(), handler) != notified.end()) {
+                continue;
+            }
+            notified.push_back(handler);
+            handler->on_async_scheduler_progress(prog_snap, waiting_for_progress);
+        }
+    };
+
     auto find_matching_batch = [&](size_t stage_idx,
+                                   WavefrontCoroSchedulerExtensionHandler *handler,
                                    const WavefrontCoroAsyncBatchTicket &tk) noexcept -> size_t {
         if (!tk.valid()) {
             for (size_t k = 0u; k < rt.in_flight_async.size(); ++k) {
@@ -981,7 +1021,8 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
         }
         for (size_t k = 0u; k < rt.in_flight_async.size(); ++k) {
             const auto &b = rt.in_flight_async[k];
-            if (b.stage_idx == stage_idx &&
+            if (b.stage_idx < _side_extension_stages.size() &&
+                _side_extension_stages[b.stage_idx].handler.get() == handler &&
                 b.ticket.slot_index == tk.slot_index &&
                 b.ticket.generation == tk.generation) {
                 return k;
@@ -990,46 +1031,68 @@ bool WavefrontCoroScheduler<Args...>::_poll_side_async(
         return rt.in_flight_async.size();
     };
 
+    notify_side_async_handlers(false);
     bool any_completed = false;
-    luisa::vector<WavefrontCoroSchedulerExtensionHandler *> rejected_handlers;
-    for (;;) {
-        bool round_progressed = false;
-        for (size_t i = 0u; i < rt.in_flight_async.size(); ++i) {
-            const size_t st_idx = rt.in_flight_async[i].stage_idx;
-            auto *handler = _side_extension_stages[st_idx].handler.get();
-            if (handler == nullptr) { continue; }
-            if (std::find(rejected_handlers.begin(), rejected_handlers.end(), handler) !=
-                rejected_handlers.end()) {
-                continue;
+    auto poll_ready_once = [&]() noexcept -> bool {
+        bool completed_here = false;
+        luisa::vector<WavefrontCoroSchedulerExtensionHandler *> rejected_handlers;
+        for (;;) {
+            bool round_progressed = false;
+            for (size_t i = 0u; i < rt.in_flight_async.size(); ++i) {
+                const size_t st_idx = rt.in_flight_async[i].stage_idx;
+                auto *handler = _side_extension_stages[st_idx].handler.get();
+                if (handler == nullptr) { continue; }
+                if (std::find(rejected_handlers.begin(), rejected_handlers.end(), handler) !=
+                    rejected_handlers.end()) {
+                    continue;
+                }
+                WavefrontCoroAsyncBatchTicket ready_ticket{};
+                if (!handler->poll_async_ready(ready_ticket)) { continue; }
+                const size_t match = find_matching_batch(st_idx, handler, ready_ticket);
+                if (match < rt.in_flight_async.size()) {
+                    complete_batch(match);
+                    any_completed = true;
+                    completed_here = true;
+                    round_progressed = true;
+                    break;
+                }
+                rejected_handlers.push_back(handler);
             }
-            WavefrontCoroAsyncBatchTicket ready_ticket{};
-            if (!handler->poll_async_ready(ready_ticket)) { continue; }
-            const size_t match = find_matching_batch(st_idx, ready_ticket);
-            if (match < rt.in_flight_async.size()) {
-                complete_batch(match);
-                any_completed = true;
-                round_progressed = true;
-                break;
-            }
-            rejected_handlers.push_back(handler);
+            if (!round_progressed) { break; }
         }
-        if (!round_progressed) { break; }
-    }
+        return completed_here;
+    };
+    static_cast<void>(poll_ready_once());
     if (!any_completed && wait_one && !rt.in_flight_async.empty()) {
         if (!cmds.empty()) { stream << cmds.commit(); }
-        const size_t st_idx = rt.in_flight_async.front().stage_idx;
-        auto *handler = _side_extension_stages[st_idx].handler.get();
-        if (handler != nullptr) {
-            for (uint attempt = 0u; attempt < 64u && !rt.in_flight_async.empty(); ++attempt) {
+        notify_side_async_handlers(true);
+        if (poll_ready_once()) { return true; }
+        for (uint attempt = 0u; attempt < 64u && !any_completed && !rt.in_flight_async.empty(); ++attempt) {
+            bool any_wait_succeeded = false;
+            luisa::vector<WavefrontCoroSchedulerExtensionHandler *> tried_handlers;
+            luisa::vector<std::pair<size_t, WavefrontCoroSchedulerExtensionHandler *>> candidates;
+            for (const auto &b : rt.in_flight_async) {
+                if (b.stage_idx >= _side_extension_stages.size()) { continue; }
+                auto *handler = _side_extension_stages[b.stage_idx].handler.get();
+                if (handler == nullptr) { continue; }
+                if (std::find(tried_handlers.begin(), tried_handlers.end(), handler) != tried_handlers.end()) {
+                    continue;
+                }
+                tried_handlers.push_back(handler);
+                candidates.emplace_back(b.stage_idx, handler);
+            }
+            for (auto [st_idx, handler] : candidates) {
                 WavefrontCoroAsyncBatchTicket ready_ticket{};
-                if (!handler->wait_async_any(ready_ticket)) { break; }
-                const size_t match = find_matching_batch(st_idx, ready_ticket);
+                if (!handler->wait_async_any(ready_ticket)) { continue; }
+                any_wait_succeeded = true;
+                const size_t match = find_matching_batch(st_idx, handler, ready_ticket);
                 if (match < rt.in_flight_async.size()) {
                     complete_batch(match);
                     any_completed = true;
                     break;
                 }
             }
+            if (!any_wait_succeeded) { break; }
         }
     }
     return any_completed;
@@ -1240,28 +1303,20 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
                 .indices_buffer = std::move(indices_buf)});
             return true;
         }
-        const auto &next_q = _md_plan.side_queues[reg.next_queue_id];
-        cmds << _side_enqueue_contiguous_shader(
-                    indices_buf.view(0u, count), _side_ring_slots, _side_tails,
-                    make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, count))
-                    .dispatch(count);
+        // Handler declined async submission; fall through to synchronous dispatch_queue below.
         rt.retired_async_buffers.emplace_back(std::move(indices_buf));
-        if (report_stats && reg.stats_index < _last_dispatch_stats.extensions.size()) {
-            auto &st = _last_dispatch_stats.extensions[reg.stats_index];
-            st.dispatch_count++;
-            st.executed_count += count;
-            st.peak_queued_count = std::max(st.peak_queued_count, count);
-        }
-        _last_dispatch_stats.extension_count += count;
-        rt.tails_dirty = true;
-        return true;
     }
 
-    cmds << _side_unwrap_ring_shader(
-                _side_ring_slots, _side_ext_scratch_indices,
-                make_uint4(q.ring_base, q.ring_cap, head, count))
-                .dispatch(count);
-    auto indices = _side_ext_scratch_indices.view(0u, count);
+    BufferView<uint> indices;
+    if (reg.is_blocking_async) {
+        indices = rt.retired_async_buffers.back().view(0u, count);
+    } else {
+        cmds << _side_unwrap_ring_shader(
+                    _side_ring_slots, _side_ext_scratch_indices,
+                    make_uint4(q.ring_base, q.ring_cap, head, count))
+                    .dispatch(count);
+        indices = _side_ext_scratch_indices.view(0u, count);
+    }
     if (!reg.before_resume_chain.empty()) {
         for (size_t chain_si : reg.before_resume_chain) {
             auto &st = _side_extension_stages[chain_si];
@@ -1327,7 +1382,19 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
                 .scheduler_snapshot = snap});
         }
         const auto &next_q = _md_plan.side_queues[reg.next_queue_id];
-        if (reg.handler->supports_filtered_advance() && _advance_ready_flags) {
+        if (rt.filtered_zero_streak.size() < _side_extension_stages.size()) {
+            rt.filtered_zero_streak.resize(_side_extension_stages.size(), 0u);
+        }
+        bool use_sync_filtered = false;
+        if (count != 0u &&
+            reg.handler->supports_filtered_advance() && _advance_ready_flags) {
+            if (rt.filtered_zero_streak[si] >= 2u) {
+                rt.filtered_zero_streak[si] = 0u;
+            } else {
+                use_sync_filtered = true;
+            }
+        }
+        if (use_sync_filtered) {
             reg.handler->encode_advance_filter(WavefrontCoroAdvanceFilterContext{
                 .stream = stream,
                 .command_list = cmds,
@@ -1343,6 +1410,11 @@ bool WavefrontCoroScheduler<Args...>::_step_side_domain(
                         make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, count),
                         make_uint4(q.ring_base, q.ring_cap, q.tail_index, count))
                         .dispatch(count);
+            rt.has_pending_filtered_stage = true;
+            rt.pending_filtered_stage = si;
+            rt.pending_filtered_next_queue = reg.next_queue_id;
+            rt.pending_filtered_prev_next_tail =
+                reg.next_queue_id < rt.tails.size() ? rt.tails[reg.next_queue_id] : 0u;
         } else {
             cmds << _side_enqueue_contiguous_shader(
                         indices, _side_ring_slots, _side_tails,

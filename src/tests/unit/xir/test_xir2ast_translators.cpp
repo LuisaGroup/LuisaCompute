@@ -2463,6 +2463,61 @@ void reg_cuda_hardware_ops_roundtrip() {
         expect(prefetch_count == 1u);
         expect(setmaxnreg_count == 1u);
     };
+
+    "xir_to_ast_nested_switch_merge_nonlocal_loop_break"_test = [] {
+        // Loop -> outer switch -> case 0 -> inner switch -> inner merge -> loop merge.
+        // _loop_needs_nonlocal_switch_break must traverse the inner switch merge at outer
+        // switch depth so the loop allocates a non-local break flag instead of asserting.
+        Module module;
+        auto *kernel = module.create_kernel();
+        auto *sel_outer = kernel->create_value_argument(Type::of<int32_t>());
+        auto *sel_inner = kernel->create_value_argument(Type::of<int32_t>());
+        auto *body = kernel->create_body_block();
+        auto *loop_body = kernel->create_basic_block();
+        auto *loop_merge = kernel->create_basic_block();
+        auto *outer_case0 = kernel->create_basic_block();
+        auto *outer_default = kernel->create_basic_block();
+        auto *outer_merge = kernel->create_basic_block();
+        auto *inner_case0 = kernel->create_basic_block();
+        auto *inner_default = kernel->create_basic_block();
+        auto *inner_merge = kernel->create_basic_block();
+
+        XIRBuilder b;
+        b.set_insertion_point(body);
+        auto *loop = b.simple_loop();
+        loop->set_body_block(loop_body);
+        loop->set_merge_block(loop_merge);
+
+        b.set_insertion_point(loop_body);
+        auto *sw_outer = b.switch_(sel_outer);
+        sw_outer->add_case(0, outer_case0);
+        sw_outer->set_default_block(outer_default);
+        sw_outer->set_merge_block(outer_merge);
+
+        b.set_insertion_point(outer_case0);
+        auto *sw_inner = b.switch_(sel_inner);
+        sw_inner->add_case(0, inner_case0);
+        sw_inner->set_default_block(inner_default);
+        sw_inner->set_merge_block(inner_merge);
+
+        b.set_insertion_point(inner_case0);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_default);
+        b.br(inner_merge);
+        b.set_insertion_point(inner_merge);
+        b.br(loop_merge);
+
+        b.set_insertion_point(outer_default);
+        b.br(outer_merge);
+        b.set_insertion_point(outer_merge);
+        b.br(loop_merge);
+
+        b.set_insertion_point(loop_merge);
+        b.return_void();
+
+        auto ast = xir_to_ast_translate(*kernel, {});
+        expect(ast != nullptr);
+    };
 }
 
 int main(int argc, char *argv[]) {

@@ -268,4 +268,121 @@ int main(int argc, char *argv[]) {
         // Only leaker, escaped_reader, and the single deduplicated leaf remain in direct custom_callables
         expect(fb->custom_callables().size() == 3_u);
     };
+
+    "callable_library_roundtrips_subgroup_config_and_flags_in_both_codecs"_test = [] {
+        Callable<uint(uint)> configured = [](UInt x) noexcept {
+            set_warp_size(32u);
+            set_require_full_subgroups(true);
+            return x + warp_lane_id();
+        };
+        // Mark _requires_cpu_custom_op without embedding an unserializable CpuCustomOpExpr in body.
+        Callable<uint(uint)> with_cpu = [](UInt x) noexcept {
+            auto *fb = luisa::compute::detail::FunctionBuilder::current();
+            auto *arg_expr = x.expression();
+            static_cast<void>(fb->call(
+                Type::of<uint>(),
+                [](void *, void *) noexcept {},
+                [](void *) noexcept {},
+                nullptr, arg_expr));
+            return x + 1u;
+        };
+
+        auto orig_cfg = configured.function().subgroup_config();
+        expect(orig_cfg.mode == SubgroupSizeMode::Hint);
+        expect(orig_cfg.min_lanes == 32u);
+        expect(orig_cfg.max_lanes == 32u);
+        expect(orig_cfg.preferred_lanes == 32u);
+        expect(orig_cfg.require_full_subgroups);
+        expect(with_cpu.function().requires_cpu_custom_op());
+
+        // Graph codec
+        std::array roots_in{
+            configured.function_builder(),
+            with_cpu.function_builder(),
+        };
+        auto graph_bytes = CallableLibrary::serialize_function_graph(roots_in);
+        expect(!graph_bytes.empty()) << fatal;
+        luisa::vector<luisa::shared_ptr<const luisa::compute::detail::FunctionBuilder>> roots_out;
+        expect(CallableLibrary::deserialize_function_graph(graph_bytes, roots_out, nullptr, {})) << fatal;
+        expect(roots_out.size() == 2_u) << fatal;
+        expect(roots_out[0]->subgroup_config() == orig_cfg);
+        expect(roots_out[0]->allowed_warp_size() == configured.function().allowed_warp_size());
+        expect(roots_out[1]->requires_cpu_custom_op());
+
+        // Legacy codec
+        CallableLibrary lib;
+        lib.add_callable("configured", configured.function_builder());
+        lib.add_callable("with_cpu", with_cpu.function_builder());
+        auto lib_bytes = lib.serialize();
+        expect(!lib_bytes.empty()) << fatal;
+        CallableLibrary loaded;
+        loaded.load(lib_bytes);
+        auto loaded_cfg = loaded.get_function("configured");
+        auto loaded_cpu = loaded.get_function("with_cpu");
+        expect(loaded_cfg.subgroup_config() == orig_cfg);
+        expect(loaded_cfg.allowed_warp_size() == configured.function().allowed_warp_size());
+        expect(loaded_cpu.requires_cpu_custom_op());
+    };
+
+    "callable_library_graph_accepts_v3_call_op_set_width"_test = [] {
+        // Construct a minimal valid v3 graph buffer (version=3, no 5-byte subgroup_config,
+        // and 56-byte CallOpSets for the 448 pre-subgroup CallOps).
+        luisa::vector<std::byte> bytes;
+        auto push_bytes = [&](const void *p, size_t n) noexcept {
+            auto old = bytes.size();
+            bytes.resize(old + n);
+            std::memcpy(bytes.data() + old, p, n);
+        };
+        auto push_u8 = [&](uint8_t v) noexcept { push_bytes(&v, sizeof(v)); };
+        auto push_u32 = [&](uint32_t v) noexcept { push_bytes(&v, sizeof(v)); };
+        auto push_u64 = [&](uint64_t v) noexcept { push_bytes(&v, sizeof(v)); };
+        // Magic + version 3 + sizeof(size_t) + type_count(0) + const_count(0) + func_count(1) + root_count(1) + root_ids([0])
+        const std::array<uint8_t, 8u> magic{'L', 'C', 'A', 'S', 'T', 'G', 0u, 1u};
+        push_bytes(magic.data(), magic.size());
+        push_u32(3u);
+        push_u32(static_cast<uint32_t>(sizeof(size_t)));
+        push_u32(0u); // types
+        push_u32(0u); // constants
+        push_u32(1u); // functions
+        push_u32(1u); // roots
+        push_u32(0u); // root_ids[0]
+        // Function 0: hash, xir_cache_hash, tag(CALLABLE), name(""), has_ret(0), ret_tid(0),
+        // curve_bits(0), block_size(0,0,0), allowed_warp_size(255), flags(0)
+        push_u64(0x123456789abcdef0ull);
+        push_u64(0ull);
+        push_u32(static_cast<uint32_t>(Function::Tag::CALLABLE));
+        push_u32(0u); // name length
+        push_u8(0u);  // has_return_type
+        push_u32(0u); // return_type_id
+        push_u64(0u); // curve_bits
+        const uint3 zero_block_size = make_uint3(0u);
+        push_bytes(&zero_block_size, sizeof(zero_block_size)); // block_size (uint3 = 16 bytes)
+        push_u8(255u); // allowed_warp_size
+        push_u8(0u);   // flags
+        push_u32(0u);  // attr_count
+        push_u32(0u);  // builtin_vars
+        push_u32(0u);  // args
+        push_u32(0u);  // locals
+        push_u32(0u);  // shared
+        push_u32(0u);  // constants
+        push_u32(0u);  // variable_usages
+        push_u32(0u);  // variable_names
+        // Two v3 56-byte CallOpSets (448 bits each)
+        std::array<uint8_t, 56u> empty_ops{};
+        push_bytes(empty_ops.data(), empty_ops.size());
+        push_bytes(empty_ops.data(), empty_ops.size());
+        push_u8(0u); // direct_coro_features
+        push_u8(0u); // propagated_coro_features
+        push_u32(0u); // callee_count
+        push_u32(0u); // expr_count
+        // Empty body scope: hash(0), tag(SCOPE), stmt_count(0)
+        push_u64(0ull);
+        push_u32(static_cast<uint32_t>(Statement::Tag::SCOPE));
+        push_u32(0u);
+
+        luisa::vector<luisa::shared_ptr<const luisa::compute::detail::FunctionBuilder>> roots_out;
+        expect(CallableLibrary::deserialize_function_graph(bytes, roots_out, nullptr, {})) << fatal;
+        expect(roots_out.size() == 1_u);
+        expect(roots_out[0]->hash() == 0x123456789abcdef0ull);
+    };
 }

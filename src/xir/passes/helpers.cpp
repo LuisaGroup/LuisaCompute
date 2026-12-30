@@ -470,6 +470,10 @@ bool contains_structured_control_flow(FunctionDefinition *function) noexcept {
                 case DerivedInstructionTag::AUTODIFF_SCOPE:
                 case DerivedInstructionTag::OUTLINE:
                 case DerivedInstructionTag::SWITCH:
+                case DerivedInstructionTag::AWAIT:
+                case DerivedInstructionTag::ASYNC:
+                case DerivedInstructionTag::SPAWN:
+                case DerivedInstructionTag::JOIN:
                     return true;
                 default: break;
             }

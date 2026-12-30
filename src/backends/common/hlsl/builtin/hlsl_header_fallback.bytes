@@ -326,15 +326,17 @@ template<typename T>
 T _warp_prefix_product_inclusive(T v){return WavePrefixProduct(v)*v;}
 template<typename T>
 T _warp_multi_prefix_sum(T v,uint4 mask){
-#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
-	return WaveMultiPrefixSum(v,mask);
-#else
 	uint lid=WaveGetLaneIndex();
+	bool self_in=_warp_ballot_bit_extract(mask,lid);
+#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
+	uint4 safe_m=self_in?mask:_warp_lane_mask_eq();
+	return self_in?WaveMultiPrefixSum(v,safe_m):(T)0;
+#else
 	uint n=WaveGetLaneCount();
 	uint4 active=WaveActiveBallot(true);
 	T acc=(T)0;
 	for(uint i=0u;i<n;i++){
-		bool use=(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
+		bool use=self_in&&(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
 		uint src=use?i:lid;
 		T other=WaveReadLaneAt(v,src);
 		acc=use?(acc+other):acc;
@@ -344,15 +346,17 @@ T _warp_multi_prefix_sum(T v,uint4 mask){
 }
 template<typename T>
 T _warp_multi_prefix_product(T v,uint4 mask){
-#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
-	return WaveMultiPrefixProduct(v,mask);
-#else
 	uint lid=WaveGetLaneIndex();
+	bool self_in=_warp_ballot_bit_extract(mask,lid);
+#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
+	uint4 safe_m=self_in?mask:_warp_lane_mask_eq();
+	return self_in?WaveMultiPrefixProduct(v,safe_m):(T)1;
+#else
 	uint n=WaveGetLaneCount();
 	uint4 active=WaveActiveBallot(true);
 	T acc=(T)1;
 	for(uint i=0u;i<n;i++){
-		bool use=(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
+		bool use=self_in&&(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
 		uint src=use?i:lid;
 		T other=WaveReadLaneAt(v,src);
 		acc=use?(acc*other):acc;
@@ -362,15 +366,17 @@ T _warp_multi_prefix_product(T v,uint4 mask){
 }
 template<typename T>
 T _warp_multi_prefix_bit_and(T v,uint4 mask){
-#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
-	return WaveMultiPrefixBitAnd(v,mask);
-#else
 	uint lid=WaveGetLaneIndex();
+	bool self_in=_warp_ballot_bit_extract(mask,lid);
+#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
+	uint4 safe_m=self_in?mask:_warp_lane_mask_eq();
+	return self_in?WaveMultiPrefixBitAnd(v,safe_m):(T)(~0);
+#else
 	uint n=WaveGetLaneCount();
 	uint4 active=WaveActiveBallot(true);
 	T acc=(T)(~0);
 	for(uint i=0u;i<n;i++){
-		bool use=(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
+		bool use=self_in&&(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
 		uint src=use?i:lid;
 		T other=WaveReadLaneAt(v,src);
 		acc=use?(acc&other):acc;
@@ -380,15 +386,17 @@ T _warp_multi_prefix_bit_and(T v,uint4 mask){
 }
 template<typename T>
 T _warp_multi_prefix_bit_or(T v,uint4 mask){
-#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
-	return WaveMultiPrefixBitOr(v,mask);
-#else
 	uint lid=WaveGetLaneIndex();
+	bool self_in=_warp_ballot_bit_extract(mask,lid);
+#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
+	uint4 safe_m=self_in?mask:_warp_lane_mask_eq();
+	return self_in?WaveMultiPrefixBitOr(v,safe_m):(T)0;
+#else
 	uint n=WaveGetLaneCount();
 	uint4 active=WaveActiveBallot(true);
 	T acc=(T)0;
 	for(uint i=0u;i<n;i++){
-		bool use=(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
+		bool use=self_in&&(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
 		uint src=use?i:lid;
 		T other=WaveReadLaneAt(v,src);
 		acc=use?(acc|other):acc;
@@ -398,15 +406,17 @@ T _warp_multi_prefix_bit_or(T v,uint4 mask){
 }
 template<typename T>
 T _warp_multi_prefix_bit_xor(T v,uint4 mask){
-#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
-	return WaveMultiPrefixBitXor(v,mask);
-#else
 	uint lid=WaveGetLaneIndex();
+	bool self_in=_warp_ballot_bit_extract(mask,lid);
+#if defined(__SHADER_TARGET_MAJOR) && ((__SHADER_TARGET_MAJOR > 6) || (__SHADER_TARGET_MAJOR == 6 && __SHADER_TARGET_MINOR >= 5))
+	uint4 safe_m=self_in?mask:_warp_lane_mask_eq();
+	return self_in?WaveMultiPrefixBitXor(v,safe_m):(T)0;
+#else
 	uint n=WaveGetLaneCount();
 	uint4 active=WaveActiveBallot(true);
 	T acc=(T)0;
 	for(uint i=0u;i<n;i++){
-		bool use=(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
+		bool use=self_in&&(i<lid)&&_warp_ballot_bit_extract(active,i)&&_warp_ballot_bit_extract(mask,i);
 		uint src=use?i:lid;
 		T other=WaveReadLaneAt(v,src);
 		acc=use?(acc^other):acc;
@@ -437,7 +447,7 @@ uint4 _warp_match_any(T v){
 		bool on=_warp_ballot_bit_extract(active,i);
 		uint src=on?i:lid;
 		T other=WaveReadLaneAt(v,src);
-		if(on&&(other==v)){
+		if(on&&all(other==v)){
 			uint w=i>>5u;
 			uint bit=1u<<(i&31u);
 			if(w==0u)r.x|=bit;else if(w==1u)r.y|=bit;else if(w==2u)r.z|=bit;else r.w|=bit;
@@ -447,6 +457,10 @@ uint4 _warp_match_any(T v){
 #endif
 }
 uint4 _warp_match_any(bool v){return _warp_match_any((uint)(v?1u:0u));}
+uint4 _warp_match_any(float v){return _warp_match_any(asuint(v));}
+uint4 _warp_match_any(float2 v){return _warp_match_any(asuint(v));}
+uint4 _warp_match_any(float3 v){return _warp_match_any(asuint(v));}
+uint4 _warp_match_any(float4 v){return _warp_match_any(asuint(v));}
 template<typename T>
 T _warp_clustered_sum(T v,uint cluster_size){
 	if(cluster_size==1u)return v;
@@ -597,8 +611,10 @@ template<typename T>
 T _warp_rotate(T v,uint delta,uint cluster_size){
 	if(cluster_size==0u)return _warp_rotate(v,delta);
 	uint lid=WaveGetLaneIndex();
-	uint base=lid&~(cluster_size-1u);
-	return WaveReadLaneAt(v,base|((lid+delta)&(cluster_size-1u)));
+	uint n=WaveGetLaneCount();
+	uint eff=cluster_size<n?cluster_size:n;
+	uint base=lid&~(eff-1u);
+	return WaveReadLaneAt(v,base|((lid+delta)&(eff-1u)));
 }
 // `sync_subgroup()` on the HLSL/DXIL route is an explicit wave-reconvergence
 // marker / no-op only: it deliberately does NOT emit

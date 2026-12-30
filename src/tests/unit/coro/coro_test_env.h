@@ -1,17 +1,17 @@
 #pragma once
 
 #include <cstdlib>
-#include <string>
+#include <luisa/core/stl/string.h>
 
 namespace luisa::test::coro_test {
 
 class ScopedEnvVar {
-    std::string _name;
+    luisa::string _name;
     bool _had_prev{false};
-    std::string _prev;
+    luisa::string _prev;
 
 public:
-    ScopedEnvVar(const char *name, const char *value)
+    ScopedEnvVar(const char *name, const char *value) noexcept
         : _name{name} {
         if (const char *old = std::getenv(name); old != nullptr) {
             _had_prev = true;
@@ -28,7 +28,7 @@ public:
 #endif
     }
 
-    ~ScopedEnvVar() {
+    ~ScopedEnvVar() noexcept {
 #ifdef _WIN32
         _putenv_s(_name.c_str(), _had_prev ? _prev.c_str() : "");
 #else

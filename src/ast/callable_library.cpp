@@ -1132,6 +1132,48 @@ void CallableLibrary::load(luisa::span<const std::byte> binary) noexcept {
         pack.builder = iter->second.get();
         deserialize_func_builder(*iter->second, ptr, pack);
     }
+    const auto *end = binary.data() + binary.size();
+    constexpr std::array<std::byte, 8u> kLegacyExtMagic{
+        std::byte{'L'}, std::byte{'C'}, std::byte{'E'}, std::byte{'X'},
+        std::byte{'T'}, std::byte{'M'}, std::byte{'D'}, std::byte{1u}};
+    if (ptr <= end && static_cast<size_t>(end - ptr) >= kLegacyExtMagic.size() + sizeof(uint32_t) &&
+        std::memcmp(ptr, kLegacyExtMagic.data(), kLegacyExtMagic.size()) == 0) {
+        ptr += kLegacyExtMagic.size();
+        uint32_t ext_count = 0u;
+        std::memcpy(&ext_count, ptr, sizeof(ext_count));
+        ptr += sizeof(ext_count);
+        constexpr size_t kExtRecordBytes = sizeof(uint64_t) + 7u;
+        if (static_cast<size_t>(end - ptr) >= static_cast<size_t>(ext_count) * kExtRecordBytes) {
+            for (uint32_t i = 0u; i < ext_count; ++i) {
+                uint64_t hash = 0u;
+                std::memcpy(&hash, ptr, sizeof(hash));
+                ptr += sizeof(hash);
+                uint8_t allowed_warp = static_cast<uint8_t>(ptr[0]);
+                uint8_t mode = static_cast<uint8_t>(ptr[1]);
+                uint8_t min_lanes = static_cast<uint8_t>(ptr[2]);
+                uint8_t max_lanes = static_cast<uint8_t>(ptr[3]);
+                uint8_t preferred_lanes = static_cast<uint8_t>(ptr[4]);
+                uint8_t require_full = static_cast<uint8_t>(ptr[5]);
+                uint8_t ext_flags = static_cast<uint8_t>(ptr[6]);
+                ptr += 7u;
+                if (auto iter = pack.callable_map.find(hash); iter != pack.callable_map.end()) {
+                    auto &fb = *iter->second;
+                    SubgroupConfig cfg{
+                        .mode = static_cast<SubgroupSizeMode>(mode),
+                        .min_lanes = min_lanes,
+                        .max_lanes = max_lanes,
+                        .preferred_lanes = preferred_lanes,
+                        .require_full_subgroups = require_full != 0u};
+                    if (require_full <= 1u && is_valid_subgroup_config(cfg)) {
+                        fb._allowed_warp_size = allowed_warp;
+                        fb._subgroup_config = cfg;
+                    }
+                    fb._use_cooperative_operations = (ext_flags & 1u) != 0u;
+                    fb._requires_cpu_custom_op = (ext_flags & 2u) != 0u;
+                }
+            }
+        }
+    }
 }
 luisa::vector<std::byte> CallableLibrary::serialize() const noexcept {
     luisa::unordered_map<size_t, luisa::shared_ptr<const detail::FunctionBuilder>> inline_callables;
@@ -1164,6 +1206,28 @@ luisa::vector<std::byte> CallableLibrary::serialize() const noexcept {
         ser_value(i.second->hash(), vec);
         serialize_func_builder(*i.second, vec);
     }
+    // Backwards-compatible metadata trailer (ignored by older readers).
+    constexpr std::array<std::byte, 8u> kLegacyExtMagic{
+        std::byte{'L'}, std::byte{'C'}, std::byte{'E'}, std::byte{'X'},
+        std::byte{'T'}, std::byte{'M'}, std::byte{'D'}, std::byte{1u}};
+    for (auto b : kLegacyExtMagic) { vec.emplace_back(b); }
+    const auto ext_count = static_cast<uint32_t>(_callables.size() + inline_callables.size());
+    ser_value(ext_count, vec);
+    auto append_ext = [&](const detail::FunctionBuilder &fb) noexcept {
+        ser_value(fb.hash(), vec);
+        ser_value<uint8_t>(fb._allowed_warp_size, vec);
+        ser_value<uint8_t>(to_underlying(fb._subgroup_config.mode), vec);
+        ser_value<uint8_t>(fb._subgroup_config.min_lanes, vec);
+        ser_value<uint8_t>(fb._subgroup_config.max_lanes, vec);
+        ser_value<uint8_t>(fb._subgroup_config.preferred_lanes, vec);
+        ser_value<uint8_t>(fb._subgroup_config.require_full_subgroups ? 1u : 0u, vec);
+        const auto ext_flags = static_cast<uint8_t>(
+            (fb._use_cooperative_operations ? 1u : 0u) |
+            (fb._requires_cpu_custom_op ? 2u : 0u));
+        ser_value<uint8_t>(ext_flags, vec);
+    };
+    for (auto &&i : _callables) { append_ext(*i.second); }
+    for (auto &&i : inline_callables) { append_ext(*i.second); }
     return vec;
 }
 void CallableLibrary::add_callable(luisa::string_view name, const luisa::shared_ptr<const detail::FunctionBuilder> &callable) noexcept {
@@ -1198,7 +1262,12 @@ namespace callable_graph_codec_detail {
 constexpr std::array<std::byte, 8u> kGraphMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'A'}, std::byte{'S'},
     std::byte{'T'}, std::byte{'G'}, std::byte{0u}, std::byte{1u}};
-  constexpr uint32_t kGraphVersion = 5u;
+constexpr uint32_t kGraphVersion = 6u;
+[[nodiscard]] constexpr size_t graph_call_op_count(uint32_t version) noexcept {
+    // Versions 2..3 serialized 448 CallOp bits (up to CUDA_SET_MAX_NREG);
+    // version 4+ added Tier 1/2 subgroup CallOps up to call_op_count.
+    return version >= 4u ? call_op_count : size_t{448u};
+}
 constexpr uint32_t kMaxTableCount = 1u << 24u;
 constexpr size_t kMaxAstDepth = 4096u;
 
@@ -2107,7 +2176,8 @@ bool CallableLibrary::_fg_write_func(detail::FunctionBuilder const &fb, GraphWri
     uint8_t flags = static_cast<uint8_t>(fb._requires_atomic_float ? 1u : 0u) |
                     static_cast<uint8_t>(fb._requires_printing ? 2u : 0u) |
                     static_cast<uint8_t>(fb._use_cooperative_operations ? 4u : 0u) |
-                    static_cast<uint8_t>(fb._requires_noinline ? 8u : 0u);
+                    static_cast<uint8_t>(fb._requires_noinline ? 8u : 0u) |
+                    static_cast<uint8_t>(fb._requires_cpu_custom_op ? 16u : 0u);
     w.write(flags);
 
     struct AttributeRef {
@@ -2760,6 +2830,7 @@ bool CallableLibrary::_fg_read_func(detail::FunctionBuilder &fb, GraphReadCtx &c
     fb._requires_printing = (flags & 2u) != 0u;
     fb._use_cooperative_operations = (flags & 4u) != 0u;
     fb._requires_noinline = (flags & 8u) != 0u;
+    fb._requires_cpu_custom_op = (flags & 16u) != 0u;
 
     uint32_t attr_count = 0u;
     if (!r.read(attr_count) || attr_count > callable_graph_codec_detail::kMaxTableCount) {
@@ -2870,10 +2941,12 @@ bool CallableLibrary::_fg_read_func(detail::FunctionBuilder &fb, GraphReadCtx &c
 
     auto read_call_ops = [&](CallOpSet &ops) noexcept {
         const std::byte *bits = nullptr;
-        constexpr size_t nbytes = (call_op_count + 7u) / 8u;
+        const size_t op_count = callable_graph_codec_detail::graph_call_op_count(ctx.version);
+        const size_t nbytes = (op_count + 7u) / 8u;
         if (!r.read_span(nbytes, bits)) { return false; }
+        ops = CallOpSet{};
         auto *u8 = reinterpret_cast<const uint8_t *>(bits);
-        for (size_t i = 0u; i < call_op_count; ++i) {
+        for (size_t i = 0u; i < op_count; ++i) {
             ops._bits[i] = (u8[i / 8u] & (1u << (i & 7u))) != 0u;
         }
         return true;

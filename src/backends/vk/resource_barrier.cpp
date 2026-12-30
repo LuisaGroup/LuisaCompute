@@ -547,6 +547,10 @@ void ResourceBarrier::_update_state(detail::NativeBufferIdentity identity, Buffe
         device != nullptr &&
         detail::needs_nvidia_transfer_read_widening(
             device->properties().vendorID, range.after_access);
+    auto const widen_transfer_write_for_nvidia =
+        device != nullptr &&
+        detail::needs_nvidia_transfer_write_widening(
+            device->properties().vendorID, range.before_access);
     if (widen_for_nvidia) {
         // Workaround for observed NVIDIA Vulkan 1.4.329 behavior: a readback
         // copy whose destination scope is only VK_PIPELINE_STAGE_2_COPY_BIT /
@@ -563,6 +567,20 @@ void ResourceBarrier::_update_state(detail::NativeBufferIdentity identity, Buffe
         barrier.dstAccessMask = range.after_access |
                                 VK_ACCESS_2_MEMORY_READ_BIT |
                                 VK_ACCESS_2_MEMORY_WRITE_BIT;
+    } else if (widen_transfer_write_for_nvidia) {
+        // Symmetric workaround for observed NVIDIA Vulkan 1.4.329 behavior:
+        // a buffer barrier publishing a transfer write (COPY_BIT /
+        // TRANSFER_WRITE_BIT) to a narrow shader read (COMPUTE_SHADER_BIT /
+        // SHADER_READ_BIT) can let the consumer dispatch observe pre-copy
+        // contents when compute dispatches share the upload's reorder layer.
+        // Widen the destination scope to ALL_COMMANDS / MEMORY_READ (adding
+        // MEMORY_WRITE only when the consumer itself writes so read-only
+        // writeback tracking stays accurate).
+        barrier.dstStageMask |= VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barrier.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT;
+        if (detail::has_write_access(range.after_access)) {
+            barrier.dstAccessMask |= VK_ACCESS_2_MEMORY_WRITE_BIT;
+        }
     }
     // Normalize *before* the elision decision (and before the writeback), so the
     // decision, the tracked state and the struct handed to Vulkan are all built

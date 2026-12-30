@@ -1,3 +1,9 @@
+// Raster-stage subgroup verification across vertex and fragment shaders:
+// lane masks, active votes, broadcast/shuffle/prefix, sync_subgroup, and quad ops.
+
+#include <array>
+#include <type_traits>
+
 #include "ut/ut.hpp"
 #include "native_xir_raster.h"
 #include <luisa/runtime/rhi/subgroup_capabilities.h>
@@ -113,13 +119,20 @@ int main(int argc, char *argv[]) {
                      warp_active_all(def(true)) &
                      warp_active_any(def(true));
         auto q0 = quad_read_lane_at(lane, 0u);
+        auto q0_wrapped = quad_read_lane_at(lane, 4u);
         auto sx = quad_swap_x(lane);
         auto sy = quad_swap_y(lane);
         auto sd = quad_swap_diagonal(lane);
         auto is_q0 = lane == q0;
+        sync_subgroup();
+        auto shuf_ok = (warp_shuffle_xor(warp_shuffle_xor(lane, 1u), 1u) == lane) &
+                       (warp_prefix_sum_inclusive(1u) >= 1u) &
+                       (warp_broadcast(lane, warp_first_active_lane()) == warp_first_active_lane());
         // Fullscreen interior quads have 4 distinct lanes; even edge quads satisfy
         // all involution identities and true/false votes.
-        auto quad_ok = (quad_swap_x(sx) == lane) &
+        auto quad_ok = shuf_ok &
+                       (q0_wrapped == q0) &
+                       (quad_swap_x(sx) == lane) &
                        (quad_swap_y(sy) == lane) &
                        (quad_swap_diagonal(sd) == lane) &
                        (quad_swap_x(sy) == sd) &

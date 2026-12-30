@@ -137,7 +137,7 @@ public:
             while (!pending.empty()) {
                 auto i = pending.back();
                 pending.pop_back();
-                if (i == after_spawn_node_index || visited[i]) { continue; }
+                if (i >= nodes.size() || i == after_spawn_node_index || visited[i]) { continue; }
                 visited[i] = 1u;
                 visit(i);
                 for (auto next : nodes[i].targets) { pending.emplace_back(next); }

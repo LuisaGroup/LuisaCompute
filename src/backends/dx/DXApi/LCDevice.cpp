@@ -1051,6 +1051,14 @@ ResourceCreationInfo DxRasterExt::create_raster_shader(
     Function vert,
     Function pixel,
     const ShaderOption &option) noexcept {
+    if (vert.subgroup_config().mode == SubgroupSizeMode::Required ||
+        pixel.subgroup_config().mode == SubgroupSizeMode::Required) {
+        LUISA_ERROR(
+            "DirectX raster shader '{}' specifies a required subgroup/wave size, "
+            "which cannot be enforced on raster stages (WaveSize is compute/node-only).",
+            option.name);
+        return ResourceCreationInfo::make_invalid();
+    }
     uint mask = 0;
     if (option.enable_fast_math) {
         mask |= 1;

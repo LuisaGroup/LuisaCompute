@@ -3698,6 +3698,46 @@ void reg_coro_cfg_distill() {
         }
         expect(xir_verify_module(&m).succeeded());
     };
+
+    "task_region_guards_mem2reg_and_coro_cfg_distill"_test = [] {
+        Module m;
+        auto *k = m.create_kernel();
+        auto *out = k->create_resource_argument(Type::buffer(Type::of<uint32_t>()));
+        auto *entry = k->create_body_block();
+        auto *task = k->create_basic_block();
+        auto *merge = k->create_basic_block();
+
+        uint32_t zero = 0u;
+        uint32_t val = 42u;
+        auto *c0 = m.create_constant(Type::of<uint32_t>(), &zero);
+        auto *c42 = m.create_constant(Type::of<uint32_t>(), &val);
+
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *slot = b.alloca_local(Type::of<uint32_t>());
+        b.store(slot, c0);
+        auto *spawn = b.spawn();
+        spawn->set_merge_block(merge);
+        spawn->add_task("child", task, false);
+
+        b.set_insertion_point(task);
+        b.store(slot, c42);
+        b.join(merge);
+
+        b.set_insertion_point(merge);
+        auto *loaded = b.load(Type::of<uint32_t>(), slot);
+        b.call(ResourceWriteOp::BUFFER_WRITE, {out, c0, loaded});
+        b.return_void();
+
+        auto m2r = mem2reg_pass_run_on_function(k);
+        expect(m2r.promoted_alloca_count == 0u)
+            << "mem2reg must not promote allocas in a function containing task-region ops";
+
+        auto cfg = coro_cfg_distill_pass_run_on_function(k);
+        expect(!cfg.succeeded());
+        expect(cfg.invalid_cfg_error_count > 0u)
+            << "coro_cfg_distill must reject unlowered task-region ops";
+    };
 }
 
 int main(int argc, char *argv[]) {

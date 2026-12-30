@@ -3894,11 +3894,19 @@ __device__ inline void lc_sync_subgroup() noexcept {
 }
 
 [[nodiscard]] __device__ auto lc_warp_ballot_find_msb(lc_uint4 mask) noexcept -> lc_uint {
+    if (mask.w != 0u) { return 127u - static_cast<lc_uint>(__clz(mask.w)); }
+    if (mask.z != 0u) { return 95u - static_cast<lc_uint>(__clz(mask.z)); }
+    if (mask.y != 0u) { return 63u - static_cast<lc_uint>(__clz(mask.y)); }
     return mask.x == 0u ? 0u : (31u - static_cast<lc_uint>(__clz(mask.x)));
 }
 
 [[nodiscard]] __device__ auto lc_warp_ballot_bit_extract(lc_uint4 mask, lc_uint lane) noexcept -> lc_bool {
-    return lane < 32u ? (((mask.x >> lane) & 1u) != 0u) : false;
+    if (lane >= 128u) { return false; }
+    auto word_idx = lane >> 5u;
+    auto word = word_idx == 0u ? mask.x :
+                (word_idx == 1u ? mask.y :
+                 (word_idx == 2u ? mask.z : mask.w));
+    return ((word >> (lane & 31u)) & 1u) != 0u;
 }
 
 [[nodiscard]] __device__ auto lc_warp_inverse_ballot(lc_uint4 mask) noexcept -> lc_bool {

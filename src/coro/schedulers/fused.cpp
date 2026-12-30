@@ -3,6 +3,7 @@
 // FusedCoroScheduler.
 //
 
+#include <luisa/core/logging.h>
 #include <luisa/coro/schedulers/fused.h>
 #include <luisa/runtime/buffer.h>
 

@@ -1908,7 +1908,7 @@ private:
                     if (deferred_stall_rounds >= threshold) {
                         deferred_stall_rounds = 0u;
                         const uint32_t base = (focus_slice_limit == 0u) ? full_count : focus_slice_limit;
-                        focus_slice_limit = std::max<uint32_t>(1u, base / 2u);
+                        focus_slice_limit = base / 2u;
                     }
                 }
             }
@@ -1927,6 +1927,7 @@ private:
             }
             const auto snap = make_snapshot();
 
+            BufferView<uint> indices;
             if (reg.is_blocking_async) {
                 auto indices_buf = _device->create_buffer<uint>(count);
                 cmds << _unwrap_ring_shader(
@@ -1996,26 +1997,20 @@ private:
                         .indices_buffer = std::move(indices_buf)});
                     return true;
                 }
-                const auto &next_q = _plan.queues[reg.next_queue_id];
-                cmds << _enqueue_contiguous_shader(
-                            indices_buf.view(0u, count), _ring_slots, _tails,
-                            make_uint4(next_q.ring_base, next_q.ring_cap, next_q.tail_index, count))
-                            .dispatch(count);
-                extension_count += count;
+                // Handler declined async submission; fall through to synchronous dispatch_queue.
+                indices = indices_buf.view(0u, count);
                 retired_async_buffers.emplace_back(std::move(indices_buf));
-                tails_dirty = true;
-                return true;
+            } else {
+                cmds << _unwrap_ring_shader(
+                            _ring_slots, _ext_scratch_indices,
+                            make_uint4(q.ring_base, q.ring_cap, slice_head, count))
+                            .dispatch(count);
+                if (use_focus_slice) {
+                    auto &staged_tails = pending_uploads.emplace_back(tails);
+                    cmds << _tails.copy_from(luisa::span{staged_tails});
+                }
+                indices = _ext_scratch_indices.view(0u, count);
             }
-
-            cmds << _unwrap_ring_shader(
-                        _ring_slots, _ext_scratch_indices,
-                        make_uint4(q.ring_base, q.ring_cap, slice_head, count))
-                        .dispatch(count);
-            if (use_focus_slice) {
-                auto &staged_tails = pending_uploads.emplace_back(tails);
-                cmds << _tails.copy_from(luisa::span{staged_tails});
-            }
-            auto indices = _ext_scratch_indices.view(0u, count);
             if (!reg.before_resume_chain.empty()) {
                 for (size_t chain_si : reg.before_resume_chain) {
                     auto &st = _ext_stages[chain_si];

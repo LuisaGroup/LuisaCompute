@@ -528,8 +528,9 @@ static const bool cuda_llvm_optix_ir_requested = [] {
 // Revision 33 names compute entries `luisa_kernel_<hash16>` instead of `kernel_main`.
 // Revision 34 adds the post-CFG byte-buffer/early-cse/select-factor cleanup.
 // Revision 35 coalesces same-block activemask, reconverges single-leader warp branches via bar.warp.sync, and uses fns.b32 for sparse warp prefix scans.
+// Revision 36 adds full 128-bit ballot mask handling for warp_ballot_find_msb and warp_ballot_bit_extract alongside subgroup Tier 1/2 lowering.
 namespace cuda_device_detail_2 {
-static constexpr uint64_t cuda_llvm_cache_revision = 35u;
+static constexpr uint64_t cuda_llvm_cache_revision = 36u;
 
 [[nodiscard]] static uint64_t cuda_llvm_shader_hash(Function kernel, const ShaderOption &option,
                                                    uint32_t cuda_arch) noexcept {

@@ -5,6 +5,7 @@
 /// explicit template instantiations for common argument combinations.
 
 #include <luisa/coro/schedulers/wavefront.h>
+#include <luisa/core/platform.h>
 #include <luisa/runtime/buffer.h>
 #include <atomic>
 #include <thread>
@@ -17,7 +18,7 @@ namespace luisa::compute::coro {
 void detail::coro_scheduler_compile_shaders(
     luisa::span<luisa::move_only_function<void()>> jobs, uint max_threads) {
     auto thread_count = std::min<size_t>(std::max(max_threads, 1u), jobs.size());
-    if (!jobs.empty() && std::getenv("LUISA_CORO_PROFILE_COMPILATION") != nullptr) {
+    if (!jobs.empty() && luisa::get_environment_variable("LUISA_CORO_PROFILE_COMPILATION").has_value()) {
         LUISA_INFO("Coroutine shader compile batch: jobs={} threads={}.",
                    jobs.size(), thread_count);
     }

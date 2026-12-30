@@ -427,6 +427,27 @@ int main(int argc, char *argv[]) {
             0x10deu, VK_ACCESS_2_NONE));
     };
 
+    "vk_nvidia_transfer_write_workaround_is_vendor_scoped"_test = [] {
+        using lc::vk::detail::needs_nvidia_transfer_write_widening;
+
+        expect(needs_nvidia_transfer_write_widening(
+            0x10deu, VK_ACCESS_2_TRANSFER_WRITE_BIT))
+            << "an NVIDIA transfer write takes the widening workaround";
+        expect(needs_nvidia_transfer_write_widening(
+            0x10deu,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT));
+        expect(!needs_nvidia_transfer_write_widening(
+            0x10deu, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))
+            << "the workaround only covers transfer writes";
+        expect(!needs_nvidia_transfer_write_widening(
+            0x1002u, VK_ACCESS_2_TRANSFER_WRITE_BIT))
+            << "other vendors keep the narrow transfer-write scope";
+        expect(!needs_nvidia_transfer_write_widening(
+            0x8086u, VK_ACCESS_2_TRANSFER_WRITE_BIT));
+        expect(!needs_nvidia_transfer_write_widening(
+            0x10deu, VK_ACCESS_2_NONE));
+    };
+
     "vk_barrier_writeback_keeps_the_scope_a_later_hazard_needs"_test = [] {
         using lc::vk::detail::tracked_after_barrier_scope;
 

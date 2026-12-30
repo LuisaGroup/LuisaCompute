@@ -2508,5 +2508,184 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "fused_submit_async_fallback_and_focus_slice_escape"_test = [&] {
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        constexpr uint N = 32u;
+        auto out_buf = device.create_buffer<uint>(N);
+
+        // 1. Declined submit_async must fall back to synchronous dispatch_queue.
+        {
+            struct FusedFallbackHandler final : WavefrontCoroSchedulerExtensionHandler {
+                Shader1D<ByteBuffer, Buffer<uint>, uint, uint> add_shader;
+                uint fallback_calls{0u};
+                FusedFallbackHandler(WavefrontCoroExtensionPrepareContext &ctx,
+                                     const WavefrontCoroExtensionStage &stage) noexcept {
+                    auto *desc = &ctx.frame_desc;
+                    auto *val = &stage.binding("val");
+                    auto fields = stage.dataflow->reconstruct_slots;
+                    auto writes = stage.dataflow->required_def.slots;
+                    Kernel1D k = [desc, val, fields, writes,
+                                  layout = ctx.frame_layout,
+                                  soa = ctx.global_memory_soa](
+                                     ByteBufferVar storage, BufferUInt indices,
+                                     UInt cap, UInt count) noexcept {
+                        auto i = dispatch_x();
+                        $if (i < count) {
+                            auto slot = indices.read(i);
+                            auto frame = CoroFrame::create(desc);
+                            coro_frame_load_into(frame, storage, slot, cap, layout, soa,
+                                                 luisa::span{fields}, false, false);
+                            val->write<uint>(frame, val->read<uint>(frame) + 7u);
+                            coro_frame_store(storage, slot, cap, frame, layout, soa,
+                                             luisa::span{writes}, false, false);
+                        };
+                    };
+                    add_shader = ctx.device.compile(k);
+                }
+                [[nodiscard]] luisa::string_view name() const noexcept override { return "fused-submit-fb"; }
+                [[nodiscard]] WavefrontCoroExtensionExecution execution() const noexcept override {
+                    return WavefrontCoroExtensionExecution::blocking_async;
+                }
+                [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+                [[nodiscard]] bool submit_async(const WavefrontCoroExtensionDispatchContext &) noexcept override {
+                    return false;
+                }
+                [[nodiscard]] BufferView<uint> dispatch_queue(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                    ++fallback_calls;
+                    if (ctx.frame_count != 0u) {
+                        auto cmd = add_shader(ctx.frame_buffer, ctx.frame_indices, ctx.frame_capacity, ctx.frame_count)
+                                       .dispatch(ctx.frame_count);
+                        if (ctx.command_list != nullptr) { (*ctx.command_list) << std::move(cmd); }
+                        else { ctx.stream << std::move(cmd); }
+                    }
+                    return ctx.frame_indices;
+                }
+            };
+
+            Coroutine<void(Buffer<uint>)> coro = [](BufferUInt out) {
+                UInt tid = dispatch_x();
+                UInt v = tid + 2u;
+                $suspend("fb", coro_stage("luisa.test.fused.fallback").read_write("val", v).blocking_async());
+                out.write(tid, v);
+            };
+            FusedCoroSchedulerConfig cfg;
+            cfg.thread_count = 16u;
+            cfg.execution_block_size = 32u;
+            FusedCoroScheduler<Buffer<uint>> fused{device, coro, cfg};
+            FusedFallbackHandler *h_ptr = nullptr;
+            fused.register_extension_handler(
+                stream, [&](WavefrontCoroExtensionPrepareContext &ctx,
+                            const WavefrontCoroExtensionStage &stage)
+                            -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (!stage.extension || stage.extension->schema() != "luisa.test.fused.fallback") {
+                        return nullptr;
+                    }
+                    auto h = luisa::make_unique<FusedFallbackHandler>(ctx, stage);
+                    h_ptr = h.get();
+                    return h;
+                });
+            luisa::vector<uint> got(N, 0u);
+            stream << out_buf.copy_from(luisa::span{got}) << synchronize();
+            stream << fused(out_buf).dispatch(N)
+                   << out_buf.copy_to(luisa::span{got})
+                   << synchronize();
+            expect(h_ptr != nullptr && h_ptr->fallback_calls > 0u);
+            for (uint i = 0u; i < N; ++i) { expect(got[i] == i + 9u); }
+        }
+
+        // 2. focus_slice_limit must decay past 1 to 0 so a handler requiring >= 2 frames makes progress.
+        {
+            struct PairReadyHandler final : WavefrontCoroSchedulerExtensionHandler {
+                Shader1D<ByteBuffer, Buffer<uint>, uint, uint, uint> set_done_shader;
+                uint calls{0u};
+                uint slice_one_calls{0u};
+                bool unlocked_after_slice_one{false};
+                PairReadyHandler(WavefrontCoroExtensionPrepareContext &ctx,
+                                 const WavefrontCoroExtensionStage &stage) noexcept {
+                    auto *desc = &ctx.frame_desc;
+                    auto *done_b = &stage.binding("done");
+                    auto fields = stage.dataflow->reconstruct_slots;
+                    auto writes = stage.dataflow->required_def.slots;
+                    Kernel1D k = [desc, done_b, fields, writes,
+                                  layout = ctx.frame_layout,
+                                  soa = ctx.global_memory_soa](
+                                     ByteBufferVar storage, BufferUInt indices,
+                                     UInt cap, UInt count, UInt ready) noexcept {
+                        auto i = dispatch_x();
+                        $if (i < count) {
+                            auto slot = indices.read(i);
+                            auto frame = CoroFrame::create(desc);
+                            coro_frame_load_into(frame, storage, slot, cap, layout, soa,
+                                                 luisa::span{fields}, false, false);
+                            done_b->write<uint>(frame, ready);
+                            coro_frame_store(storage, slot, cap, frame, layout, soa,
+                                             luisa::span{writes}, false, false);
+                        };
+                    };
+                    set_done_shader = ctx.device.compile(k);
+                }
+                [[nodiscard]] luisa::string_view name() const noexcept override { return "fused-pair-ready"; }
+                [[nodiscard]] bool supports_command_list() const noexcept override { return true; }
+                [[nodiscard]] bool defer_while_other_queues_nonempty() const noexcept override { return true; }
+                [[nodiscard]] BufferView<uint> dispatch_queue(const WavefrontCoroExtensionDispatchContext &ctx) noexcept override {
+                    ++calls;
+                    if (ctx.frame_count == 1u) {
+                        ++slice_one_calls;
+                    } else if (slice_one_calls > 0u) {
+                        unlocked_after_slice_one = true;
+                    }
+                    // Complete once focus_slice_limit escapes back from 1 -> 0 (giving frame_count > 1),
+                    // or fail-safe after 64 slice-1 calls so a regression fails the expect instead of hanging.
+                    const uint ready = (unlocked_after_slice_one || slice_one_calls >= 64u) ? 1u : 0u;
+                    if (ctx.frame_count != 0u) {
+                        auto cmd = set_done_shader(ctx.frame_buffer, ctx.frame_indices,
+                                                   ctx.frame_capacity, ctx.frame_count, ready)
+                                       .dispatch(ctx.frame_count);
+                        if (ctx.command_list != nullptr) { (*ctx.command_list) << std::move(cmd); }
+                        else { ctx.stream << std::move(cmd); }
+                    }
+                    return ctx.frame_indices;
+                }
+            };
+
+            Coroutine<void(Buffer<uint>)> coro = [](BufferUInt out) {
+                UInt tid = dispatch_x();
+                UInt v = tid * 3u + 1u;
+                UInt done = 0u;
+                $while (done == 0u) {
+                    $suspend("pair", coro_stage("luisa.test.fused.pair_ready").read_write("done", done));
+                };
+                out.write(tid, v);
+            };
+            FusedCoroSchedulerConfig cfg;
+            cfg.thread_count = 8u;
+            cfg.execution_block_size = 32u;
+            FusedCoroScheduler<Buffer<uint>> fused{device, coro, cfg};
+            PairReadyHandler *p_ptr = nullptr;
+            fused.register_extension_handler(
+                stream, [&](WavefrontCoroExtensionPrepareContext &ctx,
+                            const WavefrontCoroExtensionStage &stage)
+                            -> luisa::unique_ptr<WavefrontCoroSchedulerExtensionHandler> {
+                    if (!stage.extension || stage.extension->schema() != "luisa.test.fused.pair_ready") {
+                        return nullptr;
+                    }
+                    auto h = luisa::make_unique<PairReadyHandler>(ctx, stage);
+                    p_ptr = h.get();
+                    return h;
+                });
+            luisa::vector<uint> got(8u, 0u);
+            auto out8 = device.create_buffer<uint>(8u);
+            stream << out8.copy_from(luisa::span{got}) << synchronize();
+            stream << fused(out8).dispatch(8u)
+                   << out8.copy_to(luisa::span{got})
+                   << synchronize();
+            expect(p_ptr != nullptr && p_ptr->slice_one_calls > 0u);
+            expect(p_ptr != nullptr && p_ptr->slice_one_calls < 32u && p_ptr->unlocked_after_slice_one)
+                << "focus_slice_limit must decay from 1 to 0 instead of livelocking at slice size 1";
+            for (uint i = 0u; i < 8u; ++i) { expect(got[i] == i * 3u + 1u); }
+        }
+    };
+
     return luisa::test::coro_test::run_tests(argc, argv);
 }

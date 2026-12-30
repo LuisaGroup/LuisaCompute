@@ -547,9 +547,12 @@ test_proj("test_manual_ast", "unit/ast/test_manual_ast.cpp")
 test_proj("test_cooperative_vector", "unit/ast/test_cooperative_vector.cpp")
 test_proj("test_async_copy_ast", "unit/ast/test_async_copy_ast.cpp")
 test_proj("test_bindless_write_usage", "unit/ast/test_bindless_write_usage.cpp")
-test_proj("test_builtin_call_propagation", "unit/ast/test_builtin_call_propagation.cpp", false, function()
-    add_deps("lc-coro")
-end)
+if has_config("lc_enable_xir") then
+    test_proj("test_builtin_call_propagation", "unit/ast/test_builtin_call_propagation.cpp", false, function()
+        add_defines("LUISA_ENABLE_XIR")
+        add_deps("lc-coro")
+    end)
+end
 
 -- unit/tile
 test_proj("test_tile_layout", "unit/tile/test_tile_layout.cpp", false, function()
@@ -1198,17 +1201,18 @@ end)
     coro_xir_test_proj("test_coro_compile_trigger", "unit/dsl/test_coro_compile_trigger.cpp")
     coro_xir_test_proj("test_coro_func", "unit/dsl/test_coro_func.cpp")
     coro_xir_test_proj("test_coro_suspend", "unit/dsl/test_coro_suspend.cpp")
+    coro_xir_test_proj("test_coro_replayable_merge_branch", "unit/coro/test_coro_replayable_merge_branch.cpp", true)
     test_proj("test_coro_spawn_lowering", "unit/coro/test_coro_spawn_lowering.cpp", false, function()
         add_defines("LUISA_ENABLE_XIR")
         add_deps("lc-coro")
-        add_files("unit/coro/test_coro_spawn_desugar.cpp")
+        add_includedirs("../coro")
+        add_files("unit/coro/test_coro_spawn_desugar.cpp",
+                  "unit/coro/test_coro_await_lvalues.cpp",
+                  "unit/coro/test_coro_await_projections.cpp",
+                  "../coro/coro_spawn_analysis.cpp")
         add_cxxflags("/bigobj", {tools = "cl"})
     end)
-    test_proj("test_coro_fused_scheduler", "unit/coro/test_coro_fused_scheduler.cpp", false, function()
-        add_defines("LUISA_ENABLE_XIR")
-        add_deps("lc-coro")
-        add_cxxflags("/bigobj", {tools = "cl"})
-    end)
+    coro_xir_test_proj("test_coro_fused_scheduler", "unit/coro/test_coro_fused_scheduler.cpp", true)
 end
 
 -- integration/runtime

@@ -1032,6 +1032,16 @@ CoroGraph CoroGraph::assemble_multi_domain(
                          se.after_spawn_node_index < graph._nodes.size(),
                      "Multi-domain CoroGraph SpawnEdge {} has out-of-range parent/node.",
                      se.site_index);
+        if (se.stolen_entry_node_index) {
+            LUISA_ASSERT(*se.stolen_entry_node_index < graph._nodes.size(),
+                         "Multi-domain CoroGraph SpawnEdge {} has out-of-range stolen entry.",
+                         se.site_index);
+        }
+        if (se.join_wait_node_index) {
+            LUISA_ASSERT(*se.join_wait_node_index < graph._nodes.size(),
+                         "Multi-domain CoroGraph SpawnEdge {} has out-of-range join wait node.",
+                         se.site_index);
+        }
         for (const auto &jg : se.jobs) {
             LUISA_ASSERT(jg.child_domain_id < graph._frame_domains.size() &&
                              jg.child_entry_node_index < graph._nodes.size(),

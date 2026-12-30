@@ -1389,8 +1389,59 @@ luisa::dxil::ValueId DxilCodegenContext::emit_thread_group_op(
                                            luisa::dxil::BinaryOp::Add);
                 return _builder.create_bin_op(bin, a, b);
             };
+            auto lid = wave_lane_index();
+            auto lane_count = wave_lane_count();
+            if (!lid || !lane_count) {
+                add_error_at(instruction, "failed to read the wave lane index/count");
+                return {};
+            }
+            auto select_word_for = [&](luisa::dxil::ValueId lane_idx,
+                                       const std::array<luisa::dxil::ValueId, 4u> &words) noexcept -> luisa::dxil::ValueId {
+                auto word_idx = _builder.create_bin_op(luisa::dxil::BinaryOp::LShr,
+                                                       lane_idx, u32_constant(5u));
+                if (!word_idx) { return {}; }
+                auto is = [&](uint32_t k) noexcept {
+                    return _builder.create_cmp(luisa::dxil::CmpPred::ICmpEQ,
+                                               word_idx, u32_constant(k));
+                };
+                auto w = _builder.create_select(is(2u), words[2], words[3]);
+                w = _builder.create_select(is(1u), words[1], w);
+                return _builder.create_select(is(0u), words[0], w);
+            };
+            auto self_word_idx = _builder.create_bin_op(luisa::dxil::BinaryOp::LShr,
+                                                        lid, u32_constant(5u));
+            auto self_bit_idx = _builder.create_bin_op(luisa::dxil::BinaryOp::And,
+                                                       lid, u32_constant(31u));
+            auto self_bit_mask = self_bit_idx ? _builder.create_bin_op(luisa::dxil::BinaryOp::Shl,
+                                                                       u32_constant(1u), self_bit_idx) :
+                                                luisa::dxil::ValueId{};
+            auto self_mask_word = select_word_for(lid, mask_words);
+            auto self_in_mask = (self_bit_mask && self_mask_word) ?
+                                    _builder.create_cmp(
+                                        luisa::dxil::CmpPred::ICmpNE,
+                                        _builder.create_bin_op(luisa::dxil::BinaryOp::And,
+                                                               self_mask_word, self_bit_mask),
+                                        u32_constant(0u)) :
+                                    luisa::dxil::ValueId{};
+            if (!self_word_idx || !self_in_mask) { return {}; }
+            uint32_t identity_kind = 0u;
+            if (is_product) {
+                identity_kind = 1u;
+            } else if (op == xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND) {
+                identity_kind = 2u;
+            }
             if (_shader_model.at_least(6u, 5u)) {
                 record_required_feature(DxilTargetFeatureMask::WaveMultiPrefix);
+                std::array<luisa::dxil::ValueId, 4u> safe_mask{};
+                for (auto i = 0u; i < 4u; ++i) {
+                    auto is_w = _builder.create_cmp(luisa::dxil::CmpPred::ICmpEQ,
+                                                    self_word_idx, u32_constant(i));
+                    auto eq_word = is_w ? _builder.create_select(is_w, self_bit_mask, u32_constant(0u)) :
+                                          luisa::dxil::ValueId{};
+                    safe_mask[i] = eq_word ? _builder.create_select(self_in_mask, mask_words[i], eq_word) :
+                                             luisa::dxil::ValueId{};
+                    if (!safe_mask[i]) { return {}; }
+                }
                 auto kind = i8_constant(mpf_kind);
                 return map_value(map_value, value, type, type,
                                  [&](luisa::dxil::ValueId lane,
@@ -1400,39 +1451,30 @@ luisa::dxil::ValueId DxilCodegenContext::emit_thread_group_op(
                                          [&](luisa::dxil::ValueId v,
                                              luisa::dxil::TypeId overload,
                                              bool is_unsigned,
-                                             bool,
-                                             uint32_t) noexcept {
+                                             bool is_float,
+                                             uint32_t bits) noexcept {
                                              auto signedness = i8_constant(
                                                  is_unsigned ? kSignedOpUnsigned : kSignedOpSigned);
-                                             return wave(luisa::dxil::DxilOpCode::WaveMultiPrefixOp,
-                                                         overload,
-                                                         {v, mask_words[0], mask_words[1],
-                                                          mask_words[2], mask_words[3],
-                                                          kind, signedness});
+                                             auto res = wave(luisa::dxil::DxilOpCode::WaveMultiPrefixOp,
+                                                             overload,
+                                                             {v, safe_mask[0], safe_mask[1],
+                                                              safe_mask[2], safe_mask[3],
+                                                              kind, signedness});
+                                             auto identity = work_constant(identity_kind, is_float && !is_bitwise, bits);
+                                             if (!res || !identity) { return luisa::dxil::ValueId{}; }
+                                             return _builder.create_select(self_in_mask, res, identity);
                                          });
                                  });
             }
             // SM 6.0-6.4 software segmented exclusive prefix: every active lane
             // whose bit is set in `mask` and whose index precedes this lane
             // contributes through `WaveReadLaneAt`; inactive lanes are never read.
-            auto lid = wave_lane_index();
-            auto lane_count = wave_lane_count();
-            if (!lid || !lane_count) {
-                add_error_at(instruction, "failed to read the wave lane index/count");
-                return {};
-            }
             auto active_words = active_ballot_words();
             if (!active_words[0]) { return {}; }
             auto software_multi_prefix = [&](luisa::dxil::ValueId v,
                                              luisa::dxil::TypeId overload,
                                              bool is_unsigned, bool is_float,
                                              uint32_t bits) noexcept -> luisa::dxil::ValueId {
-                uint32_t identity_kind = 0u;
-                if (is_product) {
-                    identity_kind = 1u;
-                } else if (op == xir::ThreadGroupOp::WARP_MULTI_PREFIX_BIT_AND) {
-                    identity_kind = 2u;
-                }
                 auto identity = work_constant(identity_kind, is_float && !is_bitwise, bits);
                 if (!identity) { return {}; }
                 (void)is_unsigned;
@@ -1446,25 +1488,14 @@ luisa::dxil::ValueId DxilCodegenContext::emit_thread_group_op(
                                                 index_phi, lane_count);
                 if (!cond) { return {}; }
                 loop.make_begin_body(cond);
-                auto word_index = _builder.create_bin_op(luisa::dxil::BinaryOp::LShr,
-                                                         index_phi, u32_constant(5u));
                 auto bit_index = _builder.create_bin_op(luisa::dxil::BinaryOp::And,
                                                         index_phi, u32_constant(31u));
-                if (!word_index || !bit_index) { return {}; }
+                if (!bit_index) { return {}; }
                 auto bit_mask = _builder.create_bin_op(luisa::dxil::BinaryOp::Shl,
                                                        u32_constant(1u), bit_index);
                 if (!bit_mask) { return {}; }
-                auto select_word = [&](const std::array<luisa::dxil::ValueId, 4u> &words) noexcept -> luisa::dxil::ValueId {
-                    auto is = [&](uint32_t k) noexcept {
-                        return _builder.create_cmp(luisa::dxil::CmpPred::ICmpEQ,
-                                                   word_index, u32_constant(k));
-                    };
-                    auto w = _builder.create_select(is(2u), words[2], words[3]);
-                    w = _builder.create_select(is(1u), words[1], w);
-                    return _builder.create_select(is(0u), words[0], w);
-                };
-                auto mask_word = select_word(mask_words);
-                auto active_word = select_word(active_words);
+                auto mask_word = select_word_for(index_phi, mask_words);
+                auto active_word = select_word_for(index_phi, active_words);
                 if (!mask_word || !active_word) { return {}; }
                 auto has_mask_bit = _builder.create_cmp(
                     luisa::dxil::CmpPred::ICmpNE,
@@ -1478,8 +1509,11 @@ luisa::dxil::ValueId DxilCodegenContext::emit_thread_group_op(
                                                     index_phi, lid);
                 auto selected = _builder.create_bin_op(
                     luisa::dxil::BinaryOp::And,
-                    _builder.create_bin_op(luisa::dxil::BinaryOp::And, precedes, has_mask_bit),
-                    has_active_bit);
+                    _builder.create_bin_op(
+                        luisa::dxil::BinaryOp::And,
+                        _builder.create_bin_op(luisa::dxil::BinaryOp::And, precedes, has_mask_bit),
+                        has_active_bit),
+                    self_in_mask);
                 if (!has_mask_bit || !has_active_bit || !precedes || !selected) {
                     return {};
                 }
@@ -1816,23 +1850,31 @@ luisa::dxil::ValueId DxilCodegenContext::emit_thread_group_op(
                 add_error_at(instruction, "failed to read the wave lane index");
                 return {};
             }
+            auto lane_count = wave_lane_count();
+            if (!lane_count) {
+                add_error_at(instruction, "failed to read the wave lane count");
+                return {};
+            }
             auto source_lane = luisa::dxil::ValueId{};
             if (raw_cluster_size == 0u) {
-                auto lane_count = wave_lane_count();
-                if (!lane_count) {
-                    add_error_at(instruction, "failed to read the wave lane count");
-                    return {};
-                }
                 auto sum = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, lid, delta);
                 if (!sum) { return {}; }
                 source_lane = _builder.create_bin_op(luisa::dxil::BinaryOp::URem, sum, lane_count);
             } else {
-                auto cluster = static_cast<uint32_t>(raw_cluster_size);
-                auto low_mask = u32_constant(cluster - 1u);
-                auto base_mask = u32_constant(~(cluster - 1u));
-                auto base = _builder.create_bin_op(luisa::dxil::BinaryOp::And, lid, base_mask);
+                auto cluster_val = u32_constant(static_cast<uint32_t>(raw_cluster_size));
+                auto fits = _builder.create_cmp(luisa::dxil::CmpPred::ICmpULT, cluster_val, lane_count);
+                auto effective_cluster = fits ? _builder.create_select(fits, cluster_val, lane_count) :
+                                                luisa::dxil::ValueId{};
+                auto low_mask = effective_cluster ? _builder.create_bin_op(luisa::dxil::BinaryOp::Sub,
+                                                                           effective_cluster, u32_constant(1u)) :
+                                                    luisa::dxil::ValueId{};
+                auto base_mask = low_mask ? _builder.create_bin_op(luisa::dxil::BinaryOp::Xor,
+                                                                   low_mask, u32_constant(0xffffffffu)) :
+                                            luisa::dxil::ValueId{};
+                auto base = base_mask ? _builder.create_bin_op(luisa::dxil::BinaryOp::And, lid, base_mask) :
+                                        luisa::dxil::ValueId{};
                 auto sum = _builder.create_bin_op(luisa::dxil::BinaryOp::Add, lid, delta);
-                if (!base || !sum) { return {}; }
+                if (!base || !sum || !low_mask) { return {}; }
                 auto low = _builder.create_bin_op(luisa::dxil::BinaryOp::And, sum, low_mask);
                 if (!low) { return {}; }
                 source_lane = _builder.create_bin_op(luisa::dxil::BinaryOp::Or, base, low);

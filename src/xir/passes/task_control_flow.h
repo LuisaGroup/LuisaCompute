@@ -1,11 +1,12 @@
 #pragma once
 
+#include <type_traits>
+#include <luisa/core/logging.h>
+#include <luisa/core/stl/unordered_map.h>
 #include <luisa/xir/basic_block.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/passes/task_regions.h>
-#include <luisa/core/stl/unordered_map.h>
-#include <luisa/core/logging.h>
 
 namespace luisa::compute::xir::detail {
 
