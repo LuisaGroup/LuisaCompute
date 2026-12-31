@@ -1,5 +1,6 @@
 #include "ut/ut.hpp"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -98,6 +99,96 @@ public:
 }// namespace
 
 int main(int argc, char *argv[]) {
+    "coro_replayed_predicates_control_guarded_successors"_test = [] {
+        ScopedTempDir dir{"coro_successor"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        auto make = [](uint mode) {
+            return Coroutine<void(Buffer<uint>)>{[=](BufferUInt out) {
+                const UInt id = dispatch_x();
+                UInt value = out.read(id);
+                Bool pending = false;
+                $suspend("producer");
+                Bool bypass = false;
+                if (mode == 1u) {
+                    bypass = (value & 1u) != 0u;
+                } else if (mode == 2u) {
+                    bypass = pending;
+                } else if (mode == 3u) {
+                    UInt4 data = make_uint4(value, value + 1u, 71u, value * 2u);
+                    bypass = data.z != 71u;
+                } else if (mode == 4u) {
+                    $if(value >= 32u) { bypass = true; };
+                }
+                Bool test = bypass;
+                $if(!test) {
+                    $suspend("traverse");
+                    value += 3u;
+                };
+                $suspend("consume");
+                out.write(id, value + 1u);
+            }};
+        };
+        for (auto mode : {0u, 1u, 2u, 3u, 4u}) {
+            for (auto round = 0u; round != 2u; ++round) {
+                auto program = make(mode);
+                const auto &graph = program.graph();
+                auto *producer = graph.node_by_name("producer", 0u);
+                auto *traverse = graph.node_by_name("traverse", 0u);
+                auto *consume = graph.node_by_name("consume", 0u);
+                expect(producer && traverse && consume) << fatal;
+                bool guarded = mode == 1u || mode == 4u;
+                expect(producer->targets.size() == (guarded ? 2u : 1u)) << mode << round;
+                expect(std::find(producer->targets.begin(), producer->targets.end(),
+                                 traverse->index) != producer->targets.end());
+            }
+        }
+    };
+
+    "conditional_task_wiring_survives_replay"_test = [] {
+        ScopedTempDir dir{"coro_predicate_group"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        ScopedEnvVar split{"LUISA_CORO_DISABLE_TASK_FUSION", "1"};
+        auto make = [](bool dynamic_guard) {
+            return Coroutine<void(Buffer<uint>)>{[=](BufferUInt out) {
+                UInt id = dispatch_x();
+                UInt v = out.read(id);
+                $suspend("guard");
+                UInt4 fields = make_uint4(v, v + 1u, 71u, v * 2u);
+                Bool go = fields.z != 71u;
+                if (dynamic_guard) { go = fields.x != 71u; }
+                $if(go) {
+                    UInt a = 0u;
+                    UInt b = 0u;
+                    $await {
+                        $async("a") {
+                            $suspend("ga");
+                            a = v + 5u;
+                        };
+                        $async("b") {
+                            $suspend("gb");
+                            b = v - 1u;
+                        };
+                    };
+                    v = a + b;
+                };
+                $suspend("finish");
+                out.write(id, v + 2u);
+            }};
+        };
+        for (bool dynamic_guard : {true, false}) {
+            for (uint round = 0; round < 2u; ++round) {
+                auto task = make(dynamic_guard);
+                auto &graph = task.graph();
+                expect(graph.node_by_name("finish", 0u) != nullptr);
+                expect(graph.spawn_edge_count() == (dynamic_guard ? 1u : 0u));
+            }
+        }
+    };
+
     "coro_suspend_free_branch_merges_survive_distillation"_test = [&] {
         Coroutine<void(Buffer<uint>)> coroutine{[](BufferUInt out) {
             UInt tid = dispatch_x();

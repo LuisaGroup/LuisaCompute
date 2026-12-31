@@ -15,6 +15,39 @@ using namespace boost::ut;
 using namespace boost::ut::literals;
 
 void test_join_pressure(Device &device, Stream &stream) {
+    "wavefront_successor_accounts_for_reference_writes_in_value_calls"_test = [] {
+        using Builder = luisa::compute::detail::FunctionBuilder;
+        using Proof = luisa::compute::coro::detail::WavefrontTransition;
+        CoroFrameDesc desc;
+        Callable<uint(uint &)> overwrite = [](UInt &token) {
+            token = CoroFrame::TERMINAL_TOKEN;
+            return 7u;
+        };
+        auto make = [&](bool clobber, bool restore) {
+            return Builder::define_callable([&] {
+                auto b = Builder::current();
+                auto u = Type::of<uint>();
+                auto frame = b->reference(desc.frame_type());
+                auto token = b->member(u, frame, CoroFrameDesc::target_token_index);
+                auto target = b->literal(u, 13u);
+                b->assign(token, target);
+                if (clobber) {
+                    b->assign(b->local(u), b->call(u, overwrite.function(), {token}));
+                }
+                if (restore) { b->assign(token, target); }
+                b->return_();
+            });
+        };
+        auto plain = make(false, false);
+        auto modified = make(true, false);
+        auto reassigned = make(true, true);
+        expect(Proof::is_total(plain->function(), 13u));
+        expect(!Proof::is_total(plain->function(), 12u));
+        expect(!Proof::is_total(modified->function(), 13u));
+        expect(Proof::is_total(reassigned->function(), 13u));
+    };
+
+
     "unified_wavefront_batches_without_child_domains"_test = [&] {
         const auto caps = device.query<DeviceExecutionInfo>();
         constexpr uint capacity = 1024u;
@@ -75,6 +108,143 @@ void test_join_pressure(Device &device, Stream &stream) {
             expect(stats.merged_admission_count == 0u);
             expect((stats.count_readback_batches != 0u) ==
                    (enabled && caps && caps->stream_signal_event_cmd));
+        }
+    };
+
+    "wavefront_batches_a_collector_before_its_consumer"_test = [&] {
+        constexpr uint lanes = 12288u;
+        auto values = device.create_buffer<uint>(lanes);
+        luisa::vector<uint> zero(lanes), result(lanes);
+        Coroutine<void(Buffer<uint>)> program = [](BufferUInt dst) {
+            const auto id = dispatch_x();
+            $if (id % 3u == 0u) {
+                $suspend("producer");
+                dst.atomic(id).fetch_add(2u);
+            };
+            $suspend("consumer");
+            dst.atomic(id).fetch_add(1u);
+        };
+        auto producer = program.graph().node_by_name("producer");
+        auto consumer = program.graph().node_by_name("consumer");
+        expect(producer && consumer) << fatal;
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = lanes;
+        cfg.report_stats = true;
+        cfg.largest_continuation_first = true;
+        cfg.incremental_continuation_counts = true;
+        cfg.fused_continuation_counts = true;
+        cfg.frame_buffer_compaction = true;
+        cfg.collect_continuations = {"consumer", "producer"};
+        WavefrontCoroScheduler scheduler{device, program, cfg};
+        expect(scheduler.planned_device_memory_usage() == scheduler.device_memory_usage());
+        for (bool enabled : {false, true}) {
+            luisa::test::coro_test::ScopedEnvVar batching{
+                "LUISA_CORO_WAVEFRONT_BATCH_QUEUES", enabled ? "1" : "0"};
+            luisa::test::coro_test::ScopedEnvVar threshold{
+                "LUISA_CORO_WAVEFRONT_BATCH_MIN_COUNT", "4096"};
+            luisa::test::coro_test::ScopedEnvVar verify{
+                "LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", nullptr};
+            stream << values.copy_from(zero.data());
+            stream << scheduler(values).dispatch(lanes);
+            stream << values.copy_to(result.data()) << synchronize();
+            for (uint i = 0u; i < lanes; ++i) {
+                expect(result[i] == (i % 3u == 0u ? 3u : 1u)) << i;
+            }
+            const auto &stats = scheduler.last_dispatch_stats();
+            const auto &target = stats.continuations[consumer->index];
+            expect(stats.continuations[producer->index].executed_count == lanes / 3u);
+            expect(target.executed_count == lanes);
+            expect(target.dispatch_count == (enabled ? 1u : 2u)) << target.dispatch_count;
+        }
+    };
+
+    "wavefront_single_successor_reuses_indices_only_for_a_total_transition"_test = [&] {
+        constexpr uint lanes = 3072u + 37u;
+        auto buffer = device.create_buffer<uint>(lanes);
+        luisa::vector<uint> zero(lanes), got(lanes);
+        constexpr std::array vertices{
+            make_float3(-1.0f, -1.0f, 0.0f), make_float3(1.0f, -1.0f, 0.0f),
+            make_float3(0.0f, 1.0f, 0.0f)};
+        constexpr std::array triangles{Triangle{0u, 1u, 2u}};
+        auto positions = device.create_buffer<float3>(vertices.size());
+        auto faces = device.create_buffer<Triangle>(triangles.size());
+        auto mesh = device.create_mesh(positions, faces);
+        auto accel = device.create_accel();
+        accel.emplace_back(mesh, make_float4x4(1.0f), 0xffu, false);
+        stream << positions.copy_from(luisa::span{vertices})
+               << faces.copy_from(luisa::span{triangles}) << mesh.build()
+               << accel.build() << synchronize();
+        enum class Case { dense, collect_source, early_exit, collect_target };
+        for (auto test : {Case::dense, Case::collect_source, Case::early_exit, Case::collect_target}) {
+            const bool may_stop = test == Case::early_exit;
+            const bool sparse = test == Case::collect_source;
+            const bool collect_target = test == Case::collect_target;
+            Coroutine<void(Buffer<uint>)> p = [may_stop, sparse, &accel](BufferUInt output) {
+                UInt id = dispatch_x();
+                if (sparse) {
+                    $if ((id & 1u) == 0u) { $return(); };
+                }
+                $suspend("visit");
+                auto ray = make_ray(make_float3(0.f, 0.f, 1.f), make_float3(0.f, 0.f, -1.f));
+                UInt seen = 0u;
+                auto hit = accel->traverse(ray, {})
+                               .on_surface_candidate([&](SurfaceCandidate &candidate) {
+                                   seen += 1u;
+                                   candidate.commit();
+                               })
+                               .trace();
+                output.atomic(id).fetch_add(seen + select(0u, 2u, !hit->miss()));
+                if (may_stop) {
+                    $if ((id & 1u) == 0u) { $return(); };
+                }
+                $suspend("finish");
+                output.atomic(id).fetch_add(7u);
+            };
+            auto *visit = p.graph().node_by_name("visit", 0u);
+            auto *finish = p.graph().node_by_name("finish", 0u);
+            expect(visit && finish) << fatal;
+            // A unique outgoing edge alone cannot rule out early termination.
+            expect(visit->targets.size() == 1u);
+            WavefrontCoroSchedulerConfig cfg;
+            cfg.thread_count = 1024u;
+            cfg.report_stats = true;
+            cfg.largest_continuation_first = true;
+            cfg.incremental_continuation_counts = true;
+            cfg.fused_continuation_counts = true;
+            cfg.frame_buffer_compaction = !sparse;
+            if (sparse) {
+                cfg.collect_continuations = {"visit"};
+                cfg.refill_continuations = {"visit"};
+            } else if (collect_target) {
+                cfg.collect_continuations = {"finish"};
+            }
+            WavefrontCoroScheduler scheduler{device, p, cfg};
+            expect(scheduler.planned_device_memory_usage() == scheduler.device_memory_usage());
+            for (const bool enabled : {false, true}) {
+                luisa::test::coro_test::ScopedEnvVar batching{
+                    "LUISA_CORO_WAVEFRONT_BATCH_QUEUES", enabled ? "1" : "0"};
+                luisa::test::coro_test::ScopedEnvVar verify{
+                    "LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", nullptr};
+                stream << buffer.copy_from(zero.data());
+                stream << scheduler(buffer).dispatch(lanes);
+                stream << buffer.copy_to(got.data()) << synchronize();
+                for (uint i = 0u; i < lanes; ++i) {
+                    const auto even = i % 2u == 0u;
+                    const auto value = even && sparse ? 0u : (even && may_stop ? 3u : 10u);
+                    expect(got[i] == value) << i;
+                }
+                const auto &stats = scheduler.last_dispatch_stats();
+                expect(stats.continuations[visit->index].executed_count ==
+                       (sparse ? lanes / 2u : lanes));
+                expect(stats.continuations[finish->index].executed_count ==
+                       ((sparse || may_stop) ? lanes / 2u : lanes));
+                const bool use_indices = enabled && !may_stop && !collect_target;
+                const auto &target = stats.continuations[finish->index];
+                expect(target.direct_resume_count == stats.direct_resume_count);
+                expect((target.direct_resume_count != 0u) == use_indices);
+                expect(target.direct_resume_lanes == (use_indices ? target.executed_count : 0u));
+                if (sparse) { expect(stats.gather_scan_count > 0u); }
+            }
         }
     };
 

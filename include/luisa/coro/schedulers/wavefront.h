@@ -17,6 +17,7 @@
 
 #include <luisa/coro/coro_frame_storage.h>
 #include <luisa/coro/schedulers/detail/token_index.h>
+#include <luisa/coro/schedulers/detail/wavefront_transition.h>
 #include <luisa/coro/schedulers/detail/wavefront_multidomain.h>
 #include <luisa/coro/coro_scheduler.h>
 #include <luisa/coro/schedulers/detail/wavefront_hint.h>
@@ -200,6 +201,9 @@ struct WavefrontCoroContinuationStats {
     // Subset of dispatch_count whose work size is obtained from a
     // device gather. The launch bound is never charged to executed_count.
     uint64_t gpu_counted_dispatch_count{0u};
+    // Subset resumed with the exact same index list as the producer.
+    uint64_t direct_resume_count{0u};
+    uint64_t direct_resume_lanes{0u};
 };
 
 struct WavefrontCoroAuxiliaryStats {
@@ -248,6 +252,7 @@ struct WavefrontCoroDispatchStats {
     uint64_t count_readback_ready{0u};
     uint64_t shared_gather_count{0u};
     uint64_t merged_gather_count{0u};
+    uint64_t direct_resume_count{0u};
     uint64_t merged_admission_count{0u};
     double elapsed_ms{0.0};
     luisa::vector<WavefrontCoroContinuationStats> continuations;
@@ -535,7 +540,7 @@ private:
     uint _active_frame_capacity{0u};
     uint _initialized_frame_capacity{0u};
     uint _identity_initialized_count{0u};
-    uint _deterministic_entry_target{0u};
+    luisa::vector<uint> _deterministic_target;
     bool _has_block_local_sort{false};
     bool _gather_selected_4x{false};
     bool _tail_unroll_supported{false};
@@ -579,260 +584,26 @@ private:
         return value + 1u;
     }
 
-    [[nodiscard]] static bool _is_target_token_member(
-        const Expression *expr, uint frame_var_uid) noexcept {
-        if (expr == nullptr || expr->tag() != Expression::Tag::MEMBER) {
-            return false;
-        }
-        auto *member = static_cast<const MemberExpr *>(expr);
-        if (member->is_swizzle() || member->member_index() != 6u ||
-            member->self() == nullptr ||
-            member->self()->tag() != Expression::Tag::REF) {
-            return false;
-        }
-        return static_cast<const RefExpr *>(member->self())->variable().uid() == frame_var_uid;
-    }
-
-    [[nodiscard]] static bool _literal_equals_uint(
-        const Expression *expr, uint expected) noexcept {
-        if (expr == nullptr || expr->tag() != Expression::Tag::LITERAL) {
-            return false;
-        }
-        auto *lit = static_cast<const LiteralExpr *>(expr);
-        return luisa::visit(
-            [expected]<typename T>(const T &v) noexcept -> bool {
-                if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
-                    return static_cast<uint>(v) == expected;
-                }
-                return false;
-            },
-            lit->value());
-    }
-
-    [[nodiscard]] static bool _expr_references_var(
-        const Expression *expr, uint var_uid) noexcept {
-        if (expr == nullptr) { return false; }
-        switch (expr->tag()) {
-            case Expression::Tag::REF:
-                return static_cast<const RefExpr *>(expr)->variable().uid() == var_uid;
-            case Expression::Tag::UNARY:
-                return _expr_references_var(static_cast<const UnaryExpr *>(expr)->operand(), var_uid);
-            case Expression::Tag::BINARY: {
-                auto *bin = static_cast<const BinaryExpr *>(expr);
-                return _expr_references_var(bin->lhs(), var_uid) ||
-                       _expr_references_var(bin->rhs(), var_uid);
-            }
-            case Expression::Tag::MEMBER:
-                return _expr_references_var(static_cast<const MemberExpr *>(expr)->self(), var_uid);
-            case Expression::Tag::ACCESS: {
-                auto *acc = static_cast<const AccessExpr *>(expr);
-                return _expr_references_var(acc->range(), var_uid) ||
-                       _expr_references_var(acc->index(), var_uid);
-            }
-            case Expression::Tag::CALL: {
-                auto *call = static_cast<const CallExpr *>(expr);
-                for (auto *arg : call->arguments()) {
-                    if (_expr_references_var(arg, var_uid)) { return true; }
-                }
-                return false;
-            }
-            case Expression::Tag::CAST:
-                return _expr_references_var(static_cast<const CastExpr *>(expr)->expression(), var_uid);
-            case Expression::Tag::LITERAL:
-            case Expression::Tag::CONSTANT:
-            case Expression::Tag::TYPE_ID:
-            case Expression::Tag::STRING_ID:
-            case Expression::Tag::FUNC_REF:
-                return false;
-            default:
-                return true;
-        }
-    }
-
-    [[nodiscard]] static bool _scope_may_return(const ScopeStmt *scope) noexcept {
-        if (scope == nullptr) { return false; }
-        for (auto *stmt : scope->statements()) {
-            if (_stmt_may_return(stmt)) { return true; }
-        }
-        return false;
-    }
-
-    [[nodiscard]] static bool _stmt_may_return(const Statement *stmt) noexcept {
-        if (stmt == nullptr) { return false; }
-        switch (stmt->tag()) {
-            case Statement::Tag::BREAK:
-            case Statement::Tag::CONTINUE:
-            case Statement::Tag::COMMENT:
-            case Statement::Tag::DEBUG_BREAK:
-            case Statement::Tag::ASSIGN:
-            case Statement::Tag::EXPR:
-            case Statement::Tag::PRINT:
-                return false;
-            case Statement::Tag::RETURN:
-                return true;
-            case Statement::Tag::SCOPE:
-                return _scope_may_return(static_cast<const ScopeStmt *>(stmt));
-            case Statement::Tag::IF: {
-                auto *ifs = static_cast<const IfStmt *>(stmt);
-                return _scope_may_return(ifs->true_branch()) ||
-                       _scope_may_return(ifs->false_branch());
-            }
-            case Statement::Tag::FOR:
-                return _scope_may_return(static_cast<const ForStmt *>(stmt)->body());
-            case Statement::Tag::LOOP:
-                return _scope_may_return(static_cast<const LoopStmt *>(stmt)->body());
-            case Statement::Tag::SWITCH:
-                return _scope_may_return(static_cast<const SwitchStmt *>(stmt)->body());
-            case Statement::Tag::SWITCH_CASE:
-                return _scope_may_return(static_cast<const SwitchCaseStmt *>(stmt)->body());
-            case Statement::Tag::SWITCH_DEFAULT:
-                return _scope_may_return(static_cast<const SwitchDefaultStmt *>(stmt)->body());
-            case Statement::Tag::AUTO_DIFF:
-                return _scope_may_return(static_cast<const AutoDiffStmt *>(stmt)->body());
-            case Statement::Tag::SPAWN:
-                return false;
-            case Statement::Tag::RAY_QUERY: {
-                auto *rq = static_cast<const RayQueryStmt *>(stmt);
-                return _scope_may_return(rq->on_triangle_candidate()) ||
-                       _scope_may_return(rq->on_procedural_candidate());
-            }
-            default:
-                return true;
-        }
-    }
-
-    struct _ScopeTokenAnalysis {
-        bool always_returns{false};
-        bool normal_expected{false};
-        bool all_returns_ok{true};
-    };
-
-    [[nodiscard]] static _ScopeTokenAnalysis _analyze_scope_target_token(
-        const ScopeStmt *scope, uint frame_var_uid,
-        uint expected_token, bool definitely_expected) noexcept {
-        if (scope == nullptr) {
-            return {false, definitely_expected, true};
-        }
-        for (auto *stmt : scope->statements()) {
-            if (stmt == nullptr) { continue; }
-            switch (stmt->tag()) {
-                case Statement::Tag::COMMENT:
-                case Statement::Tag::DEBUG_BREAK:
-                    break;
-                case Statement::Tag::ASSIGN: {
-                    auto *assign = static_cast<const AssignStmt *>(stmt);
-                    if (_is_target_token_member(assign->lhs(), frame_var_uid)) {
-                        if (_expr_references_var(assign->rhs(), frame_var_uid)) {
-                            definitely_expected = false;
-                        } else {
-                            definitely_expected = _literal_equals_uint(assign->rhs(), expected_token);
-                        }
-                    } else if (_expr_references_var(assign->lhs(), frame_var_uid)) {
-                        // A non-target_token member write might still clobber if whole-frame or aliased;
-                        // only direct non-token frame member writes (MemberExpr != 6) preserve target_token.
-                        bool safe_other_member = false;
-                        if (assign->lhs()->tag() == Expression::Tag::MEMBER) {
-                            auto *m = static_cast<const MemberExpr *>(assign->lhs());
-                            if (!m->is_swizzle() && m->member_index() != 6u &&
-                                m->self() != nullptr && m->self()->tag() == Expression::Tag::REF &&
-                                static_cast<const RefExpr *>(m->self())->variable().uid() == frame_var_uid) {
-                                safe_other_member = true;
-                            }
-                        }
-                        if (!safe_other_member || _expr_references_var(assign->rhs(), frame_var_uid)) {
-                            definitely_expected = false;
-                        }
-                    }
-                    break;
-                }
-                case Statement::Tag::EXPR: {
-                    auto *expr = static_cast<const ExprStmt *>(stmt)->expression();
-                    if (_expr_references_var(expr, frame_var_uid)) {
-                        definitely_expected = false;
-                    }
-                    break;
-                }
-                case Statement::Tag::SCOPE: {
-                    auto inner = _analyze_scope_target_token(
-                        static_cast<const ScopeStmt *>(stmt),
-                        frame_var_uid, expected_token, definitely_expected);
-                    if (!inner.all_returns_ok) { return {false, false, false}; }
-                    if (inner.always_returns) { return {true, false, true}; }
-                    definitely_expected = inner.normal_expected;
-                    break;
-                }
-                case Statement::Tag::IF: {
-                    auto *ifs = static_cast<const IfStmt *>(stmt);
-                    if (_expr_references_var(ifs->condition(), frame_var_uid)) {
-                        definitely_expected = false;
-                    }
-                    auto t = _analyze_scope_target_token(
-                        ifs->true_branch(), frame_var_uid, expected_token, definitely_expected);
-                    auto f = _analyze_scope_target_token(
-                        ifs->false_branch(), frame_var_uid, expected_token, definitely_expected);
-                    if (!t.all_returns_ok || !f.all_returns_ok) {
-                        return {false, false, false};
-                    }
-                    if (t.always_returns && f.always_returns) {
-                        return {true, false, true};
-                    }
-                    if (!t.always_returns && !f.always_returns) {
-                        definitely_expected = t.normal_expected && f.normal_expected;
-                    } else if (!t.always_returns) {
-                        definitely_expected = t.normal_expected;
-                    } else {
-                        definitely_expected = f.normal_expected;
-                    }
-                    break;
-                }
-                case Statement::Tag::RETURN:
-                    return {true, false, definitely_expected};
-                case Statement::Tag::FOR:
-                    if (_scope_may_return(static_cast<const ForStmt *>(stmt)->body())) {
-                        return {false, false, false};
-                    }
-                    definitely_expected = false;
-                    break;
-                case Statement::Tag::LOOP:
-                    if (_scope_may_return(static_cast<const LoopStmt *>(stmt)->body())) {
-                        return {false, false, false};
-                    }
-                    definitely_expected = false;
-                    break;
-                case Statement::Tag::SWITCH:
-                    if (_scope_may_return(static_cast<const SwitchStmt *>(stmt)->body())) {
-                        return {false, false, false};
-                    }
-                    definitely_expected = false;
-                    break;
-                default:
-                    // Conservative fail-closed on unhandled statements.
-                    return {false, false, false};
-            }
-        }
-        return {false, definitely_expected, true};
-    }
-
-    [[nodiscard]] uint _detect_deterministic_entry_target(const Coro &coro) const noexcept {
+    [[nodiscard]] uint _detect_deterministic_target(const Coro &coro, uint source) const noexcept {
         if (_md_plan.has_spawn ||
             !_config.incremental_continuation_counts ||
             !_config.fused_continuation_counts ||
             _continuation_count <= 1u ||
-            _extension_routes.empty() ||
-            !_extension_routes[0u].empty()) {
+            source >= _extension_routes.size() ||
+            !_extension_routes[source].empty()) {
             return 0u;
         }
-        const auto &entry_node = coro.graph().node(0u);
-        if (entry_node.targets.size() != 1u) {
+        const auto &node = coro.graph().node(source);
+        if (node.targets.size() != 1u) {
             return 0u;
         }
-        const auto target = entry_node.targets.front();
-        if (target == 0u || target >= _continuation_count) {
+        const auto target = node.targets.front();
+        if (target == 0u || target == source || target >= _continuation_count) {
             return 0u;
         }
-        auto entry_sub = coro.entry();
-        if (!entry_sub) { return 0u; }
-        Function wrapper = entry_sub.function();
+        auto sub = coro[source];
+        if (!sub) { return 0u; }
+        Function wrapper = sub.function();
         if (!wrapper || wrapper.body() == nullptr ||
             wrapper.body()->statements().size() != 1u ||
             wrapper.arguments().empty()) {
@@ -843,29 +614,12 @@ private:
         auto *expr = static_cast<const ExprStmt *>(stmt)->expression();
         if (expr == nullptr || expr->tag() != Expression::Tag::CALL) { return 0u; }
         auto *call = static_cast<const CallExpr *>(expr);
-        if (!call->is_custom() || call->arguments().empty() ||
-            call->arguments().front()->tag() != Expression::Tag::REF) {
+        if (!detail::WavefrontTransition::is_forwarder(call, wrapper.arguments().front().uid())) {
             return 0u;
         }
-        auto wrapper_frame_uid = wrapper.arguments().front().uid();
-        if (static_cast<const RefExpr *>(call->arguments().front())->variable().uid() != wrapper_frame_uid) {
-            return 0u;
-        }
-        Function cc = call->custom();
-        if (!cc || cc.body() == nullptr || cc.arguments().empty()) {
-            return 0u;
-        }
-        auto cc_frame = cc.arguments().front();
-        const auto expected_token = static_cast<uint>(coro.graph().node(target).token);
-        if (expected_token == 0u || expected_token == CoroFrame::TERMINAL_TOKEN) {
-            return 0u;
-        }
-        auto res = _analyze_scope_target_token(
-            cc.body(), cc_frame.uid(), expected_token, false);
-        if (res.all_returns_ok && (res.always_returns || res.normal_expected)) {
-            return static_cast<uint>(target);
-        }
-        return 0u;
+        const auto token = static_cast<uint>(coro.graph().node(target).token);
+        return detail::WavefrontTransition::is_total(call->custom(), token) ?
+                   static_cast<uint>(target) : 0u;
     }
 
     template<typename Kernel>
@@ -2039,7 +1793,10 @@ private:
                     _config.shader_option, "wavefront_init_identity"),
                 "wavefront_init_identity");
         }
-        _deterministic_entry_target = _detect_deterministic_entry_target(coro);
+        _deterministic_target.resize(_continuation_count);
+        for (uint source = 0u; source < _continuation_count; ++source) {
+            _deterministic_target[source] = _detect_deterministic_target(coro, source);
+        }
 
         Kernel1D clear_count_kernel = [](BufferUInt buffer, UInt n) {
             auto x = dispatch_x();
@@ -3580,6 +3337,7 @@ private:
         _last_dispatch_stats.count_readback_ready = 0u;
         _last_dispatch_stats.shared_gather_count = 0u;
         _last_dispatch_stats.merged_gather_count = 0u;
+        _last_dispatch_stats.direct_resume_count = 0u;
         _last_dispatch_stats.merged_admission_count = 0u;
         _last_dispatch_stats.elapsed_ms = 0.0;
         _last_dispatch_stats.online_timing_active = online_timing_active;
@@ -3591,6 +3349,8 @@ private:
             continuation.dispatch_count = 0u;
             continuation.hint_sort_count = 0u;
             continuation.gpu_counted_dispatch_count = 0u;
+            continuation.direct_resume_count = 0u;
+            continuation.direct_resume_lanes = 0u;
             continuation.executed_count = 0u;
             continuation.peak_queued_count = 0u;
         }
@@ -4206,8 +3966,28 @@ private:
                 _last_dispatch_stats.merged_gather_count += queues.size() - 1u;
             }
         };
+        // Follow a single straight-line step. The callee proof excludes
+        // early exits. Empty ownership and a singleton producer ensure the
+        // exact same list is valid without a second gather or count copy.
+        auto direct_successor = [&](size_t source) noexcept -> uint {
+            if (!batch_snapshot || _md_plan.has_spawn || source >= nc) { return 0u; }
+            auto target = _deterministic_target[source];
+            if (target == 0u || logical_members[target] != 0u ||
+                _host_count[target] != 0u || queue_owner(target) != target ||
+                !drain_dependencies[target].empty() || is_queue_async_unavailable(target) ||
+                _hint_plan.at(target) ||
+                (_has_block_local_sort && target < _block_local_sort_at.size() && _block_local_sort_at[target]) ||
+                (target < _queue_deferred.size() && _queue_deferred[target] != 0u) ||
+                (target < _queue_is_async_consumer.size() && _queue_is_async_consumer[target] != 0u) ||
+                (target < _collect_at.size() && _collect_at[target]) ||
+                (target < _refill_at.size() && _refill_at[target])) {
+                return 0u;
+            }
+            return target;
+        };
         auto encode_single_member_main_queue = [&](size_t q, uint cur_scan_count,
-                                                   const WavefrontCoroSchedulerSnapshot &snap, bool snapshot = false) noexcept -> bool {
+                                                   const WavefrontCoroSchedulerSnapshot &snap, bool snapshot = false,
+                                                   uint successor = 0u) noexcept -> bool {
             const auto count = _host_count[q];
             const auto continuation = _queue_continuation[q];
             bool fused_extension_gather = false;
@@ -4227,7 +4007,7 @@ private:
             } else if (!snapshot && count == cur_scan_count &&
                        !_hint_plan.at(q) &&
                        (!(_has_block_local_sort && q < _block_local_sort_at.size() && _block_local_sort_at[q]) ||
-                        (iteration_count == 0u && q == _deterministic_entry_target))) {
+                        (iteration_count == 0u && q == _deterministic_target.front()))) {
                 if (_identity_initialized_count < _config.thread_count) {
                     pending_commands << _init_identity_shader(_config.thread_count)
                                             .dispatch(_config.thread_count);
@@ -4352,6 +4132,17 @@ private:
                                    _identity_index.view() :
                                    _resume_index.view().subview(_host_offset[q], count);
                 resume(continuation, static_cast<uint>(q), indices, count);
+                if (successor != 0u) {
+                    resume(successor, successor, indices, count);
+                    if (report_stats) {
+                        ++_last_dispatch_stats.direct_resume_count;
+                        auto &stat = _last_dispatch_stats.continuations[successor];
+                        ++stat.direct_resume_count;
+                        stat.direct_resume_lanes += count;
+                        stat.peak_queued_count = std::max(stat.peak_queued_count, count);
+                    }
+                    return false;
+                }
             }
             return continuation < deterministic_sink_continuation.size() &&
                    deterministic_sink_continuation[continuation];
@@ -5220,6 +5011,27 @@ private:
                 } else {
                     selected_count = best_nc_count;
                     selected_priority = best_nc_priority;
+                }
+                // Two collection points may form a short pipeline. If a full
+                // batch at another point feeds the selected one, drain it
+                // first so the consumer sees one larger batch. Do not change
+                // refill, drain, async or ordering obligations.
+                if (batch_snapshot && !_md_plan.has_spawn &&
+                    _config.collect_continuations.size() > 1u &&
+                    !allow_deferred && !refill_wanted && !online_timing_active &&
+                    selected_priority == best_c_priority && best_c_count != 0u &&
+                    best_c_priority < nc && queue_is_batchable_main(best_c_priority)) {
+                    const auto threshold = compute_batch_min_count(scan_count);
+                    uint largest_producer = 0u;
+                    for (size_t i = 1u; i < nc; ++i) {
+                        if (i == best_c_priority || !_collect_at[i] ||
+                            _host_count[i] < threshold || _host_count[i] <= largest_producer ||
+                            !queue_is_batchable_main(i) ||
+                            !can_produce_into(i, best_c_priority) ||
+                            can_produce_into(best_c_priority, i)) { continue; }
+                        selected_priority = i;
+                        selected_count = largest_producer = _host_count[i];
+                    }
                 }
                 if (selected_count != 0u) {
                     for (size_t i = 1u; i < nq; ++i) {
@@ -6181,10 +5993,10 @@ private:
                 if (_config.frame_buffer_compaction) {
                     _used_frame_count = frame_offset + gen_count;
                 }
-                if (_deterministic_entry_target != 0u && !entry_emits_aux &&
+                if (_deterministic_target.front() != 0u && !entry_emits_aux &&
                     _config.incremental_continuation_counts &&
                     _config.fused_continuation_counts && !verify_queues) {
-                    _host_count[_deterministic_entry_target] += gen_count;
+                    _host_count[_deterministic_target.front()] += gen_count;
                     counts_known_on_host = true;
                     main_counts_dirty = false;
                 }
@@ -6568,10 +6380,13 @@ private:
                             return q < nc && (!_has_block_local_sort || !_block_local_sort_at[q]);
                         });
                     if (shared_scan) { gather_batch(batch, scan_count); }
+                    // The source already satisfied its collect/refill policy.
+                    // Only the destination can require another scheduling point.
+                    const uint successor = batch.size() == 1u ? direct_successor(selected) : 0u;
                     bool all_batch_sinks = true;
                     for (size_t q : batch) {
                         if (!encode_single_member_main_queue(
-                                q, scan_count, scheduler_snapshot, shared_scan)) {
+                                q, scan_count, scheduler_snapshot, shared_scan, successor)) {
                             all_batch_sinks = false;
                         }
                     }
@@ -6583,7 +6398,7 @@ private:
                         main_counts_dirty = false;
                     } else {
                         const bool can_post_batch_chain =
-                            !has_drain_dependencies && post_batch_chain_enabled &&
+                            successor == 0u && !has_drain_dependencies && post_batch_chain_enabled &&
                             _tail_unroll_supported &&
                             !verify_queues &&
                             in_flight_async_count == 0u &&
@@ -6972,7 +6787,7 @@ private:
                         } else if (selected < nc && selected_count == scan_count &&
                                    !_hint_plan.at(selected) &&
                                    (!(_has_block_local_sort && selected < _block_local_sort_at.size() && _block_local_sort_at[selected]) ||
-                                    (selected == _deterministic_entry_target))) {
+                                    (selected == _deterministic_target.front()))) {
                             if (_identity_initialized_count < _config.thread_count) {
                                 pending_commands << _init_identity_shader(_config.thread_count)
                                                         .dispatch(_config.thread_count);
@@ -7510,6 +7325,9 @@ private:
                            _last_dispatch_stats.grouped_entry_dispatches,
                            _last_dispatch_stats.scheduler_sync_count);
             }
+            if (_last_dispatch_stats.direct_resume_count != 0u) {
+                LUISA_INFO("Wavefront direct resumes: {}", _last_dispatch_stats.direct_resume_count);
+            }
             if (_md_plan.has_spawn || _last_dispatch_stats.count_readback_batches != 0u ||
                 _last_dispatch_stats.shared_gather_count != 0u) {
                 LUISA_INFO("Wavefront batches: readbacks={} ready={} gathers={} "
@@ -7548,6 +7366,11 @@ private:
                     continuation.name, continuation.dispatch_count,
                     continuation.executed_count,
                     continuation.peak_queued_count);
+                if (continuation.direct_resume_count != 0u) {
+                    LUISA_INFO("Wavefront direct target: index={} name='{}' dispatches={} executed={}.",
+                               continuation.index, continuation.name, continuation.direct_resume_count,
+                               continuation.direct_resume_lanes);
+                }
             }
             for (auto &&extension :
                  _last_dispatch_stats.extensions) {
