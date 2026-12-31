@@ -52,6 +52,7 @@
 #include "source/opt/pass.h"
 #include "source/opt/propagate_no_contraction_pass.h"
 #include "source/opt/simplification_pass.h"
+#include "source/opt/ssa_rewrite_pass.h"
 #include "source/opt/strip_dead_prototypes_pass.h"
 
 #include <spirv-tools/libspirv.hpp>
@@ -1597,6 +1598,81 @@ OpFunctionEnd
 int main(int argc, char *argv[]) {
     boost::ut::detail::cfg::parse_arg_with_fallback(
         argc, const_cast<const char **>(argv));
+
+    // SPIRV-Tools' own gtests are outside this build. Keep this regression
+    // at the Luisa dependency boundary so a submodule update exercises it.
+    "ssa_rewrite_resolves_trivial_phis_across_consecutive_inner_loops"_test = [] {
+        // The first inner loop has no loads. Replacing the loads in the
+        // second and after the outer loop must follow the entire phi chain.
+        const auto module = [](bool rewritten) {
+            std::string text = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %1 "main" %2
+OpExecutionMode %1 OriginUpperLeft
+OpDecorate %2 Location 0
+%3 = OpTypeVoid
+%4 = OpTypeFunction %3
+%5 = OpTypeBool
+%6 = OpUndef %5
+%7 = OpTypeInt 32 0
+%8 = OpConstant %7 7
+%9 = OpTypePointer Function %7
+%10 = OpTypePointer Output %7
+%2 = OpVariable %10 Output
+%1 = OpFunction %3 None %4
+%11 = OpLabel
+%12 = OpVariable %9 Function
+OpStore %12 %8
+OpBranch %13
+%13 = OpLabel
+)";
+            if (rewritten) { text += "%26 = OpPhi %7 %8 %11 %26 %15\n"; }
+            text += R"(
+OpLoopMerge %14 %15 None
+OpBranch %16
+%16 = OpLabel
+OpLoopMerge %17 %18 None
+OpBranchConditional %6 %18 %17
+%18 = OpLabel
+OpBranch %16
+%17 = OpLabel
+OpBranchConditional %6 %19 %14
+%19 = OpLabel
+OpLoopMerge %20 %21 None
+OpBranchConditional %6 %21 %20
+%21 = OpLabel
+)";
+            text += rewritten ? "OpStore %2 %26\n" : "%22 = OpLoad %7 %12\nOpStore %2 %22\n";
+            text += R"(
+OpBranch %19
+%20 = OpLabel
+OpBranchConditional %6 %14 %15
+%15 = OpLabel
+OpBranch %13
+%14 = OpLabel
+)";
+            text += rewritten ? "%24 = OpPhi %7 %26 %17 %26 %20\nOpStore %2 %24\n" :
+                                "%23 = OpLoad %7 %12\nOpStore %2 %23\n";
+            text += "OpReturn\nOpFunctionEnd\n";
+            return text;
+        };
+        using PassT = spvtools::opt::SSARewritePass;
+        const auto input = module(false);
+        const auto first = run_pass<PassT>(input, vulkan_env, 26u);
+        expect_status(first, Pass::Status::SuccessWithChange, "promote loop loads");
+        expect_preserved_contract(first);
+        expect_ir(first.words, module(true), vulkan_env, "the second loop reads the outer phi and the exit merges live values");
+        expect(first.probe_defined && first.probe_users == 3u);
+        if (!first.output_validates) { return; }
+        const auto fresh = run_pass<PassT>(input, vulkan_env);
+        expect(first.words == fresh.words);
+        PassT pass;
+        const auto repeat = run_pass(pass, first.words, vulkan_env);
+        expect_status(repeat, Pass::Status::SuccessWithoutChange, "no loads remain");
+        expect_preserved_contract(repeat);
+        expect(repeat.words == first.words);
+    };
 
     // --- 1. the transforming case, exact IR -------------------------------
     "strip_dead_prototypes_removes_unused_declaration_exact_ir"_test = [] {
