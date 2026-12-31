@@ -13,9 +13,13 @@
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/metadata/reg2mem_spill.h>
 #include <luisa/xir/module.h>
+#include <luisa/xir/passes/algebraic_simplify.h>
+#include <luisa/xir/passes/const_fold.h>
 #include <luisa/xir/passes/coro_cfg_distill.h>
 #include <luisa/xir/passes/coro_rematerialize.h>
 #include <luisa/xir/passes/dce.h>
+#include <luisa/xir/passes/sroa.h>
+#include <luisa/xir/passes/trace_gep.h>
 #include <luisa/xir/verifier.h>
 
 using namespace luisa;
@@ -52,6 +56,42 @@ namespace {
 }// namespace
 
 void register_coro_rematerialize_tests() {
+
+    "local_passes_follow_token_only_resume_roots"_test = [] {
+        Module module;
+        BasicBlock *entry;
+        auto *kernel = make_kernel(module, entry);
+        auto *resume = kernel->create_basic_block();
+        auto *u = Type::of<uint>();
+        auto *pair = Type::array(u, 2u);
+        auto *rows = Type::array(pair, 2u);
+        auto *arg = kernel->create_argument(pair, false);
+        auto *zero = module.create_constant_zero(u);
+        auto *one = module.create_constant_one(u);
+        XIRBuilder builder;
+        builder.set_insertion_point(entry);
+        builder.coro_suspend(11u, "resume_only", nullptr);
+        builder.set_insertion_point(resume);
+        builder.coro_resume(11u, nullptr);
+        auto *state = builder.alloca_local(rows);
+        auto *value = builder.call(rows, ArithmeticOp::AGGREGATE, {arg, arg});
+        builder.store(state, value);
+        auto *index = builder.call(u, ArithmeticOp::BINARY_ADD, {zero, one});
+        auto *row = builder.gep(pair, state, {index});
+        auto *column = builder.gep(u, row, {zero});
+        static_cast<void>(builder.load(u, column));
+        builder.return_void();
+
+        expect(xir_verify_module(&module).succeeded()) << fatal;
+        expect(const_fold_pass_run_on_function(kernel).folded_inst_count == 1u);
+        expect(trace_gep_pass_run_on_function(kernel).traced_gep_count == 1u);
+        expect(sroa_pass_run_on_function(kernel).decomposed_alloca_count == 1u);
+        expect(algebraic_simplify_pass_run_on_function(kernel).simplified_inst_count == 2u);
+        auto result = coro_rematerialize_local_state_pass_run_on_function(
+            kernel, {.preserve_task_storage = true});
+        expect(result.replaced_load_count == 1u);
+        expect(xir_verify_module(&module).succeeded());
+    };
 
     "unique_constant_store_dominates_across_suspend"_test = [] {
         Module module;
@@ -154,6 +194,59 @@ void register_coro_rematerialize_tests() {
         expect(info.replaced_load_count == 0u);
         expect(count_loads_from(kernel, state) == 1u);
         expect(xir_verify_module(&module).succeeded());
+    };
+
+    "conditional_update_does_not_spill_a_replayable_default"_test = [] {
+        for (uint variant = 0u; variant < 4u; ++variant) {
+            const bool stable = (variant & 1u) != 0u;
+            const bool after_sroa = (variant & 2u) != 0u;
+            Module module;
+            BasicBlock *entry;
+            auto *kernel = make_kernel(module, entry);
+            auto *ty = Type::of<uint64_t>();
+            auto *condition = kernel->create_argument(Type::of<bool>(), false);
+            auto *out = kernel->create_argument(ty, true);
+            auto *resume = kernel->create_basic_block();
+            auto *update = kernel->create_basic_block();
+            auto *merge = kernel->create_basic_block();
+            XIRBuilder builder;
+            builder.set_insertion_point(entry);
+            auto *state = builder.alloca_local(ty);
+            Value *initial = stable ? static_cast<Value *>(module.create_constant_one(ty)) :
+                                      static_cast<Value *>(builder.clock());
+            builder.store(state, initial);
+            builder.coro_suspend(14u, "bucket", nullptr);
+            builder.set_insertion_point(resume);
+            builder.coro_resume(14u, nullptr);
+            builder.cond_br(condition, update, merge);
+            builder.set_insertion_point(update);
+            builder.store(state, module.create_constant_zero(ty));
+            builder.br(merge);
+            builder.set_insertion_point(merge);
+            builder.store(out, builder.load(ty, state));
+            builder.return_void();
+
+            expect(xir_verify_module(&module).succeeded());
+            auto early = coro_rematerialize_local_state_pass_run_on_function(
+                kernel, {.preserve_task_storage = true});
+            expect(!early.changed());
+            auto info = coro_rematerialize_local_state_pass_run_on_function(
+                kernel, {.verify_dense_reaching_values = true,
+                         .replay_invariants_only = after_sroa});
+            expect(info.changed() == stable);
+            expect(info.replayed_initializer_count == (stable ? 1u : 0u));
+            expect(info.replaced_load_count == 0u);
+            expect(count_loads_from(kernel, state) == 1u);
+            expect(xir_verify_module(&module).succeeded());
+            auto again = coro_rematerialize_local_state_pass_run_on_function(kernel);
+            expect(!again.changed());
+            auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+            expect(cfg.succeeded());
+            bool retained = std::any_of(
+                cfg.frame_values.begin(), cfg.frame_values.end(),
+                [&](const auto &field) noexcept { return field.value == state; });
+            expect(retained == !stable);
+        }
     };
 
     "conditional_store_does_not_dominate_resume"_test = [] {

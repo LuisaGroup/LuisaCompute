@@ -1,6 +1,7 @@
 #pragma once
 
 #include <luisa/core/dll_export.h>
+#include <luisa/xir/function.h>
 #include <luisa/xir/op.h>
 #include <luisa/xir/instruction.h>
 #include <luisa/ast/type.h>
@@ -134,6 +135,25 @@ struct InstructionMemoryInfo {
 
 [[nodiscard]] LUISA_XIR_API bool function_has_coro_ops(
     const FunctionDefinition *def) noexcept;
+
+// For local rewrites which need neither dominance nor execution order.
+// A suspend has no ordinary successor. Scan owned blocks in this case so
+// that a resume and its successors get the same cleanup as the entry.
+// Preserve the usual traversal order for functions without suspension.
+template<typename Visit>
+void traverse_local_instructions(FunctionDefinition *definition, Visit &&visit) noexcept {
+    for (auto *block : definition->basic_blocks()) {
+        if (block->is_terminated() &&
+            block->terminator()->derived_instruction_tag() == DerivedInstructionTag::CORO_SUSPEND) {
+            for (auto *owned : definition->basic_blocks()) {
+                owned->traverse_instructions(visit);
+            }
+            return;
+        }
+    }
+    definition->traverse_instructions(visit);
+}
+
 [[nodiscard]] LUISA_XIR_API bool function_has_any_call(
     const FunctionDefinition *def) noexcept;
 [[nodiscard]] LUISA_XIR_API bool module_has_any_call(

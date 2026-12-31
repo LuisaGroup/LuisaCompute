@@ -499,6 +499,16 @@ WavefrontMultiDomainPlan build_wavefront_multidomain_plan(
         site.child_heads_offset = coro_reserve_slots(ch_offset, se.jobs.size());
         site.child_domains.reserve(se.jobs.size());
         for (const auto &jg : se.jobs) {
+            LUISA_ASSERT(jg.child_domain_id < plan.domains.size() &&
+                             jg.child_entry_node_index < plan.nodes.size(),
+                         "Invalid child admission target.");
+            auto &child = plan.domains[jg.child_domain_id];
+            const auto &entry = plan.nodes[jg.child_entry_node_index];
+            LUISA_ASSERT(entry.domain_id == jg.child_domain_id &&
+                             entry.side_queue_id != kWavefrontInvalidQueue &&
+                             child.admission_queue_id == kWavefrontInvalidQueue,
+                         "Each child domain needs a unique, runnable admission queue.");
+            child.admission_queue_id = entry.side_queue_id;
             site.child_domains.emplace_back(static_cast<uint32_t>(jg.child_domain_id));
         }
         site.initial_join_count = static_cast<uint32_t>(se.jobs.size()) +

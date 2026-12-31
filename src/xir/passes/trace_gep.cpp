@@ -1,6 +1,7 @@
 #include <luisa/xir/module.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/passes/trace_gep.h>
+#include "helpers.h"
 
 namespace luisa::compute::xir {
 
@@ -45,7 +46,7 @@ static void trace_gep_instructions_in_function(Function *function, TraceGEPInfo 
     if (auto definition = function->definition()) {
         if (definition->body_block() == nullptr) { return; }
         luisa::vector<GEPInst *> geps;
-        definition->traverse_instructions([&](Instruction *inst) noexcept {
+        traverse_local_instructions(definition, [&](Instruction *inst) noexcept {
             if (inst->isa<GEPInst>()) {
                 geps.emplace_back(static_cast<GEPInst *>(inst));
             }

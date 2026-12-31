@@ -586,8 +586,15 @@ void mark_snapshot_reads(
             for (size_t i = 0; i < shared.size(); ++i) {
                 // A dynamic lookup materializes a table. It does not
                 // prove reuse of all another task's constant projections.
-                shared[i] &= mask.read_leaves[i];
-                if (mask.write_leaves[i] || (projected && !use[i])) { shared[i] = 0u; }
+                if (site.jobs.size() == 1u) {
+                    // A private update still consumes its old value. A
+                    // definite overwrite before any read costs no input.
+                    shared[i] = mask.needs_input(i);
+                } else {
+                    shared[i] &= mask.read_leaves[i];
+                    if (mask.write_leaves[i]) { shared[i] = 0u; }
+                }
+                if (projected && !use[i]) { shared[i] = 0u; }
             }
         }
         for (size_t i = 0; i < shared.size(); ++i) {
@@ -720,8 +727,13 @@ bool coalesce_tasks(
         if (keep_in_parent) { break; }
         peers.emplace_back(Projection{std::move(target), writes});
     }
-    if (keep_in_parent || (pinned == n && n > 1u && fuse_tasks &&
-                           share_wide_inputs(site, leaves, access))) {
+    // After a ready inline prefix, the sole remaining task cannot overlap
+    // any sibling. Apply the same transfer cost test to its own inputs. Its
+    // actual suspend points still participate in normal frame allocation.
+    if (pinned == n && fuse_tasks && share_wide_inputs(site, leaves, access)) {
+        keep_in_parent = true;
+    }
+    if (keep_in_parent) {
         std::fill(groups.begin(), groups.end(), 0u);
     }
 

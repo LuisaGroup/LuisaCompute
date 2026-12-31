@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <type_traits>
 #include <luisa/luisa-compute.h>
 #include <luisa/coro/schedulers/persistent_threads.h>
 #include <luisa/coro/schedulers/state_machine.h>
@@ -22,6 +23,22 @@ struct AsyncArrays {
     std::array<uint, 4u> b;
 };
 LUISA_STRUCT(AsyncArrays, a, b) {};
+
+struct AsyncTransform {
+    float4x4 transform;
+    float4x4 inverse;
+    float4 offset;
+    uint limit;
+};
+LUISA_STRUCT(AsyncTransform, transform, inverse, offset, limit) {};
+
+struct AsyncScalars {
+    float transform;
+    float inverse;
+    float4 offset;
+    uint limit;
+};
+LUISA_STRUCT(AsyncScalars, transform, inverse, offset, limit) {};
 
 static bool continuation_reads_lane(Function fn) {
     for (auto var : fn.builtin_variables()) {
@@ -614,7 +631,9 @@ void test_await_lvalues(Device &device, Stream &stream) {
             const auto &e = g.spawn_edges().front();
             expect(e.has_stolen_job && e.jobs.size() == 1u) << fatal;
             const auto &input = e.jobs.front().shared_read_mappings;
-            expect(input.size() == (mutate ? 8u : 0u)) << input.size();
+            // A dynamic write to a[] keeps its four values live. No lane
+            // overwrites b[], so the child can recover it from the argument.
+            expect(input.size() == (mutate ? 4u : 0u)) << input.size();
             auto out = device.create_buffer<uint>(count);
             auto check = [&](auto &scheduler) {
                 luisa::vector<uint> h(count, ~0u);
@@ -632,6 +651,104 @@ void test_await_lvalues(Device &device, Stream &stream) {
             check(wave);
             StateMachineCoroScheduler serial{device, task};
             check(serial);
+        }
+    };
+
+    "await_replays_dispatch_values_in_suspended_callables"_test = [&] {
+        constexpr uint count = 53u;
+        auto exercise = [&]<typename Parameters>(Parameters inputs, bool mutate) {
+            Callable<float(Parameters)> read = [](Var<Parameters> p) {
+                return p.offset.x + cast<float>(p.limit);
+            };
+            Coroutine<void(Buffer<float>, Parameters)> task =
+                [&](BufferFloat output, Var<Parameters> p) {
+                    UInt lane = dispatch_x();
+                    Float extra = 0.0f;
+                    Float result = 0.0f;
+                    if (mutate) { p.offset.x += cast<float>(lane); }
+                    $suspend("classify");
+                    Callable<float(uint)> consume = [&](UInt id) {
+                        $suspend("consume");
+                        Float v = 0.0f;
+                        $if (id < p.limit) {
+                            v = read(p);
+                            $suspend("transform");
+                            if constexpr (std::is_same_v<Parameters, AsyncTransform>) {
+                                v += p.transform[0][0] + p.inverse[1][1];
+                            } else {
+                                v += p.transform + p.inverse;
+                            }
+                        };
+                        return v;
+                    };
+                    UInt turn = 0u;
+                    $while (turn < 2u) {
+                        $await {
+                            $async("local") { extra = cast<float>(lane); };
+                            $async("uniform") { result += consume(lane); };
+                        };
+                        turn += 1u;
+                    };
+                    output.write(lane, result + extra);
+                };
+            const auto &graph = task.graph();
+            expect(graph.spawn_edges().size() == 1u) << fatal;
+            const auto &edge = graph.spawn_edges().front();
+            expect(edge.jobs.size() == 1u) << fatal;
+            const auto &job = edge.jobs.front();
+            const auto &desc = graph.frame_domain(job.child_domain_id).frame_desc;
+            expect(job.shared_read_mappings.size() == (mutate ? 4u : 0u));
+            for (auto name : {"consume", "transform"}) {
+                const auto *node = graph.node_by_name(name, job.child_domain_id);
+                expect(node != nullptr) << fatal;
+                for (auto field : node->input_fields) {
+                    expect(!desc.frame_field_type(field)->is_matrix()) << name << field;
+                }
+            }
+            auto out = device.create_buffer<float>(count);
+            auto check = [&](auto &scheduler) {
+                luisa::vector<float> host(count, -1.0f);
+                stream << out.copy_from(host.data());
+                stream << scheduler(out, inputs).dispatch(count);
+                stream << out.copy_to(host.data()) << synchronize();
+                for (uint t = 0u; t < count; ++t) {
+                    auto id = static_cast<float>(t);
+                    auto value = t < inputs.limit ? 43.5f + (mutate ? id : 0.0f) : 0.0f;
+                    expect(host[t] == 2.0f * value + id) << t;
+                }
+            };
+            WavefrontCoroScheduler wave{
+                device, task,
+                WavefrontCoroSchedulerConfig{.thread_count = 17u, .child_frame_capacity = 3u}};
+            expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+            check(wave);
+            StateMachineCoroScheduler serial{device, task};
+            check(serial);
+
+            // Count actual bytes even when an aggregate is scalarized. Keep
+            // separate totals for the parent and child and for each cut.
+            luisa::vector<size_t> layout;
+            for (size_t d = 0u; d < graph.frame_domain_count(); ++d) {
+                layout.emplace_back(graph.frame_domain(d).frame_desc.frame_type()->size());
+            }
+            for (const auto &node : graph.nodes()) {
+                const auto &frame = graph.frame_domain(node.domain_id).frame_desc;
+                auto bytes = [&](auto fields) {
+                    size_t n = 0u;
+                    for (auto i : fields) { n += frame.frame_field_type(i)->size(); }
+                    return n;
+                };
+                layout.emplace_back(bytes(node.input_field_span()));
+                layout.emplace_back(bytes(node.output_field_span()));
+                layout.emplace_back(bytes(node.relocation_field_span()));
+            }
+            return layout;
+        };
+        for (bool mutate : {false, true}) {
+            auto small = exercise(AsyncScalars{2.0f, 0.5f, make_float4(4.0f), 37u}, mutate);
+            auto wide = exercise(AsyncTransform{make_float4x4(2.0f), make_float4x4(0.5f),
+                                                make_float4(4.0f), 37u}, mutate);
+            expect(small == wide) << "Uniform matrix width must not change per-path storage or I/O";
         }
     };
 
@@ -696,6 +813,110 @@ void test_await_lvalues(Device &device, Stream &stream) {
     };
 
 
+    "await_wide_last_task_has_no_sibling_to_overlap"_test = [&] {
+        using Packet = std::array<uint, 40u>;
+        constexpr auto count = 29u;
+        auto input = device.create_buffer<Packet>(count);
+        auto output = device.create_buffer<uint>(count);
+        luisa::vector<Packet> packets(count);
+        for (uint i = 0u; i < count; ++i) {
+            for (uint j = 0u; j < 40u; ++j) { packets[i][j] = i * 43u + j; }
+        }
+        stream << input.copy_from(packets.data()) << synchronize();
+        for (auto width : {8u, 36u}) {
+            for (bool separate : {true, false, false}) {
+                ScopedEnvVar mode{"LUISA_CORO_DISABLE_TASK_FUSION", separate ? "1" : "0"};
+                Coroutine<void(Buffer<Packet>, Buffer<uint>)> task =
+                    [width](BufferVar<Packet> source, BufferUInt out) {
+                        UInt lane = dispatch_id().x;
+                        auto values = source.read(lane);
+                        UInt first = 0u;
+                        UInt second = 0u;
+                        $await {
+                            $async_inline("commit") { first = 5u * lane; };
+                            $async("consume") {
+                                for (uint k = 0u; k < width; ++k) { second += values[k]; }
+                                $suspend("probe_after_reduce");
+                                out.atomic(lane).fetch_add(7u);
+                            };
+                        };
+                        out.write(lane, first + second + out.read(lane));
+                    };
+                const auto &graph = task.graph();
+                const auto split = separate || width < 32u;
+                expect(graph.spawn_edge_count() == (split ? 1u : 0u));
+                expect(!graph.nodes_by_name("probe_after_reduce").empty());
+                WavefrontCoroScheduler wave{
+                    device, task,
+                    WavefrontCoroSchedulerConfig{.thread_count = 7u, .child_frame_capacity = 2u}};
+                expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+                luisa::vector<uint> data(count, 0u);
+                stream << output.copy_from(data.data());
+                stream << wave(input, output).dispatch(count);
+                stream << output.copy_to(data.data()) << synchronize();
+                for (uint i = 0u; i < count; ++i) {
+                    const uint sum = width * i * 43u + (width - 1u) * width / 2u;
+                    expect(data[i] == sum + 5u * i + 7u);
+                }
+            }
+        }
+    };
+
+    "await_prices_live_mutable_inputs_after_an_inline_prefix"_test = [&] {
+        using Packet = std::array<uint, 36u>;
+        constexpr uint lanes = 23u;
+        auto input = device.create_buffer<Packet>(lanes);
+        auto output = device.create_buffer<uint>(lanes);
+        luisa::vector<Packet> packets(lanes);
+        for (uint i = 0u; i < lanes; ++i) {
+            for (uint k = 0u; k < 36u; ++k) { packets[i][k] = i * 73u + k + 1u; }
+        }
+        stream << input.copy_from(packets.data()) << synchronize();
+        for (uint live : {8u, 36u}) {
+            for (bool separate : {true, false, false}) {
+                ScopedEnvVar mode{"LUISA_CORO_DISABLE_TASK_FUSION", separate ? "1" : "0"};
+                Coroutine<void(Buffer<Packet>, Buffer<uint>)> worker =
+                    [live](BufferVar<Packet> source, BufferUInt out) {
+                        UInt lane = dispatch_x();
+                        auto values = source.read(lane);
+                        UInt first = 0u;
+                        UInt sum = 0u;
+                        $await {
+                            $async_inline("commit") { first = 3u * lane; };
+                            $async("update") {
+                                for (uint k = 0u; k < 36u; ++k) {
+                                    if (k < live) {
+                                        values[k] += lane;
+                                    } else {
+                                        values[k] = lane;
+                                    }
+                                }
+                                $suspend("after_update");
+                                for (uint k = 0u; k < 36u; ++k) { sum += values[k]; }
+                                out.atomic(lane).fetch_add(5u);
+                            };
+                        };
+                        out.write(lane, first + sum + out.read(lane));
+                    };
+                const auto &graph = worker.graph();
+                expect(graph.spawn_edge_count() == size_t(separate || live == 8u)) << live << separate;
+                expect(!graph.nodes_by_name("after_update").empty());
+                WavefrontCoroScheduler wave{
+                    device, worker,
+                    WavefrontCoroSchedulerConfig{.thread_count = 7u, .child_frame_capacity = 2u}};
+                expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+                luisa::vector<uint> data(lanes, 0u);
+                stream << output.copy_from(data.data());
+                stream << wave(input, output).dispatch(lanes);
+                stream << output.copy_to(data.data()) << synchronize();
+                for (uint i = 0u; i < lanes; ++i) {
+                    const uint sum = live * i * 73u + live * (live + 1u) / 2u;
+                    expect(data[i] == sum + 39u * i + 5u) << i << live << separate;
+                }
+            }
+        }
+    };
+
     "await_uses_shared_projections_to_estimate_fusion"_test = [&] {
         using Packet = std::array<uint, 72u>;
         constexpr uint count = 13u;
@@ -744,6 +965,141 @@ void test_await_lvalues(Device &device, Stream &stream) {
                                overlap == 1u ? a : a + 36u * 36u;
                 expect(data[i] == a + b) << i << overlap;
             }
+        }
+    };
+
+    "await_parked_task_mutates_a_private_copy_of_its_inputs"_test = [&] {
+        constexpr uint lanes = 79u;
+        luisa::vector<uint> initial(lanes), actual(lanes);
+        for (uint i = 0; i < lanes; ++i) { initial[i] = 13u * i + 29u; }
+        auto buffer = device.create_buffer<uint>(lanes);
+        for (bool publish : {false, true}) {
+            Coroutine<void(Buffer<uint>)> group = [publish](BufferUInt out) {
+                UInt id = dispatch_x();
+                UInt state = out.read(id);
+                $await {
+                    $async("worker") {
+                        $if ((id & 1u) == 0u) {
+                            state += id + 17u;
+                            $suspend("after_change");
+                        };
+                        $suspend("consume");
+                        if (!publish) { out.write(id, state); }
+                    };
+                };
+                if (publish) { out.write(id, state); }
+            };
+            auto &graph = group.graph();
+            expect(graph.spawn_edge_count() == 1u) << fatal;
+            auto &site = graph.spawn_edge(0u);
+            expect(!site.has_stolen_job && site.jobs.size() == 1u) << fatal;
+            auto &child = site.jobs.front();
+            expect(child.seed_mappings.size() == size_t(publish));
+            expect(graph.join_edge(0u).writeback_mappings.size() == size_t(publish));
+            if (!publish) { expect(!child.shared_read_mappings.empty()); }
+            for (bool soa : {true, false}) {
+                WavefrontCoroSchedulerConfig config;
+                config.thread_count = 11u;
+                config.child_frame_capacity = 3u;
+                config.global_memory_soa = soa;
+                config.frame_buffer_compaction = true;
+                WavefrontCoroScheduler wave{device, group, config};
+                expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+                auto &layout = wave.domain_frame_layout(child.child_domain_id);
+                if (soa) {
+                    for (auto &m : child.shared_read_mappings) {
+                        expect(layout.is_field_omitted(m.child_field_index));
+                    }
+                }
+                stream << buffer.copy_from(initial.data());
+                stream << wave(buffer).dispatch(lanes);
+                stream << buffer.copy_to(actual.data()) << synchronize();
+                for (uint i = 0; i < lanes; ++i) {
+                    expect(actual[i] == initial[i] + ((i & 1u) == 0u ? i + 17u : 0u)) << i << publish << soa;
+                }
+            }
+        }
+    };
+
+    "await_parked_sites_reuse_inputs_only_after_their_own_join"_test = [&] {
+        constexpr uint count = 83u;
+        constexpr uint sites = 4u;
+        Coroutine<void(Buffer<uint>)> compute = [](BufferUInt out) {
+            UInt id = dispatch_id().x;
+            UInt total = out.read(id);
+            // This child can still be reading its parent's inputs when the
+            // adopted task reaches any of the four inner await sites.
+            UInt borrowed = out.read(id) + 23u;
+            UInt check = 0u;
+            $await {
+                $async_inline("owner") {
+                    $suspend("begin");
+                    $for (round, 0u, 3u) {
+                        for (uint i = 0u; i < sites; ++i) {
+                            $if (((id + round + i) & 1u) == 0u) {
+                                UInt scale = total * 3u + i + 7u;
+                                UInt offset = total + i + round;
+                                $await {
+                                    $async("update") {
+                                        $suspend("update.pause");
+                                        total += scale ^ offset;
+                                    };
+                                };
+                            };
+                        }
+                    };
+                };
+                $async("observer") {
+                    $suspend("observer.pause");
+                    check = borrowed;
+                };
+            };
+            out.write(id, total + check);
+        };
+        auto &graph = compute.graph();
+        expect(graph.spawn_edge_count() == sites + 1u) << fatal;
+        luisa::vector<size_t> reference, live;
+        for (auto &site : graph.spawn_edges()) {
+            expect(site.parent_domain_id == 0u && site.jobs.size() == 1u) << fatal;
+            auto &child = site.jobs.front();
+            expect(!child.shared_read_mappings.empty()) << fatal;
+            if (site.has_stolen_job) {
+                expect(live.empty());
+                for (auto &x : child.shared_read_mappings) { live.emplace_back(x.parent_field_index); }
+                continue;
+            }
+            expect(!child.seed_mappings.empty()) << fatal;
+            luisa::vector<size_t> inputs;
+            for (auto &x : child.shared_read_mappings) { inputs.emplace_back(x.parent_field_index); }
+            for (auto &x : child.seed_mappings) { inputs.emplace_back(x.parent_field_index); }
+            std::sort(inputs.begin(), inputs.end());
+            expect(std::adjacent_find(inputs.begin(), inputs.end()) == inputs.end());
+            if (reference.empty()) { reference = inputs; }
+            expect(inputs == reference);
+        }
+        expect(!live.empty() && !reference.empty()) << fatal;
+        for (auto slot : live) {
+            expect(std::find(reference.begin(), reference.end(), slot) == reference.end());
+        }
+        WavefrontCoroScheduler wave{
+            device, compute,
+            WavefrontCoroSchedulerConfig{.thread_count = 17u, .child_frame_capacity = 3u}};
+        expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
+        auto out = device.create_buffer<uint>(count);
+        luisa::vector<uint> data(count);
+        for (uint i = 0; i < count; ++i) { data[i] = 31u + i; }
+        stream << out.copy_from(data.data());
+        stream << wave(out).dispatch(count);
+        stream << out.copy_to(data.data()) << synchronize();
+        for (uint lane = 0; lane < count; ++lane) {
+            auto total = 31u + lane;
+            for (uint round = 0; round < 3u; ++round) {
+                for (uint i = 0; i < sites; ++i) {
+                    if ((lane + round + i) & 1u) { continue; }
+                    total += (total * 3u + i + 7u) ^ (total + i + round);
+                }
+            }
+            expect(data[lane] == total + 54u + lane) << lane;
         }
     };
 
@@ -1002,11 +1358,21 @@ void test_await_lvalues(Device &device, Stream &stream) {
             for (auto field : use->input_fields) {
                 if (field >= CoroFrameDesc::reserved_field_count) { ++spills; }
             }
-            // Compare the snapshot payload separately from a callable
-            // return selector or the link to the suspended parent.
-            auto control_fields = size_t(mode <= async_wrap || mode == child_copy);
+            // A single call site returns to a fixed block. The root can
+            // reconstruct the output index from coro_id.x. Only a child
+            // needs a separate link to its parent across this suspension.
+            const auto &inputs = use->input_fields;
+            const bool child = mode == async_wrap || mode == child_copy;
+            expect((use->domain_id != 0u) == child) << fatal;
+            if (child) {
+                const auto &domain = graph.frame_domain(use->domain_id);
+                expect(domain.parent_slot_field.has_value()) << fatal;
+                expect(std::find(inputs.begin(), inputs.end(), *domain.parent_slot_field) != inputs.end()) << mode;
+            } else {
+                expect(std::find(inputs.begin(), inputs.end(), 0u) != inputs.end()) << mode;
+            }
             auto snapshots = reads_live ? 0u : mode == two_copies ? 2u : 1u;
-            expect(spills == control_fields + snapshots) << mode;
+            expect(spills == size_t{child} + snapshots) << mode;
             if (mode == conditional || mode == two_copies) {
                 const auto *middle = graph.node_by_name("intermediate");
                 expect(middle != nullptr) << fatal;

@@ -34,6 +34,10 @@ struct SROAInfo {
     }
 };
 
+// A private copy initialized from a value argument can have both invariant
+// and modified members. Split one level of these copies only, leaving every
+// unrelated local in its original storage.
+[[nodiscard]] LUISA_XIR_API SROAInfo sroa_pass_run_on_partial_argument_copies(Function *function) noexcept;
 [[nodiscard]] LUISA_XIR_API SROAInfo sroa_pass_run_on_function(Function *function, SROAOptions options = {}) noexcept;
 [[nodiscard]] LUISA_XIR_API SROAInfo sroa_pass_run_on_module(Module *module, SROAOptions options = {}, PassReport *report = nullptr) noexcept;
 

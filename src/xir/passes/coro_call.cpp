@@ -1,4 +1,5 @@
 #include <luisa/xir/passes/coro_call.h>
+#include "coro_replayable.h"
 #include <luisa/xir/passes/destructure_cfg.h>
 #include <luisa/xir/passes/dom_tree.h>
 #include <luisa/xir/passes/post_dom_tree.h>
@@ -491,7 +492,8 @@ void rematerialize_cross_block_addresses(Function *function) {
 }
 }// namespace
 
-void coro_call_demote_cross_block_values(Function *root) {
+static void demote_cross_block_values(Function *root, bool before_split) {
+    detail::CoroReplayableValueAnalysis replayable;
     auto *def = root->definition();
     luisa::vector<Instruction *> values;
     luisa::unordered_map<Instruction *, size_t> ordinals;
@@ -500,6 +502,10 @@ void coro_call_demote_cross_block_values(Function *root) {
         for (auto *inst : block->instructions()) {
             ordinals.emplace(inst, ordinal++);
             if (inst->type() != nullptr && !inst->is_lvalue() && !inst->type()->is_resource()) {
+                // Preserve the original SSA DAG for replay at the resume site.
+                // After frame materialization all lexical dispatcher arms still
+                // need their cross-block values demoted.
+                if (before_split && replayable.detect(inst)) { continue; }
                 values.emplace_back(inst);
             }
         }
@@ -545,6 +551,10 @@ void coro_call_demote_cross_block_values(Function *root) {
     }
 }
 
+void coro_call_demote_cross_block_values(Function *root) {
+    demote_cross_block_values(root, true);
+}
+
 void coro_call_structure_continuation(Function *function) {
     if (function == nullptr) { return; }
     auto *definition = function->definition();
@@ -556,7 +566,7 @@ void coro_call_structure_continuation(Function *function) {
     // then transport its captured scalar indices with the other live values.
     // This happens after frame materialization and creates no frame state.
     rematerialize_cross_block_addresses(function);
-    coro_call_demote_cross_block_values(function);
+    demote_cross_block_values(function, false);
 
     luisa::vector<BasicBlock *> blocks;
     luisa::unordered_map<BasicBlock *, uint32_t> raw_ids;

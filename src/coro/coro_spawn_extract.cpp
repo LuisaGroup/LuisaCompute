@@ -247,6 +247,11 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                      "Destructuring adopted $async task inside coroutine failed.");
     };
 
+    // A parked parent cannot enter any other group until this one has
+    // joined. Reuse its input slots by carrier type across parked sites
+    // in the same domain. A stolen continuation can launch nested work
+    // while its children still read those inputs, so it stays private.
+    luisa::unordered_map<const Type *, luisa::vector<xir::AllocaInst *>> parked_inputs;
     bool adopted = false;
     for (;;) {
         auto site_desc = find_spawn_site(def);
@@ -279,6 +284,12 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                 capture_leaves, job_accesses[m]);
         }
 
+        // A final child has no sibling to overlap. Price the fields that
+        // actually survive to its entry, including private read-modify-write
+        // state, before deciding whether to allocate its own domain.
+        if (num_jobs == 1u) {
+            plan_task_transfers(def, site_desc, 0u, capture_leaves, job_accesses);
+        }
         // Recollect regions after coalescing: formerly shared temporaries
         // may now be local to one component. Do not allocate a site ID yet.
         if (coalesce_tasks(site_desc, capture_leaves, job_accesses, fuse_tasks)) {
@@ -306,6 +317,18 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         // No other component writes a scalar observed by the first task.
         const bool steal_first = num_jobs >= 2u;
         site_out.has_stolen_job = steal_first;
+        luisa::unordered_map<const Type *, size_t> input_counts;
+        auto input_slot = [&](const Type *carrier, size_t capture, size_t leaf) {
+            auto allocate = [&] {
+                return create_dedicated_alloca(
+                    def, carrier, luisa::format("__spawn_{}_in_{}_{}", site_idx, capture, leaf));
+            };
+            if (steal_first) { return allocate(); }
+            auto &pool = parked_inputs[carrier];
+            auto pos = input_counts[carrier]++;
+            if (pos == pool.size()) { pool.emplace_back(allocate()); }
+            return pool[pos];
+        };
 
         xir::XIRBuilder pre_b;
         pre_b.set_insertion_point(spawn->prev());
@@ -325,7 +348,9 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
         }
 
         const size_t first_child_idx = steal_first ? 1u : 0u;
-        plan_task_transfers(def, site_desc, first_child_idx, capture_leaves, job_accesses);
+        if (num_jobs != 1u) {
+            plan_task_transfers(def, site_desc, first_child_idx, capture_leaves, job_accesses);
+        }
         const luisa::string site_label = luisa::format("spawn{}", site_idx);
         auto make_job_label = [&](size_t raw_idx, luisa::string_view job_name) noexcept -> luisa::string {
             if (!job_name.empty()) {
@@ -391,12 +416,10 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                             .access_chain = leaf.access_chain});
                     }
 
-                    if (w ? acc.seed[li] != 0u : r) {
+                    if (acc.needs_input(li)) {
                         pls.needed_as_input = true;
                         if (pls.in_alloca == nullptr) {
-                            pls.in_alloca = create_dedicated_alloca(
-                                def, leaf.carrier_type,
-                                luisa::format("__spawn_{}_in_{}_{}", site_idx, cap_idx, li));
+                            pls.in_alloca = input_slot(leaf.carrier_type, cap_idx, li);
                         }
                         LoweredFieldBinding fb{
                             .capture_index = cap_idx,
@@ -407,7 +430,10 @@ DomainSpawnLoweringResult coro_spawn_lower_domain_sites(
                             .carrier_type = leaf.carrier_type,
                             .widened_bool = leaf.widened_bool,
                             .access_chain = leaf.access_chain};
-                        if (!w) {
+                        // With the parent parked, the input carrier is immutable
+                        // until join. Unpacking gives the child a private local,
+                        // so a mutation with no live output needs no seed copy.
+                        if (!w || (!steal_first && !acc.publish[li])) {
                             jp.shared_read_bindings.emplace_back(std::move(fb));
                         } else {
                             jp.seed_bindings.emplace_back(std::move(fb));

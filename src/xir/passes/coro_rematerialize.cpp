@@ -8,6 +8,7 @@
 #include <luisa/xir/builder.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/instructions/alloca.h>
+#include <luisa/xir/instructions/coro.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/load.h>
 #include <luisa/xir/instructions/store.h>
@@ -393,6 +394,84 @@ struct ReachingValueWorkspace {
         last_stores[block_id] = store;
     }
 };
+
+// An initializer may be unambiguous at a resume even if a conditional
+// update below it prevents forwarding the final load. Recover it at the
+// boundary without replacing the load or publishing a stale stored value.
+[[nodiscard]] size_t replay_resume_initializers(
+    const CoroSemanticGraph &graph, ReachingValueWorkspace &workspace,
+    const LocalStateCandidate &candidate,
+    CoroReplayableValueAnalysis &analysis) noexcept {
+    auto *state = candidate.alloca;
+    if (graph.suspend_edges().empty() ||
+        std::none_of(candidate.stores.begin(), candidate.stores.end(),
+                     [&](auto *s) { return analysis.detect(s->value()); })) {
+        return 0u;
+    }
+    // Only consider live-in locals. A whole store kills backward demand,
+    // including an initializer already placed on a previous pass.
+    luisa::vector<size_t> resumes;
+    auto visit = [&](size_t id) noexcept {
+        if (workspace.bfs_visit_epoch[id] != workspace.query_epoch) {
+            workspace.bfs_visit_epoch[id] = workspace.query_epoch;
+            workspace.bfs_worklist.emplace_back(id);
+        }
+    };
+    const auto owner = graph.block_id(state->parent_block());
+    workspace.begin_query();
+    for (auto id : workspace.demand_blocks) { visit(id); }
+    for (size_t cursor = 0u; cursor < workspace.bfs_worklist.size(); ++cursor) {
+        auto id = workspace.bfs_worklist[cursor];
+        bool resume = false;
+        for (auto pred : graph.predecessors(id)) {
+            resume |= graph.is_suspend_edge(pred, id);
+            if (!workspace.last_store(pred)) { visit(pred); }
+        }
+        if (resume && owner != id && graph.dominates_id(owner, id)) {
+            resumes.emplace_back(id);
+        }
+    }
+    size_t inserted = 0u;
+    for (auto resume : resumes) {
+        auto *first = graph.block(resume)->instructions().front();
+        if (!first || !first->isa<CoroResumeInst>()) { continue; }
+        // Query the entry on all paths, including the initial iteration
+        // and every backedge. No definition and conflicting definitions
+        // both retain the normal frame field.
+        workspace.begin_query();
+        visit(resume);
+        Value *value = nullptr;
+        bool conflict = false;
+        for (size_t cursor = 0u; cursor < workspace.bfs_worklist.size() && !conflict; ++cursor) {
+            auto id = workspace.bfs_worklist[cursor];
+            if (id == 0u || graph.predecessors(id).empty()) {
+                conflict = true;
+                break;
+            }
+            for (auto pred : graph.predecessors(id)) {
+                if (auto *s = workspace.last_store(pred)) {
+                    if (value && value != s->value()) {
+                        conflict = true;
+                        break;
+                    }
+                    value = s->value();
+                } else {
+                    visit(pred);
+                }
+            }
+        }
+        if (conflict || !value ||
+            value->derived_value_tag() == DerivedValueTag::UNDEFINED ||
+            !analysis.detect(value) || analysis.instruction_cost(value) != 0u) {
+            continue;
+        }
+        XIRBuilder builder;
+        builder.set_insertion_point(first);
+        builder.store(state, value);
+        ++inserted;
+    }
+    return inserted;
+}
 
 [[nodiscard]] size_t resolve_reaching_values_projected(
     const CoroSemanticGraph &graph,
@@ -853,6 +932,10 @@ coro_rematerialize_local_state_pass_run_on_function(
             (!all_store_values_replayable || candidate.stores.size() != 1u)) {
             continue;
         }
+        if (options.replay_invariants_only &&
+            candidate.stores.size() == 1u && !all_store_values_replayable) {
+            continue;
+        }
         candidate.replay_stored_values =
             all_store_values_replayable;
         if (all_store_values_replayable) {
@@ -918,7 +1001,14 @@ coro_rematerialize_local_state_pass_run_on_function(
                 info.reaching_dataflow_block_evaluation_count);
         }
         info.unresolved_load_count += unresolved;
-        if (unresolved != 0u) { continue; }
+        if (unresolved != 0u) {
+            if (!options.preserve_task_storage && candidate.stores.size() > 1u) {
+                info.replayed_initializer_count += detail::replay_resume_initializers(
+                    graph, reaching_workspace, candidate, replayable);
+            }
+            continue;
+        }
+        if (options.replay_invariants_only && candidate.stores.size() != 1u) { continue; }
 
         // A non-replayable value may still replace a direct local load. It is
         // computed exactly once at the original store and subsequently becomes
