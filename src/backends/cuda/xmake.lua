@@ -99,10 +99,11 @@ add_rules("utils.bin2obj", {
     extensions = {".ptx", ".h"}
 })
 on_load(function(target)
-    target:add("files", "cuda_builtin/cuda_builtin_kernels.ptx")
+    local builtin_dir = path.join(os.scriptdir(), "cuda_builtin")
+    target:add("files", path.join(builtin_dir, "cuda_builtin_kernels.ptx"))
     local lc_llvm_path = get_config("lc_llvm_path")
     if not (type(lc_llvm_path) == "string" and lc_llvm_path ~= "") then
-        target:add("files", "cuda_builtin/*.h")
+        target:add("files", path.join(builtin_dir, "*.h"))
     end
 end)
 target_end()

@@ -2062,6 +2062,8 @@ luisa_compute_add_test(test_coro_frame_runtime unit/dsl/test_coro_frame_runtime.
 luisa_compute_add_test(test_coro_compile_trigger unit/dsl/test_coro_compile_trigger.cpp LABELS "unit;unit_xir;unit_coro")
 luisa_compute_add_test(test_coro_func            unit/dsl/test_coro_func.cpp            LABELS "unit;unit_xir;unit_coro")
 luisa_compute_add_test(test_coro_readonly_forwarding unit/coro/test_coro_readonly_forwarding.cpp)
+target_compile_options(test_coro_readonly_forwarding PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(_readonly_backend IN ITEMS hip fallback vk)
     string(TOUPPER "${_readonly_backend}" _readonly_backend_option)
     if(_readonly_backend STREQUAL "vk")
