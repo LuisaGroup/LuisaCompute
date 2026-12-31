@@ -4,6 +4,7 @@
 #include <luisa/backends/ext/cuda_stream_mem_op_cmd.h>
 #include <luisa/backends/ext/cuda_memcpy_attrs_cmd.h>
 
+#include "../common/texture_transfer.h"
 #include "cuda_error.h"
 #include "cuda_buffer.h"
 #include "cuda_mesh.h"
@@ -286,16 +287,39 @@ static void memcpy_buffer_to_texture(CUdeviceptr buffer, size_t buffer_offset, s
     LUISA_CHECK_CUDA(cuMemcpy3DAsync(&copy, stream));
 }
 
+template<typename Command>
+static void memcpy_buffer_to_texture_regions(const Command &cmd,
+                                             const CUDABuffer *src,
+                                             const CUDATexture *dst,
+                                             CUstream stream) noexcept {
+    CUDA_MEMCPY3D copy{};
+    copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+    transfer::visit_upload(
+        cmd, src->size_bytes(), dst->levels(), dst->storage(), dst->size(),
+        [&](const BufferToTextureCopyRegion &r, const transfer::CopyLayout &l) noexcept {
+            copy.srcDevice = src->device_address() + r.buffer_offset;
+            copy.srcPitch = l.row_pitch;
+            copy.srcHeight = l.image_rows;
+            copy.dstArray = dst->level(r.mip_level);
+            copy.dstXInBytes = l.dst_x_bytes;
+            copy.dstY = l.dst_y;
+            copy.dstZ = r.texture_offset.z;
+            copy.WidthInBytes = l.row_bytes;
+            copy.Height = l.rows;
+            copy.Depth = r.texture_extent.z;
+            LUISA_CHECK_CUDA(cuMemcpy3DAsync(&copy, stream));
+        });
+}
+
 }// namespace cuda_command_encoder_detail
 }// namespace detail
 
 void CUDACommandEncoder::visit(BufferToTextureCopyCommand *command) noexcept {
-    auto mipmap_array = reinterpret_cast<CUDATexture *>(command->texture());
-    auto array = mipmap_array->level(command->level());
+    auto mipmap_array = reinterpret_cast<const CUDATexture *>(command->texture());
     auto buffer = reinterpret_cast<const CUDABuffer *>(command->buffer());
-    detail::cuda_command_encoder_detail::memcpy_buffer_to_texture(
-        buffer->device_address(), command->buffer_offset(), buffer->size_bytes(),
-        array, command->storage(), command->size(), _stream->handle());
+    detail::cuda_command_encoder_detail::memcpy_buffer_to_texture_regions(
+        *command, buffer, mipmap_array, _stream->handle());
 }
 
 void CUDACommandEncoder::visit(TextureUploadCommand *command) noexcept {
@@ -761,6 +785,15 @@ void CUDACommandEncoder::visit(CustomCommand *command) noexcept {
         case to_underlying(CustomCommandUUID::CUDA_MEMCPY_WITH_ATTRS): {
             encode_cuda_memcpy_with_attrs(
                 static_cast<CUDAMemcpyWithAttrsCommand *>(command));
+            break;
+        }
+        case to_underlying(CustomCommandUUID::BATCH_BUFFER_TO_TEXTURE_COPY): {
+            const auto &cmd = *static_cast<const BatchBufferToTextureCopyCommand *>(command);
+            if (cmd.regions().empty()) { break; }
+            auto mipmap_array = reinterpret_cast<const CUDATexture *>(cmd.texture());
+            auto buffer = reinterpret_cast<const CUDABuffer *>(cmd.buffer());
+            detail::cuda_command_encoder_detail::memcpy_buffer_to_texture_regions(
+                cmd, buffer, mipmap_array, _stream->handle());
             break;
         }
         default:

@@ -8,6 +8,7 @@
 #include <luisa/core/logging.h>
 #include <luisa/core/host_profiler.h>
 
+#include "../common/texture_transfer.h"
 #include "cuda_error.h"
 #include "cuda_callback_context.h"
 #include "cuda_command_encoder.h"
@@ -572,6 +573,7 @@ void CUDAStream::dispatch(CommandList &&command_list) noexcept {
     _reclaim_staging(false);
     CUDACommandEncoder encoder{this};
     auto commands = command_list.steal_commands();
+    auto signals = transfer::take_signals(commands);
     auto callbacks = command_list.steal_callbacks();
     host_profiler::plot_int("luisa.cuda.batch_commands", static_cast<std::int64_t>(commands.size()));
     {
@@ -589,6 +591,14 @@ void CUDAStream::dispatch(CommandList &&command_list) noexcept {
         {
             auto _hp_commit = host_profiler::zone("luisa.cuda.stream.commit");
             encoder.commit(std::move(callbacks));
+        }
+        if (!signals.empty()) {
+            drain_host_stages();
+            flush_deferred_downloads_inline_locked();
+            for (auto [handle, value] : signals) {
+                reinterpret_cast<CUDAEvent *>(handle)->signal(_stream, value);
+            }
+            note_pdl_predecessor(false);
         }
     }
 }

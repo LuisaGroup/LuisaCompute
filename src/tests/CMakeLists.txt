@@ -1663,7 +1663,7 @@ luisa_compute_add_test(test_pbrt_curve_parser  unit/runtime/test_pbrt_curve_pars
 luisa_compute_add_test(test_texture_io          unit/runtime/test_texture_io.cpp)
 luisa_compute_add_test(test_batch_texture_copy  unit/runtime/test_batch_texture_copy.cpp
         LABELS "unit;unit_runtime")
-foreach (_copy_backend IN ITEMS vk dx hip fallback simd)
+foreach (_copy_backend IN ITEMS cuda vk dx hip fallback simd)
     if (TARGET luisa-compute-backend-${_copy_backend})
         add_test(NAME ${_copy_backend}_test_batch_texture_copy
                 COMMAND $<TARGET_FILE:test_batch_texture_copy> ${_copy_backend})

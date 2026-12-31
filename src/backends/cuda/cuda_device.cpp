@@ -2232,7 +2232,9 @@ void CUDADevice::destroy_accel(uint64_t handle) noexcept {
 string CUDADevice::query(luisa::string_view property) noexcept {
     using Execution = luisa::compute::DeviceExecutionInfo;
     if (property == Execution::query_name) {
-        return Execution{.model = Execution::Model::GPU}.encode();
+        return Execution{.model = Execution::Model::GPU,
+                         .batch_copy_cmd = true,
+                         .stream_signal_event_cmd = true}.encode();
     }
     if (property == "device_name") {
         return "cuda";
