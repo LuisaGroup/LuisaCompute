@@ -7,12 +7,14 @@
 namespace luisa::compute::cuda {
 
 llvm::Value *CUDACodegenLLVMImpl::_translate_alloca_inst(IB &b, FunctionContext &func_ctx, const xir::AllocaInst *inst) noexcept {
+    static_cast<void>(b);
     if (inst->is_local()) {
         if (auto iter = func_ctx.packed_spill_slots.find(inst); iter != func_ctx.packed_spill_slots.end()) {
             return iter->second;
         }
         auto llvm_type = _get_llvm_type(inst->type())->mem_type;
-        auto llvm_alloca = b.CreateAlloca(llvm_type, nullptr, inst->name().value_or(""));
+        IB alloca_builder{func_ctx.llvm_alloca_block->getTerminator()};
+        auto llvm_alloca = alloca_builder.CreateAlloca(llvm_type, nullptr, inst->name().value_or(""));
         llvm_alloca->setAlignment(llvm::Align{_get_type_alignment(inst->type())});
         return llvm_alloca;
     }
