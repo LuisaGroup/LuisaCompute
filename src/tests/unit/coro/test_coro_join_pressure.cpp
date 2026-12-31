@@ -111,6 +111,53 @@ void test_join_pressure(Device &device, Stream &stream) {
         }
     };
 
+    "wavefront_batches_a_collector_before_its_consumer"_test = [&] {
+        constexpr uint lanes = 12288u;
+        auto values = device.create_buffer<uint>(lanes);
+        luisa::vector<uint> zero(lanes), result(lanes);
+        Coroutine<void(Buffer<uint>)> program = [](BufferUInt dst) {
+            const auto id = dispatch_x();
+            $if (id % 3u == 0u) {
+                $suspend("producer");
+                dst.atomic(id).fetch_add(2u);
+            };
+            $suspend("consumer");
+            dst.atomic(id).fetch_add(1u);
+        };
+        auto producer = program.graph().node_by_name("producer");
+        auto consumer = program.graph().node_by_name("consumer");
+        expect(producer && consumer) << fatal;
+        WavefrontCoroSchedulerConfig cfg;
+        cfg.thread_count = lanes;
+        cfg.report_stats = true;
+        cfg.largest_continuation_first = true;
+        cfg.incremental_continuation_counts = true;
+        cfg.fused_continuation_counts = true;
+        cfg.frame_buffer_compaction = true;
+        cfg.collect_continuations = {"consumer", "producer"};
+        WavefrontCoroScheduler scheduler{device, program, cfg};
+        expect(scheduler.planned_device_memory_usage() == scheduler.device_memory_usage());
+        for (bool enabled : {false, true}) {
+            luisa::test::coro_test::ScopedEnvVar batching{
+                "LUISA_CORO_WAVEFRONT_BATCH_QUEUES", enabled ? "1" : "0"};
+            luisa::test::coro_test::ScopedEnvVar threshold{
+                "LUISA_CORO_WAVEFRONT_BATCH_MIN_COUNT", "4096"};
+            luisa::test::coro_test::ScopedEnvVar verify{
+                "LUISA_CORO_WAVEFRONT_VERIFY_QUEUES", nullptr};
+            stream << values.copy_from(zero.data());
+            stream << scheduler(values).dispatch(lanes);
+            stream << values.copy_to(result.data()) << synchronize();
+            for (uint i = 0u; i < lanes; ++i) {
+                expect(result[i] == (i % 3u == 0u ? 3u : 1u)) << i;
+            }
+            const auto &stats = scheduler.last_dispatch_stats();
+            const auto &target = stats.continuations[consumer->index];
+            expect(stats.continuations[producer->index].executed_count == lanes / 3u);
+            expect(target.executed_count == lanes);
+            expect(target.dispatch_count == (enabled ? 1u : 2u)) << target.dispatch_count;
+        }
+    };
+
     "wavefront_single_successor_reuses_indices_only_for_a_total_transition"_test = [&] {
         constexpr uint lanes = 3072u + 37u;
         auto buffer = device.create_buffer<uint>(lanes);

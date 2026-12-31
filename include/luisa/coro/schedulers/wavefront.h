@@ -4990,6 +4990,27 @@ private:
                     selected_count = best_nc_count;
                     selected_priority = best_nc_priority;
                 }
+                // Two collection points may form a short pipeline. If a full
+                // batch at another point feeds the selected one, drain it
+                // first so the consumer sees one larger batch. Do not change
+                // refill, drain, async or ordering obligations.
+                if (batch_snapshot && !_md_plan.has_spawn &&
+                    _config.collect_continuations.size() > 1u &&
+                    !allow_deferred && !refill_wanted && !online_timing_active &&
+                    selected_priority == best_c_priority && best_c_count != 0u &&
+                    best_c_priority < nc && queue_is_batchable_main(best_c_priority)) {
+                    const auto threshold = compute_batch_min_count(scan_count);
+                    uint largest_producer = 0u;
+                    for (size_t i = 1u; i < nc; ++i) {
+                        if (i == best_c_priority || !_collect_at[i] ||
+                            _host_count[i] < threshold || _host_count[i] <= largest_producer ||
+                            !queue_is_batchable_main(i) ||
+                            !can_produce_into(i, best_c_priority) ||
+                            can_produce_into(best_c_priority, i)) { continue; }
+                        selected_priority = i;
+                        selected_count = largest_producer = _host_count[i];
+                    }
+                }
                 if (selected_count != 0u) {
                     for (size_t i = 1u; i < nq; ++i) {
                         if (_host_count[i] != 0u &&
