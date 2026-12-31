@@ -1209,6 +1209,7 @@ end)
         add_files("unit/coro/test_coro_spawn_desugar.cpp",
                   "unit/coro/test_coro_await_lvalues.cpp",
                   "unit/coro/test_coro_await_projections.cpp",
+                  "unit/coro/test_coro_join_pressure.cpp",
                   "../coro/coro_spawn_analysis.cpp")
         add_cxxflags("/bigobj", {tools = "cl"})
     end)
