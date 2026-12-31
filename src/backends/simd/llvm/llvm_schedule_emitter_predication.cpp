@@ -304,16 +304,19 @@ void ScheduleEmitter::_emit_predicated_memory_diamond(
                     auto *index = _source.value(
                         instruction.operands[operand_index]);
                     if (index != nullptr &&
+                        index->type != nullptr &&
+                        index->type->size() == 8u &&
                         (!index->defining_block ||
                          *index->defining_block != arm.id)) {
                         // The lane-consecutive proof describes the full
-                        // physical packet. If the index was already produced
-                        // under the outer mask, extract it at the outer seed
-                        // instead of dynamically extracting the submask's
-                        // first lane. This keeps the affine base scalar and
-                        // avoids a vector spill/reload solely for horizontal
-                        // extraction. Arm-local indices still use the submask
-                        // seed because inactive operands may be poison.
+                        // physical packet. When a 64-bit index was already
+                        // produced under the outer mask, modulo-2^64 arithmetic
+                        // matches pointer arithmetic, so extracting at the
+                        // outer seed avoids a dynamic submask seed extraction.
+                        // Narrower (32-bit) outer indices can wrap across
+                        // inactive lanes (e.g. `tid - bank_offset` underflowing
+                        // to UINT32_MAX before zero-extension to i64), so they
+                        // must use the active submask seed instead.
                         lane_affine_seed = outer_seed;
                     }
                 }
