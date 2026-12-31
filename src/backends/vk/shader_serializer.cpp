@@ -465,9 +465,9 @@ luisa::vector<std::byte> ShaderSerializer::encode_bytecode_artifact(
          .codegen_dialect = codegen_dialect,
          .required_spirv_features = required_spirv_features.mask,
          .required_spirv_features2 = required_spirv_features.mask2,
-         .min_spirv_version = required_spirv_features.min_spirv_version,
          .require_full_subgroups =
-             require_full_subgroups ? uint8_t{1u} : uint8_t{0u}});
+             require_full_subgroups ? uint8_t{1u} : uint8_t{0u},
+         .min_spirv_version = required_spirv_features.min_spirv_version});
 }
 
 void ShaderSerializer::write_bytecode_artifact(
