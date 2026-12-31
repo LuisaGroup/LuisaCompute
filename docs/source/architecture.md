@@ -513,6 +513,7 @@ LuisaCompute uses XMake (3.0.6+) as an alternative build system with a more stre
 | `lc_enable_py` | true | Enable Python bindings |
 | `lc_enable_clangcxx` | false | Enable Clang C++ module |
 | `lc_enable_xir` | true | Enable XIR |
+| `lc_enable_spirv_codegen` | false | Offline XIR-to-SPIR-V codegen independent of the Vulkan backend (forced on with Vulkan + XIR) |
 | **Build Configuration** |||
 | `lc_enable_mimalloc` | true | Use mimalloc as default allocator |
 | `lc_enable_custom_malloc` | false | Enable custom malloc |

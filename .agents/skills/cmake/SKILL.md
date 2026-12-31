@@ -81,6 +81,7 @@ Auto-finds `cmake` and `ninja` (PATH → `.deps/` → pip). Auto-prepares MSVC e
 | `LUISA_COMPUTE_ENABLE_REMOTE` | OFF | Experimental C++ remote backend (`src/backends/remote/`) |
 | `LUISA_COMPUTE_ENABLE_TILE_TIRX_BRIDGE` | OFF | Native C++ TileIR to TVM TIRx bridge |
 | `LUISA_COMPUTE_ENABLE_VK_XIR_SPIRV` | ON | Native XIR-to-SPIR-V codegen path for Vulkan |
+| `LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN` | ON when Vulkan is ON, OFF otherwise | Offline XIR-to-SPIR-V codegen (`luisa-compute-spirv`, glslang, SPIRV-Tools) independent of the Vulkan backend; `FATAL_ERROR` if OFF while Vulkan is enabled |
 | `LUISA_COMPUTE_ENABLE_VK_AST_LLVM_SPIRV` | OFF | Experimental AST→LLVM SPIR-V path; requires LLVM's native `SPIRV` target |
 | `LUISA_COMPUTE_VULKAN_ENABLE_DXC_COMPATIBILITY` | OFF | Legacy switch; setting `ON` raises a configure-time `FATAL_ERROR` under strict XIR (at least one of `VK_XIR_SPIRV` / `VK_AST_LLVM_SPIRV` must be ON when Vulkan is enabled) |
 | `LUISA_COMPUTE_BUILD_TESTS` | ON in master project (OFF in package-distribution) | Build tests and tutorials (examples moved to `LuisaComputeGallery`) |
