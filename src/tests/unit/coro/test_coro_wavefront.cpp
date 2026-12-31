@@ -969,14 +969,22 @@ void reg_coro_wavefront(luisa::test::coro_test::Options options) {
         constexpr uint n = 5501u;
         constexpr uint tail = (n + 16u) / 17u;
         constexpr uint visits = n + 5u * tail;
-        auto output = device.create_buffer<uint>(n);
-        Coroutine<void(Buffer<uint>)> task = [](BufferUInt out) {
+        // One extra lane exits between the two steps. Without it the
+        // scheduler can prove a total transition and reuse all indices,
+        // bypassing the GPU-counted paths this test needs to exercise.
+        constexpr uint total = n + 1u;
+        auto output = device.create_buffer<uint>(total);
+        Coroutine<void(Buffer<uint>)> task = [=](BufferUInt out) {
             auto lane = dispatch_x();
             UInt left = select(1u, 6u, lane % 17u == 0u);
             UInt work = 0u;
             $loop {
                 $suspend("begin_step");
                 work += 1u;
+                $if (lane == n) {
+                    out.write(lane, work);
+                    $return();
+                };
                 $suspend("end_step");
                 work += 2u;
                 left -= 1u;
@@ -1004,17 +1012,22 @@ void reg_coro_wavefront(luisa::test::coro_test::Options options) {
             WavefrontCoroScheduler wave{device, task, cfg};
             expect(wave.device_memory_usage() == wave.planned_device_memory_usage());
             for (uint repeat = 0u; repeat < 2u; ++repeat) {
-                luisa::vector<uint> data(n, 0u);
+                luisa::vector<uint> data(total, 0u);
                 stream << output.copy_from(data.data());
-                stream << wave(output).dispatch(n);
+                stream << wave(output).dispatch(total);
                 stream << output.copy_to(data.data()) << synchronize();
                 auto &&stats = wave.last_dispatch_stats();
-                expect(stats.generated_count == n);
-                expect(stats.resumed_count == 2u * visits + n) << mode << stats.resumed_count;
+                expect(stats.generated_count == total);
+                expect(stats.direct_resume_count == 0u);
+                expect(data[n] == 1u);
+                expect(stats.resumed_count == 2u * visits + total) << mode << stats.resumed_count;
                 uint64_t counted = 0u;
                 for (auto &&node : stats.continuations) {
-                    const auto step = node.name == "begin_step" || node.name == "end_step";
-                    expect(node.executed_count == (step ? visits : n)) << mode << node.index << node.executed_count;
+                    const auto expected = node.index == 0u         ? total :
+                                          node.name == "begin_step" ? visits + 1u :
+                                          node.name == "end_step"   ? visits :
+                                                                      n;
+                    expect(node.executed_count == expected) << mode << node.index << node.executed_count;
                     expect(node.gpu_counted_dispatch_count <= node.dispatch_count);
                     counted += node.gpu_counted_dispatch_count;
                 }

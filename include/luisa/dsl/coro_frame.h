@@ -105,6 +105,7 @@ private:
     }
 
 public:
+    static constexpr size_t target_token_index = 6u;
     static constexpr size_t reserved_field_count = 7u;
 
     void add_field(luisa::string name, const Type *type) noexcept {
@@ -163,7 +164,7 @@ public:
             case 3u: return luisa::string_view{"dispatch_size.x"};
             case 4u: return luisa::string_view{"dispatch_size.y"};
             case 5u: return luisa::string_view{"dispatch_size.z"};
-            case 6u: return luisa::string_view{"target_token"};
+            case target_token_index: return luisa::string_view{"target_token"};
             default:
                 LUISA_ASSERT(index < frame_field_count(), "CoroFrame field index out of range.");
                 return luisa::string_view{_fields[index - reserved_field_count].name};
@@ -178,7 +179,7 @@ public:
             case 3u:
             case 4u:
             case 5u:
-            case 6u: return Type::of<uint>();
+            case target_token_index: return Type::of<uint>();
             default:
                 LUISA_ASSERT(index < frame_field_count(), "CoroFrame field index out of range.");
                 return _fields[index - reserved_field_count].type;
@@ -313,7 +314,7 @@ public:
           dispatch_size_x{detail::FunctionBuilder::current()->member(Type::of<uint>(), _expression, 3u)},
           dispatch_size_y{detail::FunctionBuilder::current()->member(Type::of<uint>(), _expression, 4u)},
           dispatch_size_z{detail::FunctionBuilder::current()->member(Type::of<uint>(), _expression, 5u)},
-          target_token{detail::FunctionBuilder::current()->member(Type::of<uint>(), _expression, 6u)},
+          target_token{detail::FunctionBuilder::current()->member(Type::of<uint>(), _expression, CoroFrameDesc::target_token_index)},
           coro_id{coro_id_x.expression(), coro_id_y.expression(), coro_id_z.expression()} {}
 
     explicit CoroFrame(const CoroFrameDesc *desc) noexcept

@@ -317,7 +317,7 @@ void verify_coro_xir_or_error(
     // constants, but before CFG cleanup consumes executable-edge information.
     // Its coroutine-aware graph includes the token-matched suspend->resume
     // edges, so a dead suspend arm makes the matching continuation dead too.
-    p.add("sccp", [coroutine](xir::Module *, xir::PassReport &r) {
+    auto propagate_constants = [coroutine](xir::Module *, xir::PassReport &r) {
         luisa::Clock clock;
         auto i = xir::sccp_pass_run_on_function(coroutine);
         auto elapsed_ms = clock.toc();
@@ -331,13 +331,14 @@ void verify_coro_xir_or_error(
                 elapsed_ms);
         }
         return i.changed();
-    });
+    };
+    p.add("sccp", propagate_constants);
     // Coro scope/token metadata must describe the executable CFG, not the
     // front-end statement list. In particular, an AST suspend may live in a
     // constant-dead arm while a later live suspend keeps its (now sparse)
     // token. Fold the branch and erase the unreachable suspend/resume pair
     // before distilling scopes so every distilled token has a lowered callable.
-    p.add("simplify-cfg", [coroutine](xir::Module *, xir::PassReport &r) {
+    auto simplify_branches = [coroutine](xir::Module *, xir::PassReport &r) {
         auto i = xir::simplify_cfg_pass_run_on_function(coroutine);
         r.set("folded_constant_cond_br", i.folded_constant_cond_br_count);
         r.set("folded_switch", i.folded_switch_count);
@@ -347,7 +348,8 @@ void verify_coro_xir_or_error(
         r.set("straight_line_scan", i.straight_line_scan_count);
         r.set("straight_line_block_visit", i.straight_line_block_visit_count);
         return i.changed();
-    });
+    };
+    p.add("simplify-cfg", simplify_branches);
     p.add("dce", [coroutine](xir::Module *, xir::PassReport &r) {
         auto i = xir::dce_pass_run_on_function(coroutine);
         r.set("removed_inst", i.removed_inst_count);
@@ -592,6 +594,10 @@ void verify_coro_xir_or_error(
               }
               return i.changed();
           });
+    // An initially opaque branch may depend on a field of a restored
+    // aggregate. Fold the projected scalar before recording its targets.
+    p.add("post-gvn-sccp", propagate_constants);
+    p.add("post-gvn-simplify-cfg", simplify_branches);
     p.add("post-gvn-dce",
           [coroutine](xir::Module *, xir::PassReport &r) {
               auto i = xir::dce_pass_run_on_function(coroutine);
@@ -852,6 +858,25 @@ void verify_coro_xir_or_error(
     auto pre_distill_pipeline =
         create_coro_pre_distill_pipeline(coro_func);
     auto pre_distill_stats = pre_distill_pipeline.run(module.get());
+    // Projection or replay may expose a constant guard around an entire
+    // task group. Discard its unstarted children before allocating domains.
+    // Use the optimized IR, not missing distilled transitions, as evidence.
+    auto &sites = spawn_lowering.sites;
+    if (!sites.empty()) {
+        luisa::unordered_set<uint32_t> suspend_tokens;
+        for (auto *bb : coro_func->definition()->basic_blocks()) {
+            if (bb->is_terminated() && bb->terminator()->isa<xir::CoroSuspendInst>()) {
+                suspend_tokens.emplace(static_cast<xir::CoroSuspendInst *>(bb->terminator())->token());
+            }
+        }
+        auto removed = [&](const auto &site) noexcept {
+            if (suspend_tokens.contains(site.spawn_token)) { return false; }
+            LUISA_ASSERT(!site.has_stolen_job || !suspend_tokens.contains(site.join_token),
+                         "Coroutine join for site {} survived its admission.", site.site_index);
+            return true;
+        };
+        sites.erase(std::remove_if(sites.begin(), sites.end(), removed), sites.end());
+    }
     if (!ordinary_callable_snapshots.empty()) {
         verify_ordinary_callables_unchanged(
             ordinary_callable_snapshots, "pre-distill optimization");
