@@ -903,14 +903,13 @@ test_proj("benchmark_simd_gemm", "unit/simd/benchmark_simd_gemm.cpp")
 test_proj("test_hip_codegen_arithmetic", "unit/runtime/test_hip_codegen_arithmetic.cpp")
 test_proj("test_hip_fmod", "unit/runtime/test_hip_fmod.cpp")
 test_proj("test_switch_case_group", "unit/dsl/test_switch_case_group.cpp")
--- Host-only coroutine DSL coverage (no backend argument): the two kernels only
--- build the coroutine AST, so this runs once instead of once per backend.
-test_proj("test_minimal_coro", "unit/dsl/test_minimal_coro.cpp", false, function()
- add_deps("lc-coro")
- end)
 -- Host GUI coverage of the native window event pump (no swapchain involved).
 test_proj("test_native_window_events", "unit/runtime/test_native_window_events.cpp", true)
 if has_config("lc_enable_xir") then
+    -- Host-only coroutine DSL coverage still links lc-coro, which requires XIR.
+    test_proj("test_minimal_coro", "unit/dsl/test_minimal_coro.cpp", false, function()
+        add_deps("lc-coro")
+    end)
     test_proj("test_switch_case_group_runtime", "unit/runtime/test_switch_case_group_runtime.cpp", false, function()
         add_deps("lc-coro")
         add_cxxflags("/bigobj", {tools = "cl"})
