@@ -729,6 +729,14 @@ struct FastMathFmaPlan {
           }
           if (!user->isa<xir::ArithmeticInst>()) { return false; }
           auto *consumer = static_cast<const xir::ArithmeticInst *>(user);
+          // Follow single-use masks and XORs to the signed decode. Only the
+          // matched plan below decides which nodes disappear and which base
+          // (in particular a dynamic shift) must still be emitted.
+          if (consumer->op() == xir::ArithmeticOp::BINARY_BIT_AND ||
+              consumer->op() == xir::ArithmeticOp::BINARY_BIT_XOR) {
+              current = user;
+              continue;
+          }
           if (consumer->op() == xir::ArithmeticOp::BINARY_SHIFT_LEFT) {
               // `(x & mask) << k` only eliminates the `bit_and` itself; its
               // replacement still reads the mask's base, so any node upstream
