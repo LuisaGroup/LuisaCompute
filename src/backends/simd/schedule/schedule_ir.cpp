@@ -501,6 +501,9 @@ VerificationResult verify(const Function &function) {
                     add_error(result, "warp cohort-uniform annotation must identify the source index of a two-operand collective", block.id);
                 }
             }
+            if (instruction.lane_consecutive_no_wrap && !instruction.lane_consecutive_operand_index) {
+                add_error(result, "non-wrapping lane index requires a lane-consecutive operand", block.id);
+            }
             if (instruction.lane_consecutive_operand_index) {
                 if (instruction.opcode != Opcode::resource_read &&
                     instruction.opcode != Opcode::resource_write) {
@@ -840,6 +843,7 @@ std::string to_string(const Function &function) {
             if (instruction.lane_consecutive_operand_index) {
                 out << " lane_consecutive_operand="
                     << *instruction.lane_consecutive_operand_index;
+                if (instruction.lane_consecutive_no_wrap) { out << " no_wrap"; }
             }
             if (instruction.strided_mma) {
                 auto &&d = *instruction.strided_mma;

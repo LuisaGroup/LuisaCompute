@@ -388,7 +388,8 @@ SIMDShader::SIMDShader(
     auto report_optimizations =
         detail::env_flag("LUISA_SIMD_REPORT_OPTIMIZATIONS");
 
-    static constexpr uint32_t simd_shader_cache_abi = 27u;
+    // Invalidate cached kernels predating wrap-safe predicated buffer reads.
+    static constexpr uint32_t simd_shader_cache_abi = 28u;
     const auto cache_enabled =
         binary_io != nullptr &&
         option.enable_cache &&

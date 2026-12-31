@@ -1790,6 +1790,8 @@ private:
                     instruction.cohort_uniform_operand_index = 1u;
                 } else if ((direct_read || direct_write) && step == LaneIndexStep::consecutive) {
                     instruction.lane_consecutive_operand_index = 1u;
+                    instruction.lane_consecutive_no_wrap =
+                        _aligned_packet_index_max(source_instruction->operand(1u)).has_value();
                 }
               } else if (instruction.opcode == Opcode::warp_collective &&
                          instruction.source_op &&

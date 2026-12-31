@@ -305,7 +305,7 @@ void ScheduleEmitter::_emit_predicated_memory_diamond(
                         instruction.operands[operand_index]);
                     if (index != nullptr &&
                         index->type != nullptr &&
-                        index->type->size() == 8u &&
+                        (index->type->size() == 8u || instruction.lane_consecutive_no_wrap) &&
                         (!index->defining_block ||
                          *index->defining_block != arm.id)) {
                         // The lane-consecutive proof describes the full
@@ -313,10 +313,9 @@ void ScheduleEmitter::_emit_predicated_memory_diamond(
                         // produced under the outer mask, modulo-2^64 arithmetic
                         // matches pointer arithmetic, so extracting at the
                         // outer seed avoids a dynamic submask seed extraction.
-                        // Narrower (32-bit) outer indices can wrap across
-                        // inactive lanes (e.g. `tid - bank_offset` underflowing
-                        // to UINT32_MAX before zero-extension to i64), so they
-                        // must use the active submask seed instead.
+                        // For narrower indices require a packet-wide proof
+                        // (e.g. dispatch_id.x). A wrapped `tid - bank_offset`
+                        // must use the submask seed before zero-extension.
                         lane_affine_seed = outer_seed;
                     }
                 }

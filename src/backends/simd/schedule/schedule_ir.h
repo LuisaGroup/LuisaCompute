@@ -194,6 +194,9 @@ struct Instruction {
     luisa::optional<ContiguousCopyMetadata> contiguous_copy{};
     // Index into XIRToScheduleResult::outlined_callables for NoInlineMD callables.
     luisa::optional<uint32_t> outlined_callable_id{};
+    // Stronger than lane-consecutive modulo the index width: widening
+    // the index preserves the unit stride across the entire packet.
+    bool lane_consecutive_no_wrap{false};
 };
 
 struct EdgeAssignment {

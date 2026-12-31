@@ -16128,6 +16128,34 @@ void bindless_w4_explicit_sampler_probe(
         CHECK(output[i] == input[i - 1u] + 7u);
     }
 
+    // Compute the index *outside* the arm. Its inactive prefix wraps at
+    // 32 bits; widening lane zero would put the base 16 GiB too high.
+    Kernel1D bank_kernel = [](BufferUInt input, BufferUInt output) noexcept {
+        auto index = dispatch_id().x;
+        UInt local = index - 5u;
+        UInt value = local;
+        $if (local < 8u) {
+            value = input.read(local);
+        };
+        output.write(index, value);
+    };
+    auto bank = compile_simd_kernel(
+        bank_kernel.function()->function(), width,
+        "simd_ast_predicated_bank_offset");
+    CHECK(bank.succeeded());
+    CHECK(bank.predicated_memory_diamond_count == 1u);
+    CHECK(bank.contiguous_buffer_read_count == 1u);
+    auto bank_entry = reinterpret_cast<Entry *>(bank.entry);
+    CHECK(bank_entry != nullptr);
+    output.fill(0xdeadbeefu);
+    for (auto first = uint32_t{0u}; first < 16u; first += width) {
+        config.thread_index = first;
+        bank_entry(arguments.data(), nullptr, &config, width);
+    }
+    for (auto i = uint32_t{0u}; i < count; i++) {
+        CHECK(output[i] == (i < 5u ? i - 5u : input[i - 5u]));
+    }
+
     for (auto test_width : {2u, 4u, 16u}) {
         auto candidate = compile_simd_kernel(
             kernel.function()->function(), test_width,
