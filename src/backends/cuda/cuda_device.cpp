@@ -2,6 +2,8 @@
 #include <luisa/runtime/rhi/device_memory_info.h>
 #ifdef _WIN32
 #include "../common/device_memory_info_win32.h"
+#elif defined(__linux__)
+#include "../common/device_memory_info_linux.h"
 #endif
 #include <luisa/runtime/rhi/cuda_capabilities.h>
 #include "cuda_ptx_version.h"
@@ -2269,6 +2271,8 @@ string CUDADevice::query(luisa::string_view property) noexcept {
             luid && mask <= 1u) {
             luisa::compute::detail::query_dxgi_memory(info, luid);
         }
+#elif defined(__linux__)
+        luisa::compute::detail::query_linux_memory(info, pinned_host_bytes());
 #endif
         return info.encode();
     }

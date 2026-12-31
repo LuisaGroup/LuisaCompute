@@ -164,6 +164,7 @@ private:
     spin_mutex _sampler_table_mutex;
     luisa::vector<CUdeviceptr> _sampler_table_chunks;
     luisa::vector<CUdeviceptr> _sampler_table_free_list;
+    std::atomic<uint64_t> _pinned_host_bytes{0u};
 
 private:
     // extensions
@@ -252,6 +253,15 @@ public:
     }
     [[nodiscard]] uint64_t memory_granularity() const noexcept override { return _sparse_granularity; }
     [[nodiscard]] uint64_t sparse_granularity() const noexcept { return _sparse_granularity; }
+    void record_pinned_host_alloc(uint64_t bytes) noexcept {
+        _pinned_host_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    }
+    void record_pinned_host_free(uint64_t bytes) noexcept {
+        _pinned_host_bytes.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t pinned_host_bytes() const noexcept {
+        return _pinned_host_bytes.load(std::memory_order_relaxed);
+    }
 
 public:
     [[nodiscard]] auto accel_update_function() const noexcept { return _accel_update_function; }

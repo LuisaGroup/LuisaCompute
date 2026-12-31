@@ -113,6 +113,8 @@
 #include <limits>
 #if defined(_WIN32)
 #include "../common/device_memory_info_win32.h"
+#elif defined(__linux__)
+#include "../common/device_memory_info_linux.h"
 #endif
 
 namespace lc::vk {
@@ -5485,7 +5487,12 @@ luisa::string Device::query(luisa::string_view property) noexcept {
             luisa::compute::detail::query_dxgi_memory(info, _memory_adapter_luid);
         }
 #endif
-        if (!_supports_memory_budget) { return info.encode(); }
+        if (!_supports_memory_budget) {
+#if defined(__linux__)
+            luisa::compute::detail::query_linux_memory(info);
+#endif
+            return info.encode();
+        }
 
         VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
             .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
@@ -5521,6 +5528,9 @@ luisa::string Device::query(luisa::string_view property) noexcept {
         }
         info.discrete_host_mapping = properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
                                      info.nonlocal_free_bytes.has_value() ? 1u : 0u;
+#if defined(__linux__)
+        luisa::compute::detail::query_linux_memory(info);
+#endif
         return info.encode();
     }
     // Plan P6.1: the 14 core Vulkan limits. Answered from the one capability

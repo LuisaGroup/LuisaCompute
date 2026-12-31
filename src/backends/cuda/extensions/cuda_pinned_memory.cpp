@@ -10,6 +10,7 @@ namespace luisa::compute::cuda {
 
 class CUDAPinnedMemoryBuffer : public CUDABuffer {
 private:
+    CUDADevice *_device{};
     void *_external_host_memory{};
 
 private:
@@ -25,15 +26,22 @@ private:
     }
 
 public:
-    CUDAPinnedMemoryBuffer(size_t size_bytes, bool write_combined) noexcept
+    CUDAPinnedMemoryBuffer(CUDADevice *device, size_t size_bytes, bool write_combined) noexcept
         : CUDABuffer{size_bytes, Location::FORCE_HOST,
                      write_combined ?
                          CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_WRITECOMBINED :
-                         CU_MEMHOSTALLOC_DEVICEMAP} {}
-    CUDAPinnedMemoryBuffer(void *host_mem, size_t size_bytes, bool write_combined) noexcept
+                         CU_MEMHOSTALLOC_DEVICEMAP},
+          _device{device} {
+        if (_device) { _device->record_pinned_host_alloc(size_bytes); }
+    }
+    CUDAPinnedMemoryBuffer(CUDADevice *device, void *host_mem, size_t size_bytes, bool write_combined) noexcept
         : CUDABuffer{_pin_host_memory(host_mem, size_bytes, write_combined), size_bytes},
-          _external_host_memory{host_mem} {}
+          _device{device},
+          _external_host_memory{host_mem} {
+        if (_device) { _device->record_pinned_host_alloc(size_bytes); }
+    }
     ~CUDAPinnedMemoryBuffer() override {
+        if (_device) { _device->record_pinned_host_free(size_bytes()); }
         if (_external_host_memory) {
             _unpin_host_memory(_external_host_memory);
         }
@@ -51,9 +59,9 @@ BufferCreationInfo CUDAPinnedMemoryExt::_pin_host_memory(
     void *host_ptr, const PinnedMemoryOption &option) noexcept {
     auto elem_stride = CUDACompiler::type_size(elem_type);
     auto size_bytes = elem_stride * elem_count;
-    auto buffer = _device->with_handle([=] {
+    auto buffer = _device->with_handle([this, host_ptr, size_bytes, option] {
         return luisa::new_with_allocator<CUDAPinnedMemoryBuffer>(
-            host_ptr, size_bytes, option.write_combined);
+            _device, host_ptr, size_bytes, option.write_combined);
     });
     BufferCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(buffer);
@@ -68,9 +76,9 @@ BufferCreationInfo CUDAPinnedMemoryExt::_allocate_pinned_memory(
     const PinnedMemoryOption &option) noexcept {
     auto elem_stride = CUDACompiler::type_size(elem_type);
     auto size_bytes = elem_stride * elem_count;
-    auto buffer = _device->with_handle([=] {
+    auto buffer = _device->with_handle([this, size_bytes, option] {
         return luisa::new_with_allocator<CUDAPinnedMemoryBuffer>(
-            size_bytes, option.write_combined);
+            _device, size_bytes, option.write_combined);
     });
     BufferCreationInfo info{};
     info.handle = reinterpret_cast<uint64_t>(buffer);

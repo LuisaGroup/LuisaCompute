@@ -8,6 +8,7 @@
 #include "test_device.h"
 
 #include <luisa/dsl/sugar.h>
+#include <luisa/backends/ext/pinned_memory_ext.hpp>
 #include <luisa/runtime/buffer.h>
 #include <luisa/runtime/device.h>
 #include <luisa/runtime/rhi/device_memory_info.h>
@@ -58,7 +59,33 @@ void test_wrapped_device(Device device) {
         if (info && info->total_bytes) {
             expect(device.query("total_memory") == luisa::format("{}", *info->total_bytes));
         }
+#if defined(__linux__)
+        expect(info && info->local_budget_bytes && info->local_usage_bytes &&
+               info->system_available_bytes && *info->system_available_bytes > 0u)
+            << "Linux CUDA must report local budget/usage and system available RAM";
+        if (info && info->discrete_host_mapping.value_or(0u) != 0u) {
+            expect(info->nonlocal_free_bytes && info->nonlocal_budget_bytes &&
+                   info->nonlocal_usage_bytes)
+                << "Linux discrete CUDA must report non-local host mapping budget";
+            if (auto *pinned = device.extension<PinnedMemoryExt>()) {
+                const auto before_usage = info->nonlocal_usage_bytes.value_or(0u);
+                constexpr size_t kPinnedCount = 1024u * 1024u;
+                auto pinned_buf = pinned->allocate_pinned_memory<uint>(kPinnedCount);
+                auto after = device.query<DeviceMemoryInfo>();
+                expect(after && after->nonlocal_usage_bytes &&
+                       *after->nonlocal_usage_bytes >= before_usage + kPinnedCount * sizeof(uint))
+                    << "PinnedMemoryExt allocation must update CUDA nonlocal_usage_bytes";
+            }
+        }
+#endif
     }
+#if defined(__linux__)
+    if (backend_name == "fallback" || backend_name == "simd") {
+        auto info = device.query<DeviceMemoryInfo>();
+        expect(info && info->system_available_bytes && *info->system_available_bytes > 0u)
+            << "Linux CPU backends must report system_available_bytes";
+    }
+#endif
 
     Device wrapped{device.impl_shared()};
     expect(wrapped.impl() == implementation)

@@ -3,6 +3,10 @@
 //
 
 #include <luisa/runtime/rhi/device_execution_info.h>
+#include <luisa/runtime/rhi/device_memory_info.h>
+#if defined(__linux__)
+#include "../common/device_memory_info_linux.h"
+#endif
 #include <luisa/core/intrin.h>
 #include <luisa/runtime/dispatch_buffer.h>
 #include <cstring>
@@ -418,6 +422,14 @@ string FallbackDevice::query(luisa::string_view property) noexcept {
                          .batch_copy_cmd = true,
                          .stream_signal_event_cmd = true}.encode();
     }
+#if defined(__linux__)
+    if (property == luisa::compute::DeviceMemoryInfo::query_name) {
+        luisa::compute::DeviceMemoryInfo info;
+        info.system_available_bytes = luisa::compute::detail::query_linux_system_available_bytes();
+        info.discrete_host_mapping = 0u;
+        return info.encode();
+    }
+#endif
     return DeviceInterface::query(property);
 }
 
