@@ -49,7 +49,8 @@ private:
     VkDebugUtilsMessengerEXT _debug_messenger{nullptr};
 
 private:
-    VulkanInstance() noexcept;
+    explicit VulkanInstance(bool allow_failure = false) noexcept;
+    [[nodiscard]] static luisa::shared_ptr<VulkanInstance> _retain(bool allow_failure) noexcept;
 
 public:
     // disable copy and move
@@ -63,6 +64,7 @@ public:
 
 public:
     [[nodiscard]] static luisa::shared_ptr<VulkanInstance> retain() noexcept;
+    [[nodiscard]] static luisa::shared_ptr<VulkanInstance> try_retain() noexcept;
 };
 
 }// namespace luisa::compute

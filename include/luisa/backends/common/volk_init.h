@@ -48,6 +48,21 @@ private:
 public:
     DynamicModule vk_module;
 
+    [[nodiscard]] bool try_init(const luisa::filesystem::path &custom_path = {}, luisa::string_view lib_name = {}) noexcept {
+        if (custom_path.empty() && lib_name.empty()) {
+            return volkInitialize() == VK_SUCCESS;
+        }
+        auto search_path = custom_path.empty() ?
+                               luisa::filesystem::canonical(current_executable_path()).parent_path() :
+                               custom_path;
+        vk_module = _try_load_vulkan_dylib(search_path, lib_name);
+        if (!vk_module) { return false; }
+        auto ptr = vk_module.address("vkGetInstanceProcAddr");
+        if (ptr == nullptr) { return false; }
+        volkInitializeCustom(reinterpret_cast<PFN_vkGetInstanceProcAddr>(ptr));
+        return true;
+    }
+
     void init(const luisa::filesystem::path &custom_path = {}, luisa::string_view lib_name = {}) {
         if (custom_path.empty() && lib_name.empty()) {
             LUISA_CHECK_VULKAN(volkInitialize());

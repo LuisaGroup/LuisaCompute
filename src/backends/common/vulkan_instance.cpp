@@ -47,9 +47,16 @@ static VkBool32 vulkan_validation_callback(VkDebugUtilsMessageSeverityFlagBitsEX
 #endif
 }// namespace detail
 
-VulkanInstance::VulkanInstance() noexcept
+VulkanInstance::VulkanInstance(bool allow_failure) noexcept
     : _volk_initializer{} {
-    _volk_initializer.init();
+    if (allow_failure) {
+        if (!_volk_initializer.try_init()) {
+            LUISA_VERBOSE_WITH_LOCATION("Vulkan loader unavailable; skipping VulkanInstance creation.");
+            return;
+        }
+    } else {
+        _volk_initializer.init();
+    }
     luisa::vector<const char *> extensions;
     extensions.reserve(5u);
     extensions.emplace_back(VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME);
@@ -68,11 +75,19 @@ VulkanInstance::VulkanInstance() noexcept
 
 #if LUISA_VULKAN_SWAPCHAIN_ENABLE_VALIDATION
     static constexpr std::array validation_layers{"VK_LAYER_KHRONOS_validation"};
-    auto supports_validation = [] {
+    auto supports_validation = [allow_failure] {
         auto layer_count = 0u;
-        LUISA_CHECK_VULKAN(vkEnumerateInstanceLayerProperties(&layer_count, nullptr));
+        auto res = vkEnumerateInstanceLayerProperties(&layer_count, nullptr);
+        if (res != VK_SUCCESS) {
+            if (allow_failure) { return false; }
+            LUISA_CHECK_VULKAN(res);
+        }
         luisa::vector<VkLayerProperties> available_layers(layer_count);
-        LUISA_CHECK_VULKAN(vkEnumerateInstanceLayerProperties(&layer_count, available_layers.data()));
+        res = vkEnumerateInstanceLayerProperties(&layer_count, available_layers.data());
+        if (res != VK_SUCCESS) {
+            if (allow_failure) { return false; }
+            LUISA_CHECK_VULKAN(res);
+        }
         for (auto layer : validation_layers) {
             if (!std::any_of(available_layers.cbegin(), available_layers.cend(),
                              [layer = luisa::string_view{layer}](auto available) noexcept {
@@ -138,17 +153,32 @@ VulkanInstance::VulkanInstance() noexcept
 
     create_info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     create_info.ppEnabledExtensionNames = extensions.data();
-    if (vkCreateInstance(&create_info, nullptr, &_instance) != VK_SUCCESS) {
+    if (auto res = vkCreateInstance(&create_info, nullptr, &_instance); res != VK_SUCCESS) {
         LUISA_VERBOSE_WITH_LOCATION("Failed to create vulkan instance with wayland surface.");
         extensions.pop_back();
         create_info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
         create_info.ppEnabledExtensionNames = extensions.data();
-        LUISA_CHECK_VULKAN(vkCreateInstance(&create_info, nullptr, &_instance));
+        res = vkCreateInstance(&create_info, nullptr, &_instance);
+        if (res != VK_SUCCESS) {
+            if (allow_failure) {
+                _instance = nullptr;
+                LUISA_VERBOSE_WITH_LOCATION("Failed to create vulkan instance ({}).", luisa::to_string(res));
+                return;
+            }
+            LUISA_CHECK_VULKAN(res);
+        }
     }
 #else
     create_info.enabledExtensionCount = static_cast<uint32_t>(extensions.size());
     create_info.ppEnabledExtensionNames = extensions.data();
-    LUISA_CHECK_VULKAN(vkCreateInstance(&create_info, nullptr, &_instance));
+    if (auto res = vkCreateInstance(&create_info, nullptr, &_instance); res != VK_SUCCESS) {
+        if (allow_failure) {
+            _instance = nullptr;
+            LUISA_VERBOSE_WITH_LOCATION("Failed to create vulkan instance ({}).", luisa::to_string(res));
+            return;
+        }
+        LUISA_CHECK_VULKAN(res);
+    }
 #endif
 
     volkLoadInstance(_instance);
@@ -156,16 +186,23 @@ VulkanInstance::VulkanInstance() noexcept
 #if LUISA_VULKAN_SWAPCHAIN_ENABLE_VALIDATION
     if (supports_validation) {
         auto func = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(_instance, "vkCreateDebugUtilsMessengerEXT");
-        LUISA_ASSERT(func != nullptr, "Failed to load vkCreateDebugUtilsMessengerEXT.");
-        LUISA_CHECK_VULKAN(func(_instance, &debug_create_info, nullptr, &_debug_messenger));
+        if (func != nullptr) {
+            if (auto res = func(_instance, &debug_create_info, nullptr, &_debug_messenger); res != VK_SUCCESS) {
+                if (!allow_failure) { LUISA_CHECK_VULKAN(res); }
+                _debug_messenger = nullptr;
+            }
+        } else if (!allow_failure) {
+            LUISA_ASSERT(func != nullptr, "Failed to load vkCreateDebugUtilsMessengerEXT.");
+        }
     }
 #endif
     LUISA_VERBOSE_WITH_LOCATION("Created vulkan instance.");
 }
 
 VulkanInstance::~VulkanInstance() noexcept {
+    if (_instance == nullptr) { return; }
 #if LUISA_VULKAN_SWAPCHAIN_ENABLE_VALIDATION
-    if (_instance != nullptr) {
+    if (_debug_messenger != nullptr) {
         if (auto func = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(_instance, "vkDestroyDebugUtilsMessengerEXT")) {
             func(_instance, _debug_messenger, nullptr);
         }
@@ -175,16 +212,25 @@ VulkanInstance::~VulkanInstance() noexcept {
     LUISA_VERBOSE_WITH_LOCATION("Destroyed vulkan instance.");
 }
 
-luisa::shared_ptr<VulkanInstance> VulkanInstance::retain() noexcept {
+luisa::shared_ptr<VulkanInstance> VulkanInstance::_retain(bool allow_failure) noexcept {
     static std::mutex mutex;
     static luisa::weak_ptr<VulkanInstance> weak_instance;
     std::scoped_lock lock{mutex};
     if (auto ptr = weak_instance.lock()) { return ptr; }
     luisa::shared_ptr<VulkanInstance> instance{
-        new (luisa::allocate_with_allocator<VulkanInstance>()) VulkanInstance,
+        new (luisa::allocate_with_allocator<VulkanInstance>()) VulkanInstance{allow_failure},
         [](auto *ptr) noexcept { luisa::delete_with_allocator(ptr); }};
+    if (instance->handle() == nullptr) { return {}; }
     weak_instance = instance;
     return instance;
+}
+
+luisa::shared_ptr<VulkanInstance> VulkanInstance::retain() noexcept {
+    return _retain(false);
+}
+
+luisa::shared_ptr<VulkanInstance> VulkanInstance::try_retain() noexcept {
+    return _retain(true);
 }
 
 }// namespace luisa::compute

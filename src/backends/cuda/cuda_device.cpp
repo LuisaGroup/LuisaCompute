@@ -935,9 +935,9 @@ lc::fallback_rtx::FallbackRtxDevice *CUDADevice::fallback_rtx() noexcept {
 }
 
 CUDAEventManager *CUDADevice::event_manager() const noexcept {
-#ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
     std::scoped_lock lock{_event_manager_mutex};
     if (_event_manager == nullptr) [[unlikely]] {
+#ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
         VkDevice device{};
         VkPhysicalDevice physical_device{};
         if (_device_config_ext) {
@@ -946,11 +946,11 @@ CUDAEventManager *CUDADevice::event_manager() const noexcept {
             physical_device = ext_device.physical_device;
         }
         _event_manager = luisa::make_unique<CUDAEventManager>(handle().handle_uuid(), physical_device, device);
+#else
+        _event_manager = luisa::make_unique<CUDAEventManager>(handle().handle_uuid());
+#endif
     }
     return _event_manager.get();
-#else
-    return nullptr;
-#endif
 }
 
 bool CUDADevice::pdl_stream_enabled() const noexcept {

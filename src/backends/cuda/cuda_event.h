@@ -1,11 +1,13 @@
 #pragma once
 
+#include <atomic>
 #include <cuda.h>
+#include <luisa/core/stl/memory.h>
 #include <luisa/core/stl/vector.h>
 
 #ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
-
 #include "../common/vulkan_instance.h"
+#endif
 
 namespace luisa::compute::cuda {
 
@@ -15,18 +17,40 @@ class CUDAEvent {
 
     friend class CUDAEventManager;
 
+public:
+    struct NativeTimeline;
+
 private:
-    VkDevice _device;
-    VkSemaphore _vk_semaphore;
-    CUexternalSemaphore _cuda_semaphore;
+#ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
+    VkDevice _device{nullptr};
+    VkSemaphore _vk_semaphore{VK_NULL_HANDLE};
+    CUexternalSemaphore _cuda_semaphore{nullptr};
+#endif
+    luisa::unique_ptr<NativeTimeline> _native;
     std::atomic_uint64_t _signaled_fence{};
 
+    void _destroy_native() noexcept;
+
 public:
+#ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
     CUDAEvent(VkDevice device,
               VkSemaphore vk_semaphore,
               CUexternalSemaphore cuda_semaphore) noexcept;
-    [[nodiscard]] auto handle() const noexcept { return _cuda_semaphore; }
     [[nodiscard]] auto vk_semaphore() const noexcept { return _vk_semaphore; }
+    [[nodiscard]] bool uses_vulkan() const noexcept { return _vk_semaphore != VK_NULL_HANDLE; }
+#else
+    [[nodiscard]] bool uses_vulkan() const noexcept { return false; }
+#endif
+    explicit CUDAEvent(CUcontext cu_context) noexcept;
+    ~CUDAEvent() noexcept;
+
+    [[nodiscard]] auto handle() const noexcept {
+#ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
+        return _cuda_semaphore;
+#else
+        return static_cast<void *>(nullptr);
+#endif
+    }
     void notify(uint64_t value) noexcept;
     void signal(CUstream stream, uint64_t value) noexcept;
     void wait(CUstream stream, uint64_t value) noexcept;
@@ -50,15 +74,22 @@ public:
 class CUDAEventManager {
 
 private:
+#ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
     luisa::shared_ptr<VulkanInstance> _instance;
     VkPhysicalDevice _physical_device{nullptr};
     VkDevice _device{nullptr};
     bool _external_vk_device : 1 {false};
+    bool _use_vulkan : 1 {false};
     uint64_t _addr_vkGetSemaphoreHandle{0u};
+#endif
     std::atomic<size_t> _count{0u};
 
 public:
-    explicit CUDAEventManager(const CUuuid &uuid, VkPhysicalDevice physical_device, VkDevice device) noexcept;
+#ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
+    explicit CUDAEventManager(const CUuuid &uuid, VkPhysicalDevice physical_device = nullptr, VkDevice device = nullptr) noexcept;
+#else
+    explicit CUDAEventManager(const CUuuid &uuid) noexcept;
+#endif
     ~CUDAEventManager() noexcept;
     CUDAEventManager(CUDAEventManager &&) noexcept = delete;
     CUDAEventManager(const CUDAEventManager &) noexcept = delete;
@@ -69,9 +100,3 @@ public:
 };
 
 }// namespace luisa::compute::cuda
-
-#else
-
-#error You cannot use CUDA backend without Vulkan. 😢😢😢. For Windows users, get Vulkan SDK from https://www.lunarg.com/vulkan-sdk/
-
-#endif
