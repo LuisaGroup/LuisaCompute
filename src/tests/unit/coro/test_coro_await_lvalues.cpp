@@ -655,7 +655,7 @@ void test_await_lvalues(Device &device, Stream &stream) {
     };
 
     "await_replays_dispatch_values_in_suspended_callables"_test = [&] {
-        constexpr uint count = 53u;
+        static constexpr uint count = 53u;
         auto exercise = [&]<typename Parameters>(Parameters inputs, bool mutate) {
             Callable<float(Parameters)> read = [](Var<Parameters> p) {
                 return p.offset.x + cast<float>(p.limit);
