@@ -94,6 +94,23 @@ endif ()
     option(LUISA_COMPUTE_ENABLE_SAFE_MODE "Enable safe mode for runtime" OFF)
 endif ()
 
+set(_LUISA_COMPUTE_DEFAULT_SPIRV_CODEGEN OFF)
+if (LUISA_COMPUTE_ENABLE_VULKAN)
+    set(_LUISA_COMPUTE_DEFAULT_SPIRV_CODEGEN ON)
+endif ()
+
+option(LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN
+        "Enable offline XIR-to-SPIR-V code generation"
+        ${_LUISA_COMPUTE_DEFAULT_SPIRV_CODEGEN})
+
+if (LUISA_COMPUTE_ENABLE_VULKAN AND
+        NOT LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN)
+    message(FATAL_ERROR
+            "LUISA_COMPUTE_ENABLE_SPIRV_CODEGEN cannot be OFF "
+            "while the Vulkan backend is enabled. "
+            "Reconfigure with -DLUISA_COMPUTE_ENABLE_SPIRV_CODEGEN=ON.")
+endif ()
+
 # Declare CUDA compiler options before src/ext so its optional legacy bitcode
 # writer is available when the CUDA backend is configured later.
 option(LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN

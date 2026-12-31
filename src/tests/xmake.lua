@@ -1,4 +1,24 @@
 local lc_enable_gui = has_config("lc_enable_gui")
+local has_offline_spirv =
+    has_config("lc_enable_spirv_codegen") and
+    has_config("lc_enable_xir")
+local use_vk_xir_spirv =
+    has_config("lc_vk_backend") and
+    has_config("lc_vk_backend_use_xir_spirv")
+local use_vk_ast_llvm_spirv =
+    has_config("lc_vk_backend") and
+    has_config("lc_vk_backend_use_ast_llvm_spirv")
+local has_spirv_codegen =
+    has_offline_spirv or
+    use_vk_xir_spirv or
+    use_vk_ast_llvm_spirv
+local has_glslang =
+    has_config("lc_vk_backend") or
+    has_offline_spirv
+local has_volk =
+    has_config("lc_vk_backend") or
+    has_config("lc_cuda_backend") or
+    has_config("lc_fallback_backend")
 
 local function test_proj(name, source, gui_dep, callable, kind, cxx_standard)
     if gui_dep and not lc_enable_gui then
@@ -220,9 +240,21 @@ test_proj("test_dxil_xir_codegen_math", "unit/ext/test_dxil_xir_codegen_math.cpp
     end
 end
 
-if has_config("lc_vk_backend") and
-   (has_config("lc_vk_backend_use_xir_spirv") or
-    has_config("lc_vk_backend_use_ast_llvm_spirv")) then
+if has_glslang then
+    test_proj("test_glslang_spirv", "unit/ext/test_glslang_spirv.cpp", false, function()
+        add_deps("lc-glslang")
+    end)
+    test_proj("test_native_shader_reflection", "unit/ext/test_native_shader_reflection.cpp", false, function()
+        add_includedirs("../backends/common")
+        add_deps("lc-glslang")
+    end)
+end
+test_proj("test_native_shader_command", "unit/ext/test_native_shader_command.cpp")
+test_proj("test_native_shader_cuda_reflection", "unit/ext/test_native_shader_cuda_reflection.cpp", false, function()
+    add_includedirs("../backends/cuda")
+end)
+
+if has_spirv_codegen then
     test_proj("test_spirv_constant_ubo_layout", "unit/ext/test_spirv_constant_ubo_layout.cpp", false, function()
         add_deps("lc-spirv")
     end)
@@ -243,25 +275,19 @@ if has_config("lc_vk_backend") and
     test_proj("test_spirv_float_atomics", "unit/ext/test_spirv_float_atomics.cpp", false, function()
         add_deps("lc-spirv")
     end)
-    test_proj("test_glslang_spirv", "unit/ext/test_glslang_spirv.cpp", false, function()
-        add_deps("lc-glslang")
-    end)
-    test_proj("test_native_shader_reflection", "unit/ext/test_native_shader_reflection.cpp", false, function()
-        add_includedirs("../backends/common")
-        add_deps("lc-glslang")
-    end)
-    test_proj("test_native_shader_command", "unit/ext/test_native_shader_command.cpp")
-test_proj("test_native_shader_cuda_reflection", "unit/ext/test_native_shader_cuda_reflection.cpp", false, function()
-    add_includedirs("../backends/cuda")
-end)
     test_proj("test_spirv_ray_culling", "unit/ext/test_spirv_ray_culling.cpp", false, function()
         add_deps("lc-spirv")
     end)
-    if has_config("lc_enable_xir") and has_config("lc_vk_backend_use_xir_spirv") then
+    if has_config("lc_enable_xir") then
         test_proj("test_spirv_xir_raster", "unit/ext/test_spirv_xir_raster.cpp", false, function()
             add_deps("lc-spirv", "lc-shader-abi")
         end)
     end
+    test_proj("test_spirv_undefined",
+              "unit/ext/test_spirv_undefined.cpp",
+              false, function()
+        add_deps("lc-spirv")
+    end)
     test_proj("test_spirv_xir_dialect", "unit/ext/test_spirv_xir_dialect.cpp", false, function()
         add_deps("lc-spirv")
     end)
@@ -326,16 +352,14 @@ end)
         add_deps("lc-spirv", "lc-yyjson")
         add_defines("LUISA_BENCHMARK_HAS_SPIRV_CODEGEN=1")
     end)
-    if has_config('lc_vk_backend_use_xir_spirv') then
-        test_proj("test_spirv_bindless_xir_usage", "unit/ext/test_spirv_bindless_xir_usage.cpp", false, function()
-            add_deps("lc-spirv")
+    test_proj("test_spirv_bindless_xir_usage", "unit/ext/test_spirv_bindless_xir_usage.cpp", false, function()
+        add_deps("lc-spirv")
+    end)
+    if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
+        test_proj("test_xir_feedback_regressions", "unit/ext/test_xir_feedback_regressions.cpp", false, function()
+            add_deps("lc-dxil-codegen", "lc-spirv", "lc-dsl", "lc-runtime", "lc-shader-abi")
+            add_cxxflags("/bigobj", {tools = "cl"})
         end)
-        if has_config("lc_enable_dxil_builder") and has_config("lc_enable_xir") then
-            test_proj("test_xir_feedback_regressions", "unit/ext/test_xir_feedback_regressions.cpp", false, function()
-                add_deps("lc-dxil-codegen", "lc-spirv", "lc-dsl", "lc-runtime", "lc-shader-abi")
-                add_cxxflags("/bigobj", {tools = "cl"})
-            end)
-        end
     end
 end
 if has_config("lc_dx_backend") or has_config("lc_vk_backend") then
@@ -631,7 +655,9 @@ test_proj("benchmark_dstorage", "benchmark/benchmark_dstorage.cpp")
 -- not an xmake option/define: it is a private source/compiler opt-in for a
 -- throw-away measurement build, not a supported build configuration.
   test_proj("benchmark_command_reorder_host", "benchmark/benchmark_command_reorder_host.cpp", false, function()
-      add_deps("lc-volk")
+      if has_volk then
+          add_deps("lc-volk")
+      end
   end)
   -- Host/device synchronization benchmark: handoff, back-to-back submit and
   -- long-kernel waits, reported as wall time plus process CPU time so the
@@ -648,15 +674,14 @@ test_proj("benchmark_dstorage", "benchmark/benchmark_dstorage.cpp")
 -- source/compiler opt-in of whoever measures, not a supported build configuration,
 -- which is why there is no option/define for it here.
 test_proj("benchmark_vk_shader_compile", "benchmark/benchmark_vk_shader_compile.cpp")
--- Offline fallback for the SPIR-V pass suite: without the Vulkan native XIR ->
--- SPIR-V route there is no `lc-spirv` to link, so this registration keeps the
--- target buildable everywhere. The suite's static SPIR-V census is then compiled
--- out (no LUISA_BENCHMARK_HAS_SPIRV_CODEGEN) and only the GPU benchmarks and the
--- correctness oracles run; the `lc-spirv` registration above is the full build.
+-- Fallback for the SPIR-V pass suite: when `lc-spirv` is unavailable (neither
+-- offline SPIR-V codegen nor a Vulkan SPIR-V route is enabled), this
+-- registration keeps the target buildable everywhere. The suite's static SPIR-V
+-- census is then compiled out (no LUISA_BENCHMARK_HAS_SPIRV_CODEGEN) and only
+-- the GPU benchmarks and the correctness oracles run; the `lc-spirv`
+-- registration above is the full build.
 -- Run with `xmake run benchmark_spirv_opt_passes vk --samples 30 --batch 20`.
-if not (has_config("lc_vk_backend") and
-        (has_config("lc_vk_backend_use_xir_spirv") or
-         has_config("lc_vk_backend_use_ast_llvm_spirv"))) then
+if not has_spirv_codegen then
     test_proj("benchmark_spirv_opt_passes", "benchmark/benchmark_spirv_opt_passes.cpp", false, function()
         add_deps("lc-yyjson")
     end)
@@ -672,9 +697,7 @@ test_proj("benchmark_bindless_buffer_codegen", "benchmark/benchmark_bindless_buf
         add_deps("lc-shader-abi")
         add_defines("LUISA_BENCHMARK_HAS_SHADER_ABI=1")
     end
-    if has_config("lc_vk_backend") and
-       (has_config("lc_vk_backend_use_xir_spirv") or
-        has_config("lc_vk_backend_use_ast_llvm_spirv")) then
+    if has_spirv_codegen then
         add_deps("lc-spirv")
         add_defines("LUISA_BENCHMARK_HAS_SPIRV_CODEGEN=1")
     end
@@ -1362,11 +1385,13 @@ end)
 -- P4: the record/replay/update-refusal lifecycle on a real device, through the
 -- public `VulkanReplayExt` only. Needs a physical Vulkan device, so it is not
 -- auto-run.
-test_proj("test_vk_replay", "unit/runtime/test_vk_replay.cpp", false, function()
-    -- One rejection case is a `VKCustomCmd`, and that public header is
-    -- Vulkan-typed, so the test needs the vendored Vulkan headers.
-    add_deps("lc-volk")
-end)
+if has_config("lc_vk_backend") then
+    test_proj("test_vk_replay", "unit/runtime/test_vk_replay.cpp", false, function()
+        -- One rejection case is a `VKCustomCmd`, and that public header is
+        -- Vulkan-typed, so the test needs the vendored Vulkan headers.
+        add_deps("lc-volk")
+    end)
+end
 
 -- unit/tile/bridge: host-side TIRx bridge tests (mirror the
 -- LUISA_COMPUTE_ENABLE_TILE_TIRX_BRIDGE block in src/tests/CMakeLists.txt).
@@ -1725,7 +1750,7 @@ test_proj("test_codegen_cost_model", "unit/ext/test_codegen_cost_model.cpp", fal
         add_defines("LUISA_COST_TEST_HAS_DXIL=1")
         add_cxxflags("/bigobj", {tools = "cl"})
     end
-    if has_config("lc_vk_backend") and has_config("lc_vk_backend_use_xir_spirv") then
+    if has_spirv_codegen then
         add_deps("lc-spirv")
         add_defines("LUISA_COST_TEST_HAS_SPIRV=1")
     end
@@ -1742,7 +1767,7 @@ test_proj("codegen_cost_harness", "benchmark/codegen_cost_harness.cpp", false, f
         add_defines("LUISA_COST_HARNESS_HAS_DXIL=1")
         add_cxxflags("/bigobj", {tools = "cl"})
     end
-    if has_config("lc_vk_backend") and has_config("lc_vk_backend_use_xir_spirv") then
+    if has_spirv_codegen then
         add_deps("lc-spirv")
         add_defines("LUISA_COST_HARNESS_HAS_SPIRV=1")
     end
@@ -1757,8 +1782,10 @@ test_proj("test_shader_artifact_manifest", "unit/ext/test_shader_artifact_manife
     add_deps("lc-yyjson")
 end)
 test_proj("test_debug_capture_contract", "unit/ext/test_debug_capture_contract.cpp")
-test_proj("test_vk_debug_labels", "unit/ext/test_vk_debug_labels.cpp", false, function()
-    add_includedirs("../backends/vk")
-    add_deps("lc-volk")
-end)
+if has_volk then
+    test_proj("test_vk_debug_labels", "unit/ext/test_vk_debug_labels.cpp", false, function()
+        add_includedirs("../backends/vk")
+        add_deps("lc-volk")
+    end)
+end
 test_proj("benchmark_kernel_profile", "benchmark/benchmark_kernel_profile.cpp")

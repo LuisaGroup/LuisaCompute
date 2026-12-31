@@ -43,6 +43,7 @@ add_deps("lc_dx_backend", "lc_vk_backend", "lc_cuda_backend", "lc_metal_backend"
     "_lc_enable_py", "lc_enable_py", "lc_enable_xir", 'lc_vk_backend_use_xir_spirv', 'lc_vk_backend_use_ast_llvm_spirv',
     "lc_vk_backend_enable_dxc_compatibility",
     "lc_enable_dxil_builder",
+    "lc_enable_spirv_codegen",
     "lc_fallback_backend", "lc_llvm_path", "lc_embree_path",
     "lc_ndk", "lc_vk_bindless_heap_capacity", "lc_vk_min_api_version")
 
@@ -193,6 +194,23 @@ before_check(function(option)
     local lc_enable_dxil_builder = option:dep("lc_enable_dxil_builder")
     if is_win and lc_dx_backend:enabled() and lc_enable_xir:enabled() then
         lc_enable_dxil_builder:enable(true, {
+            force = true
+        })
+    end
+
+    local lc_vk_backend = option:dep("lc_vk_backend")
+    local lc_enable_spirv_codegen =
+        option:dep("lc_enable_spirv_codegen")
+
+    if not lc_enable_xir:enabled() then
+        if lc_enable_spirv_codegen:enabled() then
+            lc_enable_spirv_codegen:enable(false, {
+                force = true
+            })
+            print("[xmake] lc_enable_spirv_codegen=false: XIR is disabled.")
+        end
+    elseif lc_vk_backend:enabled() then
+        lc_enable_spirv_codegen:enable(true, {
             force = true
         })
     end

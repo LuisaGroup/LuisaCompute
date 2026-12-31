@@ -27,19 +27,30 @@ if has_config("lc_cuda_backend") or has_config("lc_dx_backend") or
     includes("rtx")
 end
 
--- Both SPIR-V code generators are Vulkan-only. Key their targets on the
--- backend as well as the codegen option so a DX-only/test configuration cannot
--- create dangling dependencies on lc-spirv or lc-spirv-llvm.
-if has_config("lc_vk_backend") then
-    local use_ast_llvm_spirv =
-        has_config("lc_vk_backend_use_ast_llvm_spirv")
-    if has_config("lc_vk_backend_use_xir_spirv") or
-       use_ast_llvm_spirv then
-        includes("spirv")
-    end
-    if use_ast_llvm_spirv then
-        includes("spirv_llvm")
-    end
+-- The native XIR -> SPIR-V compiler (`lc-spirv`) is available offline when
+-- `lc_enable_spirv_codegen` and `lc_enable_xir` are both enabled, or through
+-- the Vulkan backend routes. The LLVM SPIR-V backend (`lc-spirv-llvm`) remains
+-- Vulkan-only.
+local has_offline_spirv =
+    has_config("lc_enable_spirv_codegen") and
+    has_config("lc_enable_xir")
+
+local use_vk_xir_spirv =
+    has_config("lc_vk_backend") and
+    has_config("lc_vk_backend_use_xir_spirv")
+
+local use_vk_ast_llvm_spirv =
+    has_config("lc_vk_backend") and
+    has_config("lc_vk_backend_use_ast_llvm_spirv")
+
+if has_offline_spirv or
+   use_vk_xir_spirv or
+   use_vk_ast_llvm_spirv then
+    includes("spirv")
+end
+
+if use_vk_ast_llvm_spirv then
+    includes("spirv_llvm")
 end
 if has_config("lc_cuda_backend") or has_config("lc_fallback_backend") then
     target("lc-vulkan-swapchain")

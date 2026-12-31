@@ -118,6 +118,12 @@ option("lc_enable_dxil_builder", {
     description = "Enable the lightweight cross-platform DXIL builder (src/ext/dxil_builder).",
     showmenu = true
 })
+-- enable offline XIR-to-SPIR-V code generation without requiring the Vulkan backend
+option("lc_enable_spirv_codegen", {
+    default = false,
+    description = "Enable offline XIR-to-SPIR-V code generation.",
+    showmenu = true
+})
 -- enable host profiling via Tracy (builds the shared luisa-tracy library;
 -- disabled by default so normal builds remain zero-overhead)
 option("lc_enable_tracy", {default = false,
