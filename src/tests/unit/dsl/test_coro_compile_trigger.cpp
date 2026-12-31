@@ -97,9 +97,23 @@ void reg_coro_compile_trigger() {
         expect(static_cast<bool>(c[1u]));
     };
 
+    "aggregate_vector_frame_replays_stable_argument_casts"_test = [] {
+        // Scalar arguments are available in every continuation. Their casts
+        // can be replayed even though the values are not compile-time constants.
+        auto c = Coroutine<void(Buffer<float>, int, int)>{
+            [](Var<Buffer<float>> output, Var<int> x, Var<int> y) {
+                Float3 v = make_float3(cast<float>(x), cast<float>(y), 3.0f);
+                $suspend("vector");
+                output.write(0u, v.x + v.y);
+            }};
+        expect(c.frame_desc().field_count() == 0u);
+        expect(c.frame_desc().total_size() == 0u);
+    };
+
     "aggregate_vector_frame_keeps_only_nonrematerializable_observed_components"_test = [] {
-        auto c = Coroutine<void(Buffer<float>, int)>{[](Var<Buffer<float>> output, Var<int> x) {
-            Float3 v = make_float3(cast<float>(x), 2.0f, 3.0f);
+        auto c = Coroutine<void(Buffer<float>, Buffer<float>)>{[](BufferFloat output, BufferFloat input) {
+            // A resource read, unlike a scalar argument, cannot be replayed.
+            Float3 v = make_float3(input.read(0u), 2.0f, 3.0f);
             $suspend("vector");
             Float y = v.x + v.y;
             // Keep the aggregate observably live across the suspend. A pure,
@@ -118,9 +132,9 @@ void reg_coro_compile_trigger() {
     };
 
     "aggregate_vector_frame_projects_multiple_dynamic_components"_test = [] {
-        auto c = Coroutine<void(Buffer<float>, int, int)>{
-            [](Var<Buffer<float>> output, Var<int> x, Var<int> y) {
-                Float3 v = make_float3(cast<float>(x), cast<float>(y), 3.0f);
+        auto c = Coroutine<void(Buffer<float>, Buffer<float>)>{
+            [](BufferFloat output, BufferFloat input) {
+                Float3 v = make_float3(input.read(0u), input.read(1u), 3.0f);
                 $suspend("vector");
                 output.write(0u, v.x + v.y);
             }};
