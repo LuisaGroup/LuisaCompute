@@ -857,25 +857,6 @@ void verify_coro_xir_or_error(
     auto pre_distill_pipeline =
         create_coro_pre_distill_pipeline(coro_func);
     auto pre_distill_stats = pre_distill_pipeline.run(module.get());
-    // Projection or replay may expose a constant guard around an entire
-    // task group. Discard its unstarted children before allocating domains.
-    // Use the optimized IR, not missing distilled transitions, as evidence.
-    auto &sites = spawn_lowering.sites;
-    if (!sites.empty()) {
-        luisa::unordered_set<uint32_t> suspend_tokens;
-        for (auto *bb : coro_func->definition()->basic_blocks()) {
-            if (bb->is_terminated() && bb->terminator()->isa<xir::CoroSuspendInst>()) {
-                suspend_tokens.emplace(static_cast<xir::CoroSuspendInst *>(bb->terminator())->token());
-            }
-        }
-        auto removed = [&](const auto &site) noexcept {
-            if (suspend_tokens.contains(site.spawn_token)) { return false; }
-            LUISA_ASSERT(!site.has_stolen_job || !suspend_tokens.contains(site.join_token),
-                         "Coroutine join for site {} survived its admission.", site.site_index);
-            return true;
-        };
-        sites.erase(std::remove_if(sites.begin(), sites.end(), removed), sites.end());
-    }
     if (!ordinary_callable_snapshots.empty()) {
         verify_ordinary_callables_unchanged(
             ordinary_callable_snapshots, "pre-distill optimization");
@@ -919,6 +900,27 @@ void verify_coro_xir_or_error(
         cfg.structured_cfg_error_count, cfg.invalid_input_error_count,
         cfg.invalid_cfg_error_count);
     LUISA_ASSERT(!cfg.scopes.empty(), "coro-cfg-distill found no scopes");
+    // Replay can remove an admission entirely. Predicate analysis can
+    // also prove a still-present admission infeasible across a suspension.
+    // Use the same certificate as the split pass and keep resolution of
+    // every remaining site strict, including the parent's own join.
+    auto &sites = spawn_lowering.sites;
+    if (!sites.empty()) {
+        luisa::unordered_set<uint32_t> suspend_tokens;
+        for (auto *bb : coro_func->definition()->basic_blocks()) {
+            if (bb->is_terminated() && bb->terminator()->isa<xir::CoroSuspendInst>()) {
+                suspend_tokens.emplace(static_cast<xir::CoroSuspendInst *>(bb->terminator())->token());
+            }
+        }
+        for (auto token : cfg.unreachable_resume_tokens) { suspend_tokens.erase(token); }
+        auto removed = [&](const auto &site) noexcept {
+            if (suspend_tokens.contains(site.spawn_token)) { return false; }
+            LUISA_ASSERT(!site.has_stolen_job || !suspend_tokens.contains(site.join_token),
+                         "Coroutine join for site {} survived its admission.", site.site_index);
+            return true;
+        };
+        sites.erase(std::remove_if(sites.begin(), sites.end(), removed), sites.end());
+    }
     coro_spawn_resolve_domain_slots(spawn_lowering, owner_job_plan, cfg);
     if (domain_id == 0u) { profiler.checkpoint("CFG distillation"); }
     luisa::vector<const Type *> frame_fields;

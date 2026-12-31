@@ -189,6 +189,58 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "await_admission_respects_predicates_across_a_suspend"_test = [] {
+        ScopedTempDir dir{"coro_predicate_await"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        ScopedEnvVar split{"LUISA_CORO_DISABLE_TASK_FUSION", "1"};
+        auto make = [](bool dynamic, bool pair) {
+            return Coroutine<void(Buffer<uint>)>{[=](BufferUInt out) {
+                UInt id = dispatch_x();
+                UInt value = out.read(id);
+                Bool guard = (value & 1u) != 0u;
+                Bool independent = (value & 2u) != 0u;
+                UInt left = 0u;
+                UInt right = 0u;
+                $if (guard) {
+                    $suspend("entered");
+                    // Both branch operands are dynamic before suspension.
+                    // Only the incoming predicate proves this site dead.
+                    Bool skip = guard;
+                    if (dynamic) { skip = independent; }
+                    $if (!skip) {
+                        $await {
+                            $async("left") {
+                                $suspend("left_cut");
+                                left = value + 2u;
+                            };
+                            if (pair) {
+                                $async("right") {
+                                    $suspend("right_cut");
+                                    right = value + 3u;
+                                };
+                            }
+                        };
+                    };
+                };
+                $suspend("done");
+                out.write(id, left + right + 1u);
+            }};
+        };
+        for (bool dynamic : {false, true}) {
+            for (bool pair : {false, true}) {
+                for (auto round = 0u; round < 2u; ++round) {
+                    auto instance = make(dynamic, pair);
+                    auto &graph = instance.graph();
+                    expect(graph.node_by_name("entered", 0u) != nullptr);
+                    expect(graph.node_by_name("done", 0u) != nullptr);
+                    expect(graph.spawn_edge_count() == (dynamic ? 1u : 0u));
+                }
+            }
+        }
+    };
+
     "coro_suspend_free_branch_merges_survive_distillation"_test = [&] {
         Coroutine<void(Buffer<uint>)> coroutine{[](BufferUInt out) {
             UInt tid = dispatch_x();

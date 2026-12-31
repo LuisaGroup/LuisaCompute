@@ -284,6 +284,8 @@ resolve_static_local_lvalue_access_chain(Value *value) noexcept {
         }
     }
 
+    h.add(result.unreachable_resume_tokens.size());
+    for (auto token : result.unreachable_resume_tokens) { h.add(token); }
     h.add(result.scopes.size());
     for (auto &scope : result.scopes) {
         h.add(scope.blocks.size());
@@ -2098,10 +2100,13 @@ static void analyze_live_variables(
     luisa::vector<uint32_t> resume_tokens;
     resume_tokens.reserve(token_to_resume.size());
     for (auto &[token, bb] : token_to_resume) {
-        if (!reachable.contains(bb)) { continue; }
-        if (feasible.valid && !feasible.scopes.contains(token)) { continue; }
+        if (!reachable.contains(bb) || (feasible.valid && !feasible.scopes.contains(token))) {
+            result.unreachable_resume_tokens.emplace_back(token);
+            continue;
+        }
         resume_tokens.emplace_back(token);
     }
+    luisa::sort(result.unreachable_resume_tokens.begin(), result.unreachable_resume_tokens.end());
     luisa::sort(resume_tokens.begin(), resume_tokens.end());
     for (auto token : resume_tokens) {
         auto name = luisa::optional<luisa::string>{};

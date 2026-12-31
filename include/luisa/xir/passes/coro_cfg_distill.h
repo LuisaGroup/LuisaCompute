@@ -231,6 +231,10 @@ struct CoroCfgDistillResult {
         luisa::vector<luisa::string> store_variables;
     };
 
+    // Sorted tokens whose resume blocks were proven unreachable in the
+    // semantic CFG or by a valid predicate analysis. An absent transition
+    // alone is not a proof that a task group can be dropped.
+    luisa::vector<uint32_t> unreachable_resume_tokens;
     luisa::vector<Scope> scopes;
     luisa::vector<luisa::vector<size_t>> edges;
     luisa::vector<Edge> transition_edges;
