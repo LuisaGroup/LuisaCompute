@@ -134,6 +134,7 @@ luisa::string_view to_string(ArithmeticOp op) noexcept {
         case ArithmeticOp::SIN_2PI: return "sin_2pi"sv;
         case ArithmeticOp::COS_2PI: return "cos_2pi"sv;
         case ArithmeticOp::SINCOS_2PI: return "sincos_2pi"sv;
+        case ArithmeticOp::EXPECT: return "expect"sv;
     }
     LUISA_ERROR_WITH_LOCATION("Unknown arithmetic operation (code = {}).", static_cast<uint32_t>(op));
 }
@@ -245,6 +246,7 @@ ArithmeticOp arithmetic_op_from_string(luisa::string_view name) noexcept {
         {"sin_2pi"sv, ArithmeticOp::SIN_2PI},
         {"cos_2pi"sv, ArithmeticOp::COS_2PI},
         {"sincos_2pi"sv, ArithmeticOp::SINCOS_2PI},
+        {"expect"sv, ArithmeticOp::EXPECT},
     };
     auto iter = m.find(name);
     LUISA_ASSERT(iter != m.end(), "Unknown arithmetic operation: {}.", name);

@@ -585,7 +585,8 @@ namespace vk_device_detail {
   validated_spirv_artifact_requirements(
       const Device *device,
       lc::spirv::SpirvTargetFeatureMask required,
-      lc::spirv::SpirvTargetFeatureMask2 required2 = 0ull) noexcept {
+      lc::spirv::SpirvTargetFeatureMask2 required2 = 0ull,
+        uint32_t min_spirv_version = 0x00010200u) noexcept {
       auto check = lc::spirv::check_spirv_target_feature_requirements(
           required, device->enabled_spirv_artifact_features());
       auto check2 = lc::spirv::check_spirv_target_feature_requirements2(
@@ -597,7 +598,8 @@ namespace vk_device_detail {
           "requirements 0x{:016x}/0x{:016x}.",
           check.unknown_required_bits, check2.unknown_required_bits,
           check.missing_required_bits, check2.missing_required_bits);
-      return SpirvArtifactFeatureRequirements{required, required2};
+      return SpirvArtifactFeatureRequirements{
+            required, required2, min_spirv_version};
   }
 
   [[nodiscard]] SpirvArtifactFeatureRequirements
@@ -2597,9 +2599,10 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
     // BF16 (VK_KHR_shader_bfloat16) and FP8 (VK_EXT_shader_float8) cooperative
     // matrix component types. Both are only legal on top of an enabled
     // cooperative-matrix extension.
-    bool bfloat16_cooperative_matrix_supported = false;
-    bool float8_cooperative_matrix_supported = false;
-    bool bfloat16_coopmat_enabled = false;
+      bool bfloat16_cooperative_matrix_supported = false;
+      bool float8_cooperative_matrix_supported = false;
+      bool bfloat16_coopmat_enabled = false;
+      bool bfloat16_dot_product_enabled = false;
     bool float8_coopmat_enabled = false;
     // vulkanMemoryModel + vulkanMemoryModelDeviceScope: the SPIR-V memory model
     // SPV_NV_cooperative_vector requires and the workgroup-scope cooperative
@@ -2682,26 +2685,27 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
             enable_float8 = true;
         }
     }
-    if (supported_ext.find(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) !=
-        supported_ext.end()) {
-        VkPhysicalDeviceShaderBfloat16FeaturesKHR supported_bfloat16{
-            .sType =
-                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-            .pNext = nullptr};
-        VkPhysicalDeviceFeatures2 features2{
-            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-            .pNext = &supported_bfloat16};
-        vkGetPhysicalDeviceFeatures2(physical_device, &features2);
-        bfloat16_cooperative_matrix_supported =
-            supported_bfloat16.shaderBFloat16CooperativeMatrix == VK_TRUE;
-        if (supported_bfloat16.shaderBFloat16Type == VK_TRUE) {
-            enable_device_extension(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
-            enable_bfloat16 = true;
-            LUISA_INFO("VK_KHR_shader_bfloat16 type support enabled on device "
-                       "(shaderBFloat16CooperativeMatrix={}).",
-                       bfloat16_cooperative_matrix_supported);
-        }
-    }
+        if (_optional_extensions.requested(
+                detail::OptionalExtension::SHADER_BFLOAT16) &&
+            _optional_extensions.validation_layer_knows(
+                detail::OptionalExtension::SHADER_BFLOAT16) &&
+            supported_ext.find(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) !=
+                supported_ext.end()) {
+          VkPhysicalDeviceShaderBfloat16FeaturesKHR supported_bfloat16{
+              .sType =
+                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+              .pNext = nullptr};
+          VkPhysicalDeviceFeatures2 features2{
+              .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+              .pNext = &supported_bfloat16};
+          vkGetPhysicalDeviceFeatures2(physical_device, &features2);
+          // Only the cooperative-matrix component bit is remembered here; the
+          // extension name, shaderBFloat16Type and shaderBFloat16DotProduct are
+          // negotiated by OptionalExtensionRegistry (SHADER_BFLOAT16) so there
+          // is one feature structure in the vkCreateDevice pNext chain.
+          bfloat16_cooperative_matrix_supported =
+              supported_bfloat16.shaderBFloat16CooperativeMatrix == VK_TRUE;
+      }
     // VK_KHR_shader_integer_dot_product: probe the promoted-or-extension
     // feature. Vulkan 1.3 makes shaderIntegerDotProduct core, so the feature
     // struct is the single source of truth and the extension name is only
@@ -3689,8 +3693,9 @@ void Device::_init_device(VkPhysicalDevice external_physical_device, VkDevice ex
         // neither enter a feature chain nor become a runtime capability.
         device_features = {};
         narrow_numeric_features = {};
-        enable_float8 = false;
-        enable_bfloat16 = false;
+          enable_float8 = false;
+          enable_bfloat16 = false;
+          bfloat16_dot_product_enabled = false;
         enable_buffer_int64_atomics = false;
         enable_shared_int64_atomics = false;
         raytracing_enabled = false;
@@ -4014,7 +4019,18 @@ if (_optional_extensions.requested(
         _optional_extensions.note_enabled_extension(
             VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
-    _optional_extensions.resolve();
+          _optional_extensions.resolve();
+      // Derive the BF16 logical-device state from the registry-negotiated
+      // feature structure. A device without shaderBFloat16Type, a switched-off
+      // extension and an imported device all report nullptr here.
+      if (auto *bf16_features =
+              optional_extension_feature<VkPhysicalDeviceShaderBfloat16FeaturesKHR>(
+                  detail::OptionalExtension::SHADER_BFLOAT16)) {
+          enable_bfloat16 =
+              bf16_features->shaderBFloat16Type == VK_TRUE;
+          bfloat16_dot_product_enabled =
+              bf16_features->shaderBFloat16DotProduct == VK_TRUE;
+      }
     // SHADER_LONG_VECTOR is resolved here; finalize the EXT long-vector
     // capability exactly against the extension actually enabled on the
     // logical device.
@@ -4032,7 +4048,8 @@ if (_optional_extensions.requested(
       // enabled ones active so the status surface distinguishes a negotiated
       // capability extension from an inactive one.
       for (auto ext : {
-               detail::OptionalExtension::SHADER_FMA,
+                                detail::OptionalExtension::SHADER_FMA,
+                 detail::OptionalExtension::SHADER_BFLOAT16,
                detail::OptionalExtension::SHADER_64BIT_INDEXING,
                detail::OptionalExtension::SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY,
                detail::OptionalExtension::SHADER_LONG_VECTOR,
@@ -4268,10 +4285,19 @@ if (_optional_extensions.requested(
         enable_float8 &&
         enabled_cooperative_matrix_ext != CooperativeMatrixExt::None &&
         float8_cooperative_matrix_supported;
-    bfloat16_coopmat_enabled =
-        enable_bfloat16 &&
-        enabled_cooperative_matrix_ext != CooperativeMatrixExt::None &&
-        bfloat16_cooperative_matrix_supported;
+        bfloat16_coopmat_enabled =
+            enable_bfloat16 &&
+            (enabled_cooperative_matrix_ext == CooperativeMatrixExt::KHR ||
+             enabled_cooperative_matrix_ext ==
+                 CooperativeMatrixExt::KHRAndNV2) &&
+            bfloat16_cooperative_matrix_supported;
+      if (bfloat16_coopmat_enabled) {
+          if (auto *bf16_features =
+                  optional_extension_feature<VkPhysicalDeviceShaderBfloat16FeaturesKHR>(
+                      detail::OptionalExtension::SHADER_BFLOAT16)) {
+              bf16_features->shaderBFloat16CooperativeMatrix = VK_TRUE;
+          }
+      }
     VkPhysicalDeviceShaderFloat8FeaturesEXT float8_features{
         .sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT,
@@ -4279,21 +4305,12 @@ if (_optional_extensions.requested(
         .shaderFloat8 = enable_float8 ? VK_TRUE : VK_FALSE,
         .shaderFloat8CooperativeMatrix =
             float8_coopmat_enabled ? VK_TRUE : VK_FALSE};
-    if (enable_float8) {
-        feature_next = &float8_features;
-    }
-    VkPhysicalDeviceShaderBfloat16FeaturesKHR bfloat16_features{
-        .sType =
-            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
-        .pNext = feature_next,
-        .shaderBFloat16Type = enable_bfloat16 ? VK_TRUE : VK_FALSE,
-        .shaderBFloat16DotProduct = VK_FALSE,
-        .shaderBFloat16CooperativeMatrix =
-            bfloat16_coopmat_enabled ? VK_TRUE : VK_FALSE};
-    if (enable_bfloat16) {
-        feature_next = &bfloat16_features;
-    }
-    // VK_KHR_shader_integer_dot_product: chain the feature whenever the
+      if (enable_float8) {
+          feature_next = &float8_features;
+      }
+      // VK_KHR_shader_bfloat16 is chained by the optional-extension registry
+      // (device_feature_chain above), with its negotiated feature bits.
+      // VK_KHR_shader_integer_dot_product: chain the feature whenever the
     // physical device reported it. A Vulkan 1.3 driver promotes the feature, so
     // the struct is required even when the extension name was not requested.
     if (enable_integer_dot_product) {
@@ -4538,10 +4555,11 @@ if (_optional_extensions.requested(
           _optional_extensions.enabled(
               detail::OptionalExtension::SHADER_SUBGROUP_PARTITIONED);
     if (external_device == VK_NULL_HANDLE) {
-        _numeric_features = {
-            .shader_float8 = enable_float8,
-            .shader_bfloat16 = enable_bfloat16,
-            .shader_float16 = narrow_numeric_features.shader_float16,
+          _numeric_features = {
+              .shader_float8 = enable_float8,
+              .shader_bfloat16 = enable_bfloat16,
+              .shader_bfloat16_dot_product = bfloat16_dot_product_enabled,
+              .shader_float16 = narrow_numeric_features.shader_float16,
             .shader_float64 = device_features.shaderFloat64 == VK_TRUE,
             .shader_int8 = narrow_numeric_features.shader_int8,
             .shader_int16 = device_features.shaderInt16 == VK_TRUE,
@@ -5770,17 +5788,40 @@ if (property == "vk_descriptor_update_template_path") {
     if (property == "geometry_shader") { return enabled_features().geometryShader ? "true" : "false"; }
     if (property == "vertex_pipeline_stores_and_atomics") { return enabled_features().vertexPipelineStoresAndAtomics ? "true" : "false"; }
     if (property == "fragment_stores_and_atomics") { return enabled_features().fragmentStoresAndAtomics ? "true" : "false"; }
-    if (property == "shader_bfloat16") {
-#ifdef LC_NO_HLSL_BUILTIN
-        // Without the bundled HLSL compiler there is no software BF16 either.
-        return _numeric_features.shader_bfloat16 ? "true" : "false";
-#else
-        // A device without shaderBFloat16Type still serves BF16: such a kernel is
-        // routed to the compatibility HLSL route and emulates BF16 in software
-        // (src/backends/common/hlsl/builtin/bfloat16_fallback.bytes).
-        return "true";
-#endif
-    }
+        if (property == "shader_bfloat16") {
+            // BF16 is available natively with VK_KHR_shader_bfloat16, or through
+            // the exact Int16 software representation in native XIR-to-SPIR-V.
+            return (_numeric_features.shader_bfloat16 ||
+                    (_numeric_features.shader_int16 &&
+                     _numeric_features.storage_buffer_16bit_access)) ?
+                       "true" :
+                       "false";
+        }
+      if (property == "shader_bfloat16_native") {
+          return _numeric_features.shader_bfloat16 ? "true" : "false";
+      }
+      if (property == "shader_bfloat16_dot_product") {
+          return _numeric_features.shader_bfloat16_dot_product ? "true" : "false";
+      }
+      if (property == "shader_bfloat16_cooperative_matrix") {
+          return bfloat16_coopmat_enabled ? "true" : "false";
+      }
+      if (property == "shader_expect_assume") {
+          return optional_extension_enabled(
+                     detail::OptionalExtension::SHADER_EXPECT_ASSUME) ?
+                     "true" :
+                     "false";
+      }
+      if (property == "shader_fma_float16" ||
+          property == "shader_fma_float32" ||
+          property == "shader_fma_float64") {
+          auto *fma = optional_extension_feature<VkPhysicalDeviceShaderFmaFeaturesKHR>(
+              detail::OptionalExtension::SHADER_FMA);
+          if (fma == nullptr) { return "false"; }
+          if (property == "shader_fma_float16") { return fma->shaderFmaFloat16 == VK_TRUE ? "true" : "false"; }
+          if (property == "shader_fma_float32") { return fma->shaderFmaFloat32 == VK_TRUE ? "true" : "false"; }
+          return fma->shaderFmaFloat64 == VK_TRUE ? "true" : "false";
+      }
     if (property == "timeline_semaphore_max_value_difference") {
         // The largest one-shot timeline-semaphore jump from the current
         // counter (VkPhysicalDeviceTimelineSemaphoreProperties::
@@ -6052,8 +6093,15 @@ uint64_t Device::enabled_spirv_artifact_features() const noexcept {
     // already false for an imported logical device and for a switch the
     // application turned off, so the artifact requirement bits can never claim a
     // capability the device did not attest.
-    enable(optional_extension_enabled(detail::OptionalExtension::SHADER_FMA),
-           target_feature::shader_fma_float32);
+      // VK_KHR_shader_fma carries three independent width bits. The v1 bit is
+      // the float32 form only; float16/float64 are published through the v2 mask
+      // in enabled_spirv_artifact_features2().
+      if (auto *fma_features =
+              optional_extension_feature<VkPhysicalDeviceShaderFmaFeaturesKHR>(
+                  detail::OptionalExtension::SHADER_FMA)) {
+          enable(fma_features->shaderFmaFloat32 == VK_TRUE,
+                 target_feature::shader_fma_float32);
+      }
     enable(optional_extension_enabled(detail::OptionalExtension::SHADER_64BIT_INDEXING),
            target_feature::shader_64bit_indexing);
     enable(optional_extension_enabled(detail::OptionalExtension::SHADER_UNIFORM_BUFFER_UNSIZED_ARRAY),
@@ -6155,7 +6203,7 @@ uint64_t data[] = {
           // records and direct-texture base-mip metadata/gradient scaling.
           // v25: pointer-callable early-return repair and native ACCEL_SIZE.
           // v26: bindless write aliasing and base-only texture views.
-          luisa::hash_value("luisa-vk-xir-spv-cache-v26"sv),
+          luisa::hash_value("luisa-vk-xir-spv-cache-v27"sv),
         kernel.hash(),
         kernel.body()->hash(),
         luisa::hash_value(block_size),
@@ -6174,6 +6222,12 @@ uint64_t data[] = {
           // part of the cache identity as well.
           static_cast<uint64_t>(target_features.round_policy),
           vk_device_detail_2::xir_spirv_environment_hash(),
+          // SPIR-V target environment / minimum version identity. The native
+          // builder emits a SPIR-V 1.5 header (validated under Vulkan 1.2) and
+          // raises it only for extensions that require 1.6; keep this identity
+          // in the cache key alongside the v27 schema bump.
+          luisa::hash_value("spirv-target-env-vulkan-1-2"sv),
+          luisa::hash_value("spirv-min-version-0x00010500"sv),
           static_cast<uint64_t>(required_subgroup_size.value_or(0u)),
           static_cast<uint64_t>(require_full_subgroups ? 1u : 0u),
           captured_texture_formats(),
@@ -6599,23 +6653,19 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
     auto requires_fallback_rtx_traversal =
         use_fallback_rtx_bit &&
         (uses_raytracing_ops || uses_accel_instance_update);
-    // BF16 has no software form in the native XIR-to-SPIR-V route (a BFloat16
-    // type needs the device's shaderBFloat16Type), so a kernel that mentions
-    // BF16 on a device without that feature takes the compatibility HLSL route,
-    // where builtin/bfloat16_fallback.bytes emulates it.
-    auto requires_bfloat16_fallback =
-        !supports_native_bfloat16() &&
-        detail::function_uses_bfloat16(kernel);
-    detail::UserComputeCodegenRequirements codegen_requirements{
-        .native_include = !option.native_include.empty(),
-        .printing = kernel.requires_printing(),
-        .async_copy = builtin_calls.test(CallOp::ASYNC_COPY) ||
-                      builtin_calls.test(CallOp::PIPELINE_COMMIT) ||
-                      builtin_calls.test(CallOp::PIPELINE_WAIT_PRIOR),
-        .motion_blur = requires_motion_blur,
-        .accel_size = requires_accel_size,
-        .fallback_rtx = requires_fallback_rtx_traversal,
-        .bfloat16 = requires_bfloat16_fallback,
+      // BF16 is lowered by the native XIR-to-SPIR-V route (native
+      // VK_KHR_shader_bfloat16 or the exact software Int16 fallback), so it no
+      // longer requires the compatibility HLSL route.
+      detail::UserComputeCodegenRequirements codegen_requirements{
+          .native_include = !option.native_include.empty(),
+          .printing = kernel.requires_printing(),
+          .async_copy = builtin_calls.test(CallOp::ASYNC_COPY) ||
+                        builtin_calls.test(CallOp::PIPELINE_COMMIT) ||
+                        builtin_calls.test(CallOp::PIPELINE_WAIT_PRIOR),
+          .motion_blur = requires_motion_blur,
+          .accel_size = requires_accel_size,
+          .fallback_rtx = requires_fallback_rtx_traversal,
+          .bfloat16 = false,
         // The cluster ID of a ray-query intersection is
         // OpRayQueryGetIntersectionClusterIdNV
         // (SPV_NV_cluster_acceleration_structure), which the native
@@ -6798,6 +6848,7 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
                       direct.required_target_features &&
                   indirect.required_target_features2 ==
                       direct.required_target_features2 &&
+                  indirect.min_spirv_version == direct.min_spirv_version &&
                 indirect.useTex2DBindless == direct.useTex2DBindless &&
                 indirect.useTex3DBindless == direct.useTex3DBindless &&
                 indirect.useBufferBindless == direct.useBufferBindless,
@@ -6896,7 +6947,8 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
           auto artifact_requirements =
               vk_device_detail::validated_spirv_artifact_requirements(
                   this, spv_result->required_target_features,
-                  spv_result->required_target_features2);
+                  spv_result->required_target_features2,
+            spv_result->min_spirv_version);
         for (size_t i = 0; i < spv_result->properties.size(); ++i) {
             auto &p = spv_result->properties[i];
             LUISA_VERBOSE("  prop[{}]: type={}, space={}, reg={}, array_size={}", i, (int)p.type, p.space_index, p.register_index, p.array_size);

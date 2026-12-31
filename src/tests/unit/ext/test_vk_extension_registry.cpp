@@ -61,7 +61,8 @@ public:
     LC_TEST_DISABLE(enable_swapchain_maintenance1)
     LC_TEST_DISABLE(enable_present_timing)
     LC_TEST_DISABLE(enable_multisampled_render_to_swapchain)
-    LC_TEST_DISABLE(enable_shader_fma)
+          LC_TEST_DISABLE(enable_shader_fma)
+      LC_TEST_DISABLE(enable_shader_bfloat16)
     LC_TEST_DISABLE(enable_shader_64bit_indexing)
     LC_TEST_DISABLE(enable_shader_uniform_buffer_unsized_array)
     LC_TEST_DISABLE(enable_shader_long_vector)
@@ -130,7 +131,15 @@ public:
     return nullptr;
 }
 
-[[nodiscard]] size_t chain_length(void *chain) noexcept {
+  [[nodiscard]] bool declares_extension(const OptionalExtensionRegistry &registry,
+                                        const char *name) {
+      for (auto const &declared : registry.enabled_extension_names()) {
+          if (luisa::string_view{declared} == name) { return true; }
+      }
+      return false;
+  }
+
+  [[nodiscard]] size_t chain_length(void *chain) noexcept {
     auto count = size_t{0u};
     for (auto node = static_cast<VkBaseOutStructure *>(chain);
          node != nullptr; node = node->pNext) {
@@ -381,20 +390,154 @@ int main(int argc, char *argv[]) {
         expect(find_feature(chain, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR) != nullptr);
     };
 
-    "vk_optional_extension_partial_feature_support_rejects_extension"_test = [] {
-        AllEnabledConfig config;
-        auto supported = names({"VK_KHR_shader_fma"});
-        OptionalExtensionRegistry registry;
-        select_names(registry, supported, config, false);
-        auto fma = static_cast<VkPhysicalDeviceShaderFmaFeaturesKHR *>(
-            find_feature(registry.feature_query_chain(),
-                         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR));
-        expect(fma != nullptr);
-        // FMA on FP16 only is not enough for the backend: it needs the FP32 form.
-        fma->shaderFmaFloat16 = VK_TRUE;
-        registry.resolve();
-        expect(!registry.enabled(OptionalExtension::SHADER_FMA));
-    };
+      "vk_optional_extension_fma_accepts_any_supported_width"_test = [] {
+          AllEnabledConfig config;
+          auto supported = names({VK_KHR_SHADER_FMA_EXTENSION_NAME});
+          {
+              OptionalExtensionRegistry registry;
+              select_names(registry, supported, config, false);
+              auto fma = static_cast<VkPhysicalDeviceShaderFmaFeaturesKHR *>(
+                  find_feature(registry.feature_query_chain(),
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR));
+              expect(fma != nullptr);
+              fma->shaderFmaFloat16 = VK_TRUE;
+              registry.resolve();
+              expect(registry.enabled(OptionalExtension::SHADER_FMA))
+                  << "float16 FMA alone is a complete VK_KHR_shader_fma capability";
+              auto *enabled = registry.feature_struct<VkPhysicalDeviceShaderFmaFeaturesKHR>(
+                  OptionalExtension::SHADER_FMA);
+              expect(enabled != nullptr);
+              expect(enabled->shaderFmaFloat16 == VK_TRUE);
+              expect(enabled->shaderFmaFloat32 == VK_FALSE);
+              expect(enabled->shaderFmaFloat64 == VK_FALSE);
+              expect(declares_extension(registry, VK_KHR_SHADER_FMA_EXTENSION_NAME));
+          }
+          {
+              OptionalExtensionRegistry registry;
+              select_names(registry, supported, config, false);
+              registry.resolve();
+              expect(!registry.enabled(OptionalExtension::SHADER_FMA))
+                  << "no FMA width may not enable the extension";
+              expect(registry.feature_struct<VkPhysicalDeviceShaderFmaFeaturesKHR>(
+                         OptionalExtension::SHADER_FMA) == nullptr);
+          }
+          {
+              OptionalExtensionRegistry registry;
+              select_names(registry, supported, config, false);
+              auto fma = static_cast<VkPhysicalDeviceShaderFmaFeaturesKHR *>(
+                  find_feature(registry.feature_query_chain(),
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR));
+              expect(fma != nullptr);
+              fma->shaderFmaFloat64 = VK_TRUE;
+              registry.resolve();
+              expect(registry.enabled(OptionalExtension::SHADER_FMA));
+              auto *enabled = registry.feature_struct<VkPhysicalDeviceShaderFmaFeaturesKHR>(
+                  OptionalExtension::SHADER_FMA);
+              expect(enabled != nullptr);
+              expect(enabled->shaderFmaFloat16 == VK_FALSE);
+              expect(enabled->shaderFmaFloat32 == VK_FALSE);
+              expect(enabled->shaderFmaFloat64 == VK_TRUE);
+          }
+      };
+
+      "vk_optional_extension_bfloat16_negotiates_type_and_optional_dot_product"_test = [] {
+          AllEnabledConfig config;
+          auto supported = names({VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME});
+          constexpr auto layer = VK_MAKE_API_VERSION(0, 1, 4, 368);
+          {
+              OptionalExtensionRegistry registry;
+              select_names(registry, supported, config, false, 0u, layer);
+              auto feature = static_cast<VkPhysicalDeviceShaderBfloat16FeaturesKHR *>(
+                  find_feature(registry.feature_query_chain(),
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR));
+              expect(feature != nullptr);
+              expect(registry.supported(OptionalExtension::SHADER_BFLOAT16));
+              registry.resolve();
+              expect(!registry.enabled(OptionalExtension::SHADER_BFLOAT16))
+                  << "BFloat16TypeKHR is the mandatory entry point";
+          }
+          {
+              OptionalExtensionRegistry registry;
+              select_names(registry, supported, config, false, 0u, layer);
+              auto feature = static_cast<VkPhysicalDeviceShaderBfloat16FeaturesKHR *>(
+                  find_feature(registry.feature_query_chain(),
+                               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR));
+              expect(feature != nullptr);
+              if (feature == nullptr) { return; }
+              feature->shaderBFloat16Type = VK_TRUE;
+              feature->shaderBFloat16CooperativeMatrix = VK_TRUE;
+              registry.resolve();
+              expect(registry.enabled(OptionalExtension::SHADER_BFLOAT16));
+              auto *enabled = registry.feature_struct<VkPhysicalDeviceShaderBfloat16FeaturesKHR>(
+                  OptionalExtension::SHADER_BFLOAT16);
+              expect(enabled != nullptr);
+              if (enabled == nullptr) { return; }
+              expect(enabled->shaderBFloat16Type == VK_TRUE);
+              expect(enabled->shaderBFloat16DotProduct == VK_FALSE)
+                  << "unsupported dot product must not be requested";
+              expect(enabled->shaderBFloat16CooperativeMatrix == VK_FALSE)
+                  << "cooperative matrix is opted in only by the device after "
+                     "cooperative-matrix negotiation";
+              expect(declares_extension(registry, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME));
+          }
+            {
+                OptionalExtensionRegistry registry;
+                select_names(registry, supported, config, false, 0u, layer);
+                auto feature = static_cast<VkPhysicalDeviceShaderBfloat16FeaturesKHR *>(
+                    find_feature(registry.feature_query_chain(),
+                                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR));
+                expect(feature != nullptr);
+                if (feature == nullptr) { return; }
+                feature->shaderBFloat16Type = VK_FALSE;
+                feature->shaderBFloat16DotProduct = VK_TRUE;
+                feature->shaderBFloat16CooperativeMatrix = VK_TRUE;
+                registry.resolve();
+                expect(!registry.enabled(OptionalExtension::SHADER_BFLOAT16))
+                    << "dot product and cooperative matrix require "
+                       "shaderBFloat16Type";
+                expect(registry.feature_struct<VkPhysicalDeviceShaderBfloat16FeaturesKHR>(
+                           OptionalExtension::SHADER_BFLOAT16) == nullptr);
+            }
+            {
+                OptionalExtensionRegistry registry;
+                select_names(registry, supported, AllDisabledConfig{}, false, 0u, layer);
+                expect(registry.requested(OptionalExtension::SHADER_BFLOAT16) == false);
+                expect(find_feature(registry.feature_query_chain(),
+                                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR) ==
+                           nullptr);
+                registry.resolve();
+                expect(!registry.enabled(OptionalExtension::SHADER_BFLOAT16));
+            }
+            {
+                OptionalExtensionRegistry registry;
+                constexpr auto old_layer = VK_MAKE_API_VERSION(0, 1, 4, 363);
+                select_names(registry, supported, config, false, 0u, old_layer);
+                expect(registry.feature_query_chain() == nullptr)
+                    << "a validation layer older than the feature sType must not "
+                       "receive it in the probe chain";
+                expect(!registry.validation_layer_knows(
+                    OptionalExtension::SHADER_BFLOAT16));
+                expect(!registry.supported(OptionalExtension::SHADER_BFLOAT16));
+            }
+            {
+                OptionalExtensionRegistry registry;
+                select_names(registry, supported, config, false, 0u, layer);
+                auto feature = static_cast<VkPhysicalDeviceShaderBfloat16FeaturesKHR *>(
+                    find_feature(registry.feature_query_chain(),
+                                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR));
+                expect(feature != nullptr);
+                if (feature == nullptr) { return; }
+                feature->shaderBFloat16Type = VK_TRUE;
+                feature->shaderBFloat16DotProduct = VK_TRUE;
+                registry.resolve();
+                expect(registry.enabled(OptionalExtension::SHADER_BFLOAT16));
+                auto *enabled = registry.feature_struct<VkPhysicalDeviceShaderBfloat16FeaturesKHR>(
+                    OptionalExtension::SHADER_BFLOAT16);
+                expect(enabled != nullptr);
+                if (enabled == nullptr) { return; }
+                expect(enabled->shaderBFloat16DotProduct == VK_TRUE);
+            }
+        };
 
     "vk_optional_extension_core_promotion_is_never_declared"_test = [] {
         // Plan P2.2: VK_KHR_descriptor_update_template was promoted to core Vulkan
@@ -1041,4 +1184,36 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "vk_optional_extension_expect_assume_promotes_in_core_1_4_without_declaring_name"_test = [] {
+        AllEnabledConfig config;
+        constexpr auto v14 = VK_MAKE_API_VERSION(0, 1, 4, 0);
+        {
+            OptionalExtensionRegistry registry;
+            select_names(registry, {}, config, false, v14);
+            expect(registry.supported(OptionalExtension::SHADER_EXPECT_ASSUME))
+                << "Vulkan 1.4 supplies shaderExpectAssume as a core feature";
+            auto feature = static_cast<VkPhysicalDeviceShaderExpectAssumeFeatures *>(
+                find_feature(registry.feature_query_chain(),
+                             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES));
+            expect(feature != nullptr);
+            if (feature != nullptr) { feature->shaderExpectAssume = VK_TRUE; }
+            registry.resolve();
+            expect(registry.enabled(OptionalExtension::SHADER_EXPECT_ASSUME));
+            expect(registry.enabled_extension_names().empty())
+                << "a feature supplied by core Vulkan 1.4 must not declare the KHR name";
+            auto *enabled = registry.feature_struct<VkPhysicalDeviceShaderExpectAssumeFeatures>(
+                OptionalExtension::SHADER_EXPECT_ASSUME);
+            expect(enabled != nullptr);
+            if (enabled != nullptr) {
+                expect(enabled->shaderExpectAssume == VK_TRUE);
+            }
+        }
+        {
+            constexpr auto v13 = VK_MAKE_API_VERSION(0, 1, 3, 0);
+            OptionalExtensionRegistry registry;
+            select_names(registry, {}, config, false, v13);
+            expect(!registry.supported(OptionalExtension::SHADER_EXPECT_ASSUME))
+                << "before Vulkan 1.4 the extension name must be exposed";
+        }
+    };
 }

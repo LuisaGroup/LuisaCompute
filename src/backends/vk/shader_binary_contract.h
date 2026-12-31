@@ -27,7 +27,7 @@ namespace lc::vk::detail {
 // by individually hashed sections. The integrity digest below never hashes a
 // raw struct: padding is deliberately excluded by appending every semantic
 // field to a canonical little-endian byte sequence.
-inline constexpr uint32_t kShaderSerVersion = 12u;
+inline constexpr uint32_t kShaderSerVersion = 13u;
 inline constexpr uint32_t kXIRPipelineVersion = luisa::compute::xir::pipeline_revision;
 
 struct ShaderSerHeader {
@@ -65,6 +65,9 @@ struct ShaderSerHeader {
     spirv::SpirvTargetFeatureMask2 required_spirv_features2{0ull};
     // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT request.
     uint8_t require_full_subgroups{0u};
+    // Minimum SPIR-V version encoding required by the embedded module(s),
+    // matching SPIR-V header word 1 (default SPIR-V 1.2 = 0x00010200).
+    uint32_t min_spirv_version{0x00010200u};
     vstd::MD5 semantic_header_md5;
 };
 
@@ -92,6 +95,8 @@ struct RasterSerHeader {
     spirv::SpirvTargetFeatureMask required_spirv_features;
     // Second persistent SPIR-V target-feature mask (v2 subgroup/policy bits).
     spirv::SpirvTargetFeatureMask2 required_spirv_features2{0ull};
+    // Minimum SPIR-V version encoding required by the embedded module(s).
+    uint32_t min_spirv_version{0x00010200u};
     vstd::MD5 semantic_header_md5;
 };
 
@@ -150,8 +155,8 @@ public:
 
 }// namespace shader_binary_detail
 
-inline constexpr size_t shader_semantic_header_byte_size = 237u;
-inline constexpr size_t raster_semantic_header_byte_size = 192u;
+inline constexpr size_t shader_semantic_header_byte_size = 241u;
+inline constexpr size_t raster_semantic_header_byte_size = 196u;
 
 [[nodiscard]] inline vstd::MD5 shader_semantic_header_md5(
     const ShaderSerHeader &header) {
@@ -189,6 +194,7 @@ inline constexpr size_t raster_semantic_header_byte_size = 192u;
     bytes.append_u32(header.push_constant_size);
     bytes.append_u64(header.required_spirv_features2);
     bytes.append_u8(header.require_full_subgroups);
+    bytes.append_u32(header.min_spirv_version);
     return bytes.digest();
 }
 
@@ -220,7 +226,16 @@ inline constexpr size_t raster_semantic_header_byte_size = 192u;
     bytes.append_u8(header.codegen_dialect);
     bytes.append_u64(header.required_spirv_features);
     bytes.append_u64(header.required_spirv_features2);
+    bytes.append_u32(header.min_spirv_version);
     return bytes.digest();
+}
+
+[[nodiscard]] inline bool valid_min_spirv_version(uint32_t version) noexcept {
+    // Accept SPIR-V 1.2 through 1.6 with a zero low byte, matching the
+    // header-word encoding produced by spirv_min_version_for_module().
+    return version >= 0x00010200u && version <= 0x00010600u &&
+           (version & 0x000000ffu) == 0u &&
+           ((version >> 16u) & 0xffu) == 1u;
 }
 
 [[nodiscard]] inline bool valid_shader_semantic_header(

@@ -166,48 +166,68 @@ inline void append_literal_string(std::vector<uint32_t> &out,
     return true;
 }
 
-// Promotes float32 scalar/vector GLSL.std.450 Fma instructions to OpFmaKHR and
-// ensures OpCapability FMAKHR and OpExtension "SPV_KHR_fma" are declared.
-// Returns the number of instructions promoted.
-[[nodiscard]] inline size_t promote_glsl_fma_to_op_fma_khr(
-    std::vector<uint32_t> &words) {
-    using namespace spirv_fma_detail;
-    if (!validate_word_stream(words.data(), words.size())) { return 0u; }
+  // Width mask for promote_glsl_fma_to_op_fma_khr. VK_KHR_shader_fma carries
+  // independent float16/float32/float64 feature bits, so the DXC post-pass must
+  // only promote widths that the target device actually enables.
+  struct FmaPromoteWidths {
+      bool f16{false};
+      bool f32{true};
+      bool f64{false};
+  };
 
-    uint32_t glsl_import_id = 0u;
-    bool has_fma_ext = false;
-    bool has_fma_cap = false;
-    std::unordered_set<uint32_t> f32_scalar_types;
-    std::unordered_set<uint32_t> f32_types;
-    std::unordered_set<uint32_t> promoted_ids;
+  // Promotes GLSL.std.450 Fma instructions of the enabled widths to OpFmaKHR
+  // and ensures OpCapability FMAKHR and OpExtension "SPV_KHR_fma" are declared.
+  // Returns the number of instructions promoted.
+  [[nodiscard]] inline size_t promote_glsl_fma_to_op_fma_khr(
+      std::vector<uint32_t> &words, FmaPromoteWidths widths = {}) {
+      using namespace spirv_fma_detail;
+      if (!validate_word_stream(words.data(), words.size())) { return 0u; }
 
-    for (size_t i = kHeaderWordCount; i < words.size();) {
-        const uint32_t wc = words[i] >> 16u;
-        const uint16_t op = static_cast<uint16_t>(words[i] & 0xffffu);
-        if (op == kOpExtension && wc >= 2u &&
-            literal_string_equals(words.data() + i + 1u, wc - 1u, kExtSpvKhrFma)) {
-            has_fma_ext = true;
-        } else if (op == kOpCapability && wc == 2u &&
-                   words[i + 1u] == kCapabilityFMAKHR) {
-            has_fma_cap = true;
-        } else if (op == kOpExtInstImport && wc >= 3u &&
-                   literal_string_equals(words.data() + i + 2u, wc - 2u, kExtGlslStd450)) {
-            glsl_import_id = words[i + 1u];
-        } else if (op == kOpTypeFloat && wc == 3u && words[i + 2u] == 32u) {
-            f32_scalar_types.insert(words[i + 1u]);
-            f32_types.insert(words[i + 1u]);
-        } else if (op == kOpTypeVector && wc == 4u &&
-                   f32_scalar_types.contains(words[i + 2u])) {
-            f32_types.insert(words[i + 1u]);
-        } else if (op == kOpExtInst && wc == 8u &&
-                   glsl_import_id != 0u &&
-                   words[i + 3u] == glsl_import_id &&
-                   words[i + 4u] == kGlslStd450Fma &&
-                   f32_types.contains(words[i + 1u])) {
-            promoted_ids.insert(words[i + 2u]);
-        }
-        i += wc;
-    }
+      uint32_t glsl_import_id = 0u;
+      bool has_fma_ext = false;
+      bool has_fma_cap = false;
+      std::unordered_set<uint32_t> scalar_widths;
+      std::unordered_set<uint32_t> promotable_types;
+      std::unordered_set<uint32_t> promoted_ids;
+      auto width_enabled = [widths](uint32_t width) noexcept {
+          return (width == 16u && widths.f16) ||
+                 (width == 32u && widths.f32) ||
+                 (width == 64u && widths.f64);
+      };
+
+      for (size_t i = kHeaderWordCount; i < words.size();) {
+          const uint32_t wc = words[i] >> 16u;
+          const uint16_t op = static_cast<uint16_t>(words[i] & 0xffffu);
+          if (op == kOpExtension && wc >= 2u &&
+              literal_string_equals(words.data() + i + 1u, wc - 1u, kExtSpvKhrFma)) {
+              has_fma_ext = true;
+          } else if (op == kOpCapability && wc == 2u &&
+                     words[i + 1u] == kCapabilityFMAKHR) {
+              has_fma_cap = true;
+          } else if (op == kOpExtInstImport && wc >= 3u &&
+                     literal_string_equals(words.data() + i + 2u, wc - 2u, kExtGlslStd450)) {
+              glsl_import_id = words[i + 1u];
+          } else if (op == kOpTypeFloat && wc == 3u) {
+              scalar_widths.insert(words[i + 1u]);
+              if (width_enabled(words[i + 2u])) {
+                  promotable_types.insert(words[i + 1u]);
+              }
+          } else if (op == kOpTypeVector && wc == 4u &&
+                     scalar_widths.contains(words[i + 2u])) {
+              // A vector is promotable only if its scalar element type was
+              // added to promotable_types by its OpTypeFloat declaration.
+              if (promotable_types.contains(words[i + 2u])) {
+                  promotable_types.insert(words[i + 1u]);
+              }
+          } else if (op == kOpExtInst && wc == 8u &&
+                     glsl_import_id != 0u &&
+                     words[i + 3u] == glsl_import_id &&
+                     words[i + 4u] == kGlslStd450Fma &&
+                     promotable_types.contains(words[i + 1u])) {
+              promoted_ids.insert(words[i + 2u]);
+          }
+          i += wc;
+      }
 
     if (promoted_ids.empty()) { return 0u; }
 

@@ -6588,9 +6588,19 @@ uint lc_typed_bindless_dxc_compatibility_marker(uint value) { return value; }
             expect(count_substring(normalized_xir, "assume ") == 1u)
                 << "the disabled XIR optimizer must preserve the assumption "
                    "through the native codegen handoff";
-            expect(disassembly.find("AssumeTrueKHR") == std::string::npos)
-                << "semantic no-op lowering must not add an unsupported "
-                   "SPV_KHR_expect_assume dependency";
+            auto expect_assume_enabled =
+                dc.device.query("shader_expect_assume") == "true";
+            if (expect_assume_enabled) {
+                expect(disassembly.find("AssumeTrueKHR") != std::string::npos)
+                    << "with VK_KHR_shader_expect_assume enabled, assume must "
+                       "lower to AssumeTrueKHR";
+                expect(disassembly.find("SPV_KHR_expect_assume") != std::string::npos)
+                    << "AssumeTrueKHR requires SPV_KHR_expect_assume";
+            } else {
+                expect(disassembly.find("AssumeTrueKHR") == std::string::npos)
+                    << "semantic no-op lowering must not add an unsupported "
+                       "SPV_KHR_expect_assume dependency";
+            }
         }
     };
 

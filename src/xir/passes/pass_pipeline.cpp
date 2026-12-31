@@ -1122,11 +1122,12 @@ PassPipeline create_ssa_optimization_pipeline(OptimizationPipelineOptions option
         // `llvm.assume` and keep them.
         add_assume_simplify(
             tail,
-            AssumeSimplifyOptions{
-                .decompose_conjunctions = false,
-                .remove_redundant = false,
-                .fold_assume_false_to_unreachable = false,
-                .strip_assumes = true},
+              AssumeSimplifyOptions{
+                  .decompose_conjunctions = false,
+                  .remove_redundant = false,
+                  .fold_assume_false_to_unreachable = false,
+                  .strip_assumes = true,
+                  .retain_unconsumed_assumes = options.retain_assume_inst},
             "assume-simplify-strip");
     }
     add_dce(tail);

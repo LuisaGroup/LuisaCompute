@@ -857,7 +857,7 @@ int main(int argc, char *argv[]) {
 
     "dxil_dialect_classifies_every_arithmetic_op"_test = [] {
         expect_contiguous_enum_coverage(xir::ArithmeticOp::UNARY_MINUS,
-                                        xir::ArithmeticOp::SINCOS_2PI,
+                                        xir::ArithmeticOp::EXPECT,
                                         &classify_arithmetic_op, "ArithmeticOp");
         // M2c completes the arithmetic surface: every declared enumerator is now
         // owned by the native profile. The op-level classification is a *support*
@@ -948,14 +948,15 @@ int main(int argc, char *argv[]) {
         // An out-of-range enumerator must never inherit a support decision.
         expect(classify_arithmetic_op(
                    static_cast<xir::ArithmeticOp>(
-                       static_cast<uint32_t>(xir::ArithmeticOp::SINCOS_2PI) + 1u))
+                       static_cast<uint32_t>(xir::ArithmeticOp::EXPECT) + 1u))
                    .support == DxilDialectSupport::UNKNOWN);
         // Cyclic trig (sin/cos of an angle in turns) is portable: DXIL has no 2pi
         // unary form, so every target lowers the same `sin/cos(2*pi*x)` sequence
         // and the dialect must classify all three as supported.
         for (auto op : {xir::ArithmeticOp::SIN_2PI,
                         xir::ArithmeticOp::COS_2PI,
-                        xir::ArithmeticOp::SINCOS_2PI}) {
+                        xir::ArithmeticOp::SINCOS_2PI,
+                        xir::ArithmeticOp::EXPECT}) {
             auto info = classify_arithmetic_op(op);
             expect(info.support == DxilDialectSupport::SUPPORTED);
             expect(info.accepted());

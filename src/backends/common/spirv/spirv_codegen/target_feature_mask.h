@@ -83,8 +83,9 @@ inline constexpr SpirvTargetFeatureMask shader_bfloat16 = 0x0000040000000000ull;
 // codegen records it at the exact emission site through that planner instead of
 // deriving it from the device.
 //
-// VK_KHR_shader_fma: OpFmaKHR (SPV_KHR_fma). The backend negotiates only the
-// shaderFmaFloat32 bit, so the requirement is exactly the float32 form.
+// VK_KHR_shader_fma: OpFmaKHR (SPV_KHR_fma). The float32 form stays in the v1
+// mask for ABI compatibility; the float16/float64 forms are appended to the v2
+// mask because OpCapability FMAKHR is shared by all three widths.
 inline constexpr SpirvTargetFeatureMask shader_fma_float32 = 0x0000080000000000ull;
 // VK_EXT_shader_64bit_indexing: the Shader64BitIndexingEXT capability and
 // execution mode of SPV_EXT_shader_64bit_indexing.
@@ -128,9 +129,9 @@ inline constexpr SpirvTargetFeatureMask shader_mixed_float_dot_product_float16_a
 // optimization: an artifact that does not contain a replicated instruction must
 // not record it.
 inline constexpr SpirvTargetFeatureMask shader_replicated_composites = 0x0040000000000000ull;
-// VK_KHR_shader_expect_assume: ExpectAssumeKHR with OpExpectKHR
-// (SPV_KHR_expect_assume). Only the backend-owned dispatch-bounds predicate may
-// require it; XIR carries no likelihood hint.
+// VK_KHR_shader_expect_assume: ExpectAssumeKHR with OpAssumeTrueKHR /
+// OpExpectKHR (SPV_KHR_expect_assume). Covers both the backend-owned
+// dispatch-bounds predicate and user-level dsl::assume / dsl::expect hints.
 // Vulkan float controls, 32-bit: whether the module may declare the matching
 // SPIR-V execution mode. VUID-VkShaderModuleCreateInfo-pCode-08740 requires the
 // device property to be VK_TRUE, so an artifact records the bit only when the
@@ -213,6 +214,14 @@ inline constexpr SpirvTargetFeatureMask2 subgroup_clock = 1ull << 8;
 // VK_EXT_shader_subgroup_partitioned spelling (distinct from the legacy
 // VK_NV_shader_subgroup_partitioned alias).
 inline constexpr SpirvTargetFeatureMask2 subgroup_partitioned_ext = 1ull << 9;
+// VK_KHR_shader_fma: OpFmaKHR (SPV_KHR_fma) result widths. OpCapability FMAKHR
+// does not distinguish widths, so each width has its own persistent bit and
+// binary reflection derives them from the OpFmaKHR result types.
+inline constexpr SpirvTargetFeatureMask2 shader_fma_float16 = 1ull << 10;
+inline constexpr SpirvTargetFeatureMask2 shader_fma_float64 = 1ull << 11;
+// VK_KHR_shader_bfloat16: shaderBFloat16DotProduct (BFloat16DotProductKHR with
+// OpDot on bfloat16 vectors).
+inline constexpr SpirvTargetFeatureMask2 shader_bfloat16_dot_product = 1ull << 12;
 }// namespace target_feature_v2
 
 inline constexpr SpirvTargetFeatureMask2 kKnownSpirvTargetFeatureMask2 =
@@ -225,7 +234,10 @@ inline constexpr SpirvTargetFeatureMask2 kKnownSpirvTargetFeatureMask2 =
     target_feature_v2::subgroup_uniform_control_flow |
     target_feature_v2::maximal_reconvergence |
     target_feature_v2::subgroup_clock |
-    target_feature_v2::subgroup_partitioned_ext;
+    target_feature_v2::subgroup_partitioned_ext |
+    target_feature_v2::shader_fma_float16 |
+    target_feature_v2::shader_fma_float64 |
+    target_feature_v2::shader_bfloat16_dot_product;
 
 namespace target_feature_v2 {
 inline constexpr SpirvTargetFeatureMask2 known_mask =
@@ -392,7 +404,10 @@ inline constexpr std::array spirv_target_feature2_descriptions{
     SpirvTargetFeature2Description{target_feature_v2::subgroup_uniform_control_flow, "subgroupUniformControlFlow"},
     SpirvTargetFeature2Description{target_feature_v2::maximal_reconvergence, "maximalReconvergence"},
     SpirvTargetFeature2Description{target_feature_v2::subgroup_clock, "shaderSubgroupClock"},
-    SpirvTargetFeature2Description{target_feature_v2::subgroup_partitioned_ext, "shaderSubgroupPartitionedEXT"},};
+    SpirvTargetFeature2Description{target_feature_v2::subgroup_partitioned_ext, "shaderSubgroupPartitionedEXT"},
+    SpirvTargetFeature2Description{target_feature_v2::shader_fma_float16, "shaderFmaFloat16"},
+    SpirvTargetFeature2Description{target_feature_v2::shader_fma_float64, "shaderFmaFloat64"},
+    SpirvTargetFeature2Description{target_feature_v2::shader_bfloat16_dot_product, "shaderBFloat16DotProduct"},};
 
 [[nodiscard]] constexpr luisa::string_view spirv_target_feature2_name(
     SpirvTargetFeatureMask2 bit) noexcept {

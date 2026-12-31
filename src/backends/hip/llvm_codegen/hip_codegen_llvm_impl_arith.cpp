@@ -181,8 +181,11 @@ llvm::Value *HIPCodegenLLVMImpl::_translate_arithmetic_inst(IB &b, FunctionConte
         auto half = llvm::ConstantFP::get(v->getType(), 0.5);
         return b.CreateFMul(half, log_ratio);
     };
-    switch (inst->op()) {
-        case xir::ArithmeticOp::UNARY_MINUS: return translate_unary([&](auto v) noexcept {
+      switch (inst->op()) {
+          case xir::ArithmeticOp::EXPECT:
+              // EXPECT returns operand(0) verbatim; expected is a hint only.
+              return _get_llvm_value(b, func_ctx, inst->operand(0));
+          case xir::ArithmeticOp::UNARY_MINUS: return translate_unary([&](auto v) noexcept {
             return v->getType()->isIntOrIntVectorTy() ? b.CreateNeg(v) : b.CreateFNeg(v);
         });
         case xir::ArithmeticOp::UNARY_BIT_NOT: return translate_unary([&](auto v) noexcept {

@@ -141,6 +141,7 @@ ScheduleEmitter::_find_predicated_memory_diamond(
             case xir::ArithmeticOp::BINARY_NOT_EQUAL:
             case xir::ArithmeticOp::ALL:
             case xir::ArithmeticOp::ANY:
+            case xir::ArithmeticOp::EXPECT: [[fallthrough]];
             case xir::ArithmeticOp::SELECT:
             case xir::ArithmeticOp::ABS:
             case xir::ArithmeticOp::MIN:
@@ -554,6 +555,7 @@ ScheduleEmitter::_find_guarded_predicated_math_diamond(
             case xir::ArithmeticOp::BINARY_GREATER_EQUAL:
             case xir::ArithmeticOp::BINARY_EQUAL:
             case xir::ArithmeticOp::BINARY_NOT_EQUAL:
+            case xir::ArithmeticOp::EXPECT: [[fallthrough]];
             case xir::ArithmeticOp::SELECT:
             case xir::ArithmeticOp::MIN:
             case xir::ArithmeticOp::MAX:
@@ -762,6 +764,7 @@ ScheduleEmitter::_find_nested_predicated_region(
             case xir::ArithmeticOp::BINARY_GREATER_EQUAL:
             case xir::ArithmeticOp::BINARY_EQUAL:
             case xir::ArithmeticOp::BINARY_NOT_EQUAL:
+            case xir::ArithmeticOp::EXPECT: [[fallthrough]];
             case xir::ArithmeticOp::SELECT:
             case xir::ArithmeticOp::AGGREGATE:
             case xir::ArithmeticOp::EXTRACT: return true;
@@ -1095,6 +1098,7 @@ ScheduleEmitter::_find_predicated_loop(
             case xir::ArithmeticOp::BINARY_NOT_EQUAL:
             case xir::ArithmeticOp::ALL:
             case xir::ArithmeticOp::ANY:
+            case xir::ArithmeticOp::EXPECT: [[fallthrough]];
             case xir::ArithmeticOp::SELECT:
             case xir::ArithmeticOp::ABS:
             case xir::ArithmeticOp::MIN:
@@ -1728,6 +1732,7 @@ ScheduleEmitter::_find_coherent_all_on_region(
             case xir::ArithmeticOp::BINARY_NOT_EQUAL:
             case xir::ArithmeticOp::ALL:
             case xir::ArithmeticOp::ANY:
+            case xir::ArithmeticOp::EXPECT: [[fallthrough]];
             case xir::ArithmeticOp::SELECT:
             case xir::ArithmeticOp::CLAMP:
             case xir::ArithmeticOp::SATURATE:

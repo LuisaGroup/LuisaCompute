@@ -14,11 +14,16 @@ using Mode = spv::ExecutionMode;
 
 // Vulkan vertex fetch and color exports use 32-bit components. Widening a
 // half here is exact and avoids imposing storageInputOutput16 on the device.
-[[nodiscard]] const Type *interface_type(const Type *type) noexcept {
-    auto scalar = type->is_vector() ? type->element() : type;
-    if (!scalar->is_float16()) { return type; }
-    return type->is_vector() ? Type::vector(Type::of<float>(), type->dimension()) : Type::of<float>();
-}
+  [[nodiscard]] const Type *interface_type(const Type *type) noexcept {
+      auto scalar = type->is_vector() ? type->element() : type;
+      if (scalar->is_bfloat16()) {
+          LUISA_ERROR(
+              "Vulkan VUID-StandaloneSpirv-OpTypeFloat-10370 forbids "
+              "BFloat16KHR in raster stage Input/Output interface variables.");
+      }
+      if (!scalar->is_float16()) { return type; }
+      return type->is_vector() ? Type::vector(Type::of<float>(), type->dimension()) : Type::of<float>();
+  }
 
 void decorate_varying(spv::Builder &builder, spv::Id id, RasterInterpolation mode) noexcept {
     using I = RasterInterpolation;

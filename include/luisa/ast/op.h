@@ -764,11 +764,15 @@ enum struct CallOp : uint32_t {
     QUAD_SWAP_DIAGONAL, // (T value): T
     QUAD_ALL, // (bool pred): bool
     QUAD_ANY, // (bool pred): bool
-    WARP_ROTATE, // (T value, uint delta[, literal uint cluster_size]): T
-};
+      WARP_ROTATE, // (T value, uint delta[, literal uint cluster_size]): T
+      // Probability hint: (T value, T expected) -> T, scalar/vector bool or
+      // integer only. Never substitutes expected for value. Appended to preserve
+      // every existing public CallOp value.
+      EXPECT,
+  };
 
-static constexpr size_t call_op_count =
-    to_underlying(CallOp::WARP_ROTATE) + 1u;
+  static constexpr size_t call_op_count =
+      to_underlying(CallOp::EXPECT) + 1u;
 
 [[nodiscard]] constexpr auto is_builtin_operation(CallOp op) noexcept {
     return op != CallOp::CUSTOM && op != CallOp::EXTERNAL;
@@ -1096,6 +1100,6 @@ public:
 
   };// namespace luisa::compute
 
-  LUISA_MAGIC_ENUM_RANGE(luisa::compute::CallOp, CUSTOM, WARP_ROTATE)
+      LUISA_MAGIC_ENUM_RANGE(luisa::compute::CallOp, CUSTOM, EXPECT)
 
 #endif// LUISA_AST_OP_H

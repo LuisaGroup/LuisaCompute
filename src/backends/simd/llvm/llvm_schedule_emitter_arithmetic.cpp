@@ -539,8 +539,11 @@ namespace luisa::compute::simd::detail {
             }
             return reduced;
         }
-        case xir::ArithmeticOp::UNARY_MINUS:
-        case xir::ArithmeticOp::MATRIX_COMP_NEG:
+          case xir::ArithmeticOp::EXPECT:
+              if (!require(2u)) { return nullptr; }
+              return operands[0u];
+          case xir::ArithmeticOp::UNARY_MINUS:
+          case xir::ArithmeticOp::MATRIX_COMP_NEG:
             return unary([&](::llvm::Value *value, const Type *type)
                              -> ::llvm::Value * {
                 return type->is_float16() || type->is_float32() ||

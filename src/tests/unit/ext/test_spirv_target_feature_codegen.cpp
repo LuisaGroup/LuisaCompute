@@ -56,6 +56,7 @@ struct CompiledSpirv {
     std::string text;
     std::vector<uint32_t> words;
     lc::spirv::SpirvTargetFeatureMask required_features{};
+    lc::spirv::SpirvTargetFeatureMask2 required_features2{};
     std::vector<lc::shader_abi::ShaderVariableType> property_types;
     vstd::vector<Usage> argument_usages;
     vstd::vector<lc::spirv::SpirvKernelArgumentRoleMask> argument_roles;
@@ -152,6 +153,7 @@ template<typename Kernel>
         .text = std::move(text),
         .words = std::move(result.spv_bin),
         .required_features = result.required_target_features,
+        .required_features2 = result.required_target_features2,
         .property_types = std::move(property_types),
         .argument_usages = std::move(argument_usages),
         .argument_roles = std::move(result.argument_roles)};
@@ -3284,4 +3286,220 @@ int main(int argc, char *argv[]) {
                       plain_module.data(), plain_module.size(), nv),
                   0u));
     };
+      "spirv_user_expect_assume_is_gated_by_shader_expect_assume"_test = [] {
+          Kernel1D kernel = [](BufferUInt out, BufferUInt2 in2, UInt v) noexcept {
+              auto ev = luisa::compute::dsl::expect(v, 7u);
+              out.write(0u, ev);
+              auto eb = luisa::compute::dsl::expect(v == 0u, true);
+              out.write(1u, ite(eb, 1u, 0u));
+              auto ei = luisa::compute::dsl::expect(cast<int>(v), -1);
+              out.write(2u, cast<uint>(ei));
+              auto uv = luisa::compute::dsl::expect(in2.read(0u), in2.read(0u));
+              out.write(3u, uv.x + uv.y);
+              auto lb = luisa::compute::dsl::likely(v == 2u);
+              out.write(5u, ite(lb, 1u, 0u));
+              auto ub = luisa::compute::dsl::unlikely(v == 3u);
+              out.write(6u, ite(ub, 1u, 0u));
+              $assume(v < 100u);
+              $if_assume(v == 0u) {
+                  out.write(4u, 10u);
+              } $elif_assume(v == 1u) {
+                  out.write(4u, 11u);
+              } $else {
+                  out.write(4u, 12u);
+              };
+          };
+          lc::spirv::SpirvTargetFeatures enabled{};
+          enabled.shader_expect_assume = true;
+          auto on = compile_spirv_fixture(kernel, enabled);
+          expect(eq(on.required_features,
+                    lc::spirv::target_feature::shader_expect_assume));
+          expect(contains(on.text, "OpCapability ExpectAssumeKHR"));
+          expect(contains(on.text, "OpExtension \"SPV_KHR_expect_assume\""));
+          expect(eq(count_occurrences(on.text, "OpExpectKHR"), 8u))
+              << "expect(bool/int/uint/uint2), likely, unlikely, and two branch hints";
+          expect(eq(count_occurrences(on.text, "OpAssumeTrueKHR"), 1u))
+              << "only $assume emits OpAssumeTrueKHR; $if_assume uses OpExpectKHR";
+          auto off = compile_spirv_fixture(kernel);
+          expect(!contains(off.text, "ExpectAssumeKHR"));
+          expect(!contains(off.text, "SPV_KHR_expect_assume"));
+          expect(!contains(off.text, "OpExpectKHR"));
+          expect(!contains(off.text, "OpAssumeTrueKHR"));
+      };
+
+      "spirv_fma_khr_width_matrix_is_gated"_test = [] {
+          Kernel1D f32_kernel = [](BufferFloat x, BufferFloat y,
+                                   BufferFloat z, BufferFloat out) noexcept {
+              auto i = dispatch_x();
+              out.write(i, fma(x.read(i), y.read(i), z.read(i)));
+          };
+          Kernel1D f16_kernel = [](BufferHalf x, BufferHalf y,
+                                   BufferHalf z, BufferHalf out) noexcept {
+              auto i = dispatch_x();
+              out.write(i, fma(x.read(i), y.read(i), z.read(i)));
+          };
+          Kernel1D f64_kernel = [](BufferVar<double> x, BufferVar<double> y,
+                                   BufferVar<double> z,
+                                   BufferVar<double> out) noexcept {
+              auto i = dispatch_x();
+              out.write(i, fma(x.read(i), y.read(i), z.read(i)));
+          };
+          constexpr auto f16_fma = lc::spirv::target_feature_v2::shader_fma_float16;
+          constexpr auto f64_fma = lc::spirv::target_feature_v2::shader_fma_float64;
+          constexpr auto bf16_dot = lc::spirv::target_feature_v2::shader_bfloat16_dot_product;
+
+          lc::spirv::SpirvTargetFeatures f16_features{};
+          f16_features.shader_float16 = true;
+          f16_features.storage_buffer_16bit_access = true;
+          f16_features.shader_fma_float16 = true;
+          auto f16_on = compile_spirv_fixture(f16_kernel, f16_features);
+          expect(contains(f16_on.text, "OpFmaKHR"));
+          expect(contains(f16_on.text, "OpCapability FMAKHR"));
+          expect(contains(f16_on.text, "OpExtension \"SPV_KHR_fma\""));
+          expect(eq(f16_on.required_features2 & f16_fma, f16_fma));
+          expect(eq(f16_on.required_features2 & (f64_fma | bf16_dot), 0u));
+          auto f16_off_features = f16_features;
+          f16_off_features.shader_fma_float16 = false;
+          auto f16_off = compile_spirv_fixture(f16_kernel, f16_off_features);
+          expect(!contains(f16_off.text, "OpFmaKHR"));
+          expect(!contains(f16_off.text, "FMAKHR"));
+          expect(eq(f16_off.required_features2 & f16_fma, 0u));
+
+          lc::spirv::SpirvTargetFeatures f64_features{};
+          f64_features.shader_float64 = true;
+          f64_features.shader_fma_float64 = true;
+          auto f64_on = compile_spirv_fixture(f64_kernel, f64_features);
+          expect(contains(f64_on.text, "OpFmaKHR"));
+          expect(contains(f64_on.text, "OpCapability FMAKHR"));
+          expect(eq(f64_on.required_features2 & f64_fma, f64_fma));
+          expect(eq(f64_on.required_features2 & f16_fma, 0u));
+          auto f64_off_features = f64_features;
+          f64_off_features.shader_fma_float64 = false;
+          auto f64_off = compile_spirv_fixture(f64_kernel, f64_off_features);
+          expect(!contains(f64_off.text, "OpFmaKHR"));
+          expect(eq(f64_off.required_features2 & f64_fma, 0u));
+
+          // Enabling only the v2 widths must not enable f32 OpFmaKHR.
+          lc::spirv::SpirvTargetFeatures f32_features{};
+          f32_features.shader_fma_float16 = true;
+          f32_features.shader_fma_float64 = true;
+          auto f32_off = compile_spirv_fixture(f32_kernel, f32_features);
+          expect(!contains(f32_off.text, "OpFmaKHR"));
+          expect(eq(f32_off.required_features, 0u));
+          expect(eq(f32_off.required_features2, 0u));
+      };
+
+      "spirv_bfloat16_dot_and_software_fallback_are_exact"_test = [] {
+          Kernel1D dot_kernel = [](BufferBFloat162 a, BufferBFloat162 b,
+                                   BufferBFloat16 out) noexcept {
+              auto i = dispatch_x();
+              out.write(i, dot(a.read(i), b.read(i)));
+          };
+          constexpr auto bf16_dot_bit =
+              lc::spirv::target_feature_v2::shader_bfloat16_dot_product;
+          lc::spirv::SpirvTargetFeatures native{};
+          native.shader_bfloat16 = true;
+          native.shader_bfloat16_dot_product = true;
+          auto native_dot = compile_spirv_fixture(dot_kernel, native);
+          expect(contains(native_dot.text, "OpCapability BFloat16DotProductKHR"));
+          expect(contains(native_dot.text, "OpExtension \"SPV_KHR_bfloat16\""));
+          expect(contains(native_dot.text, "OpTypeFloat 16 BFloat16KHR"));
+          expect(contains(native_dot.text, "OpDot"));
+          expect(eq(native_dot.required_features2 & bf16_dot_bit, bf16_dot_bit));
+          expect(eq(native_dot.required_features,
+                    lc::spirv::target_feature::shader_bfloat16));
+
+          auto native_no_dot_features = native;
+          native_no_dot_features.shader_bfloat16_dot_product = false;
+          auto native_no_dot = compile_spirv_fixture(
+              dot_kernel, native_no_dot_features);
+          expect(!contains(native_no_dot.text, "BFloat16DotProductKHR"));
+          expect(eq(native_no_dot.required_features2 & bf16_dot_bit, 0u));
+
+          lc::spirv::SpirvTargetFeatures sw{};
+          sw.shader_int16 = true;
+          sw.storage_buffer_16bit_access = true;
+          auto sw_dot = compile_spirv_fixture(dot_kernel, sw);
+          expect(!contains(sw_dot.text, "BFloat16TypeKHR"));
+          expect(!contains(sw_dot.text, "OpTypeFloat 16 BFloat16KHR"));
+          expect(contains(sw_dot.text, "OpCapability Int16"));
+          expect(contains(sw_dot.text, "OpCapability StorageBuffer16BitAccess"));
+          expect(contains(sw_dot.text, "OpTypeInt 16 0"));
+          expect(eq(sw_dot.required_features2 & bf16_dot_bit, 0u));
+          expect(eq(sw_dot.required_features,
+                    lc::spirv::target_feature::shader_int16 |
+                        lc::spirv::target_feature::storage_buffer_16bit_access));
+
+          Kernel1D math_kernel = [](BufferBFloat16 input,
+                                    BufferBFloat16 output) noexcept {
+              auto i = dispatch_x();
+              BFloat16 a = input.read(i);
+              BFloat16 two = 2.0f;
+              output.write(i, a * two + a);
+          };
+          auto sw_math = compile_spirv_fixture(math_kernel, sw);
+          expect(!contains(sw_math.text, "BFloat16"));
+          expect(contains(sw_math.text, "OpUConvert"));
+          expect(contains(sw_math.text, "OpShiftLeftLogical"));
+          expect(contains(sw_math.text, "OpShiftRightLogical"));
+          expect(contains(sw_math.text, "OpBitwiseAnd"));
+          expect(contains(sw_math.text, "OpIAdd"));
+            expect(contains(sw_math.text, "OpSelect"));
+            expect(eq(sw_math.required_features,
+                      lc::spirv::target_feature::shader_int16 |
+                          lc::spirv::target_feature::storage_buffer_16bit_access));
+
+            // Software BF16 subgroup reductions must widen/narrow through the
+            // exact bit-level conversion rather than integer-to-float casts.
+            Kernel1D warp_sum_kernel = [](BufferBFloat16 input,
+                                          BufferBFloat16 output,
+                                          BufferBFloat162 input2,
+                                          BufferBFloat162 output2) noexcept {
+                auto i = dispatch_x();
+                output.write(i, warp_active_sum(input.read(i)));
+                output2.write(i, warp_active_sum(input2.read(i)));
+            };
+            auto sw_warp_features = sw;
+            sw_warp_features.subgroup_basic = true;
+            sw_warp_features.subgroup_arithmetic = true;
+            sw_warp_features.subgroup_extended_types = true;
+            auto sw_warp = compile_spirv_fixture(warp_sum_kernel, sw_warp_features);
+            expect(!contains(sw_warp.text, "BFloat16"));
+            expect(contains(sw_warp.text, "OpGroupNonUniformFAdd"));
+            expect(contains(sw_warp.text, "OpUConvert"));
+            expect(contains(sw_warp.text, "OpShiftLeftLogical"));
+            expect(contains(sw_warp.text, "OpShiftRightLogical"));
+            expect(contains(sw_warp.text, "OpSelect"));
+
+            // A dot-product feature bit without the native BF16 type must not
+            // emit an invalid OpDot on software (u16) operands.
+            auto inconsistent_dot = sw;
+            inconsistent_dot.shader_bfloat16_dot_product = true;
+            auto guarded_dot = compile_spirv_fixture(dot_kernel, inconsistent_dot);
+            expect(!contains(guarded_dot.text, "BFloat16DotProductKHR"));
+            expect(!contains(guarded_dot.text, "BFloat16TypeKHR"));
+            expect(eq(guarded_dot.required_features2 & bf16_dot_bit, 0u));
+
+          Kernel1D cast_from_bf16 = [](BufferBFloat16 input,
+                                       BufferFloat output) noexcept {
+              auto i = dispatch_x();
+              output.write(i, cast<float>(input.read(i)));
+          };
+          auto sw_cast = compile_spirv_fixture(cast_from_bf16, sw);
+          expect(!contains(sw_cast.text, "BFloat16"));
+          expect(contains(sw_cast.text, "OpUConvert"));
+          expect(contains(sw_cast.text, "OpShiftLeftLogical"));
+          expect(contains(sw_cast.text, "OpBitcast"));
+
+          Kernel1D bitcast_kernel = [](BufferBFloat16 in, BufferUShort out) noexcept {
+              auto i = dispatch_x();
+              out.write(i, as<ushort>(in.read(i)));
+          };
+          auto sw_bitcast = compile_spirv_fixture(bitcast_kernel, sw);
+          expect(!contains(sw_bitcast.text, "BFloat16"));
+          expect(eq(sw_bitcast.required_features,
+                    lc::spirv::target_feature::shader_int16 |
+                        lc::spirv::target_feature::storage_buffer_16bit_access));
+      };
+
 }

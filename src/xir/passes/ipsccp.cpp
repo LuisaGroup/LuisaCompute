@@ -231,22 +231,23 @@ decode_indexed_branch_constant(const Constant *constant) noexcept {
         case ArithmeticOp::DOT4X8_SU:
         // Cyclic trig: target-dependent semantics (native 2pi form or the
         // never fold them with host numerics.
-        case ArithmeticOp::SIN_2PI:
-        case ArithmeticOp::COS_2PI:
-        case ArithmeticOp::SINCOS_2PI:
-        case ArithmeticOp::LENGTH:
-        case ArithmeticOp::LENGTH_SQUARED:
-        case ArithmeticOp::NORMALIZE:
-        case ArithmeticOp::FACEFORWARD:
-        case ArithmeticOp::REFLECT:
-        case ArithmeticOp::SELECT:
-            return nullptr;
-        default:
-            break;
-    }
+          case ArithmeticOp::SIN_2PI:
+          case ArithmeticOp::COS_2PI:
+          case ArithmeticOp::SINCOS_2PI:
+          case ArithmeticOp::EXPECT:
+          case ArithmeticOp::LENGTH:
+          case ArithmeticOp::LENGTH_SQUARED:
+          case ArithmeticOp::NORMALIZE:
+          case ArithmeticOp::FACEFORWARD:
+          case ArithmeticOp::REFLECT:
+          case ArithmeticOp::SELECT:
+              return nullptr;
+          default:
+              break;
+      }
 
-    if (is_scalar_comparison(op)) {
-        return try_fold_scalar_comparison_for_ipsccp(module, op, type, operands);
+      if (is_scalar_comparison(op)) {
+          return try_fold_scalar_comparison_for_ipsccp(module, op, type, operands);
     }
 
     if (!type->is_scalar()) { return nullptr; }
@@ -723,8 +724,25 @@ struct IPSCCPSolver {
         }
     }
 
-    void visit_arithmetic(ArithmeticInst *inst) noexcept {
-        if (inst->op() == ArithmeticOp::SELECT) {
+      void visit_arithmetic(ArithmeticInst *inst) noexcept {
+          if (inst->op() == ArithmeticOp::EXPECT) {
+              // EXPECT is a pure copy of operand(0); propagate that lattice only,
+              // never the expected value in operand(1).
+              auto result = inst->operand_count() >= 1u ?
+                                get_lattice(inst->operand(0u)) :
+                                LatticeValue::make_overdefined();
+              if (result.is_constant() &&
+                  (result.constant == nullptr ||
+                   inst->type() == nullptr ||
+                   result.constant->type() != inst->type())) {
+                  result = LatticeValue::make_overdefined();
+              }
+              if (update_lattice(inst, result)) {
+                  enqueue_users(inst);
+              }
+              return;
+          }
+          if (inst->op() == ArithmeticOp::SELECT) {
             LatticeValue result = LatticeValue::make_top();
             if (inst->operand_count() != 3u) {
                 result = LatticeValue::make_overdefined();

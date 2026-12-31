@@ -878,6 +878,7 @@ private:
         case CallOp::SIN_2PI: return alu_call(ArithmeticOp::SIN_2PI);
         case CallOp::COS_2PI: return alu_call(ArithmeticOp::COS_2PI);
         case CallOp::SINCOS_2PI: return alu_call(ArithmeticOp::SINCOS_2PI);
+        case CallOp::EXPECT: return alu_call(ArithmeticOp::EXPECT);
             case CallOp::LENGTH: return alu_call(ArithmeticOp::LENGTH);
             case CallOp::LENGTH_SQUARED: return alu_call(ArithmeticOp::LENGTH_SQUARED);
             case CallOp::NORMALIZE: return alu_call(ArithmeticOp::NORMALIZE);

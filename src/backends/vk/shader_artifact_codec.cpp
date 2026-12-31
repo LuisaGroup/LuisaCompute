@@ -546,18 +546,33 @@ const char *shader_artifact_codec_error_name(
     return "unknown shader-artifact codec error";
 }
 
-SpirvArtifactModuleValidationResult validate_spirv_artifact_modules(
-    ShaderCodegenDialect dialect,
-    spirv::SpirvTargetFeatureMask persisted_features,
-    luisa::span<const luisa::span<const uint32_t>> modules,
-    luisa::span<const ShaderArtifactSpirvStage> stages,
-    spirv::SpirvRasterFeatureMask raster_features) {
-    auto result = SpirvArtifactModuleValidationResult{
-        .reconciled_features = persisted_features,
-        .reconciled_raster_features = raster_features};
-    if ((raster_features & ~spirv::raster_feature::kKnownMask) != 0u) {
+  SpirvArtifactModuleValidationResult validate_spirv_artifact_modules(
+      ShaderCodegenDialect dialect,
+      spirv::SpirvTargetFeatureMask persisted_features,
+      luisa::span<const luisa::span<const uint32_t>> modules,
+      luisa::span<const ShaderArtifactSpirvStage> stages,
+      spirv::SpirvRasterFeatureMask raster_features,
+      uint32_t min_spirv_version,
+      spirv::SpirvTargetFeatureMask2 persisted_features2) {
+      auto result = SpirvArtifactModuleValidationResult{
+          .reconciled_features = persisted_features,
+          .reconciled_features2 = persisted_features2,
+          .reconciled_raster_features = raster_features};
+      if ((raster_features & ~spirv::raster_feature::kKnownMask) != 0u) {
+          result.error = ShaderArtifactCodecError::INVALID_HEADER;
+          result.diagnostics = "Unknown raster target requirements.";
+          return result;
+      }
+      if (spirv::unknown_target_feature_bits2(persisted_features2) != 0u) {
+          result.error = ShaderArtifactCodecError::INVALID_HEADER;
+          result.diagnostics = luisa::format(
+              "Persisted SPIR-V feature2 mask contains unknown bits 0x{:016x}.",
+              spirv::unknown_target_feature_bits2(persisted_features2));
+          return result;
+      }
+    if (!valid_min_spirv_version(min_spirv_version)) {
         result.error = ShaderArtifactCodecError::INVALID_HEADER;
-        result.diagnostics = "Unknown raster target requirements.";
+        result.diagnostics = "Invalid minimum SPIR-V version requirement.";
         return result;
     }
     if ((persisted_features & ~spirv::target_feature::known_mask) != 0u) {
@@ -588,7 +603,9 @@ SpirvArtifactModuleValidationResult validate_spirv_artifact_modules(
 #if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
         if (dialect == ShaderCodegenDialect::XIR_SPIRV) {
             auto validation = spirv::validate_spirv(
-                module.data(), module.size());
+                module.data(), module.size(),
+                spirv::spv_target_env_for_spirv_min_version(
+                    min_spirv_version));
             if (!validation.valid) {
                 result.error = ShaderArtifactCodecError::INVALID_SPIRV;
                 result.diagnostics = std::move(validation.diagnostics);
@@ -606,23 +623,34 @@ SpirvArtifactModuleValidationResult validate_spirv_artifact_modules(
         return result;
     }
 #if defined(LUISA_XIR_TO_SPIRV) || defined(LUISA_AST_LLVM_TO_SPIRV)
-    result.reconciled_features = spirv::reconcile_spirv_target_features(
-        modules, persisted_features, stages.front() == ShaderArtifactSpirvStage::COMPUTE ?
-                                         nullptr : &result.reconciled_raster_features);
-    if (result.reconciled_raster_features != raster_features) {
-        result.error = ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH;
-        result.diagnostics = luisa::format("Persisted raster features 0x{:x} differ from the SPIR-V requirements 0x{:x}.",
-                                           raster_features, result.reconciled_raster_features);
-    } else if (result.reconciled_features != persisted_features) {
-        result.error = ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH;
-        result.diagnostics = luisa::format(
-            "Persisted native SPIR-V feature mask 0x{:016x} does not match "
-            "the validated module requirements 0x{:016x} (missing "
-            "0x{:016x}, stale 0x{:016x}).",
-            persisted_features, result.reconciled_features,
-            result.reconciled_features & ~persisted_features,
-            persisted_features & ~result.reconciled_features);
-    }
+      result.reconciled_features = spirv::reconcile_spirv_target_features(
+          modules, persisted_features, stages.front() == ShaderArtifactSpirvStage::COMPUTE ?
+                                           nullptr : &result.reconciled_raster_features);
+      result.reconciled_features2 = spirv::reconcile_spirv_target_features2(
+          modules, persisted_features2);
+      if (result.reconciled_raster_features != raster_features) {
+          result.error = ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH;
+          result.diagnostics = luisa::format("Persisted raster features 0x{:x} differ from the SPIR-V requirements 0x{:x}.",
+                                             raster_features, result.reconciled_raster_features);
+      } else if (result.reconciled_features != persisted_features) {
+          result.error = ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH;
+          result.diagnostics = luisa::format(
+              "Persisted native SPIR-V feature mask 0x{:016x} does not match "
+              "the validated module requirements 0x{:016x} (missing "
+              "0x{:016x}, stale 0x{:016x}).",
+              persisted_features, result.reconciled_features,
+              result.reconciled_features & ~persisted_features,
+              persisted_features & ~result.reconciled_features);
+      } else if (result.reconciled_features2 != persisted_features2) {
+          result.error = ShaderArtifactCodecError::NATIVE_FEATURE_MASK_MISMATCH;
+          result.diagnostics = luisa::format(
+              "Persisted native SPIR-V feature2 mask 0x{:016x} does not match "
+              "the validated module requirements 0x{:016x} (missing "
+              "0x{:016x}, stale 0x{:016x}).",
+              persisted_features2, result.reconciled_features2,
+              result.reconciled_features2 & ~persisted_features2,
+              persisted_features2 & ~result.reconciled_features2);
+      }
 #else
     result.reconciled_features = 0u;
     result.error = ShaderArtifactCodecError::NATIVE_FEATURE_MASK_UNAVAILABLE;
@@ -633,32 +661,42 @@ SpirvArtifactModuleValidationResult validate_spirv_artifact_modules(
 }
 
 namespace {
-[[nodiscard]] SpirvArtifactModuleValidationResult validate_raster_programs(
-    ShaderCodegenDialect dialect, spirv::SpirvTargetFeatureMask features,
-    luisa::span<const uint32_t> vertex, luisa::span<const uint32_t> fragment,
-    spirv::SpirvRasterFeatureMask raster_features,
-    const spirv::SpirvRasterResult *compiler_output = nullptr) {
-    std::array modules{vertex, fragment};
-    constexpr std::array stages{ShaderArtifactSpirvStage::VERTEX, ShaderArtifactSpirvStage::FRAGMENT};
-#ifdef LUISA_XIR_TO_SPIRV
-    // Only the immutable modules owned by this very compile have already
-    // passed SPIRV-Tools and capability reconciliation. Copies, foreign
-    // modules and all reads from disk take the full stateless path below.
-    if (compiler_output && compiler_output->succeeded() && dialect == ShaderCodegenDialect::XIR_SPIRV) {
-        auto &vs = compiler_output->vertex();
-        auto &ps = compiler_output->fragment();
-        if (features == vs.required_target_features &&
-            raster_features == compiler_output->required_raster_features() &&
-            vertex.data() == vs.spv_bin.data() && vertex.size() == vs.spv_bin.size() &&
-            fragment.data() == ps.spv_bin.data() && fragment.size() == ps.spv_bin.size() &&
-            valid_spirv_header(vertex) && spirv_has_entry_point(vertex, stages[0]) &&
-            valid_spirv_header(fragment) && spirv_has_entry_point(fragment, stages[1])) {
-            return {.reconciled_features = features, .reconciled_raster_features = raster_features};
-        }
-    }
-#endif
-    return validate_spirv_artifact_modules(dialect, features, modules, stages, raster_features);
-}
+  [[nodiscard]] SpirvArtifactModuleValidationResult validate_raster_programs(
+      ShaderCodegenDialect dialect, spirv::SpirvTargetFeatureMask features,
+      luisa::span<const uint32_t> vertex, luisa::span<const uint32_t> fragment,
+      spirv::SpirvRasterFeatureMask raster_features,
+      const spirv::SpirvRasterResult *compiler_output = nullptr,
+      uint32_t min_spirv_version = 0x00010200u,
+      spirv::SpirvTargetFeatureMask2 features2 = 0u) {
+      std::array modules{vertex, fragment};
+      constexpr std::array stages{ShaderArtifactSpirvStage::VERTEX, ShaderArtifactSpirvStage::FRAGMENT};
+  #ifdef LUISA_XIR_TO_SPIRV
+      // Only the immutable modules owned by this very compile have already
+      // passed SPIRV-Tools and capability reconciliation. Copies, foreign
+      // modules and all reads from disk take the full stateless path below.
+      if (compiler_output && compiler_output->succeeded() && dialect == ShaderCodegenDialect::XIR_SPIRV) {
+          auto &vs = compiler_output->vertex();
+          auto &ps = compiler_output->fragment();
+          if (features == vs.required_target_features &&
+              features2 == vs.required_target_features2 &&
+              features2 == ps.required_target_features2 &&
+              min_spirv_version == vs.min_spirv_version &&
+              min_spirv_version == ps.min_spirv_version &&
+              raster_features == compiler_output->required_raster_features() &&
+              vertex.data() == vs.spv_bin.data() && vertex.size() == vs.spv_bin.size() &&
+              fragment.data() == ps.spv_bin.data() && fragment.size() == ps.spv_bin.size() &&
+              valid_spirv_header(vertex) && spirv_has_entry_point(vertex, stages[0]) &&
+              valid_spirv_header(fragment) && spirv_has_entry_point(fragment, stages[1])) {
+              return {.reconciled_features = features,
+                      .reconciled_features2 = features2,
+                      .reconciled_raster_features = raster_features};
+          }
+      }
+  #endif
+      return validate_spirv_artifact_modules(
+          dialect, features, modules, stages, raster_features, min_spirv_version,
+          features2);
+  }
 }// namespace
 
 luisa::vector<std::byte> encode_compute_shader_artifact(
@@ -695,6 +733,11 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
         "Vulkan compute shader serialization received unknown SPIR-V "
         "target-feature2 bits 0x{:016x}.",
         spirv::unknown_target_feature_bits2(info.required_spirv_features2));
+    LUISA_ASSERT(
+        valid_min_spirv_version(info.min_spirv_version),
+        "Vulkan compute shader serialization received an invalid minimum "
+        "SPIR-V version 0x{:08x}.",
+        info.min_spirv_version);
     LUISA_ASSERT(
         valid_binary_flag(info.require_full_subgroups),
         "Vulkan compute shader serialization received non-canonical "
@@ -739,10 +782,11 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
         ShaderArtifactSpirvStage::COMPUTE,
         ShaderArtifactSpirvStage::COMPUTE};
     auto const module_count = info.indirect_spirv.empty() ? 1u : 2u;
-    auto spirv_validation = validate_spirv_artifact_modules(
-        info.codegen_dialect, info.required_spirv_features,
-        luisa::span<const luisa::span<const uint32_t>>{modules.data(), module_count},
-        luisa::span<const ShaderArtifactSpirvStage>{stages.data(), module_count});
+      auto spirv_validation = validate_spirv_artifact_modules(
+          info.codegen_dialect, info.required_spirv_features,
+          luisa::span<const luisa::span<const uint32_t>>{modules.data(), module_count},
+          luisa::span<const ShaderArtifactSpirvStage>{stages.data(), module_count},
+          0u, info.min_spirv_version, info.required_spirv_features2);
     LUISA_ASSERT(
         spirv_validation,
         "Vulkan compute shader serialization rejected its SPIR-V artifact ({}): {}",
@@ -777,7 +821,8 @@ luisa::vector<std::byte> encode_compute_shader_artifact(
         .indirect_spv_byte_size = info.indirect_spirv.size_bytes(),
         .push_constant_size = info.push_constant_size,
         .required_spirv_features2 = info.required_spirv_features2,
-        .require_full_subgroups = info.require_full_subgroups};
+        .require_full_subgroups = info.require_full_subgroups,
+        .min_spirv_version = info.min_spirv_version};
     header.property_md5 = shader_property_md5(info.properties);
     header.argument_md5 = saved_argument_md5(info.arguments);
     header.spv_md5 = binary_md5(info.spirv);
@@ -840,6 +885,11 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
         "Vulkan raster shader serialization received an invalid runtime interface: {}.",
         shader_interface_error_name(interface_plan.error));
     LUISA_ASSERT(
+        valid_min_spirv_version(info.min_spirv_version),
+        "Vulkan raster shader serialization received an invalid minimum "
+        "SPIR-V version 0x{:08x}.",
+        info.min_spirv_version);
+    LUISA_ASSERT(
         (info.required_spirv_features & ~spirv::target_feature::known_mask) == 0u,
         "Vulkan raster shader serialization received unknown SPIR-V target-feature bits 0x{:016x}.",
         info.required_spirv_features & ~spirv::target_feature::known_mask);
@@ -856,9 +906,10 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
             valid_spirv_byte_size(info.pixel_spirv.size_bytes()) &&
             info.validation_count <= max_shader_validation_count,
         "Vulkan raster shader exceeds the serialized bytecode limits.");
-    auto spirv_validation = validate_raster_programs(
-        info.codegen_dialect, info.required_spirv_features,
-        info.vertex_spirv, info.pixel_spirv, info.raster_abi.required_features, compiler_output);
+      auto spirv_validation = validate_raster_programs(
+          info.codegen_dialect, info.required_spirv_features,
+          info.vertex_spirv, info.pixel_spirv, info.raster_abi.required_features,
+          compiler_output, info.min_spirv_version, info.required_spirv_features2);
     LUISA_ASSERT(
         spirv_validation,
         "Vulkan raster shader serialization rejected its SPIR-V artifact ({}): {}",
@@ -888,7 +939,8 @@ luisa::vector<std::byte> encode_raster_shader_artifact(
         .use_bindless_tex3d = static_cast<uint8_t>(info.use_tex3d_bindless),
         .codegen_dialect = static_cast<uint8_t>(info.codegen_dialect),
         .required_spirv_features = info.required_spirv_features,
-        .required_spirv_features2 = info.required_spirv_features2};
+        .required_spirv_features2 = info.required_spirv_features2,
+        .min_spirv_version = info.min_spirv_version};
     header.property_md5 = shader_property_md5(info.properties);
     header.argument_md5 = saved_argument_md5(info.arguments);
     header.vert_spv_md5 = binary_md5(info.vertex_spirv);
@@ -958,6 +1010,7 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
         header.validation_count > max_shader_validation_count ||
         (header.required_spirv_features & ~spirv::target_feature::known_mask) != 0u ||
         spirv::unknown_target_feature_bits2(header.required_spirv_features2) != 0u ||
+        !valid_min_spirv_version(header.min_spirv_version) ||
         !valid_binary_flag(header.require_full_subgroups) ||
         (header.indirect_spv_byte_size != 0u &&
          !valid_spirv_byte_size(header.indirect_spv_byte_size)) ||
@@ -1077,11 +1130,12 @@ ComputeShaderArtifactDecodeResult decode_compute_shader_artifact(
     std::array stages{ShaderArtifactSpirvStage::COMPUTE,
                       ShaderArtifactSpirvStage::COMPUTE};
     auto const module_count = artifact.indirect_spirv.empty() ? 1u : 2u;
-    auto spirv_validation = validate_spirv_artifact_modules(
-        static_cast<ShaderCodegenDialect>(header.codegen_dialect),
-        header.required_spirv_features,
-        luisa::span<const luisa::span<const uint32_t>>{modules.data(), module_count},
-        luisa::span<const ShaderArtifactSpirvStage>{stages.data(), module_count});
+      auto spirv_validation = validate_spirv_artifact_modules(
+          static_cast<ShaderCodegenDialect>(header.codegen_dialect),
+          header.required_spirv_features,
+          luisa::span<const luisa::span<const uint32_t>>{modules.data(), module_count},
+          luisa::span<const ShaderArtifactSpirvStage>{stages.data(), module_count},
+          0u, header.min_spirv_version, header.required_spirv_features2);
     if (!spirv_validation) {
         result.failed_spirv_module_index =
             spirv_validation.failed_module_index;
@@ -1119,7 +1173,8 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
         !valid_shader_codegen_dialect(header.codegen_dialect) ||
         header.validation_count > max_shader_validation_count ||
         (header.required_spirv_features & ~spirv::target_feature::known_mask) != 0u ||
-        spirv::unknown_target_feature_bits2(header.required_spirv_features2) != 0u) {
+        spirv::unknown_target_feature_bits2(header.required_spirv_features2) != 0u ||
+        !valid_min_spirv_version(header.min_spirv_version)) {
         return fail(ShaderArtifactCodecError::INVALID_HEADER);
     }
     if ((expected_shader_md5 && *expected_shader_md5 != header.md5) ||
@@ -1222,10 +1277,11 @@ RasterShaderArtifactDecodeResult decode_raster_shader_artifact(
             printer_data, header.printer_count, artifact.printers)) {
         return fail(ShaderArtifactCodecError::INVALID_PRINTER_PAYLOAD);
     }
-    auto spirv_validation = validate_raster_programs(
-        static_cast<ShaderCodegenDialect>(header.codegen_dialect),
-        header.required_spirv_features, artifact.vertex_spirv, artifact.pixel_spirv,
-        artifact.raster_abi.required_features);
+      auto spirv_validation = validate_raster_programs(
+          static_cast<ShaderCodegenDialect>(header.codegen_dialect),
+          header.required_spirv_features, artifact.vertex_spirv, artifact.pixel_spirv,
+          artifact.raster_abi.required_features, nullptr,
+          header.min_spirv_version, header.required_spirv_features2);
     if (!spirv_validation) {
         result.failed_spirv_module_index =
             spirv_validation.failed_module_index;

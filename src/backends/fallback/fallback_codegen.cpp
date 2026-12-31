@@ -3461,8 +3461,11 @@ private:
     }
 
     [[nodiscard]] llvm::Value *_translate_arithmetic_inst(CurrentFunction &current, IRBuilder &b, const xir::ArithmeticInst *inst) noexcept {
-        switch (inst->op()) {
-            case xir::ArithmeticOp::UNARY_MINUS: return _translate_unary_minus(current, b, inst->operand(0u));
+          switch (inst->op()) {
+              case xir::ArithmeticOp::EXPECT:
+                  // EXPECT returns operand(0) verbatim; expected is a hint only.
+                  return _lookup_value(current, b, inst->operand(0u));
+              case xir::ArithmeticOp::UNARY_MINUS: return _translate_unary_minus(current, b, inst->operand(0u));
             case xir::ArithmeticOp::UNARY_BIT_NOT: return _translate_unary_bit_not(current, b, inst->operand(0u));
             case xir::ArithmeticOp::BINARY_ADD: return _translate_binary_add(current, b, inst->operand(0u), inst->operand(1u));
             case xir::ArithmeticOp::BINARY_SUB: return _translate_binary_sub(current, b, inst->operand(0u), inst->operand(1u));

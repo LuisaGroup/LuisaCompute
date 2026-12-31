@@ -655,9 +655,14 @@ void record_truth_facts(
     }
     facts.record_bool(value, truth, scope);
     if (arith == nullptr) { return; }
-    auto op = arith->op();
-    auto count = arith->operand_count();
-    // `BINARY_BIT_AND` / `BINARY_BIT_OR` are the XIR encoding of the scalar
+      auto op = arith->op();
+      auto count = arith->operand_count();
+      if (op == ArithmeticOp::EXPECT && count == 2u) {
+          // EXPECT returns operand(0); propagate any truth fact to the value.
+          record_truth_facts(facts, arith->operand(0u), truth, scope, depth + 1);
+          return;
+      }
+      // `BINARY_BIT_AND` / `BINARY_BIT_OR` are the XIR encoding of the scalar
     // boolean and/or operators as well; both are eager, so the implication
     // holds for either interpretation.
     if ((truth && op == ArithmeticOp::BINARY_BIT_AND) ||
@@ -1067,8 +1072,11 @@ void apply_edge_facts(
     auto proven = false;
     if (inst->isa<ArithmeticInst>()) {
         auto *arith = static_cast<const ArithmeticInst *>(inst);
-        auto op = arith->op();
-        if (op == ArithmeticOp::UNARY_BIT_NOT && arith->operand_count() == 1u) {
+          auto op = arith->op();
+          if (op == ArithmeticOp::EXPECT && arith->operand_count() == 2u) {
+              proven = prove_bool_constant(
+                  facts, arith->operand(0u), result, depth + 1u, active);
+          } else if (op == ArithmeticOp::UNARY_BIT_NOT && arith->operand_count() == 1u) {
             auto *operand = arith->operand(0u);
             bool inner = false;
             if (prove_bool_constant(
@@ -1120,10 +1128,16 @@ void apply_edge_facts(
     if (type == nullptr) { return false; }
     if (inst->isa<ArithmeticInst>()) {
         auto *arith = static_cast<const ArithmeticInst *>(inst);
-        auto op = arith->op();
-        auto count = arith->operand_count();
-        switch (op) {
-            case ArithmeticOp::MIN:
+          auto op = arith->op();
+          auto count = arith->operand_count();
+          switch (op) {
+              case ArithmeticOp::EXPECT: {
+                  if (count != 2u) { return false; }
+                  auto *value = arith->operand(0u);
+                  if (value == nullptr || value->type() != type) { return false; }
+                  return derive_range(facts, value, out, depth + 1u, active);
+              }
+              case ArithmeticOp::MIN:
             case ArithmeticOp::MAX: {
                 if (count != 2u) { return false; }
                 auto *a = arith->operand(0u);
@@ -1746,10 +1760,22 @@ private:
         auto *arith = static_cast<ArithmeticInst *>(inst);
         auto *type = arith->type();
         if (type == nullptr) { return; }
-        auto op = arith->op();
-        auto count = arith->operand_count();
+          auto op = arith->op();
+          auto count = arith->operand_count();
 
-        // SELECT(false_val, true_val, cond)
+          if (op == ArithmeticOp::EXPECT) {
+              if (count != 2u) { return; }
+              auto *value = arith->operand(0u);
+              if (value == nullptr || value->type() != type) { return; }
+              // Only eliminate EXPECT once the value itself is a constant;
+              // a non-constant value must keep the probability hint.
+              if (value->isa<Constant>()) {
+                  replace_inst(arith, value, _info->simplified_inst_count);
+              }
+              return;
+          }
+
+          // SELECT(false_val, true_val, cond)
         if (op == ArithmeticOp::SELECT) {
             if (count != 3u) { return; }
             auto *false_value = arith->operand(0u);

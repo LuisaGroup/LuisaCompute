@@ -244,7 +244,11 @@ ResourceCreationInfo VkRasterExt::create_raster_shader(const MeshFormat &mesh_fo
                                                                 .constant_ubo_data = vs.constant_ubo_data,
                                                                 .required_spirv_features2 =
                                                                     vs.required_target_features2 |
-                                                                    ps.required_target_features2},
+                                                                    ps.required_target_features2,
+                                                                .min_spirv_version =
+                                                                    vs.min_spirv_version > ps.min_spirv_version ?
+                                                                        vs.min_spirv_version :
+                                                                        ps.min_spirv_version},
                                                            &result);
         std::lock_guard lock{_device->shader_cache_mutex()};
         if (named) {

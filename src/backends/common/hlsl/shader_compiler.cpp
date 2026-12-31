@@ -1542,18 +1542,19 @@ CompileResult ShaderCompiler::_compile_with_profile(
         }
         std::vector<uint32_t> words(byte_size / sizeof(uint32_t));
         std::memcpy(words.data(), blob->GetBufferPointer(), byte_size);
-        if (luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(words) == 0u) {
-            return result;
-        }
-        IDxcBlobEncoding *rewritten_ptr{};
-        LC_DXC_THROW_IF_FAILED(utils()->CreateBlob(
-            words.data(),
-            static_cast<UINT32>(words.size() * sizeof(uint32_t)),
-            CP_ACP,
-            &rewritten_ptr));
-        return ComUniquePtr<IDxcBlob>{rewritten_ptr};
-    };
-    if (include_dirs.empty()) {
+          if (luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(
+                  words, {.f32 = spirv_capabilities.fma}) == 0u) {
+              return result;
+          }
+          IDxcBlobEncoding *rewritten_ptr{};
+          LC_DXC_THROW_IF_FAILED(utils()->CreateBlob(
+              words.data(),
+              static_cast<UINT32>(words.size() * sizeof(uint32_t)),
+              CP_ACP,
+              &rewritten_ptr));
+          return ComUniquePtr<IDxcBlob>{rewritten_ptr};
+      };
+      if (include_dirs.empty()) {
         // Historical behaviour: no include handler is registered at all.
         return postprocess_spirv_fma(compile(code, args));
     }
@@ -1646,18 +1647,19 @@ RasterBin ShaderCompiler::compile_raster(
         }
         std::vector<uint32_t> words(byte_size / sizeof(uint32_t));
         std::memcpy(words.data(), blob->GetBufferPointer(), byte_size);
-        if (luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(words) == 0u) {
-            return result;
-        }
-        IDxcBlobEncoding *rewritten_ptr{};
-        LC_DXC_THROW_IF_FAILED(utils()->CreateBlob(
-            words.data(),
-            static_cast<UINT32>(words.size() * sizeof(uint32_t)),
-            CP_ACP,
-            &rewritten_ptr));
-        return ComUniquePtr<IDxcBlob>{rewritten_ptr};
-    };
-    RasterBin bin;
+          if (luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(
+                  words, {.f32 = spirv_capabilities.fma}) == 0u) {
+              return result;
+          }
+          IDxcBlobEncoding *rewritten_ptr{};
+          LC_DXC_THROW_IF_FAILED(utils()->CreateBlob(
+              words.data(),
+              static_cast<UINT32>(words.size() * sizeof(uint32_t)),
+              CP_ACP,
+              &rewritten_ptr));
+          return ComUniquePtr<IDxcBlob>{rewritten_ptr};
+      };
+      RasterBin bin;
     bin.vertex = postprocess_spirv_fma(compile(code, args));
     luisa::vector_resize(args, size);
     smStr.clear();

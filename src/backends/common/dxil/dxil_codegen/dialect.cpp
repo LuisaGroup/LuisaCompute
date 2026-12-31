@@ -234,9 +234,10 @@ function_definition(const xir::Function *function) noexcept {
         case xir::ArithmeticOp::ERF:
         case xir::ArithmeticOp::ERFC:
         case xir::ArithmeticOp::EXPM1: return 1u;
-        case xir::ArithmeticOp::SIN_2PI:
-        case xir::ArithmeticOp::COS_2PI:
-        case xir::ArithmeticOp::SINCOS_2PI: return 1u;
+          case xir::ArithmeticOp::SIN_2PI:
+          case xir::ArithmeticOp::COS_2PI:
+          case xir::ArithmeticOp::SINCOS_2PI: return 1u;
+          case xir::ArithmeticOp::EXPECT: return 2u;
         case xir::ArithmeticOp::BINARY_ADD:
         case xir::ArithmeticOp::BINARY_SUB:
         case xir::ArithmeticOp::BINARY_MUL:
@@ -633,9 +634,11 @@ DxilDialectClassification classify_arithmetic_op(xir::ArithmeticOp op) noexcept 
         // is supported, only the emitted instruction count differs. The exact
         // operand/result shapes are checked per instruction in the element
         // validator.
-        case xir::ArithmeticOp::SIN_2PI:
-        case xir::ArithmeticOp::COS_2PI:
-        case xir::ArithmeticOp::SINCOS_2PI: return supported();
+          case xir::ArithmeticOp::SIN_2PI:
+          case xir::ArithmeticOp::COS_2PI:
+          case xir::ArithmeticOp::SINCOS_2PI: return supported();
+          // EXPECT is a pure copy of operand(0); expected is only a hint.
+          case xir::ArithmeticOp::EXPECT: return supported();
     }
     return unknown();
 }
@@ -2972,8 +2975,26 @@ if ((dxil_contains_bool(element) || dxil_contains_byte_scalar(element)) &&
                                  instruction->operand_count()));
             return;
         }
-        switch (op) {
-            case xir::ArithmeticOp::SELECT: {
+          switch (op) {
+                case xir::ArithmeticOp::EXPECT: {
+                    if (instruction->operand_count() != 2u) { break; }
+                    auto *value = instruction->operand(0u);
+                    auto *expected = instruction->operand(1u);
+                    auto *value_type = value == nullptr ? nullptr : value->type();
+                    auto *expected_type = expected == nullptr ? nullptr : expected->type();
+                      if (!(result_type->is_scalar() || result_type->is_vector()) ||
+                          value_type != result_type || expected_type != result_type ||
+                          !(result_type->is_bool_or_bool_vector() ||
+                            result_type->is_int_or_int_vector() ||
+                            result_type->is_uint_or_uint_vector())) {
+                        _error(function, block, instruction,
+                               luisa::format("EXPECT requires identical scalar/vector "
+                                             "bool or integer operands and result, not '{}'",
+                                             result_type->description()));
+                    }
+                    break;
+                }
+              case xir::ArithmeticOp::SELECT: {
                 if (instruction->operand_count() != 3u) { break; }
                 auto *condition = instruction->operand(2u);
                 auto *condition_type = condition == nullptr ? nullptr : condition->type();

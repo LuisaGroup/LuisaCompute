@@ -12,6 +12,7 @@
 #include <luisa/xir/passes/uniformity_analysis.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 
 #include "helpers.h"
@@ -499,11 +500,40 @@ static size_t rewrite_phis_in_merge(BasicBlock *merge, BasicBlock *parent,
             merge, t_block, f_block, live_out_units)) {
         return false;
     }
-    if (live_out_units > options.max_live_out_register_units) {
-        return false;
-    }
-    auto speculation_cost = saturating_add(
-        saturating_add(t_cost, f_cost), live_out_units);
+      if (live_out_units > options.max_live_out_register_units) {
+          return false;
+      }
+      // If the branch condition carries a probability hint
+      // (EXPECT(cond, const_bool)), penalize speculating the unlikely arm so
+      // expensive cold paths stay behind a branch.
+      if (cond != nullptr && cond->isa<Instruction>()) {
+          auto *cond_inst = static_cast<const Instruction *>(cond);
+          if (cond_inst->isa<ArithmeticInst>()) {
+              auto *cond_arith = static_cast<const ArithmeticInst *>(cond_inst);
+              if (cond_arith->op() == ArithmeticOp::EXPECT &&
+                  cond_arith->operand_count() == 2u) {
+                  auto *expected_value = cond_arith->operand(1u);
+                  if (expected_value != nullptr &&
+                      expected_value->isa<Constant>() &&
+                      expected_value->type() != nullptr &&
+                      expected_value->type()->is_scalar() &&
+                      expected_value->type()->is_bool()) {
+                      auto *branch_constant =
+                          static_cast<const Constant *>(expected_value);
+                      if (branch_constant->data() != nullptr) {
+                          bool expected = false;
+                          std::memcpy(&expected, branch_constant->data(),
+                                      sizeof(expected));
+                          auto &cold_cost = expected ? f_cost : t_cost;
+                          cold_cost = saturating_add(cold_cost, cold_cost);
+                          cold_cost = saturating_add(cold_cost, cold_cost);
+                      }
+                  }
+              }
+          }
+      }
+      auto speculation_cost = saturating_add(
+          saturating_add(t_cost, f_cost), live_out_units);
     if (speculation_cost > options.max_speculation_cost) {
         return false;
     }

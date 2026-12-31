@@ -8,6 +8,8 @@
 #include <luisa/core/stl/string.h>
 #include <luisa/core/stl/vector.h>
 
+#include <spirv-tools/libspirv.h>
+
 #include "target_feature_mask.h"
 
 namespace lc::spirv {
@@ -38,6 +40,11 @@ struct SpirvOptimizerOptions {
     // direct unit-test calls of `optimize_spirv`.
     luisa::string debug_name{"spirv"};
     uint64_t debug_hash{0};
+    // SPIR-V target environment used by the optimizer and by the commit
+    // validator. Defaults to Vulkan 1.2 so ordinary shaders keep their existing
+    // version contract; modules that require newer SPIR-V versions pass the
+    // matching environment explicitly.
+    spv_target_env target_env{SPV_ENV_VULKAN_1_2};
 };
 
 struct SpirvOptimizerReport {
@@ -100,16 +107,38 @@ struct SpirvTransformCommitReport {
     bool output_validated{false};
 };
 
-// Validates a complete SPIR-V module for the Vulkan 1.2 environment used by
-// this backend. Keeping this beside the optimizer gives code generation and
-// cache/AOT loading one validation contract instead of subtly different
-// checks at each boundary.
+// Validates a complete SPIR-V module for `env` (default Vulkan 1.2, the
+// environment used by this backend). Keeping this beside the optimizer gives
+// code generation and cache/AOT loading one validation contract instead of
+// subtly different checks at each boundary.
 [[nodiscard]] SpirvValidationReport
-validate_spirv(const uint32_t *words, size_t word_count);
+validate_spirv(const uint32_t *words, size_t word_count,
+               spv_target_env env = SPV_ENV_VULKAN_1_2);
+
+// SPIR-V version words (the encoding of the SPIR-V header word 1:
+// (major << 16) | (minor << 8)).
+inline constexpr uint32_t spirv_version_1_2 = 0x00010200u;
+inline constexpr uint32_t spirv_version_1_3 = 0x00010300u;
+inline constexpr uint32_t spirv_version_1_6 = 0x00010600u;
+
+  // Per-module minimum SPIR-V version required by the extensions declared in the
+  // module, bounded below by the module header and SPIR-V 1.2 (Vulkan 1.2).
+  // SPV_QCOM_cooperative_matrix_conversion and
+  // SPV_EXT_cooperative_matrix_maintenance1 require 1.3; the NV
+  // cooperative-matrix2 family requires 1.6.
+[[nodiscard]] uint32_t
+spirv_min_version_for_module(const uint32_t *words, size_t word_count) noexcept;
+
+// Selects the optimizer/validator target environment for a minimum SPIR-V
+// version. Modules up to SPIR-V 1.5 stay under the default Vulkan 1.2
+// environment; SPIR-V 1.6 requires Vulkan 1.3.
+[[nodiscard]] spv_target_env
+spv_target_env_for_spirv_min_version(uint32_t min_spirv_version) noexcept;
 
 // Transactional boundary for transformed SPIR-V artifacts. The candidate is
-// committed only after Vulkan 1.2 validation succeeds; otherwise the caller's
-// artifact remains byte-exact and the report retains validation diagnostics.
+// committed only after validation for `env` (default Vulkan 1.2) succeeds;
+// otherwise the caller's artifact remains byte-exact and the report retains
+// validation diagnostics.
 //
 // `rejected_candidate`, when given, receives the exact candidate that failed
 // validation (moved, never copied) so the caller can write the on-error
@@ -120,7 +149,8 @@ validate_spirv(const uint32_t *words, size_t word_count);
 validate_and_commit_spirv_transform(
     std::vector<uint32_t> &artifact,
     std::vector<uint32_t> candidate,
-    std::vector<uint32_t> *rejected_candidate = nullptr);
+    std::vector<uint32_t> *rejected_candidate = nullptr,
+    spv_target_env env = SPV_ENV_VULKAN_1_2);
 
 [[nodiscard]] SpirvOptimizerOptions
 spirv_optimizer_options_from_environment() noexcept;

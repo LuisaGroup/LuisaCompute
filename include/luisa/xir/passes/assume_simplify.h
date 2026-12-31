@@ -25,12 +25,16 @@ class PassReport;
 // Coroutine functions (any `CORO_SUSPEND`/`CORO_RESUME`/`CORO_TERMINATE`)
 // never strip assumes and never fold `assume(false)`, so coroutine analyses
 // and lowering observe the original assumptions.
-struct AssumeSimplifyOptions {
-    bool decompose_conjunctions{true};
-    bool remove_redundant{true};
-    bool fold_assume_false_to_unreachable{false};
-    bool strip_assumes{false};
-};
+  struct AssumeSimplifyOptions {
+      bool decompose_conjunctions{true};
+      bool remove_redundant{true};
+      bool fold_assume_false_to_unreachable{false};
+      bool strip_assumes{false};
+      // When stripping assumes, retain runtime-dependent (non-constant)
+      // AssumeInst hints so backends with a native assume instruction
+      // (SPIR-V OpAssumeTrueKHR, LLVM llvm.assume) can lower them.
+      bool retain_unconsumed_assumes{false};
+  };
 
 struct AssumeSimplifyInfo {
     size_t decomposed_assume_count{0u};

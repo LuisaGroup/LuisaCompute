@@ -204,10 +204,14 @@ enum class ArithmeticOp {
     // The value is target-dependent (a native 2pi instruction or an explicit
     // sin/cos(2*pi*x)), so the const-fold passes must not evaluate these with
     // host libm; only the quarter turns (x = k/4) are exact in every form.
-    SIN_2PI, // (floatN) -> floatN
-    COS_2PI, // (floatN) -> floatN
-    SINCOS_2PI, // (float) -> float2
-};
+      SIN_2PI, // (floatN) -> floatN
+      COS_2PI, // (floatN) -> floatN
+      SINCOS_2PI, // (float) -> float2
+      // Probability hint: (T value, T expected) -> T, scalar/vector bool or
+      // integer only. Pure value operation that always returns operand(0);
+      // expected is metadata only and is never propagated as the result.
+      EXPECT,
+  };
 
 enum class AtomicOp {
     EXCHANGE,        /// [(base, indices..., desired) -> old]: stores desired, returns old.

@@ -345,9 +345,16 @@ public:
     }
     // Shader capability extensions. The backend only advertises them to the
     // code generator when the corresponding extension is enabled.
-    [[nodiscard]] virtual bool enable_shader_fma() const noexcept {
-        return true;
-    }
+      [[nodiscard]] virtual bool enable_shader_fma() const noexcept {
+          return true;
+      }
+        // VK_KHR_shader_bfloat16 (shaderBFloat16Type / shaderBFloat16DotProduct /
+        // shaderBFloat16CooperativeMatrix). Turning this switch off keeps the
+        // native extension disabled; compute kernels then use the exact Int16
+        // software BF16 fallback in the native XIR-to-SPIR-V codegen.
+      [[nodiscard]] virtual bool enable_shader_bfloat16() const noexcept {
+          return true;
+      }
     [[nodiscard]] virtual bool enable_shader_64bit_indexing() const noexcept {
         return true;
     }

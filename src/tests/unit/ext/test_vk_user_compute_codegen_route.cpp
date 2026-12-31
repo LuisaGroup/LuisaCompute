@@ -26,15 +26,21 @@ int main(int argc, char *argv[]) {
         constexpr auto async_copy =
             vk_route::plan_user_compute_codegen_route(
                 {.async_copy = true});
-        constexpr auto motion_blur =
-            vk_route::plan_user_compute_codegen_route(
-                {.motion_blur = true});
+          constexpr auto motion_blur =
+              vk_route::plan_user_compute_codegen_route(
+                  {.motion_blur = true});
+          constexpr auto bfloat16 =
+              vk_route::plan_user_compute_codegen_route(
+                  {.bfloat16 = true});
 
-        expect(native_include.contains(
-            vk_route::UserComputeHlslFallbackReason::NATIVE_INCLUDE));
-        static_assert(printing.uses_native_xir_spirv());
-        expect(!printing.contains(
-            vk_route::UserComputeHlslFallbackReason::PRINTING));
+          expect(native_include.contains(
+              vk_route::UserComputeHlslFallbackReason::NATIVE_INCLUDE));
+          static_assert(printing.uses_native_xir_spirv());
+          static_assert(bfloat16.uses_native_xir_spirv());
+          expect(!bfloat16.contains(
+              vk_route::UserComputeHlslFallbackReason::BFLOAT16));
+          expect(!printing.contains(
+              vk_route::UserComputeHlslFallbackReason::PRINTING));
         expect(async_copy.contains(
             vk_route::UserComputeHlslFallbackReason::ASYNC_COPY));
         expect(motion_blur.contains(

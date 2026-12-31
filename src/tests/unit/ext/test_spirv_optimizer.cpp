@@ -23,6 +23,7 @@
 #include <spirv/unified1/spirv.hpp11>
 
 #include "spirv_codegen/optimizer.h"
+#include "../../../backends/common/spirv_fma_rewrite.h"
 #include <luisa/core/platform.h>
 #include <luisa/core/stl/format.h>
 #include <luisa/core/stl/optional.h>
@@ -426,6 +427,8 @@ OpStore %dst_ptr %accumulator
       module += std::string{body};
       module += std::string{storage_module_suffix};
       return module;
+
+
   }
 
 [[nodiscard]] std::string make_accumulator_loop_module(
@@ -4193,80 +4196,6 @@ OpFunctionEnd
           expect(disassemble(words).find("Ldexp") != std::string::npos);
           expect(validates(words));
       }
-  };
-
-  "spirv_round_even_folding_preserves_exact_ieee_bits"_test = [] {
-      ScopedDefaultOptimizerEnvironment defaults;
-      struct RoundCase {
-          const char *label;
-          uint32_t input_bits;
-          uint32_t expected_bits;
-      };
-      constexpr RoundCase cases[] = {
-          {"+0.5", 0x3f000000u, 0x00000000u},
-          {"-0.5", 0xbf000000u, 0x80000000u},
-          {"+1.5", 0x3fc00000u, 0x40000000u},
-          {"-1.5", 0xbfc00000u, 0xc0000000u},
-          {"+2.5", 0x40200000u, 0x40000000u},
-          {"-2.5", 0xc0200000u, 0xc0000000u},
-          {"+3.5", 0x40600000u, 0x40800000u},
-          {"-3.5", 0xc0600000u, 0xc0800000u},
-          {"+0.0", 0x00000000u, 0x00000000u},
-          {"-0.0", 0x80000000u, 0x80000000u},
-          {"8388608.0", 0x4b000000u, 0x4b000000u},
-          {"1e20", 0x60ad78ecu, 0x60ad78ecu},
-          {"positive infinity", 0x7f800000u, 0x7f800000u},
-          {"negative infinity", 0xff800000u, 0xff800000u},
-          {"nan payload", 0x7fc12345u, 0x7fc12345u},
-          {"negative nan payload", 0xffc01234u, 0xffc01234u},
-      };
-      for (auto const &test_case : cases) {
-          for (auto level : {2, 3}) {
-              auto declarations = std::string{
-                  "%x = OpConstant %float "} +
-                  hex_float_literal(test_case.input_bits);
-              auto body = std::string{
-                  "%r = OpExtInst %float %glsl RoundEven %x\n"
-                  "OpStore %dst_ptr %r"};
-              auto words = assemble_test_module(
-                  float_storage_module(body, {}, declarations));
-              auto report = lc::spirv::optimize_spirv(
-                  words, {.level = level,
-                          .preset = level == 2 ? "compute" : "full"});
-              expect_optimizer_report_ok(report);
-              expect(validates(words))
-                  << test_case.label << " output must validate";
-              auto stored = stored_uint32_constant(words);
-              expect(stored.has_value())
-                  << test_case.label << " must fold to a constant";
-              if (stored) {
-                  expect(eq(*stored, test_case.expected_bits))
-                      << test_case.label << " folded to 0x" << std::hex
-                      << *stored << ", expected 0x"
-                      << test_case.expected_bits << std::dec;
-              }
-          }
-      }
-      // NoContraction must veto the RoundEven fold.
-      {
-          auto declarations = std::string{
-              "%x = OpConstant %float "} +
-              hex_float_literal(0x7fc12345u);
-          auto body = std::string{
-              "%r = OpExtInst %float %glsl RoundEven %x\n"
-              "OpStore %dst_ptr %r"};
-          auto words = assemble_test_module(
-              float_storage_module(body, "OpDecorate %r NoContraction",
-                                   declarations));
-          auto report = lc::spirv::optimize_spirv(
-              words, {.level = 2, .preset = "compute"});
-          expect_optimizer_report_ok(report);
-            expect(!stored_uint32_constant(words).has_value())
-                << "NoContraction must prevent floating-point folding";
-            expect(disassemble(words).find("RoundEven") !=
-                   std::string::npos);
-            expect(validates(words));
-        }
     };
 
     "spirv_narrow_and_64bit_integer_conversions_fold_from_type_width"_test = [] {
@@ -4761,6 +4690,402 @@ OpFunctionEnd
                     }
                 }
             }
+        }
+    };
+      "spirv_target_feature2_reflects_op_fma_khr_widths_and_bf16_dot"_test = [] {
+          auto make_fma_module = [](int width) {
+              auto type = width == 16 ? "%half" : (width == 32 ? "%float" : "%double");
+              std::string assembly = "OpCapability Shader\n";
+              assembly += "OpCapability FMAKHR\n";
+              if (width == 16) { assembly += "OpCapability Float16\n"; }
+              if (width == 64) { assembly += "OpCapability Float64\n"; }
+              assembly += "OpExtension \"SPV_KHR_fma\"\n";
+              assembly += R"(
+  OpMemoryModel Logical GLSL450
+  OpEntryPoint GLCompute %main "main" %out
+  OpExecutionMode %main LocalSize 1 1 1
+  OpDecorate %block Block
+  OpMemberDecorate %block 0 Offset 0
+  OpDecorate %out DescriptorSet 0
+  OpDecorate %out Binding 0
+  %void = OpTypeVoid
+  %uint = OpTypeInt 32 0
+  %function = OpTypeFunction %void
+  %type = OpTypeFloat )";
+              assembly += std::to_string(width);
+              assembly += R"(
+  %block = OpTypeStruct %type
+  %block_ptr = OpTypePointer StorageBuffer %block
+  %type_ptr = OpTypePointer StorageBuffer %type
+  %out = OpVariable %block_ptr StorageBuffer
+  %zero = OpConstant %uint 0
+  %main = OpFunction %void None %function
+  %entry = OpLabel
+  %ptr = OpAccessChain %type_ptr %out %zero
+  %value = OpLoad %type %ptr
+  %fused = OpFmaKHR %type %value %value %value
+  OpStore %ptr %fused
+  OpReturn
+  OpFunctionEnd
+  )";
+              return assembly;
+          };
+          constexpr auto f16_bit = lc::spirv::target_feature_v2::shader_fma_float16;
+          constexpr auto f64_bit = lc::spirv::target_feature_v2::shader_fma_float64;
+          constexpr auto bf16_dot_bit =
+              lc::spirv::target_feature_v2::shader_bfloat16_dot_product;
+          {
+              auto words = assemble_test_module(make_fma_module(16));
+              expect(eq(lc::spirv::reconcile_spirv_target_features2(
+                            words.data(), words.size(), 0u),
+                        f16_bit));
+              expect(eq(lc::spirv::reconcile_spirv_target_features(
+                            words.data(), words.size(), 0u) &
+                            lc::spirv::target_feature::shader_fma_float32,
+                        0u))
+                  << "a float16 OpFmaKHR must not report the v1 float32 FMA bit";
+          }
+          {
+              auto words = assemble_test_module(make_fma_module(32));
+              expect(eq(lc::spirv::reconcile_spirv_target_features2(
+                            words.data(), words.size(), 0u),
+                        0u));
+              expect(eq(lc::spirv::reconcile_spirv_target_features(
+                            words.data(), words.size(), 0u),
+                        lc::spirv::target_feature::shader_fma_float32));
+          }
+          {
+              auto words = assemble_test_module(make_fma_module(64));
+              expect(eq(lc::spirv::reconcile_spirv_target_features2(
+                            words.data(), words.size(), 0u),
+                        f64_bit));
+              expect(eq(lc::spirv::reconcile_spirv_target_features(
+                            words.data(), words.size(), 0u) &
+                            lc::spirv::target_feature::shader_fma_float32,
+                        0u));
+          }
+          // Capability alone must not claim any FMA width without an OpFmaKHR.
+          {
+              auto words = assemble_test_module(
+                  "OpCapability Shader\nOpCapability FMAKHR\n"
+                  "OpExtension \"SPV_KHR_fma\"\n"
+                  "OpMemoryModel Logical GLSL450\n"
+                  "OpEntryPoint GLCompute %main \"main\"\n"
+                  "OpExecutionMode %main LocalSize 1 1 1\n"
+                  "%void = OpTypeVoid\n%function = OpTypeFunction %void\n"
+                  "%main = OpFunction %void None %function\n"
+                  "%entry = OpLabel\nOpReturn\nOpFunctionEnd\n");
+              expect(eq(lc::spirv::reconcile_spirv_target_features2(
+                            words.data(), words.size(), 0u),
+                        0u));
+              expect(eq(lc::spirv::reconcile_spirv_target_features(
+                            words.data(), words.size(), 0u),
+                        0u));
+          }
+          // BFloat16DotProductKHR is capability-owned in the v2 mask.
+          {
+              auto words = assemble_test_module(
+                  "OpCapability Shader\n"
+                  "OpCapability BFloat16TypeKHR\n"
+                  "OpCapability BFloat16DotProductKHR\n"
+                  "OpExtension \"SPV_KHR_bfloat16\"\n"
+                  "OpMemoryModel Logical GLSL450\n"
+                  "OpEntryPoint GLCompute %main \"main\"\n"
+                  "OpExecutionMode %main LocalSize 1 1 1\n"
+                  "%void = OpTypeVoid\n%function = OpTypeFunction %void\n"
+                  "%main = OpFunction %void None %function\n"
+                  "%entry = OpLabel\nOpReturn\nOpFunctionEnd\n");
+              expect(eq(lc::spirv::reconcile_spirv_target_features2(
+                            words.data(), words.size(), 0u),
+                        bf16_dot_bit));
+              expect(eq(lc::spirv::reconcile_spirv_target_features2(
+                            words.data(), words.size(), bf16_dot_bit),
+                        bf16_dot_bit));
+          }
+      };
+
+      "spirv_optimizer_preserves_expect_and_assume"_test = [] {
+          constexpr auto module = R"(
+  OpCapability Shader
+  OpCapability ExpectAssumeKHR
+  OpExtension "SPV_KHR_expect_assume"
+  OpMemoryModel Logical GLSL450
+  OpEntryPoint GLCompute %main "main" %out
+  OpExecutionMode %main LocalSize 1 1 1
+  OpDecorate %block Block
+  OpMemberDecorate %block 0 Offset 0
+  OpMemberDecorate %block 1 Offset 4
+  OpDecorate %out DescriptorSet 0
+  OpDecorate %out Binding 0
+  %void = OpTypeVoid
+  %bool = OpTypeBool
+  %uint = OpTypeInt 32 0
+  %function = OpTypeFunction %void
+  %block = OpTypeStruct %uint %uint
+  %block_ptr = OpTypePointer StorageBuffer %block
+  %uint_ptr = OpTypePointer StorageBuffer %uint
+  %out = OpVariable %block_ptr StorageBuffer
+  %zero = OpConstant %uint 0
+  %one = OpConstant %uint 1
+  %seven = OpConstant %uint 7
+  %main = OpFunction %void None %function
+  %entry = OpLabel
+  %value_ptr = OpAccessChain %uint_ptr %out %zero
+  %cond_ptr = OpAccessChain %uint_ptr %out %one
+  %value = OpLoad %uint %value_ptr
+  %cond_bits = OpLoad %uint %cond_ptr
+  %cond = OpINotEqual %bool %cond_bits %zero
+  %expected = OpExpectKHR %uint %value %seven
+  OpAssumeTrueKHR %cond
+  OpStore %value_ptr %expected
+  OpReturn
+  OpFunctionEnd
+  )";
+          auto input = assemble_test_module(module);
+          // Isolated AggressiveDCE must retain OpAssumeTrueKHR.
+          {
+              spvtools::Optimizer optimizer{SPV_ENV_VULKAN_1_2};
+              optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
+              std::vector<uint32_t> output;
+              expect(optimizer.Run(input.data(), input.size(), &output));
+              expect(validates(output));
+              auto text = disassemble(output);
+              expect(text.find("OpAssumeTrueKHR") != std::string::npos)
+                  << "AggressiveDCE must not delete OpAssumeTrueKHR";
+              expect(text.find("OpExpectKHR") != std::string::npos);
+          }
+          // The main optimizer path must not demote/promote around spirv-opt.
+          for (auto level : {1, 2}) {
+              auto words = input;
+              lc::spirv::SpirvOptimizerOptions options;
+              options.level = level;
+              auto report = lc::spirv::optimize_spirv(words, options);
+              expect_optimizer_report_ok(report);
+              expect(validates(words)) << report.diagnostics;
+              auto text = disassemble(words);
+              expect(text.find("OpAssumeTrueKHR") != std::string::npos)
+                  << "level " << level << " lost OpAssumeTrueKHR";
+              expect(text.find("OpExpectKHR") != std::string::npos)
+                  << "level " << level << " lost OpExpectKHR";
+              expect(eq(lc::spirv::reconcile_spirv_target_features(
+                            words.data(), words.size(), 0u) &
+                            lc::spirv::target_feature::shader_expect_assume,
+                            lc::spirv::target_feature::shader_expect_assume))
+                  << "ExpectAssumeKHR capability is an exact requirement";
+          }
+      };
+
+
+    "spirv_fma_promote_widths_only_promote_enabled_widths"_test = [] {
+        constexpr auto module_text = R"(
+OpCapability Shader
+OpCapability Float16
+OpCapability Float64
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%half = OpTypeFloat 16
+%float = OpTypeFloat 32
+%double = OpTypeFloat 64
+%v2half = OpTypeVector %half 2
+%v2float = OpTypeVector %float 2
+%h = OpConstant %half 1
+%f = OpConstant %float 1
+%d = OpConstant %double 1
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%rh = OpExtInst %half %glsl Fma %h %h %h
+%rvh = OpExtInst %v2half %glsl Fma %v2half_undef %v2half_undef %v2half_undef
+%rf = OpExtInst %float %glsl Fma %f %f %f
+%rvf = OpExtInst %v2float %glsl Fma %v2float_undef %v2float_undef %v2float_undef
+%rd = OpExtInst %double %glsl Fma %d %d %d
+OpReturn
+OpFunctionEnd
+)";
+        // Replace undef placeholders with real OpUndef declarations before
+        // assembling: raw string cannot declare before function body easily.
+        auto text = std::string{module_text};
+        auto undef_pos = text.find("%main = OpFunction");
+        expect(undef_pos != std::string::npos);
+        text.insert(undef_pos,
+                    "%v2half_undef = OpUndef %v2half\n"
+                    "%v2float_undef = OpUndef %v2float\n");
+        auto words = assemble_test_module(text);
+        expect(validates(words));
+
+        auto all = words;
+        auto promoted = luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(
+            all, {.f16 = true, .f32 = true, .f64 = true});
+        expect(promoted == 5u);
+        expect(validates(all));
+        auto all_text = disassemble(all);
+        expect(all_text.find("OpExtension \"SPV_KHR_fma\"") != std::string::npos);
+        expect(all_text.find("OpCapability FMAKHR") != std::string::npos);
+        expect(all_text.find("OpFmaKHR") != std::string::npos);
+        expect(all_text.find(" Fma %") == std::string::npos);
+
+        auto widths = words;
+        auto promoted_widths = luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(
+            widths, {.f16 = true, .f32 = false, .f64 = true});
+        expect(promoted_widths == 3u);
+        expect(validates(widths));
+        auto widths_text = disassemble(widths);
+        expect(widths_text.find("OpFmaKHR %half") != std::string::npos);
+        expect(widths_text.find("OpFmaKHR %v2half") != std::string::npos);
+        expect(widths_text.find("OpFmaKHR %double") != std::string::npos);
+        expect(widths_text.find("OpFmaKHR %float") == std::string::npos);
+        expect(widths_text.find("OpFmaKHR %v2float") == std::string::npos);
+        expect(widths_text.find("Fma") != std::string::npos);
+
+        auto def = words;
+        auto promoted_default = luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(def);
+        expect(promoted_default == 2u);
+        expect(validates(def));
+        auto def_text = disassemble(def);
+        expect(def_text.find("OpFmaKHR %float") != std::string::npos);
+        expect(def_text.find("OpFmaKHR %v2float") != std::string::npos);
+
+        auto none = words;
+        auto promoted_none = luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(
+            none, {.f16 = false, .f32 = false, .f64 = false});
+        expect(promoted_none == 0u);
+        expect(none == words);
+        expect(validates(none));
+    };
+
+
+  "spirv_min_version_for_module_tracks_required_extensions"_test = [] {
+      auto base = assemble_test_module(
+          "OpCapability Shader\n"
+          "OpMemoryModel Logical GLSL450\n"
+          "OpEntryPoint GLCompute %main \"main\"\n"
+          "OpExecutionMode %main LocalSize 1 1 1\n"
+          "%void = OpTypeVoid\n%fn = OpTypeFunction %void\n"
+          "%main = OpFunction %void None %fn\n"
+          "%entry = OpLabel\nOpReturn\nOpFunctionEnd\n");
+      base[1] = lc::spirv::spirv_version_1_2;
+      expect(eq(lc::spirv::spirv_min_version_for_module(
+                    base.data(), base.size()),
+                lc::spirv::spirv_version_1_2));
+      expect(lc::spirv::spv_target_env_for_spirv_min_version(
+                 lc::spirv::spirv_version_1_2) == SPV_ENV_VULKAN_1_2);
+      auto qcom = assemble_test_module(
+          "OpCapability Shader\n"
+          "OpExtension \"SPV_QCOM_cooperative_matrix_conversion\"\n"
+          "OpMemoryModel Logical GLSL450\n"
+          "OpEntryPoint GLCompute %main \"main\"\n"
+          "OpExecutionMode %main LocalSize 1 1 1\n"
+          "%void = OpTypeVoid\n%fn = OpTypeFunction %void\n"
+          "%main = OpFunction %void None %fn\n"
+          "%entry = OpLabel\nOpReturn\nOpFunctionEnd\n");
+      qcom[1] = lc::spirv::spirv_version_1_2;
+        expect(eq(lc::spirv::spirv_min_version_for_module(
+                      qcom.data(), qcom.size()),
+                  lc::spirv::spirv_version_1_3));
+        auto maintenance1 = assemble_test_module(
+            "OpCapability Shader\n"
+            "OpExtension \"SPV_EXT_cooperative_matrix_maintenance1\"\n"
+            "OpMemoryModel Logical GLSL450\n"
+            "OpEntryPoint GLCompute %main \"main\"\n"
+            "OpExecutionMode %main LocalSize 1 1 1\n"
+            "%void = OpTypeVoid\n%fn = OpTypeFunction %void\n"
+            "%main = OpFunction %void None %fn\n"
+            "%entry = OpLabel\nOpReturn\nOpFunctionEnd\n");
+        maintenance1[1] = lc::spirv::spirv_version_1_2;
+        expect(eq(lc::spirv::spirv_min_version_for_module(
+                      maintenance1.data(), maintenance1.size()),
+                  lc::spirv::spirv_version_1_3));
+        auto nv = assemble_test_module(
+          "OpCapability Shader\n"
+          "OpExtension \"SPV_NV_cooperative_matrix2\"\n"
+          "OpMemoryModel Logical GLSL450\n"
+          "OpEntryPoint GLCompute %main \"main\"\n"
+          "OpExecutionMode %main LocalSize 1 1 1\n"
+          "%void = OpTypeVoid\n%fn = OpTypeFunction %void\n"
+          "%main = OpFunction %void None %fn\n"
+          "%entry = OpLabel\nOpReturn\nOpFunctionEnd\n");
+      nv[1] = lc::spirv::spirv_version_1_2;
+      expect(eq(lc::spirv::spirv_min_version_for_module(
+                    nv.data(), nv.size()),
+                lc::spirv::spirv_version_1_6));
+      expect(lc::spirv::spv_target_env_for_spirv_min_version(
+                 lc::spirv::spirv_version_1_6) == SPV_ENV_VULKAN_1_3);
+  };
+
+  "spirv_round_even_folding_preserves_exact_ieee_bits"_test = [] {
+      ScopedDefaultOptimizerEnvironment defaults;
+      struct RoundCase {
+          const char *label;
+          uint32_t input_bits;
+          uint32_t expected_bits;
+      };
+      constexpr RoundCase cases[] = {
+          {"+0.5", 0x3f000000u, 0x00000000u},
+          {"-0.5", 0xbf000000u, 0x80000000u},
+          {"+1.5", 0x3fc00000u, 0x40000000u},
+          {"-1.5", 0xbfc00000u, 0xc0000000u},
+          {"+2.5", 0x40200000u, 0x40000000u},
+          {"-2.5", 0xc0200000u, 0xc0000000u},
+          {"+3.5", 0x40600000u, 0x40800000u},
+          {"-3.5", 0xc0600000u, 0xc0800000u},
+          {"+0.0", 0x00000000u, 0x00000000u},
+          {"-0.0", 0x80000000u, 0x80000000u},
+          {"8388608.0", 0x4b000000u, 0x4b000000u},
+          {"1e20", 0x60ad78ecu, 0x60ad78ecu},
+          {"positive infinity", 0x7f800000u, 0x7f800000u},
+          {"negative infinity", 0xff800000u, 0xff800000u},
+          {"nan payload", 0x7fc12345u, 0x7fc12345u},
+          {"negative nan payload", 0xffc01234u, 0xffc01234u},
+      };
+      for (auto const &test_case : cases) {
+          for (auto level : {2, 3}) {
+              auto declarations = std::string{
+                  "%x = OpConstant %float "} +
+                  hex_float_literal(test_case.input_bits);
+              auto body = std::string{
+                  "%r = OpExtInst %float %glsl RoundEven %x\n"
+                  "OpStore %dst_ptr %r"};
+              auto words = assemble_test_module(
+                  float_storage_module(body, {}, declarations));
+              auto report = lc::spirv::optimize_spirv(
+                  words, {.level = level,
+                          .preset = level == 2 ? "compute" : "full"});
+              expect_optimizer_report_ok(report);
+              expect(validates(words))
+                  << test_case.label << " output must validate";
+              auto stored = stored_uint32_constant(words);
+              expect(stored.has_value())
+                  << test_case.label << " must fold to a constant";
+              if (stored) {
+                  expect(eq(*stored, test_case.expected_bits))
+                      << test_case.label << " folded to 0x" << std::hex
+                      << *stored << ", expected 0x"
+                      << test_case.expected_bits << std::dec;
+              }
+          }
+      }
+      // NoContraction must veto the RoundEven fold.
+      {
+          auto declarations = std::string{
+              "%x = OpConstant %float "} +
+              hex_float_literal(0x7fc12345u);
+          auto body = std::string{
+              "%r = OpExtInst %float %glsl RoundEven %x\n"
+              "OpStore %dst_ptr %r"};
+          auto words = assemble_test_module(
+              float_storage_module(body, "OpDecorate %r NoContraction",
+                                   declarations));
+          auto report = lc::spirv::optimize_spirv(
+              words, {.level = 2, .preset = "compute"});
+          expect_optimizer_report_ok(report);
+            expect(!stored_uint32_constant(words).has_value())
+                << "NoContraction must prevent floating-point folding";
+            expect(disassemble(words).find("RoundEven") !=
+                   std::string::npos);
+            expect(validates(words));
         }
     };
 }

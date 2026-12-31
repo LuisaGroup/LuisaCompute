@@ -378,10 +378,11 @@ bool is_arithmetic_op_safe_to_speculate(ArithmeticOp op) noexcept {
         case ArithmeticOp::MATRIX_COMP_DIV:
         case ArithmeticOp::MATRIX_LINALG_MUL:
         case ArithmeticOp::MATRIX_DETERMINANT:
-        case ArithmeticOp::MATRIX_TRANSPOSE:
-        case ArithmeticOp::MATRIX_INVERSE:
-        case ArithmeticOp::AGGREGATE:
-            return true;
+          case ArithmeticOp::MATRIX_TRANSPOSE:
+          case ArithmeticOp::MATRIX_INVERSE:
+          case ArithmeticOp::AGGREGATE:
+          case ArithmeticOp::EXPECT:
+              return true;
     }
     return false;
 }

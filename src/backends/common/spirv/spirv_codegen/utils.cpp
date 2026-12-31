@@ -1067,9 +1067,14 @@ void add_fix_self_referential(xir::PassPipeline &pipeline, TranslationDiagnostic
     Legalization context, bool optimize, const ShaderOption &option,
     bool raster, bool protect_quad_operations, const xir::Function *discard_helper,
     const lc::spirv::SpirvTargetFeatures *target_features) noexcept {
-    auto optimization_options = xir::OptimizationPipelineOptions{
-        .enable_fast_math = option.enable_fast_math,
-        .preserve_convergence = true};
+      auto optimization_options = xir::OptimizationPipelineOptions{
+          .enable_fast_math = option.enable_fast_math,
+          .preserve_convergence = true};
+      // SPIR-V can lower runtime-dependent AssumeInst hints to OpAssumeTrueKHR
+      // when VK_KHR_shader_expect_assume is enabled; keep them for handoff.
+      optimization_options.retain_assume_inst =
+          target_features != nullptr &&
+          target_features->shader_expect_assume;
     if (!raster && target_features != nullptr &&
         target_features->subgroup_basic &&
         target_features->subgroup_arithmetic &&

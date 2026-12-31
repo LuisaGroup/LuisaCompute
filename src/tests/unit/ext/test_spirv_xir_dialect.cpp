@@ -18,6 +18,7 @@
 #include "spirv_codegen/call_graph_validation.h"
 #include "spirv_codegen/control_flow_plan.h"
 #include "spirv_codegen/dialect.h"
+#include "spirv_codegen/raster.h"
 #include "spirv_codegen/entry.h"
 
 
@@ -234,7 +235,10 @@ int main(int argc, char *argv[]) {
 
     "spirv_xir_dialect_matrix_is_complete_and_fails_closed"_test = [] {
         expect_complete_matrix(AllocaOp::SHARED, 0u);
-        expect_complete_matrix(ArithmeticOp::SINCOS_2PI, 3u);
+                  expect_complete_matrix(ArithmeticOp::EXPECT, 3u);
+          expect(lc::spirv::spirv_xir_dialect_support(ArithmeticOp::EXPECT).support ==
+                 lc::spirv::SpirvXIRDialectSupport::SUPPORTED)
+              << "expect lowers to OpExpectKHR or pass-through";
         // Cyclic trig (sin/cos of an angle in turns) is portable: GLSL.std.450
         // has no 2pi instruction, so every target lowers the same
         // `sin/cos(2*pi*x)` sequence and the dialect must classify all three as
@@ -307,7 +311,7 @@ int main(int argc, char *argv[]) {
         expect_complete_matrix(
             RayQueryObjectWriteOp::RAY_QUERY_OBJECT_PROCEED, 0u);
         expect_complete_matrix(DerivedSpecialRegisterTag::WARP_LANE_MASK_LT, 4u);
-        expect_complete_matrix(DerivedInstructionTag::JOIN, 17u, 1u);
+                  expect_complete_matrix(DerivedInstructionTag::JOIN, 17u, 0u);
         // Structured and destructured task groups must both go through
         // coroutine lowering before a shader reaches the native emitter.
         for (auto op : {DerivedInstructionTag::AWAIT, DerivedInstructionTag::ASYNC,
@@ -1798,14 +1802,12 @@ int main(int argc, char *argv[]) {
         expect(validation.succeeded());
     };
 
-    "spirv_xir_assume_is_an_explicit_semantic_no_op"_test = [] {
+    "spirv_xir_assume_is_supported_with_native_emission"_test = [] {
         auto info = lc::spirv::spirv_xir_dialect_support(
             DerivedInstructionTag::ASSUME);
         expect(info.support ==
-               lc::spirv::SpirvXIRDialectSupport::SEMANTIC_NO_OP);
+               lc::spirv::SpirvXIRDialectSupport::SUPPORTED);
         expect(info.accepted());
-        expect(info.reason.find("optimization-only") !=
-               luisa::string_view::npos);
 
         Module module;
         auto kernel = module.create_kernel();
@@ -2679,4 +2681,93 @@ int main(int argc, char *argv[]) {
               << "a larger record must not blow up the module: small="
               << small_words << " words, large=" << large_words << " words";
       };
+      "spirv_xir_expect_requires_matching_bool_or_integer_types"_test = [] {
+          expect(lc::spirv::spirv_xir_dialect_support(
+                     ArithmeticOp::EXPECT)
+                     .accepted());
+          {
+              Module module;
+              auto *kernel = module.create_kernel();
+              auto *value = kernel->create_value_argument(Type::of<uint32_t>());
+              auto *expected = kernel->create_value_argument(Type::of<uint32_t>());
+              auto *body = kernel->create_body_block();
+              XIRBuilder builder;
+              builder.set_insertion_point(body);
+              builder.call(Type::of<uint32_t>(), ArithmeticOp::EXPECT,
+                           {value, expected});
+              builder.return_void();
+              expect_generic_xir_valid(
+                  module, "matching uint expect must be valid generic XIR");
+              auto validation =
+                  lc::spirv::validate_spirv_xir_codegen_dialect(&module);
+              expect(validation.succeeded())
+                  << "native SPIR-V dialect must accept expect";
+          }
+          {
+              Module module;
+              auto *kernel = module.create_kernel();
+              auto *value = kernel->create_value_argument(Type::of<float>());
+              auto *expected = kernel->create_value_argument(Type::of<float>());
+              auto *body = kernel->create_body_block();
+              XIRBuilder builder;
+              builder.set_insertion_point(body);
+              auto *inst = builder.call(Type::of<float>(),
+                                        ArithmeticOp::EXPECT,
+                                        {value, expected});
+              builder.return_void();
+              auto verification = xir_verify_module(&module);
+              expect(!verification.succeeded());
+              bool found = false;
+              for (auto &&error : verification.errors) {
+                  if (error.message.find("expect") !=
+                      luisa::string::npos) {
+                      found = true;
+                  }
+              }
+              expect(found) << "float expect must fail XIR verification";
+              static_cast<void>(inst);
+          }
+          {
+              Module module;
+              auto *kernel = module.create_kernel();
+              auto *value = kernel->create_value_argument(Type::of<uint32_t>());
+              auto *expected = kernel->create_value_argument(Type::of<int32_t>());
+              auto *body = kernel->create_body_block();
+              XIRBuilder builder;
+              builder.set_insertion_point(body);
+              auto *inst = builder.call(Type::of<uint32_t>(),
+                                        ArithmeticOp::EXPECT,
+                                        {value, expected});
+              builder.return_void();
+              auto verification = xir_verify_module(&module);
+              expect(!verification.succeeded());
+              bool found = false;
+              for (auto &&error : verification.errors) {
+                  if (error.message.find("expect") !=
+                      luisa::string::npos) {
+                      found = true;
+                  }
+              }
+              expect(found) << "mismatched expect must fail XIR verification";
+              static_cast<void>(inst);
+          }
+      };
+
+      "spirv_xir_raster_bfloat16_interface_is_rejected_with_vuid_10370"_test = [] {
+          Module module;
+          auto *entry = module.create_raster_stage(
+              Type::of<void>(), RasterStage::VERTEX);
+          entry->create_value_argument(
+              Type::vector(Type::of<bfloat16>(), 2u));
+          lc::raster::StageInfo stage;
+          stage.entry = entry;
+          lc::spirv::SpirvXIRDialectValidationOptions options;
+          options.raster_stage = &stage;
+          auto result =
+              lc::spirv::validate_spirv_xir_codegen_dialect(&module, options);
+          expect(!result.succeeded());
+          expect(has_diagnostic(
+              result, "VUID-StandaloneSpirv-OpTypeFloat-10370"));
+      };
+
 }

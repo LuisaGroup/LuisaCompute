@@ -583,12 +583,19 @@ int main(int argc, char *argv[]) {
         auto canonical = header;
         canonical.pipeline_ver = 13u;
         expect(shader_semantic_header_md5(canonical).to_string(false) ==
-               "66ecf29091d7a7223e47a01a240d31b0"sv)
+               "667c3a98fa1c6297283fb473333a0dce"sv)
             << "the compute semantic header must retain its canonical "
                "little-endian field order";
-        expect(eq(shader_semantic_header_byte_size, 237u));
+        expect(eq(shader_semantic_header_byte_size, 241u));
 
-        auto rejects = [&](luisa::string_view field, auto mutate) {
+                  expect(valid_min_spirv_version(0x00010200u));
+          expect(valid_min_spirv_version(0x00010500u));
+          expect(valid_min_spirv_version(0x00010600u));
+          expect(!valid_min_spirv_version(0x00010100u));
+          expect(!valid_min_spirv_version(0x00010201u));
+          expect(!valid_min_spirv_version(0x00010700u));
+          expect(!valid_min_spirv_version(0x00020200u));
+          auto rejects = [&](luisa::string_view field, auto mutate) {
             auto tampered = header;
             mutate(tampered);
             expect(!valid_shader_semantic_header(tampered))
@@ -634,9 +641,12 @@ int main(int argc, char *argv[]) {
               h.required_spirv_features2 ^=
                   lc::spirv::target_feature_v2::subgroup_quad;
           });
-          rejects("require_full_subgroups", [](auto &h) {
-              h.require_full_subgroups ^= 1u;
-          });
+            rejects("require_full_subgroups", [](auto &h) {
+                h.require_full_subgroups ^= 1u;
+            });
+            rejects("min_spirv_version", [](auto &h) {
+                h.min_spirv_version = 0x00010300u;
+            });
           rejects("semantic_header_md5", [](auto &h) {
               h.semantic_header_md5 = vstd::MD5{};
           });
@@ -652,10 +662,10 @@ int main(int argc, char *argv[]) {
         auto canonical = header;
         canonical.pipeline_ver = 13u;
         expect(raster_semantic_header_md5(canonical).to_string(false) ==
-               "7b860db71b656c75933ae324aa4cd0cd"sv)
+               "d2bbd406a54d5d107fc0484df1a12368"sv)
             << "the raster semantic header must retain its canonical "
                "little-endian field order";
-        expect(eq(raster_semantic_header_byte_size, 192u));
+        expect(eq(raster_semantic_header_byte_size, 196u));
 
         auto rejects = [&](luisa::string_view field, auto mutate) {
             auto tampered = header;
@@ -690,11 +700,14 @@ int main(int argc, char *argv[]) {
               h.required_spirv_features ^=
                   lc::spirv::target_feature::ray_query;
           });
-          rejects("required_spirv_features2", [](auto &h) {
-              h.required_spirv_features2 ^=
-                  lc::spirv::target_feature_v2::subgroup_quad;
-          });
-          rejects("semantic_header_md5", [](auto &h) {
+            rejects("required_spirv_features2", [](auto &h) {
+                h.required_spirv_features2 ^=
+                    lc::spirv::target_feature_v2::subgroup_quad;
+            });
+            rejects("min_spirv_version", [](auto &h) {
+                h.min_spirv_version = 0x00010300u;
+            });
+            rejects("semantic_header_md5", [](auto &h) {
               h.semantic_header_md5 = vstd::MD5{};
           });
       };
@@ -793,7 +806,8 @@ int main(int argc, char *argv[]) {
                .required_spirv_features2 =
                    lc::spirv::target_feature_v2::subgroup_rotate |
                    lc::spirv::target_feature_v2::subgroup_quad_control,
-               .require_full_subgroups = 1u});
+               .require_full_subgroups = 1u,
+               .min_spirv_version = 0x00010300u});
 
         MemoryBinaryIO io;
         static_cast<void>(io.write_shader_bytecode(
@@ -845,6 +859,7 @@ int main(int argc, char *argv[]) {
                 decoded.artifact.header.required_spirv_features2,
                 lc::spirv::target_feature_v2::subgroup_rotate |
                 lc::spirv::target_feature_v2::subgroup_quad_control));
+            expect(eq(decoded.artifact.header.min_spirv_version, 0x00010300u));
         };
 
       "vk_compute_shader_artifact_rejects_unknown_mask2_and_noncanonical_full_subgroups"_test = [] {

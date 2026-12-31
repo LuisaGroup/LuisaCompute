@@ -88,10 +88,13 @@ struct ConstantUBOElementLayout {
         case Type::Tag::INT4:
         case Type::Tag::FP4_E2M1:
             return features.uniform_storage_buffer_8bit_access;
-        case Type::Tag::INT16:
-        case Type::Tag::UINT16:
-        case Type::Tag::FLOAT16:
-            return features.uniform_storage_buffer_16bit_access;
+          case Type::Tag::INT16:
+          case Type::Tag::UINT16:
+          case Type::Tag::FLOAT16:
+              return features.uniform_storage_buffer_16bit_access;
+          case Type::Tag::BFLOAT16:
+              return features.shader_bfloat16 ||
+                     features.uniform_storage_buffer_16bit_access;
         default: return true;
     }
 }

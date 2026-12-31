@@ -837,14 +837,28 @@ LUISA_AST_API void check_builtin_call_valid(CallOp op, const Type *return_type, 
             }
             break;
         }
-        case CallOp::SYNCHRONIZE_SUBGROUP: {
-            if (!(return_type == Type::of<void>() && args.empty())) [[unlikely]] {
-                LUISA_ERROR("SYNCHRONIZE_SUBGROUP expects no arguments and returns void.");
-            }
-            break;
-        }
-        default: break;
-    }
-}
+          case CallOp::SYNCHRONIZE_SUBGROUP: {
+              if (!(return_type == Type::of<void>() && args.empty())) [[unlikely]] {
+                  LUISA_ERROR("SYNCHRONIZE_SUBGROUP expects no arguments and returns void.");
+              }
+              break;
+          }
+          case CallOp::EXPECT: {
+              auto valid = args.size() == 2u && return_type != nullptr &&
+                           args[0]->type() == return_type &&
+                           args[1]->type() == return_type &&
+                           (return_type->is_bool_or_bool_vector() ||
+                            return_type->is_int_or_int_vector() ||
+                            return_type->is_uint_or_uint_vector());
+              if (!valid) [[unlikely]] {
+                  LUISA_ERROR(
+                      "EXPECT expects (value, expected) with identical scalar or "
+                      "vector bool/integer types and returns the value type.");
+              }
+              break;
+          }
+          default: break;
+      }
+  }
 
 }// namespace luisa::compute

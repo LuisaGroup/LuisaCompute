@@ -108,10 +108,41 @@ template<typename Dest, typename Src>
  *
  * @see unreachable() for marking unreachable code
  */
-inline void assume(Expr<bool> pred) noexcept {
-    detail::FunctionBuilder::current()->call(
-        CallOp::ASSUME, {pred.expression()});
-}
+  inline void assume(Expr<bool> pred) noexcept {
+      detail::FunctionBuilder::current()->call(
+          CallOp::ASSUME, {pred.expression()});
+  }
+
+  /**
+   * @brief Provide a probability hint to the compiler.
+   * @param value The value expression.
+   * @param expected The most likely value of @p value.
+   *
+   * Always returns @p value verbatim (never substitutes @p expected). Only
+   * scalar or vector boolean/integer values are accepted, matching the SPIR-V
+   * OpExpectKHR contract.
+   */
+  template<typename T, typename E>
+      requires is_dsl_v<T> && is_same_expr_v<T, E> &&
+               (is_boolean_or_vector_expr_v<T> ||
+                is_integral_or_vector_expr_v<T>)
+  [[nodiscard]] inline auto expect(T &&value, E &&expected) noexcept {
+      using V = expr_value_t<T>;
+      return def<V>(detail::FunctionBuilder::current()->call(
+          Type::of<V>(), CallOp::EXPECT,
+          {detail::extract_expression(std::forward<T>(value)),
+           detail::extract_expression(std::forward<E>(expected))}));
+  }
+
+  /// Hint that @p cond is likely to be true.
+  [[nodiscard]] inline auto likely(Expr<bool> cond) noexcept {
+      return expect(cond, true);
+  }
+
+  /// Hint that @p cond is likely to be false.
+  [[nodiscard]] inline auto unlikely(Expr<bool> cond) noexcept {
+      return expect(cond, false);
+  }
 
 /**
  * @brief Mark code as unreachable.
@@ -3222,10 +3253,29 @@ inline void reorder_shader_execution() noexcept {
 
 #undef LUISA_EXPR
 
-}// namespace dsl
+  }// namespace dsl
 
-template<typename T>
-void Local<T>::requires_grad() const noexcept {
+  namespace dsl_detail {
+  // $if_assume / $elif_assume condition helper: wraps the condition in
+  // expect(cond, expected) so branch layout is guided without the UB contract
+  // of OpAssumeTrueKHR (which would let the optimizer delete $elif_assume and
+  // $else). Defaults to expecting true when no second argument is given.
+  template<typename C>
+  [[nodiscard]] inline auto assume_branch_cond(C &&cond) noexcept {
+      auto value = dsl::def<bool>(std::forward<C>(cond));
+      return dsl::expect(value, true);
+  }
+
+  template<typename C, typename E>
+  [[nodiscard]] inline auto assume_branch_cond(C &&cond, E &&expected) noexcept {
+      auto value = dsl::def<bool>(std::forward<C>(cond));
+      auto expected_value = dsl::def<bool>(std::forward<E>(expected));
+      return dsl::expect(value, expected_value);
+  }
+  }// namespace dsl_detail
+
+  template<typename T>
+  void Local<T>::requires_grad() const noexcept {
     dsl::requires_grad(*this);
 }
 

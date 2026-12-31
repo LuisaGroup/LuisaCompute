@@ -6,7 +6,9 @@
 #include "dump.h"
 #include "spirv_opt_ext_rewrite.h"
 
+#include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <utility>
@@ -690,31 +692,38 @@ constexpr auto capability_owned_target_features =
     // opcodes, and the trim allowlist excludes them as well.
     target_feature::cooperative_matrix;
 
-constexpr auto capability_owned_target_features2 =
-    target_feature_v2::subgroup_shuffle_relative |
-    target_feature_v2::subgroup_clustered |
-    target_feature_v2::subgroup_quad |
-    target_feature_v2::subgroup_rotate |
-    target_feature_v2::subgroup_quad_control |
-    target_feature_v2::subgroup_partitioned_ext;
+  constexpr auto capability_owned_target_features2 =
+      target_feature_v2::subgroup_shuffle_relative |
+      target_feature_v2::subgroup_clustered |
+      target_feature_v2::subgroup_quad |
+      target_feature_v2::subgroup_rotate |
+      target_feature_v2::subgroup_quad_control |
+      target_feature_v2::subgroup_partitioned_ext |
+      // OpCapability FMAKHR is shared by f16/f32/f64; the per-width v2 bits are
+      // owned by the actual OpFmaKHR result types observed in the final binary.
+      target_feature_v2::shader_fma_float16 |
+      target_feature_v2::shader_fma_float64 |
+      target_feature_v2::shader_bfloat16_dot_product;
 
-[[nodiscard]] constexpr SpirvTargetFeatureMask2
-target_feature2_from_capability(spv::Capability capability) noexcept {
-    switch (capability) {
-        case spv::Capability::GroupNonUniformShuffleRelative:
-            return target_feature_v2::subgroup_shuffle_relative;
-        case spv::Capability::GroupNonUniformClustered:
-            return target_feature_v2::subgroup_clustered;
-        case spv::Capability::GroupNonUniformQuad:
-            return target_feature_v2::subgroup_quad;
-        case spv::Capability::GroupNonUniformRotateKHR:
-            return target_feature_v2::subgroup_rotate;
-        case spv::Capability::QuadControlKHR:
-            return target_feature_v2::subgroup_quad_control;
-        default:
-            return 0u;
-    }
-}
+  [[nodiscard]] constexpr SpirvTargetFeatureMask2
+  target_feature2_from_capability(spv::Capability capability) noexcept {
+      switch (capability) {
+          case spv::Capability::GroupNonUniformShuffleRelative:
+              return target_feature_v2::subgroup_shuffle_relative;
+          case spv::Capability::GroupNonUniformClustered:
+              return target_feature_v2::subgroup_clustered;
+          case spv::Capability::GroupNonUniformQuad:
+              return target_feature_v2::subgroup_quad;
+          case spv::Capability::GroupNonUniformRotateKHR:
+              return target_feature_v2::subgroup_rotate;
+          case spv::Capability::QuadControlKHR:
+              return target_feature_v2::subgroup_quad_control;
+          case spv::Capability::BFloat16DotProductKHR:
+              return target_feature_v2::shader_bfloat16_dot_product;
+          default:
+              return 0u;
+      }
+  }
 
 [[nodiscard]] constexpr SpirvTargetFeatureMask
 target_feature_from_capability(spv::Capability capability) noexcept {
@@ -810,8 +819,13 @@ target_feature_from_capability(spv::Capability capability) noexcept {
             return target_feature::shader_constant_data;
         case spv::Capability::AbortKHR:
             return target_feature::shader_abort;
-        case spv::Capability::FMAKHR:
-            return target_feature::shader_fma_float32;
+          case spv::Capability::FMAKHR:
+              // OpCapability FMAKHR is shared by f16/f32/f64. The exact width
+              // requirement is recovered from the result types of the OpFmaKHR
+              // instructions present in the binary (see
+              // reconcile_spirv_target_features{,2}); the capability alone must
+              // never claim shaderFmaFloat32.
+              return 0u;
         case spv::Capability::DotProductFloat16AccFloat32VALVE:
             return target_feature::shader_mixed_float_dot_product_float16_acc_float32;
         case spv::Capability::SplitBarrierEXT:
@@ -844,9 +858,10 @@ target_feature_from_capability(spv::Capability capability) noexcept {
             // device that negotiated neither.
             return target_feature::cooperative_matrix;
         case spv::Capability::ExpectAssumeKHR:
-            // SPV_KHR_expect_assume owns OpExpectKHR/OpAssumeTrueKHR. Only the
-            // backend-owned dispatch-bounds predicate emits OpExpectKHR, so a
-            // declared capability is an exact requirement.
+ // SPV_KHR_expect_assume owns OpExpectKHR/OpAssumeTrueKHR. Both the
+ // backend-owned dispatch-bounds predicate and user-level expect/assume
+ // lowerings declare the capability, so a declared capability is an exact
+ // requirement.
             return target_feature::shader_expect_assume;
         default: return 0u;
     }
@@ -854,14 +869,59 @@ target_feature_from_capability(spv::Capability capability) noexcept {
 
 }// namespace
 
-SpirvValidationReport validate_spirv(
-    const uint32_t *words, size_t word_count) {
-    SpirvValidationReport report;
-    if (words == nullptr || word_count == 0u) {
-        report.diagnostics = "SPIR-V module is empty.\n";
-        return report;
-    }
-    spvtools::SpirvTools tools{SPV_ENV_VULKAN_1_2};
+  uint32_t spirv_min_version_for_module(
+      const uint32_t *words, size_t word_count) noexcept {
+      constexpr auto header_word_count = 5u;
+      if (words == nullptr || word_count < header_word_count) {
+          return spirv_version_1_2;
+      }
+      auto required = std::max(words[1], spirv_version_1_2);
+      for (size_t offset = header_word_count; offset < word_count;) {
+          auto instruction = words[offset];
+          auto instruction_word_count =
+              static_cast<size_t>(instruction >> 16u);
+          auto opcode = static_cast<spv::Op>(instruction & 0xffffu);
+          if (instruction_word_count == 0u ||
+              instruction_word_count > word_count - offset) {
+              break;
+          }
+          if (opcode == spv::Op::OpExtension &&
+              instruction_word_count > 1u) {
+              auto max_bytes =
+                  (instruction_word_count - 1u) * sizeof(uint32_t);
+              auto raw = reinterpret_cast<const char *>(words + offset + 1u);
+              auto len = strnlen(raw, max_bytes);
+              luisa::string_view extension{raw, len};
+              if (extension == "SPV_NV_cooperative_matrix2" ||
+                  extension == "SPV_NV_tensor_addressing" ||
+                  extension == "SPV_NV_cooperative_matrix_decode_vector") {
+                  return std::max(required, spirv_version_1_6);
+              }
+                if (extension == "SPV_QCOM_cooperative_matrix_conversion" ||
+                    extension == "SPV_EXT_cooperative_matrix_maintenance1") {
+                    required = std::max(required, spirv_version_1_3);
+                }
+          }
+          offset += instruction_word_count;
+      }
+      return required;
+  }
+
+  spv_target_env spv_target_env_for_spirv_min_version(
+      uint32_t min_spirv_version) noexcept {
+      return min_spirv_version >= spirv_version_1_6 ?
+                 SPV_ENV_VULKAN_1_3 :
+                 SPV_ENV_VULKAN_1_2;
+  }
+
+  SpirvValidationReport validate_spirv(
+      const uint32_t *words, size_t word_count, spv_target_env env) {
+      SpirvValidationReport report;
+      if (words == nullptr || word_count == 0u) {
+          report.diagnostics = "SPIR-V module is empty.\n";
+          return report;
+      }
+      spvtools::SpirvTools tools{env};
     tools.SetMessageConsumer(
         [&report](spv_message_level_t level, const char *source,
                   const spv_position_t &position, const char *message) {
@@ -876,16 +936,17 @@ SpirvValidationReport validate_spirv(
     return report;
 }
 
-SpirvTransformCommitReport validate_and_commit_spirv_transform(
-    std::vector<uint32_t> &artifact,
-    std::vector<uint32_t> candidate,
-    std::vector<uint32_t> *rejected_candidate) {
-    SpirvTransformCommitReport report{
-        .input_word_count = artifact.size(),
-        .candidate_word_count = candidate.size(),
-        .output_word_count = artifact.size()};
-    auto validation = validate_spirv(
-        candidate.data(), candidate.size());
+  SpirvTransformCommitReport validate_and_commit_spirv_transform(
+      std::vector<uint32_t> &artifact,
+      std::vector<uint32_t> candidate,
+      std::vector<uint32_t> *rejected_candidate,
+      spv_target_env env) {
+      SpirvTransformCommitReport report{
+          .input_word_count = artifact.size(),
+          .candidate_word_count = candidate.size(),
+          .output_word_count = artifact.size()};
+      auto validation = validate_spirv(
+          candidate.data(), candidate.size(), env);
     report.output_validated = validation.valid;
     report.diagnostics = std::move(validation.diagnostics);
     if (!validation.valid) {
@@ -1083,36 +1144,31 @@ SpirvOptimizerReport optimize_spirv(
     // is kept in `optimized` so the transactional commit below validates the
     // exact bytes that would replace the artifact. Intermediate iterations are
     // not validated, matching DXC.
-    auto original = words;
-    // `"SPV_KHR_fma"` and `"SPV_KHR_expect_assume"` are still omitted from the
-    // extension allowlists of AggressiveDCEPass, LocalAccessChainConvertPass,
-    // LocalSingleBlockLoadStoreElimPass, and LocalSingleStoreElimPass, so their
-    // demote/promote workarounds remain required. Temporarily lower them across
-    // spirv-opt (and post-convergence FMA contraction) so all passes run cleanly,
-    // then restore them before commit validation.
-    //
-    // `"SPV_EXT_replicated_composites"` is allowed by all four passes since
-    // SPIRV-Tools 893d515f, but its optimization passes (InsertExtractElimPass,
-    // folding rules, VectorDCE, ...) still do not optimize
-    // `OpCompositeConstructReplicateEXT`. Demote/re-promote it around spirv-opt
-    // purely as an optimization normalization so composite/vector passes can
-    // fold and eliminate the ordinary composite form.
-    const bool demoted_fma_khr =
-        luisa::compute::detail::demote_op_fma_khr_for_spirv_opt(words);
-    const bool demoted_replicated_composites =
-        luisa::compute::detail::demote_replicated_composites_for_spirv_opt(words);
-    std::vector<luisa::compute::detail::DemotedExpectAssumeGuard>
-        demoted_expect_assume_guards;
-    const bool demoted_expect_assume =
-        luisa::compute::detail::demote_expect_assume_for_spirv_opt(
-            words, demoted_expect_assume_guards);
+      auto original = words;
+      // Vendored SPIRV-Tools commits 385a4fc2 and 3090d3f1 allowlist
+      // SPV_KHR_expect_assume, SPV_KHR_fma, SPV_KHR_bfloat16,
+      // SPV_NV_cooperative_matrix2, SPV_NV_tensor_addressing,
+      // SPV_QCOM_cooperative_matrix_conversion and
+      // SPV_EXT_cooperative_matrix_maintenance1 in the four core passes that
+      // used to reject unknown SPIR-V extensions, so the demote/promote
+      // workarounds are no longer required on the native XIR-to-SPIR-V path.
+      // The helper implementations stay compiled for legacy callers (OD-4).
+      //
+      // `"SPV_EXT_replicated_composites"` is allowed by all four passes since
+      // SPIRV-Tools 893d515f, but its optimization passes (InsertExtractElimPass,
+      // folding rules, VectorDCE, ...) still do not optimize
+      // `OpCompositeConstructReplicateEXT`. Demote/re-promote it around spirv-opt
+      // purely as an optimization normalization so composite/vector passes can
+      // fold and eliminate the ordinary composite form.
+      const bool demoted_replicated_composites =
+          luisa::compute::detail::demote_replicated_composites_for_spirv_opt(words);
     const auto profile =
         luisa::compute::detail::env_flag("LUISA_VULKAN_PROFILE_COMPILATION");
     luisa::Clock optimizer_clock;
     std::vector<uint32_t> optimized;
     for (report.iterations = 1u;
          report.iterations <= report.max_iterations; ++report.iterations) {
-        spvtools::Optimizer optimizer{SPV_ENV_VULKAN_1_2};
+                  spvtools::Optimizer optimizer{options.target_env};
         optimizer.SetMessageConsumer(append_diagnostic);
         SpirvOptimizerReport subsequent_registration;
         auto &registration_report = report.iterations == 1u ?
@@ -1156,16 +1212,12 @@ SpirvOptimizerReport optimize_spirv(
         words.swap(optimized);
         optimized.clear();
     }
-    if (demoted_fma_khr) {
-        static_cast<void>(
-            luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(optimized));
-    }
-    if (profile) {
-        LUISA_INFO(
-            "Vulkan native SPIR-V optimizer fixed point: {} iteration(s), "
-            "converged={}, {} words",
-            report.iterations, report.converged, optimized.size());
-    }
+      if (profile) {
+          LUISA_INFO(
+              "Vulkan native SPIR-V optimizer fixed point: {} iteration(s), "
+              "converged={}, {} words",
+              report.iterations, report.converged, optimized.size());
+      }
 
     // ---- Post-convergence FMA contraction (DXC parity) ----
     // DXC runs a second optimizer after the ordinary pipeline converged, with
@@ -1187,7 +1239,7 @@ SpirvOptimizerReport optimize_spirv(
         // anything: a successful run that contracts nothing is a no-op and must
         // stay distinguishable from one that applies contraction.
         auto pre_contraction = optimized;
-        spvtools::Optimizer post_optimizer{SPV_ENV_VULKAN_1_2};
+                  spvtools::Optimizer post_optimizer{options.target_env};
         post_optimizer.SetMessageConsumer(append_diagnostic);
         register_post_convergence_fma_passes(
             post_optimizer, options.use_khr_fma);
@@ -1228,25 +1280,21 @@ SpirvOptimizerReport optimize_spirv(
         }
     }
 
-    if (demoted_replicated_composites) {
-        static_cast<void>(
-            luisa::compute::detail::promote_replicated_composites_after_spirv_opt(
-                optimized));
-    }
-    if (demoted_expect_assume) {
-        static_cast<void>(
-            luisa::compute::detail::promote_expect_assume_after_spirv_opt(
-                optimized, demoted_expect_assume_guards));
-    }
+      if (demoted_replicated_composites) {
+          static_cast<void>(
+              luisa::compute::detail::promote_replicated_composites_after_spirv_opt(
+                  optimized));
+      }
 
-    optimizer_clock.tic();
+      optimizer_clock.tic();
     // The transaction consumes the candidate, so it hands the rejected bytes back
     // when an on-error dump is enabled: no copy on the success path, and the dump
     // still describes exactly the module the validator refused.
     std::vector<uint32_t> rejected_candidate;
-    auto commit = validate_and_commit_spirv_transform(
-        words, std::move(optimized),
-        dumping_enabled ? &rejected_candidate : nullptr);
+      auto commit = validate_and_commit_spirv_transform(
+          words, std::move(optimized),
+          dumping_enabled ? &rejected_candidate : nullptr,
+          options.target_env);
     if (profile) {
         LUISA_INFO(
             "Vulkan native SPIR-V optimizer commit validation: {:.3f} ms",
@@ -1263,7 +1311,7 @@ SpirvOptimizerReport optimize_spirv(
         words = std::move(original);
         report.output_word_count = words.size();
         report.diagnostics.append(
-            "SPIR-V optimizer output failed Vulkan 1.2 validation; "
+            "SPIR-V optimizer output failed target-environment validation; "
             "retaining the input binary.\n");
         report.diagnostics.append(commit.diagnostics);
         return report;
@@ -1293,24 +1341,64 @@ SpirvTargetFeatureMask reconcile_spirv_target_features(
     constexpr auto header_word_count = 5u;
     LUISA_ASSERT(words != nullptr && word_count >= header_word_count,
                  "Validated SPIR-V module has no complete header.");
-    SpirvTargetFeatureMask declared_capability_features{};
-    // Types precede their uses in validated modules. Follow storage images
-    // through descriptor arrays and pointers even when the store was elided.
-    luisa::unordered_set<uint32_t> read_only, storage_images;
-    luisa::unordered_map<uint32_t, luisa::unordered_set<uint32_t>> readonly_members;
-    SpirvRasterFeatureMask stores{};
-    if (raster_requirements) { *raster_requirements &= ~raster_feature::kCapabilityMask; }
-    for (size_t offset = header_word_count; offset < word_count;) {
-        auto instruction = words[offset];
-        auto instruction_word_count =
-            static_cast<size_t>(instruction >> 16u);
-        auto opcode = static_cast<spv::Op>(instruction & 0xffffu);
-        LUISA_ASSERT(
-            instruction_word_count != 0u &&
-                instruction_word_count <= word_count - offset,
-            "Validated SPIR-V module contains a malformed instruction at word {}.",
-            offset);
-        if (opcode == spv::Op::OpCapability) {
+      SpirvTargetFeatureMask declared_capability_features{};
+      // Types precede their uses in validated modules. Follow storage images
+      // through descriptor arrays and pointers even when the store was elided.
+      luisa::unordered_set<uint32_t> read_only, storage_images;
+      luisa::unordered_map<uint32_t, luisa::unordered_set<uint32_t>> readonly_members;
+      // OpTypeFloat id -> width for plain IEEE floats, and OpTypeVector id ->
+      // element type id, so OpFmaKHR result types can be resolved per width.
+      luisa::unordered_map<uint32_t, uint32_t> scalar_float_widths;
+      luisa::unordered_set<uint32_t> encoded_float_types;
+      luisa::unordered_map<uint32_t, uint32_t> vector_element_types;
+      SpirvRasterFeatureMask stores{};
+      if (raster_requirements) { *raster_requirements &= ~raster_feature::kCapabilityMask; }
+      for (size_t offset = header_word_count; offset < word_count;) {
+          auto instruction = words[offset];
+          auto instruction_word_count =
+              static_cast<size_t>(instruction >> 16u);
+          auto opcode = static_cast<spv::Op>(instruction & 0xffffu);
+          LUISA_ASSERT(
+              instruction_word_count != 0u &&
+                  instruction_word_count <= word_count - offset,
+              "Validated SPIR-V module contains a malformed instruction at word {}.",
+              offset);
+          if (opcode == spv::Op::OpTypeFloat) {
+              LUISA_ASSERT(instruction_word_count == 3u ||
+                               instruction_word_count == 4u,
+                           "Malformed OpTypeFloat at SPIR-V word {}.", offset);
+              if (instruction_word_count == 3u) {
+                  scalar_float_widths.emplace(words[offset + 1u], words[offset + 2u]);
+              } else {
+                  // BFloat16KHR (encoding 0) and the FP8 encodings are not plain
+                  // IEEE binary16/32/64 values and may never be OpFmaKHR results.
+                  encoded_float_types.emplace(words[offset + 1u]);
+              }
+          } else if (opcode == spv::Op::OpTypeVector) {
+              LUISA_ASSERT(instruction_word_count == 4u,
+                           "Malformed OpTypeVector at SPIR-V word {}.", offset);
+              vector_element_types.emplace(words[offset + 1u], words[offset + 2u]);
+          } else if (opcode == spv::Op::OpFmaKHR) {
+              LUISA_ASSERT(instruction_word_count == 6u,
+                           "Malformed OpFmaKHR at SPIR-V word {}.", offset);
+              auto result_type = words[offset + 1u];
+              auto scalar_type = result_type;
+              if (auto iter = vector_element_types.find(result_type);
+                  iter != vector_element_types.end()) {
+                  scalar_type = iter->second;
+              }
+              LUISA_ASSERT(!encoded_float_types.contains(scalar_type),
+                           "OpFmaKHR must not be used on BFloat16KHR or encoded "
+                           "floating-point types (word {}).", offset);
+              auto width = scalar_float_widths.find(scalar_type);
+              LUISA_ASSERT(width != scalar_float_widths.end(),
+                           "OpFmaKHR result type is not a plain floating-point "
+                           "scalar or vector (word {}).", offset);
+              if (width->second == 32u) {
+                  declared_capability_features |= target_feature::shader_fma_float32;
+              }
+          }
+          if (opcode == spv::Op::OpCapability) {
             LUISA_ASSERT(
                 instruction_word_count == 2u,
                 "Malformed OpCapability at SPIR-V word {}.", offset);
@@ -1390,18 +1478,55 @@ SpirvTargetFeatureMask2 reconcile_spirv_target_features2(
     constexpr auto header_word_count = 5u;
     LUISA_ASSERT(words != nullptr && word_count >= header_word_count,
                  "Validated SPIR-V module has no complete header.");
-    SpirvTargetFeatureMask2 declared_features2{};
-    for (size_t offset = header_word_count; offset < word_count;) {
-        auto instruction = words[offset];
-        auto instruction_word_count =
-            static_cast<size_t>(instruction >> 16u);
-        auto opcode = static_cast<spv::Op>(instruction & 0xffffu);
-        LUISA_ASSERT(
-            instruction_word_count != 0u &&
-                instruction_word_count <= word_count - offset,
-            "Validated SPIR-V module contains a malformed instruction at word {}.",
-            offset);
-        if (opcode == spv::Op::OpCapability) {
+      SpirvTargetFeatureMask2 declared_features2{};
+      luisa::unordered_map<uint32_t, uint32_t> scalar_float_widths;
+      luisa::unordered_set<uint32_t> encoded_float_types;
+      luisa::unordered_map<uint32_t, uint32_t> vector_element_types;
+      for (size_t offset = header_word_count; offset < word_count;) {
+          auto instruction = words[offset];
+          auto instruction_word_count =
+              static_cast<size_t>(instruction >> 16u);
+          auto opcode = static_cast<spv::Op>(instruction & 0xffffu);
+          LUISA_ASSERT(
+              instruction_word_count != 0u &&
+                  instruction_word_count <= word_count - offset,
+              "Validated SPIR-V module contains a malformed instruction at word {}.",
+              offset);
+          if (opcode == spv::Op::OpTypeFloat) {
+              LUISA_ASSERT(instruction_word_count == 3u ||
+                               instruction_word_count == 4u,
+                           "Malformed OpTypeFloat at SPIR-V word {}.", offset);
+              if (instruction_word_count == 3u) {
+                  scalar_float_widths.emplace(words[offset + 1u], words[offset + 2u]);
+              } else {
+                  encoded_float_types.emplace(words[offset + 1u]);
+              }
+          } else if (opcode == spv::Op::OpTypeVector) {
+              LUISA_ASSERT(instruction_word_count == 4u,
+                           "Malformed OpTypeVector at SPIR-V word {}.", offset);
+              vector_element_types.emplace(words[offset + 1u], words[offset + 2u]);
+          } else if (opcode == spv::Op::OpFmaKHR) {
+              LUISA_ASSERT(instruction_word_count == 6u,
+                           "Malformed OpFmaKHR at SPIR-V word {}.", offset);
+              auto result_type = words[offset + 1u];
+              auto scalar_type = result_type;
+              if (auto iter = vector_element_types.find(result_type);
+                  iter != vector_element_types.end()) {
+                  scalar_type = iter->second;
+              }
+              LUISA_ASSERT(!encoded_float_types.contains(scalar_type),
+                           "OpFmaKHR must not be used on BFloat16KHR or encoded "
+                           "floating-point types (word {}).", offset);
+              auto width = scalar_float_widths.find(scalar_type);
+              LUISA_ASSERT(width != scalar_float_widths.end(),
+                           "OpFmaKHR result type is not a plain floating-point "
+                           "scalar or vector (word {}).", offset);
+              if (width->second == 16u) {
+                  declared_features2 |= target_feature_v2::shader_fma_float16;
+              } else if (width->second == 64u) {
+                  declared_features2 |= target_feature_v2::shader_fma_float64;
+              }
+          } else if (opcode == spv::Op::OpCapability) {
             LUISA_ASSERT(
                 instruction_word_count == 2u,
                 "Malformed OpCapability at SPIR-V word {}.", offset);

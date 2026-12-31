@@ -569,6 +569,16 @@ inline void suspend_impl(uint32_t token, const char *name,
 #define $elif(...) \
     *([&] { return __VA_ARGS__; }) % [&]() noexcept -> void
 
+#define $assume(...) ::luisa::compute::dsl::assume(__VA_ARGS__)
+#define $if_assume(...) \
+    ::luisa::compute::detail::IfStmtBuilder::create_with_comment( \
+        ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__), \
+        ::luisa::compute::dsl_detail::assume_branch_cond(__VA_ARGS__)) % \
+        [&]() noexcept -> void
+#define $elif_assume(...) \
+    *([&] { return ::luisa::compute::dsl_detail::assume_branch_cond(__VA_ARGS__); }) % \
+        [&]() noexcept -> void
+
 #define $loop                                                                       \
     ::luisa::compute::detail::LoopStmtBuilder::create_with_comment(                 \
         ::luisa::compute::dsl_detail::format_source_location(__FILE__, __LINE__)) % \

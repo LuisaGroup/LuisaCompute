@@ -171,8 +171,11 @@ struct OptimizationPipelineOptions {
     // elimination. `assume_simplify` decomposes conjunctions before the SSA
     // core and strips consumed ephemeral assumes before backend handoff on
     // targets without a downstream LLVM optimizer.
-    bool enable_assume_simplify{true};
-    bool enable_constraint_elimination{true};
+      bool enable_assume_simplify{true};
+      // Keep runtime-dependent AssumeInst hints at backend handoff for targets
+      // that lower them to a native assume instruction (SPIR-V / LLVM).
+      bool retain_assume_inst{false};
+      bool enable_constraint_elimination{true};
 };
 
 [[nodiscard]] LUISA_XIR_API PassPipeline

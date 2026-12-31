@@ -392,30 +392,37 @@ static void fold_false_assumes(
     }
 }
 
-static void strip_all_assumes(
-    FunctionDefinition *def, AssumeSimplifyInfo &info,
-    EphemeralCleanup &cleanup) noexcept {
-    if (def == nullptr) { return; }
-    for (auto *block : def->basic_blocks()) {
-        if (block == nullptr) { continue; }
-        luisa::vector<AssumeInst *> assumes;
-        for (auto *inst : block->instructions()) {
-            if (inst->isa<AssumeInst>()) {
-                assumes.emplace_back(static_cast<AssumeInst *>(inst));
-            }
-        }
-        for (auto *assume : assumes) {
-            if (assume == nullptr || !assume->is_linked()) { continue; }
-            auto *condition = assume->condition();
-            if (condition != nullptr && condition->isa<Instruction>()) {
-                cleanup.enqueue(static_cast<Instruction *>(condition));
-            }
-            assume->remove_self();
-            ++info.stripped_assume_count;
-        }
-    }
-    cleanup.run();
-}
+  static void strip_all_assumes(
+      FunctionDefinition *def, AssumeSimplifyInfo &info,
+      EphemeralCleanup &cleanup, bool retain_unconsumed_assumes) noexcept {
+      if (def == nullptr) { return; }
+      for (auto *block : def->basic_blocks()) {
+          if (block == nullptr) { continue; }
+          luisa::vector<AssumeInst *> assumes;
+          for (auto *inst : block->instructions()) {
+              if (inst->isa<AssumeInst>()) {
+                  assumes.emplace_back(static_cast<AssumeInst *>(inst));
+              }
+          }
+          for (auto *assume : assumes) {
+              if (assume == nullptr || !assume->is_linked()) { continue; }
+              auto *condition = assume->condition();
+              // Runtime-dependent hints are retained for backends that lower
+              // AssumeInst to a native assume/OpAssumeTrueKHR instruction.
+                if (retain_unconsumed_assumes && condition != nullptr &&
+                    !condition->isa<Constant>() &&
+                    !condition->isa<Undefined>()) {
+                    continue;
+                }
+              if (condition != nullptr && condition->isa<Instruction>()) {
+                  cleanup.enqueue(static_cast<Instruction *>(condition));
+              }
+              assume->remove_self();
+              ++info.stripped_assume_count;
+          }
+      }
+      cleanup.run();
+  }
 
 } // namespace assume_simplify_detail
 
@@ -443,9 +450,10 @@ static AssumeSimplifyInfo assume_simplify_pass_on_function(
         assume_simplify_detail::fold_false_assumes(def, info);
         cleanup.run();
     }
-    if (options.strip_assumes && !has_coro) {
-        assume_simplify_detail::strip_all_assumes(def, info, cleanup);
-    }
+      if (options.strip_assumes && !has_coro) {
+          assume_simplify_detail::strip_all_assumes(
+              def, info, cleanup, options.retain_unconsumed_assumes);
+      }
     info.removed_ephemeral_inst_count += cleanup.removed_count;
     return info;
 }

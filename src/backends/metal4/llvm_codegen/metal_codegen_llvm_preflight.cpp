@@ -317,10 +317,11 @@ namespace detail {
         case xir::ArithmeticOp::ERFC: [[fallthrough]];
         case xir::ArithmeticOp::EXPM1: [[fallthrough]];
         case xir::ArithmeticOp::LDEXP: [[fallthrough]];
-        case xir::ArithmeticOp::SIN_2PI: [[fallthrough]];
-        case xir::ArithmeticOp::COS_2PI: [[fallthrough]];
-        case xir::ArithmeticOp::SINCOS_2PI: [[fallthrough]];
-        case xir::ArithmeticOp::EXTRACT: return true;
+          case xir::ArithmeticOp::SIN_2PI: [[fallthrough]];
+          case xir::ArithmeticOp::COS_2PI: [[fallthrough]];
+          case xir::ArithmeticOp::SINCOS_2PI: [[fallthrough]];
+          case xir::ArithmeticOp::EXPECT: [[fallthrough]];
+          case xir::ArithmeticOp::EXTRACT: return true;
         default: return false;
     }
 }

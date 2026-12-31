@@ -1248,6 +1248,16 @@ namespace detail {
 [[nodiscard]] static Constant *try_fold_arithmetic(Module *module, const ArithmeticInst *inst) noexcept {
     auto type = inst->type();
     if (type == nullptr) { return nullptr; }
+    // EXPECT may fold as soon as its value operand is constant; the expected
+    // operand is only metadata and is never the result.
+    if (inst->op() == ArithmeticOp::EXPECT) {
+        if (inst->operand_count() == 2u && inst->operand(0u)->isa<Constant>() &&
+            inst->operand(0u)->type() == type) {
+                          return const_cast<Constant *>(
+                  static_cast<const Constant *>(inst->operand(0u)));
+        }
+        return nullptr;
+    }
 
     if (is_target_dependent_float_operation(inst->op())) {
         return nullptr;
@@ -1355,9 +1365,19 @@ static void const_fold_pass_on_function(Function *function, ConstFoldInfo &info)
             // Constants are module-uniqued and therefore cannot own
             // instruction-local metadata for one folded use.
             if (!ari->metadata_list().empty()) { return; }
-            if (ari->type() != nullptr) {
-                // Check all operands are constants
-                bool all_const = true;
+              if (ari->type() != nullptr) {
+                  // EXPECT may fold as soon as operand(0) (the value) is a
+                  // constant; every other arithmetic op requires all operands
+                  // to be constants.
+                  if (ari->op() == ArithmeticOp::EXPECT) {
+                      if (ari->operand_count() == 2u &&
+                          ari->operand(0u)->isa<Constant>()) {
+                          to_fold.push_back(ari);
+                      }
+                      return;
+                  }
+                  // Check all operands are constants
+                  bool all_const = true;
                 for (size_t i = 0; i < ari->operand_count(); ++i) {
                     if (!ari->operand(i)->isa<Constant>()) {
                         all_const = false;

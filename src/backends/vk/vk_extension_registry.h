@@ -112,6 +112,11 @@ enum class OptionalExtension : uint32_t {
       // so the descriptor table below must keep the same order.
       SHADER_SUBGROUP_UNIFORM_CONTROL_FLOW,
       SHADER_MAXIMAL_RECONVERGENCE,
+      // ---- appended (plan phase 3) ------------------------------------------
+      // VK_KHR_shader_bfloat16: shaderBFloat16Type / shaderBFloat16DotProduct /
+      // shaderBFloat16CooperativeMatrix. Appended so every existing enumerator
+      // keeps its numeric identity (55/64 slots used).
+      SHADER_BFLOAT16,
       COUNT
   };
 
@@ -289,9 +294,40 @@ public:
     // VkDeviceCreateInfo::ppEnabledExtensionNames.
     [[nodiscard]] luisa::span<const char *const> enabled_extension_names() const noexcept;
 
-    [[nodiscard]] bool supported(OptionalExtension ext) const noexcept;
-    [[nodiscard]] bool requested(OptionalExtension ext) const noexcept;
-    [[nodiscard]] bool enabled(OptionalExtension ext) const noexcept;
+      [[nodiscard]] bool supported(OptionalExtension ext) const noexcept;
+      [[nodiscard]] bool requested(OptionalExtension ext) const noexcept;
+      [[nodiscard]] bool enabled(OptionalExtension ext) const noexcept;
+      // True when the active validation layer is new enough to know the
+      // feature structure type this extension would chain (always true when
+      // validation is disabled). Callers that need a raw physical-device probe
+      // must use this gate instead of chaining the sType blindly.
+      [[nodiscard]] bool validation_layer_knows(OptionalExtension ext) const noexcept;
+
+    // Typed view of the negotiated VkPhysicalDevice*Features* structure of an
+    // enabled entry. Returns nullptr when the extension is unsupported,
+    // switched off, or has no feature structure. The pointer is owned by the
+    // registry and lives until the next select().
+    template<typename T>
+    [[nodiscard]] T *feature_struct(OptionalExtension ext) noexcept {
+        if (ext == OptionalExtension::COUNT) { return nullptr; }
+        for (auto &entry : _entries) {
+            if (entry.desc.id != ext) { continue; }
+            if (!entry.enabled || entry.feature == nullptr) { return nullptr; }
+            return static_cast<T *>(entry.feature);
+        }
+        return nullptr;
+    }
+
+    template<typename T>
+    [[nodiscard]] const T *feature_struct(OptionalExtension ext) const noexcept {
+        if (ext == OptionalExtension::COUNT) { return nullptr; }
+        for (auto const &entry : _entries) {
+            if (entry.desc.id != ext) { continue; }
+            if (!entry.enabled || entry.feature == nullptr) { return nullptr; }
+            return static_cast<const T *>(entry.feature);
+        }
+        return nullptr;
+    }
 
     [[nodiscard]] OptionalExtensionState const &state(OptionalExtension ext) const noexcept;
     [[nodiscard]] luisa::span<const OptionalExtensionState> states() const noexcept;

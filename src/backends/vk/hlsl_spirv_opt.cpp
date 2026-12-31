@@ -427,10 +427,11 @@ namespace {
         }
         opt_ms = opt_clock.toc();
 
-        if (promote_fma_khr) {
-            static_cast<void>(
-                luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(optimized));
-        }
+          if (promote_fma_khr) {
+              static_cast<void>(
+                  luisa::compute::detail::promote_glsl_fma_to_op_fma_khr(
+                      optimized, {.f32 = promote_fma_khr}));
+          }
 
         luisa::Clock val_clock;
         spvtools::SpirvTools validator{target_env};

@@ -1343,9 +1343,16 @@ void MetalCodegenAST::_emit_access_chain(luisa::span<const Expression *const> ch
     if (!any_vector) { _scratch << ")"; }
 }
 
-void MetalCodegenAST::visit(const CallExpr *expr) noexcept {
+  void MetalCodegenAST::visit(const CallExpr *expr) noexcept {
 
-    switch (expr->op()) {
+      // EXPECT(value, expected) returns value verbatim; expected is only a
+      // probability hint and is never evaluated.
+      if (expr->op() == CallOp::EXPECT) {
+          expr->arguments()[0]->accept(*this);
+          return;
+      }
+
+      switch (expr->op()) {
         case CallOp::CUSTOM: _scratch << "callable_" << hash_to_string(expr->custom().hash()); break;
         case CallOp::EXTERNAL: _scratch << expr->external()->name(); break;
         case CallOp::ALL: _scratch << "all"; break;

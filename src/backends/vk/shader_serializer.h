@@ -23,12 +23,14 @@ class ComputeShader;
 struct SpirvArtifactFeatureRequirements {
     spirv::SpirvTargetFeatureMask mask{};
     spirv::SpirvTargetFeatureMask2 mask2{};
+    uint32_t min_spirv_version{0x00010200u};
 
     constexpr SpirvArtifactFeatureRequirements() noexcept = default;
     explicit constexpr SpirvArtifactFeatureRequirements(
         spirv::SpirvTargetFeatureMask value,
-        spirv::SpirvTargetFeatureMask2 value2 = 0ull) noexcept
-        : mask{value}, mask2{value2} {}
+        spirv::SpirvTargetFeatureMask2 value2 = 0ull,
+        uint32_t min_version = 0x00010200u) noexcept
+        : mask{value}, mask2{value2}, min_spirv_version{min_version} {}
 };
 
 // Exact v2 target-feature bits (subgroup/policy requirements) enabled on the

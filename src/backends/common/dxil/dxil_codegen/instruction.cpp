@@ -728,9 +728,17 @@ case xir::DerivedInstructionTag::PRINT: {
 
 luisa::dxil::ValueId DxilCodegenContext::emit_arithmetic(
     const xir::Instruction *instruction) noexcept {
-    auto *arith = static_cast<const xir::ArithmeticInst *>(
-        instruction);
-    auto op = arith->op();
+      auto *arith = static_cast<const xir::ArithmeticInst *>(
+          instruction);
+      auto op = arith->op();
+      if (op == xir::ArithmeticOp::EXPECT) {
+          // EXPECT returns operand(0) verbatim; expected is a hint only.
+          auto value = emit_value(arith->operand(0u));
+          if (!value) {
+              add_error_at(instruction, "the EXPECT value operand is not available");
+          }
+          return value;
+      }
     if ((op == xir::ArithmeticOp::BINARY_SHIFT_LEFT ||
          op == xir::ArithmeticOp::BINARY_SHIFT_RIGHT) &&
         is_dxil_folded_bitfield_producer(arith)) {

@@ -306,10 +306,11 @@ class Device : public DeviceInterface, public vstd::IOperatorNewBase {
     // shader layout), which is a compile-rate quantity, not a per-frame one.
     mutable luisa::spin_mutex _destroyed_layout_ids_mtx;
     mutable vstd::vector<uint64_t> _destroyed_layout_ids;
-    struct NumericFeatures {
-        bool shader_float8{false};
-        bool shader_bfloat16{false};
-        bool shader_float16{false};
+      struct NumericFeatures {
+          bool shader_float8{false};
+          bool shader_bfloat16{false};
+          bool shader_bfloat16_dot_product{false};
+          bool shader_float16{false};
         bool shader_float64{false};
         bool shader_int8{false};
         bool shader_int16{false};
@@ -418,9 +419,20 @@ public:
     [[nodiscard]] bool optional_extension_supported(detail::OptionalExtension ext) const noexcept {
         return _optional_extensions.supported(ext);
     }
-    [[nodiscard]] bool optional_extension_enabled(detail::OptionalExtension ext) const noexcept {
-        return _optional_extensions.enabled(ext);
-    }
+      [[nodiscard]] bool optional_extension_enabled(detail::OptionalExtension ext) const noexcept {
+          return _optional_extensions.enabled(ext);
+      }
+      // Typed negotiated feature structure of an enabled optional extension, or
+      // nullptr. Used for features carrying several independent VkBool32 bits
+      // (VK_KHR_shader_fma widths, VK_KHR_shader_bfloat16 bits).
+      template<typename T>
+      [[nodiscard]] const T *optional_extension_feature(detail::OptionalExtension ext) const noexcept {
+          return _optional_extensions.feature_struct<T>(ext);
+      }
+      template<typename T>
+      [[nodiscard]] T *optional_extension_feature(detail::OptionalExtension ext) noexcept {
+          return _optional_extensions.feature_struct<T>(ext);
+      }
     [[nodiscard]] bool conservative_raster_enabled() const noexcept {
         return _conservative_raster_enabled;
     }
@@ -772,12 +784,11 @@ public:
         return _acceleration_structure_properties;
     }
     bool enable_interop() const { return interop_enabled; }
-    // Whether this device compiles the native BF16 type.  Without
-    // VK_KHR_shader_bfloat16 (`shaderBFloat16Type`) the native XIR-to-SPIR-V
-    // route cannot express BF16 at all, so BF16 kernels take the compatibility
-    // HLSL route with the software emulation of
-    // src/backends/common/hlsl/builtin/bfloat16_fallback.bytes.
-    [[nodiscard]] bool supports_native_bfloat16() const noexcept {
+      // Whether this device compiles the native BF16 type
+      // (VK_KHR_shader_bfloat16). Compute kernels also lower BF16 through the
+      // exact Int16 software path when this is false; the raster compatibility
+      // path still uses this flag to choose its software BF16 fallback.
+      [[nodiscard]] bool supports_native_bfloat16() const noexcept {
         return _numeric_features.shader_bfloat16;
     }
     bool enable_motion_blur() const { return motion_blur_enabled; }

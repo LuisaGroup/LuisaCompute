@@ -245,8 +245,11 @@ llvm::Value *MetalCodegenLLVMImpl::_translate_arithmetic(IB &builder, FunctionCo
         }
         return result;
     };
-    switch (inst->op()) {
-        case xir::ArithmeticOp::UNARY_MINUS: return unary([&](auto value) noexcept {
+      switch (inst->op()) {
+          case xir::ArithmeticOp::EXPECT:
+              // EXPECT returns operand(0) verbatim; expected is a hint only.
+              return _value(builder, function, inst->operand(0u));
+          case xir::ArithmeticOp::UNARY_MINUS: return unary([&](auto value) noexcept {
             return value->getType()->isIntOrIntVectorTy() ? builder.CreateNeg(value) : builder.CreateFNeg(value);
         });
         case xir::ArithmeticOp::UNARY_BIT_NOT: return unary([&](auto value) noexcept { return builder.CreateNot(value); });

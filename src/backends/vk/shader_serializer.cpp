@@ -68,18 +68,33 @@ enabled_spirv_artifact_features2(const Device *device) noexcept {
              target_feature_v2::maximal_reconvergence);
       enable(device->shader_subgroup_clock_enabled,
              target_feature_v2::subgroup_clock);
-    for (auto const &state : device->optional_extensions()) {
-        if (state.enabled &&
-            state.id ==
-                detail::OptionalExtension::SHADER_SUBGROUP_PARTITIONED &&
-            state.name != nullptr &&
-            luisa::string_view{state.name} ==
-                luisa::string_view{
-                    VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME}) {
-            enable(true, target_feature_v2::subgroup_partitioned_ext);
-        }
-    }
-    return mask;
+      for (auto const &state : device->optional_extensions()) {
+          if (state.enabled &&
+              state.id ==
+                  detail::OptionalExtension::SHADER_SUBGROUP_PARTITIONED &&
+              state.name != nullptr &&
+              luisa::string_view{state.name} ==
+                  luisa::string_view{
+                      VK_EXT_SHADER_SUBGROUP_PARTITIONED_EXTENSION_NAME}) {
+              enable(true, target_feature_v2::subgroup_partitioned_ext);
+          }
+      }
+      // VK_KHR_shader_fma width bits (v2 10/11): only the widths the driver
+      // reported and the registry enabled are published.
+      if (auto *fma = device->optional_extension_feature<VkPhysicalDeviceShaderFmaFeaturesKHR>(
+              detail::OptionalExtension::SHADER_FMA)) {
+          enable(fma->shaderFmaFloat16 == VK_TRUE,
+                 target_feature_v2::shader_fma_float16);
+          enable(fma->shaderFmaFloat64 == VK_TRUE,
+                 target_feature_v2::shader_fma_float64);
+      }
+      // VK_KHR_shader_bfloat16: native BFloat16DotProductKHR OpDot (v2 12).
+      if (auto *bf16 = device->optional_extension_feature<VkPhysicalDeviceShaderBfloat16FeaturesKHR>(
+              detail::OptionalExtension::SHADER_BFLOAT16)) {
+          enable(bf16->shaderBFloat16DotProduct == VK_TRUE,
+                 target_feature_v2::shader_bfloat16_dot_product);
+      }
+      return mask;
 }
 
 namespace detail {
@@ -152,14 +167,53 @@ namespace {
     return static_cast<bool>(plan);
 }
 
-[[nodiscard]] bool validate_spirv_target_feature_requirements(
-    const Device *device,
-    spirv::SpirvTargetFeatureMask required_features,
-    spirv::SpirvTargetFeatureMask2 required_features2,
-    luisa::string_view file_name,
-    luisa::string_view shader_kind,
-    bool is_raster = false) noexcept {
-    auto enabled_features = device->enabled_spirv_artifact_features();
+  [[nodiscard]] bool validate_min_spirv_version_for_device(
+      const Device *device, uint32_t min_spirv_version,
+      luisa::string_view file_name, luisa::string_view shader_kind) noexcept {
+      if (device == nullptr ||
+          !detail::valid_min_spirv_version(min_spirv_version)) {
+          LUISA_WARNING(
+              "Rejecting Vulkan {} shader '{}': invalid minimum SPIR-V "
+              "version 0x{:08x}.",
+              shader_kind, file_name, min_spirv_version);
+          return false;
+      }
+      auto api_version = device->properties().apiVersion;
+      uint32_t max_spirv_version = 0x00010000u;
+      if (api_version >= VK_API_VERSION_1_3) {
+          max_spirv_version = 0x00010600u;
+      } else if (api_version >= VK_API_VERSION_1_2) {
+          max_spirv_version = 0x00010500u;
+      } else if (api_version >= VK_API_VERSION_1_1) {
+          max_spirv_version = 0x00010300u;
+      }
+      if (min_spirv_version > max_spirv_version) {
+          LUISA_WARNING(
+              "Rejecting Vulkan {} shader '{}': minimum SPIR-V version "
+              "0x{:08x} exceeds the Vulkan {}.{}.{} device capability "
+              "(0x{:08x}).",
+              shader_kind, file_name, min_spirv_version,
+              VK_API_VERSION_MAJOR(api_version),
+              VK_API_VERSION_MINOR(api_version),
+              VK_API_VERSION_PATCH(api_version), max_spirv_version);
+          return false;
+      }
+      return true;
+  }
+
+  [[nodiscard]] bool validate_spirv_target_feature_requirements(
+      const Device *device,
+      spirv::SpirvTargetFeatureMask required_features,
+      spirv::SpirvTargetFeatureMask2 required_features2,
+      uint32_t min_spirv_version,
+      luisa::string_view file_name,
+      luisa::string_view shader_kind,
+      bool is_raster = false) noexcept {
+      if (!validate_min_spirv_version_for_device(
+              device, min_spirv_version, file_name, shader_kind)) {
+          return false;
+      }
+      auto enabled_features = device->enabled_spirv_artifact_features();
     auto enabled_features2 = enabled_spirv_artifact_features2(device);
     if (is_raster) {
         auto subgroup_caps = device->query_subgroup_capabilities();
@@ -301,7 +355,8 @@ void ShaderSerializer::serialize_raster(
          .use_tex3d_bindless = use_tex3d_bindless,
          .codegen_dialect = codegen_dialect,
          .required_spirv_features = required_spirv_features.mask,
-         .required_spirv_features2 = required_spirv_features.mask2});
+         .required_spirv_features2 = required_spirv_features.mask2,
+         .min_spirv_version = required_spirv_features.min_spirv_version});
 
     switch (serde_type) {
         case SerdeType::kCache:
@@ -410,6 +465,7 @@ luisa::vector<std::byte> ShaderSerializer::encode_bytecode_artifact(
          .codegen_dialect = codegen_dialect,
          .required_spirv_features = required_spirv_features.mask,
          .required_spirv_features2 = required_spirv_features.mask2,
+         .min_spirv_version = required_spirv_features.min_spirv_version,
          .require_full_subgroups =
              require_full_subgroups ? uint8_t{1u} : uint8_t{0u}});
 }
@@ -516,9 +572,10 @@ auto ShaderSerializer::try_deser_raster(
             header.use_bindless_buffer != 0u,
             header.use_bindless_tex2d != 0u,
             header.use_bindless_tex3d != 0u) ||
-        !validate_spirv_target_feature_requirements(
-            device, header.required_spirv_features,
-            header.required_spirv_features2, file_name, "raster", true)) {
+          !validate_spirv_target_feature_requirements(
+              device, header.required_spirv_features,
+              header.required_spirv_features2, header.min_spirv_version,
+              file_name, "raster", true)) {
         return result;
     }
     result.type_md5 = header.type_md5;
@@ -618,9 +675,10 @@ bool ShaderSerializer::load_compute_artifact_from_bytes(
             header.use_bindless_buffer != 0u,
             header.use_bindless_tex2d != 0u,
             header.use_bindless_tex3d != 0u) ||
-        !validate_spirv_target_feature_requirements(
-            device, header.required_spirv_features,
-            header.required_spirv_features2, file_name, "compute")) {
+          !validate_spirv_target_feature_requirements(
+              device, header.required_spirv_features,
+              header.required_spirv_features2, header.min_spirv_version,
+              file_name, "compute")) {
         return false;
     }
     if (header.require_full_subgroups != 0u &&

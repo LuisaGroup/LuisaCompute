@@ -26,6 +26,7 @@
 #include <luisa/xir/constant.h>
 #include <luisa/xir/instructions/alloca.h>
 #include <luisa/xir/instructions/arithmetic.h>
+#include <luisa/xir/instructions/assume.h>
 #include <luisa/xir/instructions/atomic.h>
 #include <luisa/xir/instructions/call.h>
 #include <luisa/xir/instructions/cast.h>
@@ -269,19 +270,33 @@ template<typename Enum>
              !scalar->is_float8() && !scalar->is_float64();
 }
 
-[[nodiscard]] bool type_contains_float8(const Type *type) noexcept {
-    if (type == nullptr) { return false; }
-    if (type->is_float8()) { return true; }
-    if (type->is_vector() || type->is_matrix() || type->is_array()) {
-        return type_contains_float8(type->element());
-    }
-    if (type->is_structure()) {
-        for (auto member : type->members()) {
-            if (type_contains_float8(member)) { return true; }
-        }
-    }
-    return false;
-}
+  [[nodiscard]] bool type_contains_float8(const Type *type) noexcept {
+      if (type == nullptr) { return false; }
+      if (type->is_float8()) { return true; }
+      if (type->is_vector() || type->is_matrix() || type->is_array()) {
+          return type_contains_float8(type->element());
+      }
+      if (type->is_structure()) {
+          for (auto member : type->members()) {
+              if (type_contains_float8(member)) { return true; }
+          }
+      }
+      return false;
+  }
+
+  [[nodiscard]] bool type_contains_bfloat16(const Type *type) noexcept {
+      if (type == nullptr) { return false; }
+      if (type->is_bfloat16()) { return true; }
+      if (type->is_vector() || type->is_matrix() || type->is_array()) {
+          return type_contains_bfloat16(type->element());
+      }
+      if (type->is_structure()) {
+          for (auto member : type->members()) {
+              if (type_contains_bfloat16(member)) { return true; }
+          }
+      }
+      return false;
+  }
 
 namespace dialect_detail {
 [[nodiscard]] const xir::Value *root_address(
@@ -724,7 +739,25 @@ private:
                        "(float x) -> float2.");
             }
         }
-        if (inst->op() == xir::ArithmeticOp::EXTRACT &&
+                  if (inst->op() == xir::ArithmeticOp::EXPECT) {
+              // (T value, T expected) -> T for scalar/vector bool or integer T.
+              auto exact_shape = inst->operand_count() == 2u &&
+                                 inst->type() != nullptr &&
+                                 inst->operand(0) != nullptr &&
+                                 inst->operand(1) != nullptr &&
+                                 inst->operand(0)->type() == inst->type() &&
+                                 inst->operand(1)->type() == inst->type() &&
+                                 (inst->type()->is_bool_or_bool_vector() ||
+                                  inst->type()->is_int_or_int_vector() ||
+                                  inst->type()->is_uint_or_uint_vector());
+              if (!exact_shape) {
+                  _error(function, block, inst,
+                         "Native XIR-to-SPIR-V expect requires the exact shape "
+                         "(value, expected) with identical scalar/vector "
+                         "bool or integer types.");
+              }
+          }
+          if (inst->op() == xir::ArithmeticOp::EXTRACT &&
             inst->operand_count() >= 2u && inst->operand(0) != nullptr) {
             _validate_aggregate_indices(
                 function, block, inst, inst->operand(0)->type(), 1u,
@@ -2194,9 +2227,19 @@ private:
             case xir::DerivedInstructionTag::CLOCK:
             case xir::DerivedInstructionTag::DEBUG_BREAK:
             case xir::DerivedInstructionTag::ASSERT:
-            case xir::DerivedInstructionTag::ASSUME:
             case xir::DerivedInstructionTag::OUTLINE:
                 break;
+            case xir::DerivedInstructionTag::ASSUME: {
+                auto *assume = static_cast<const xir::AssumeInst *>(inst);
+                auto *condition = assume->condition();
+                if (condition == nullptr ||
+                    condition->type() != Type::of<bool>()) {
+                    _error(function, block, inst,
+                           "Native XIR-to-SPIR-V assume requires a scalar "
+                           "bool condition.");
+                }
+                break;
+            }
             case xir::DerivedInstructionTag::PRINT: {
                 auto print = static_cast<const xir::PrintInst *>(inst);
                 luisa::vector<const Type *> argument_types;
@@ -2307,6 +2350,42 @@ public:
             _error(nullptr, nullptr, nullptr,
                    "Cannot validate a null XIR module for native SPIR-V codegen.");
             return std::move(_result);
+        }
+
+        // Vulkan VUID-StandaloneSpirv-OpTypeFloat-10370 forbids
+        // BFloat16KHR in raster-stage Input/Output interface variables,
+        // including a payload struct that transitively contains BF16.
+        if (_options.raster_stage != nullptr) {
+            auto *entry = _options.raster_stage->entry;
+            auto *plan = _options.raster_stage->plan;
+            auto reject_bfloat16_interface =
+                [&](const Type *type, luisa::string_view where) {
+                    if (!type_contains_bfloat16(type)) { return; }
+                    _error(entry, nullptr, nullptr,
+                           luisa::format(
+                               "Vulkan VUID-StandaloneSpirv-OpTypeFloat-10370 "
+                               "forbids BFloat16KHR in raster stage "
+                               "Input/Output interface variable ({}).",
+                               where));
+                };
+            if (plan != nullptr) {
+                for (auto i = 0u; i < plan->varyings.size(); ++i) {
+                    reject_bfloat16_interface(
+                        plan->varyings[i].type,
+                        luisa::format("varying {}", i));
+                }
+                for (auto i = 0u; i < plan->colors.size(); ++i) {
+                    reject_bfloat16_interface(
+                        plan->colors[i],
+                        luisa::format("color {}", i));
+                }
+            }
+            if (entry != nullptr) {
+                for (auto argument : entry->arguments()) {
+                    reject_bfloat16_interface(argument->type(), "entry payload");
+                }
+            }
+            if (!_result.diagnostics.empty()) { return std::move(_result); }
         }
 
         // Freeze the exact set of definitions that emission will consume
@@ -2905,9 +2984,13 @@ spirv_xir_dialect_support(xir::ArithmeticOp op) noexcept {
         // `sin/cos(2*pi*x)` sequence; the op is therefore supported everywhere
         // and only the emitted instruction sequence differs. The exact operand
         // and result shapes are checked per instruction below.
-        case xir::ArithmeticOp::SIN_2PI:
-        case xir::ArithmeticOp::COS_2PI:
-        case xir::ArithmeticOp::SINCOS_2PI: return supported();
+          case xir::ArithmeticOp::SIN_2PI:
+          case xir::ArithmeticOp::COS_2PI:
+          case xir::ArithmeticOp::SINCOS_2PI: return supported();
+          // EXPECT returns operand(0) verbatim. It lowers to OpExpectKHR when
+          // SPV_KHR_expect_assume is negotiated and to a plain pass-through
+          // (operand(0)) otherwise, so every target is supported.
+          case xir::ArithmeticOp::EXPECT: return supported();
         case xir::ArithmeticOp::ERF:
         case xir::ArithmeticOp::ERFC:
         case xir::ArithmeticOp::EXPM1:
@@ -3347,11 +3430,8 @@ spirv_xir_dialect_support(xir::DerivedInstructionTag tag) noexcept {
             return unsupported(
                 "assertion intrinsics require a device-side failure-reporting "
                 "contract before native SPIR-V codegen");
-        case xir::DerivedInstructionTag::ASSUME:
-            return semantic_no_op(
-                "assumptions are optimization-only hints whose false condition "
-                "already has undefined behavior, so ignoring them preserves all "
-                "defined shader results");
+          case xir::DerivedInstructionTag::ASSUME:
+              return supported();
         case xir::DerivedInstructionTag::OUTLINE:
             return unsupported(
                 "outline regions must be lowered before the native codegen "

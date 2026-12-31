@@ -5,14 +5,14 @@
 
 namespace lc::vk::detail {
 
-// Whether an AST type carries a BF16 payload anywhere.
-//
-// The native XIR-to-SPIR-V route can only express BF16 with the device's
-// `shaderBFloat16Type` (VK_KHR_shader_bfloat16) - the SPIR-V codegen refuses a
-// BFloat16 type without it (spirv_codegen/type.cpp).  A device without the
-// feature therefore has to compile a BF16 kernel through the compatibility
-// HLSL route, where BF16 is emulated in software by
-// src/backends/common/hlsl/builtin/bfloat16_fallback.bytes.
+  // Whether an AST type carries a BF16 payload anywhere.
+  //
+  // BF16 is lowered by the native XIR-to-SPIR-V route: with
+  // `shaderBFloat16Type` it uses the native BFloat16KHR type, and otherwise the
+  // exact software Int16 representation (spirv_codegen/type.cpp). The helper is
+  // retained for callers that still need to classify BF16-using kernels; the
+  // compatibility HLSL route only handles them when another reason (for example
+  // software fallback ray tracing) selects that route.
 [[nodiscard]] inline bool type_uses_bfloat16(Type const *type) noexcept {
     if (type == nullptr) { return false; }
     switch (type->tag()) {
@@ -35,11 +35,9 @@ namespace lc::vk::detail {
     }
 }
 
-// Whether the kernel (or a callable it uses) mentions BF16 anywhere: in its
-// arguments, locals, shared variables, constants, or in a BF16 vector
-// construction.  A miss is fail-closed: the native SPIR-V route then refuses the
-// shader with an explicit "requires shaderBFloat16Type" error instead of
-// silently emitting something else.
+  // Whether the kernel (or a callable it uses) mentions BF16 anywhere: in its
+  // arguments, locals, shared variables, constants, or in a BF16 vector
+  // construction.
 [[nodiscard]] inline bool function_uses_bfloat16(Function kernel) noexcept {
     if (!kernel) { return false; }
     auto scan_variables = [](luisa::span<const Variable> variables) noexcept {

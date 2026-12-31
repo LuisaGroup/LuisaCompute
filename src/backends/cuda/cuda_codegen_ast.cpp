@@ -1774,8 +1774,14 @@ void CUDACodegenAST::visit(const RefExpr *expr) {
     _emit_variable_name(expr->variable());
 }
 
-void CUDACodegenAST::visit(const CallExpr *expr) {
-    // Cluster launch control, shared-memory mbarriers, proxy fences and cluster
+  void CUDACodegenAST::visit(const CallExpr *expr) {
+      // EXPECT(value, expected) returns value verbatim; expected is only a
+      // probability hint and is never evaluated.
+      if (expr->op() == CallOp::EXPECT) {
+          expr->arguments()[0]->accept(*this);
+          return;
+      }
+      // Cluster launch control, shared-memory mbarriers, proxy fences and cluster
     // barriers all expand to SM 90+ PTX helpers (see the CallOp arms below).
     // Record the first one so the device can reject the kernel with a named
     // requirement instead of an opaque CUDA_ERROR_INVALID_PTX at module load.

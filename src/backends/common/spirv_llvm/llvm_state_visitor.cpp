@@ -1851,11 +1851,16 @@ void LLVMStateVisitor::_codegen_builtin_call(CallOp op, const CallExpr *expr) {
             _last_value = nullptr;
             break;
         }
-        case CallOp::ASSUME: {
-            // no-op for now
-            _last_value = nullptr;
-            break;
-        }
+          case CallOp::ASSUME: {
+              // no-op for now
+              _last_value = nullptr;
+              break;
+          }
+          case CallOp::EXPECT: {
+              // EXPECT(value, expected) returns value verbatim.
+              _last_value = EvalExpr(args[0]);
+              break;
+          }
 
         // --- CLOCK ---
         case CallOp::CLOCK: {

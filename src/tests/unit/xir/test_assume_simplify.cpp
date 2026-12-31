@@ -400,8 +400,70 @@ void reg_assume_simplify() {
         auto strip_info = assume_simplify_pass_run_on_function(f, strip_options);
         expect(strip_info.stripped_assume_count == 1u);
         expect(strip_info.removed_ephemeral_inst_count == 2u);
+          expect(collect_assumes(f).empty());
+          expect(count_arith_op(f, ArithmeticOp::FMA) == 1u);
+          expect(xir_verify_module(&m).succeeded());
+      };
+
+      "strip_assumes_retains_argument_dependent_hints"_test = [] {
+          Module m;
+          auto *f = m.create_callable(Type::of<void>());
+          auto *condition = f->create_value_argument(Type::of<bool>());
+          auto *body = f->create_body_block();
+          XIRBuilder builder;
+          builder.set_insertion_point(body);
+          auto *assume = builder.assume_(condition);
+          builder.return_void();
+          expect(xir_verify_module(&m).succeeded());
+
+          AssumeSimplifyOptions retain_options{};
+          retain_options.strip_assumes = true;
+          retain_options.retain_unconsumed_assumes = true;
+          auto retained =
+              assume_simplify_pass_run_on_function(f, retain_options);
+          expect(retained.stripped_assume_count == 0u);
+          expect(assume->is_linked());
+          expect(collect_assumes(f).size() == 1u);
+          expect(xir_verify_module(&m).succeeded());
+
+          AssumeSimplifyOptions strip_options{};
+          strip_options.strip_assumes = true;
+          auto stripped =
+              assume_simplify_pass_run_on_function(f, strip_options);
+          expect(stripped.stripped_assume_count == 1u);
+          expect(collect_assumes(f).empty());
+          expect(xir_verify_module(&m).succeeded());
+      };
+
+    "strip_assumes_can_retain_runtime_dependent_hints"_test = [] {
+        Module m;
+        auto *f = m.create_callable(Type::of<void>());
+        auto *value = f->create_value_argument(Type::of<uint32_t>());
+        auto *body = f->create_body_block();
+        XIRBuilder builder;
+        builder.set_insertion_point(body);
+        auto *zero = m.create_constant_zero(Type::of<uint32_t>());
+        auto *cmp = builder.call(
+            Type::of<bool>(), ArithmeticOp::BINARY_NOT_EQUAL, {value, zero});
+        auto *assume = builder.assume_(cmp);
+        builder.return_void();
+        expect(xir_verify_module(&m).succeeded());
+
+        AssumeSimplifyOptions retain_options{};
+        retain_options.strip_assumes = true;
+        retain_options.retain_unconsumed_assumes = true;
+        auto retained =
+            assume_simplify_pass_run_on_function(f, retain_options);
+        expect(retained.stripped_assume_count == 0u);
+        expect(collect_assumes(f).size() == 1u);
+        expect(xir_verify_module(&m).succeeded());
+
+        AssumeSimplifyOptions strip_options{};
+        strip_options.strip_assumes = true;
+        auto stripped =
+            assume_simplify_pass_run_on_function(f, strip_options);
+        expect(stripped.stripped_assume_count == 1u);
         expect(collect_assumes(f).empty());
-        expect(count_arith_op(f, ArithmeticOp::FMA) == 1u);
         expect(xir_verify_module(&m).succeeded());
     };
 }

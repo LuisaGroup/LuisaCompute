@@ -291,28 +291,34 @@ expect(eq(lc::spirv::target_feature::known_mask,
     };
 
     "spirv_target_feature_mask2_has_stable_named_values"_test = [] {
-        constexpr std::array<uint64_t, 10u> expected_bits{
-            1ull << 0u,
-            1ull << 1u,
-            1ull << 2u,
-            1ull << 3u,
-            1ull << 4u,
-            1ull << 5u,
-            1ull << 6u,
-            1ull << 7u,
-            1ull << 8u,
-            1ull << 9u};
-        constexpr std::array<luisa::string_view, 10u> expected_names{
-            "subgroupShuffleRelative",
-            "subgroupClustered",
-            "subgroupQuad",
-            "subgroupRotate",
-            "subgroupRotateClustered",
-            "subgroupQuadControl",
-            "subgroupUniformControlFlow",
-            "maximalReconvergence",
-            "shaderSubgroupClock",
-            "shaderSubgroupPartitionedEXT"};
+          constexpr std::array<uint64_t, 13u> expected_bits{
+              1ull << 0u,
+              1ull << 1u,
+              1ull << 2u,
+              1ull << 3u,
+              1ull << 4u,
+              1ull << 5u,
+              1ull << 6u,
+              1ull << 7u,
+              1ull << 8u,
+              1ull << 9u,
+              1ull << 10u,
+              1ull << 11u,
+              1ull << 12u};
+          constexpr std::array<luisa::string_view, 13u> expected_names{
+              "subgroupShuffleRelative",
+              "subgroupClustered",
+              "subgroupQuad",
+              "subgroupRotate",
+              "subgroupRotateClustered",
+              "subgroupQuadControl",
+              "subgroupUniformControlFlow",
+              "maximalReconvergence",
+              "shaderSubgroupClock",
+              "shaderSubgroupPartitionedEXT",
+              "shaderFmaFloat16",
+              "shaderFmaFloat64",
+              "shaderBFloat16DotProduct"};
 
         constexpr auto &features =
             lc::spirv::spirv_target_feature2_descriptions;
@@ -326,7 +332,7 @@ expect(eq(lc::spirv::target_feature::known_mask,
                    expected_names[i]);
         }
         expect(eq(lc::spirv::kKnownSpirvTargetFeatureMask2,
-                  0x3ffull));
+                  0x1fffull));
         expect(eq(lc::spirv::target_feature_v2::known_mask,
                   lc::spirv::kKnownSpirvTargetFeatureMask2));
         expect(lc::spirv::spirv_target_feature2_name(0u).empty());

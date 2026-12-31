@@ -44,30 +44,34 @@ enum class ShaderArtifactCodecError : uint8_t {
 [[nodiscard]] const char *shader_artifact_codec_error_name(
     ShaderArtifactCodecError error) noexcept;
 
-struct SpirvArtifactModuleValidationResult {
-    ShaderArtifactCodecError error{ShaderArtifactCodecError::NONE};
-    spirv::SpirvTargetFeatureMask reconciled_features{};
-    spirv::SpirvRasterFeatureMask reconciled_raster_features{};
-    size_t failed_module_index{};
-    luisa::string diagnostics;
-    bool has_warning{};
+  struct SpirvArtifactModuleValidationResult {
+      ShaderArtifactCodecError error{ShaderArtifactCodecError::NONE};
+      spirv::SpirvTargetFeatureMask reconciled_features{};
+      spirv::SpirvTargetFeatureMask2 reconciled_features2{};
+      spirv::SpirvRasterFeatureMask reconciled_raster_features{};
+      size_t failed_module_index{};
+      luisa::string diagnostics;
+      bool has_warning{};
 
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return error == ShaderArtifactCodecError::NONE;
-    }
-};
+      [[nodiscard]] explicit operator bool() const noexcept {
+          return error == ShaderArtifactCodecError::NONE;
+      }
+  };
 
-// Validates complete modules for the Vulkan 1.2 environment, verifies that
-// each module contains the expected "main" entry point, and reconciles the
-// final capability-owned feature requirements for native XIR artifacts.
-// Non-native dialects deliberately preserve their persisted feature mask.
-[[nodiscard]] SpirvArtifactModuleValidationResult
-validate_spirv_artifact_modules(
-    ShaderCodegenDialect dialect,
-    spirv::SpirvTargetFeatureMask persisted_features,
-    luisa::span<const luisa::span<const uint32_t>> modules,
-    luisa::span<const ShaderArtifactSpirvStage> stages,
-    spirv::SpirvRasterFeatureMask raster_features = 0u);
+  // Validates complete modules for the target environment selected by
+  // min_spirv_version, verifies that each module contains the expected "main"
+  // entry point, and reconciles the final capability-owned v1/v2 feature
+  // requirements for native XIR artifacts. Non-native dialects deliberately
+  // preserve their persisted feature mask.
+  [[nodiscard]] SpirvArtifactModuleValidationResult
+  validate_spirv_artifact_modules(
+      ShaderCodegenDialect dialect,
+      spirv::SpirvTargetFeatureMask persisted_features,
+      luisa::span<const luisa::span<const uint32_t>> modules,
+      luisa::span<const ShaderArtifactSpirvStage> stages,
+      spirv::SpirvRasterFeatureMask raster_features = 0u,
+      uint32_t min_spirv_version = 0x00010200u,
+      spirv::SpirvTargetFeatureMask2 persisted_features2 = 0u);
 
 struct ComputeShaderArtifactEncodeInfo {
     luisa::span<const shader_abi::Property> properties{};
@@ -91,6 +95,8 @@ struct ComputeShaderArtifactEncodeInfo {
     spirv::SpirvTargetFeatureMask2 required_spirv_features2{};
     // VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT request.
     uint8_t require_full_subgroups{0u};
+    // Minimum SPIR-V version encoding required by the embedded module(s).
+    uint32_t min_spirv_version{0x00010200u};
 };
 
 struct RasterShaderArtifactEncodeInfo {
@@ -111,6 +117,8 @@ struct RasterShaderArtifactEncodeInfo {
     luisa::span<const std::byte> constant_ubo_data{};
     // Second persistent SPIR-V target-feature mask (v2 subgroup/policy bits).
     spirv::SpirvTargetFeatureMask2 required_spirv_features2{};
+    // Minimum SPIR-V version encoding required by the embedded module(s).
+    uint32_t min_spirv_version{0x00010200u};
 };
 
 struct ComputeShaderArtifact {

@@ -81,11 +81,22 @@ spv::Id SpirvCodegenEntry::_convert_type(const Type *type, Usage usage) noexcept
         case Type::Tag::FLOAT16:
             id = _builder.makeFloatType(16);
             break;
-        case Type::Tag::BFLOAT16:
-            _require_target_feature(target_feature::shader_bfloat16,
-                                    _target_features.shader_bfloat16);
-            id = _builder.makeBFloat16Type();
-            break;
+          case Type::Tag::BFLOAT16:
+              if (_target_features.shader_bfloat16) {
+                  _require_target_feature(target_feature::shader_bfloat16,
+                                          _target_features.shader_bfloat16);
+                  id = _builder.makeBFloat16Type();
+              } else {
+                  // Software BF16: raw 16-bit payload in an unsigned integer
+                  // register, matching the DXIL M4d-2 representation. Every
+                  // arithmetic operation widens to float32 and narrows back
+                  // with the RNE/NaN-preserving sequence.
+                  _require_target_feature(target_feature::shader_int16,
+                                          _target_features.shader_int16);
+                  _builder.addCapability(spv::Capability::Int16);
+                  id = _builder.makeUintType(16);
+              }
+              break;
         case Type::Tag::FLOAT32: id = _builder.makeFloatType(32); break;
         case Type::Tag::FLOAT64:
             _require_target_feature(target_feature::shader_float64,

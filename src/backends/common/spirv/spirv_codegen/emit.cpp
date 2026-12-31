@@ -380,9 +380,14 @@ void spirv_codegen_add_narrow_constant_capabilities(
         case Type::Tag::UINT16:
             builder.addCapability(spv::Capability::Int16);
             break;
-        case Type::Tag::FLOAT16:
-            builder.addCapability(spv::Capability::Float16);
-            break;
+          case Type::Tag::FLOAT16:
+              builder.addCapability(spv::Capability::Float16);
+              break;
+          case Type::Tag::BFLOAT16:
+              // Native BF16 constants use the float type and its own capability;
+              // software BF16 constants are u16 and require Int16 (added by
+              // _convert_type).
+              break;
         case Type::Tag::VECTOR:
         case Type::Tag::MATRIX:
         case Type::Tag::ARRAY:
@@ -424,10 +429,18 @@ void spirv_codegen_add_narrow_constant_capabilities(
         case Type::Tag::FLOAT8_E5M2:
             return builder.makeFpConstantFromBits(
                 spv_type, spirv_codegen_load_constant_bits<uint8_t>(data));
-        case Type::Tag::FLOAT16:
-        case Type::Tag::BFLOAT16:
-            return builder.makeFpConstantFromBits(
-                spv_type, spirv_codegen_load_constant_bits<uint16_t>(data));
+          case Type::Tag::FLOAT16:
+              return builder.makeFpConstantFromBits(
+                  spv_type, spirv_codegen_load_constant_bits<uint16_t>(data));
+          case Type::Tag::BFLOAT16: {
+              auto bits = spirv_codegen_load_constant_bits<uint16_t>(data);
+              if (builder.isFloatType(spv_type)) {
+                  return builder.makeFpConstantFromBits(spv_type, bits);
+              }
+              // Software BF16 payload: emit the raw 16-bit pattern so -0.0
+              // (0x8000) and NaN payloads (0x7fc1) survive bit-for-bit.
+              return builder.makeUint16Constant(static_cast<unsigned>(bits));
+          }
         case Type::Tag::FLOAT32:
             return builder.makeFpConstantFromBits(
                 spv_type, spirv_codegen_load_constant_bits<uint32_t>(data));
@@ -968,12 +981,18 @@ spv::Id SpirvCodegenEntry::_create_access_chain(spv::StorageClass storage, spv::
     return id;
 }
 
-void SpirvCodegenEntry::_mark_16bit_storage_usage(const Type *type, spv::StorageClass storage) noexcept {
-    if (type == nullptr) { return; }
-    switch (type->tag()) {
-        case Type::Tag::INT16:
-        case Type::Tag::UINT16:
-        case Type::Tag::FLOAT16:
+  void SpirvCodegenEntry::_mark_16bit_storage_usage(const Type *type, spv::StorageClass storage) noexcept {
+      if (type == nullptr) { return; }
+      switch (type->tag()) {
+          case Type::Tag::BFLOAT16:
+              // Native BFloat16KHR storage is governed by SPV_KHR_bfloat16;
+              // software BF16 is stored as a 16-bit integer and needs the
+              // 16-bit storage capability.
+              if (_target_features.shader_bfloat16) { break; }
+              [[fallthrough]];
+          case Type::Tag::INT16:
+          case Type::Tag::UINT16:
+          case Type::Tag::FLOAT16:
             switch (storage) {
                 case spv::StorageClass::StorageBuffer: _uses_16bit_storage_buffer = true; break;
                 case spv::StorageClass::Uniform: _uses_16bit_uniform_storage = true; break;

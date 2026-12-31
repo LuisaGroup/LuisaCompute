@@ -66,6 +66,9 @@ struct SpirvResult {
     luisa::vector<std::byte> constant_ubo_data;
     SpirvTargetFeatureMask required_target_features{};
     SpirvTargetFeatureMask2 required_target_features2{};
+    // Minimum SPIR-V version (header word encoding, default SPIR-V 1.2 =
+    // 0x00010200) required by the emitted module.
+    uint32_t min_spirv_version{0x00010200u};
     bool useTex2DBindless{false};
     bool useTex3DBindless{false};
     // Global unbounded buffer heap only. Per-array metadata is represented by
@@ -580,7 +583,12 @@ private:
     [[nodiscard]] std::vector<spv::Id> _emit_aggregate_access_indices(
         const SpirvAggregateIndexPlan &plan) noexcept;
     spv::Id _create_access_chain(spv::StorageClass storage, spv::Id base, const std::vector<spv::Id> &indices, bool nonuniform = false) noexcept;
-    spv::Id _ensure_type(spv::Id value, spv::Id target_type) noexcept;
+          spv::Id _ensure_type(spv::Id value, spv::Id target_type) noexcept;
+      // Software BF16 (shader_bfloat16 == false) bit-level conversions.
+      // The register image is the raw uint16 payload; both helpers preserve
+      // scalar/vector shape from `value` and match luisa::bfloat16 exactly.
+      spv::Id _bfloat16_to_float32_sw(spv::Id value) noexcept;
+      spv::Id _float32_to_bfloat16_sw(spv::Id value, spv::Id target_type) noexcept;
 
 public:
     SpirvCodegenEntry(StringScratch &scratch, bool allow_indirect) noexcept;

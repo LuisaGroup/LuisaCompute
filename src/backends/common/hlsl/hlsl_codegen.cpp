@@ -2379,8 +2379,14 @@ void StringStateVisitor::visit(const LiteralExpr *expr) {
         str << ')';
     }
 }
-void StringStateVisitor::visit(const CallExpr *expr) {
-    if (emit_plan != nullptr) {
+  void StringStateVisitor::visit(const CallExpr *expr) {
+      // EXPECT(value, expected) returns value verbatim; expected is only a
+      // probability hint and is never evaluated.
+      if (expr->op() == CallOp::EXPECT) {
+          expr->arguments()[0]->accept(*this);
+          return;
+      }
+      if (emit_plan != nullptr) {
         if (auto it = emit_plan->const_fma_f32.find(expr);
             it != emit_plan->const_fma_f32.end()) {
             auto const &folded = it->second;

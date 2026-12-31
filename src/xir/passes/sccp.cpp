@@ -636,8 +636,25 @@ struct SCCPSolver {
         }
     }
 
-    void visit_arithmetic(ArithmeticInst *inst) noexcept {
-        luisa::vector<Constant *> const_operands;
+      void visit_arithmetic(ArithmeticInst *inst) noexcept {
+          if (inst->op() == ArithmeticOp::EXPECT) {
+              // EXPECT is a pure copy of operand(0); propagate that lattice only,
+              // never the expected value in operand(1).
+              auto result = inst->operand_count() >= 1u ?
+                                get_lattice(inst->operand(0u)) :
+                                LatticeValue::make_bottom();
+              if (result.is_constant() &&
+                  (result.constant == nullptr ||
+                   inst->type() == nullptr ||
+                   result.constant->type() != inst->type())) {
+                  result = LatticeValue::make_bottom();
+              }
+              if (update_lattice(inst, result)) {
+                  enqueue_users(inst);
+              }
+              return;
+          }
+          luisa::vector<Constant *> const_operands;
         bool all_const = true;
         bool any_bottom = false;
         for (size_t i = 0; i < inst->operand_count(); ++i) {
@@ -1280,10 +1297,11 @@ Constant *try_fold_arithmetic_for_sccp(Module *module, ArithmeticOp op,
         case ArithmeticOp::DOT4X8_SU:
         // Cyclic trig: target-dependent semantics (native 2pi form or the
         // never fold them with host numerics.
-        case ArithmeticOp::SIN_2PI:
-        case ArithmeticOp::COS_2PI:
-        case ArithmeticOp::SINCOS_2PI:
-        case ArithmeticOp::LENGTH:
+          case ArithmeticOp::SIN_2PI:
+          case ArithmeticOp::COS_2PI:
+          case ArithmeticOp::SINCOS_2PI:
+          case ArithmeticOp::EXPECT:
+          case ArithmeticOp::LENGTH:
         case ArithmeticOp::LENGTH_SQUARED:
         case ArithmeticOp::NORMALIZE:
         case ArithmeticOp::FACEFORWARD:

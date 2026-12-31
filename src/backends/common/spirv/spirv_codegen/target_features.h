@@ -113,8 +113,9 @@ struct SpirvTargetFeatures {
     // VK_EXT_shader_replicated_composites: the shader builder may lower an exact
     // splat constant/construct to a single replicated-composite instruction.
     bool shader_replicated_composites{false};
-    // VK_KHR_shader_expect_assume: the backend-owned dispatch-bounds predicate
-    // may be wrapped in OpExpectKHR(false).
+    // VK_KHR_shader_expect_assume: OpExpectKHR / OpAssumeTrueKHR may be
+    // emitted for both the backend-owned dispatch-bounds predicate and
+    // user-level dsl::expect / dsl::assume hints.
     bool shader_expect_assume{false};
     // Vulkan float controls for 32-bit floats: the device reports
     // shaderDenormPreserveFloat32 / shaderDenormFlushToZeroFloat32, i.e. a module
@@ -151,6 +152,11 @@ struct SpirvTargetFeatures {
     bool maximal_reconvergence{false};
     bool subgroup_clock{false};
     bool subgroup_partitioned_ext{false};
+    // Width-specific OpFmaKHR requirements (v2 mask bits 10/11).
+    bool shader_fma_float16{false};
+    bool shader_fma_float64{false};
+    // Native BFloat16DotProductKHR OpDot (v2 mask bit 12).
+    bool shader_bfloat16_dot_product{false};
     SpirvBufferFloat32AtomicRmwPolicy buffer_float32_atomic_rmw_policy{
         SpirvBufferFloat32AtomicRmwPolicy::NATIVE_IF_SUPPORTED};
     // Default to the contract-preserving portable sequence; see SpirvRoundPolicy.
@@ -310,6 +316,12 @@ struct SpirvTargetFeatures {
                target_feature_v2::subgroup_clock);
         enable(subgroup_partitioned_ext,
                target_feature_v2::subgroup_partitioned_ext);
+        enable(shader_fma_float16,
+               target_feature_v2::shader_fma_float16);
+        enable(shader_fma_float64,
+               target_feature_v2::shader_fma_float64);
+        enable(shader_bfloat16_dot_product,
+               target_feature_v2::shader_bfloat16_dot_product);
         return mask;
     }
 
@@ -338,6 +350,12 @@ struct SpirvTargetFeatures {
             has(target_feature_v2::subgroup_clock);
         subgroup_partitioned_ext =
             has(target_feature_v2::subgroup_partitioned_ext);
+        shader_fma_float16 =
+            has(target_feature_v2::shader_fma_float16);
+        shader_fma_float64 =
+            has(target_feature_v2::shader_fma_float64);
+        shader_bfloat16_dot_product =
+            has(target_feature_v2::shader_bfloat16_dot_product);
     }
 
     [[nodiscard]] static constexpr SpirvTargetFeatures from_enabled_mask2(

@@ -284,9 +284,10 @@ template<typename IndexAt>
         case ArithmeticOp::MATRIX_TRANSPOSE:
         case ArithmeticOp::MATRIX_INVERSE: return count == 1u;
         // Cyclic trig (sin/cos of an angle measured in turns).
-        case ArithmeticOp::SIN_2PI:
-        case ArithmeticOp::COS_2PI:
-        case ArithmeticOp::SINCOS_2PI: return count == 1u;
+          case ArithmeticOp::SIN_2PI:
+          case ArithmeticOp::COS_2PI:
+          case ArithmeticOp::SINCOS_2PI: return count == 1u;
+          case ArithmeticOp::EXPECT: return count == 2u;
 
         case ArithmeticOp::BINARY_ADD:
         case ArithmeticOp::BINARY_SUB:
@@ -705,10 +706,10 @@ template<typename Enum>
             return enum_value_between(
                 static_cast<const AtomicInst *>(instruction)->op(),
                 AtomicOp::EXCHANGE, AtomicOp::FETCH_MAX);
-        case DerivedInstructionTag::ARITHMETIC:
-            return enum_value_between(
-                static_cast<const ArithmeticInst *>(instruction)->op(),
-                ArithmeticOp::UNARY_MINUS, ArithmeticOp::SINCOS_2PI);
+          case DerivedInstructionTag::ARITHMETIC:
+              return enum_value_between(
+                  static_cast<const ArithmeticInst *>(instruction)->op(),
+                  ArithmeticOp::UNARY_MINUS, ArithmeticOp::EXPECT);
         case DerivedInstructionTag::THREAD_GROUP:
               return enum_value_between(
                   static_cast<const ThreadGroupInst *>(instruction)->op(),
@@ -1222,10 +1223,19 @@ template<typename OperandSpan>
             // Cyclic trig: (floatN) -> floatN, float32 only.
             return operands[0]->type() == result &&
                    (result->is_float32() || result->is_float32_vector());
-        case ArithmeticOp::SINCOS_2PI:
-            // Cyclic trig: (float) -> float2.
-            return result == Type::of<float2>() &&
-                   operands[0]->type() == Type::of<float>();
+          case ArithmeticOp::SINCOS_2PI:
+              // Cyclic trig: (float) -> float2.
+              return result == Type::of<float2>() &&
+                     operands[0]->type() == Type::of<float>();
+          case ArithmeticOp::EXPECT:
+              // Probability hint: (T value, T expected) -> T, scalar/vector
+              // bool or integer only. Never accepts floating-point types.
+              return operands[0]->type() == result &&
+                     operands[1]->type() == result &&
+                     result != nullptr &&
+                     (result->is_bool_or_bool_vector() ||
+                      result->is_int_or_int_vector() ||
+                      result->is_uint_or_uint_vector());
         case ArithmeticOp::LENGTH:
         case ArithmeticOp::LENGTH_SQUARED:
             return operands[0]->type()->is_float_vector() &&

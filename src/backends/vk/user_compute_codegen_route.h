@@ -45,12 +45,12 @@ struct UserComputeCodegenRequirements {
     // the compatibility HLSL-to-SPIR-V route compiles: the native XIR-to-SPIR-V
     // route can only emit the hardware OpRayQuery/trace operations.
     bool fallback_rtx{};
-    // The kernel uses BF16 but the device has no `shaderBFloat16Type`
-    // (VK_KHR_shader_bfloat16).  The native XIR-to-SPIR-V route can only express
-    // a BFloat16 type with that feature (spirv_codegen/type.cpp), so the kernel
-    // takes the compatibility HLSL route, where BF16 is emulated in software by
-    // src/backends/common/hlsl/builtin/bfloat16_fallback.bytes.
-    bool bfloat16{};
+      // The native XIR-to-SPIR-V route lowers BF16 through the native
+      // VK_KHR_shader_bfloat16 type when available, or through the exact
+      // software (Int16) representation otherwise. The field is kept for
+      // persisted route compatibility and tests, but no longer routes a BF16
+      // kernel to HLSL by itself.
+      bool bfloat16{};
     // The kernel reads the cluster ID of a ray-query intersection
     // (CallOp::RAY_QUERY_CLUSTER_ID): the read is
     // OpRayQueryGetIntersectionClusterIdNV
@@ -128,10 +128,11 @@ plan_user_compute_codegen_route(
         UserComputeHlslFallbackReason::ASYNC_COPY);
     add(requirements.motion_blur,
         UserComputeHlslFallbackReason::MOTION_BLUR);
-    // ACCEL_SIZE reads the native instance-buffer runtime-array length.
-    add(requirements.bfloat16,
-        UserComputeHlslFallbackReason::BFLOAT16);
-    add(requirements.ray_query_cluster_id,
+      // ACCEL_SIZE reads the native instance-buffer runtime-array length.
+      // BF16 is lowered natively (native VK_KHR_shader_bfloat16 or exact Int16
+      // software fallback), so the persisted BFLOAT16 reason bit stays in the
+      // enum for old artifacts but is no longer emitted for new kernels.
+      add(requirements.ray_query_cluster_id,
         UserComputeHlslFallbackReason::RAY_QUERY_CLUSTER_ID);
     return {.hlsl_fallback_reasons = reasons};
 }

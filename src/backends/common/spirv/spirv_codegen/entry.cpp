@@ -258,7 +258,9 @@ void SpirvCodegenEntry::_reject_stage(luisa::string_view phase, luisa::string me
 
 bool SpirvCodegenEntry::_validate_stage(luisa::span<const uint32_t> words, luisa::string_view phase,
                                         luisa::string_view label, uint64_t hash) noexcept {
-    auto report = validate_spirv(words.data(), words.size());
+    auto env = spv_target_env_for_spirv_min_version(
+        words.size() > 1u ? words[1] : 0u);
+    auto report = validate_spirv(words.data(), words.size(), env);
     if (!report.valid) {
         auto dump_note = luisa::string{};
         if (auto path = dump_spirv_artifact(words, label, hash, phase); !path.empty()) {
@@ -692,6 +694,23 @@ void SpirvCodegenEntry::_build_stage(
     report_phase("SPIR-V emission");
     std::vector<uint32_t> words;
     codegen._builder.dump(words);
+      // Select the minimum SPIR-V version / target environment required by the
+      // extensions present in the emitted module. The module's own header is a
+      // floor (the current builder emits SPIR-V 1.5); extensions requiring
+      // SPIR-V 1.3/1.6 promote the header word and select the optimizer and
+      // validator target environment.
+    auto min_spirv_version =
+        spirv_min_version_for_module(words.data(), words.size());
+    if (words.size() > 1u && words[1] < min_spirv_version) {
+        words[1] = min_spirv_version;
+    }
+    if (collect_stats) {
+        cost_report.target_desc =
+            spv_target_env_for_spirv_min_version(min_spirv_version) ==
+                    SPV_ENV_VULKAN_1_3 ?
+                "vulkan_1_3" :
+                "vulkan_1_2";
+    }
     luisa::string ext_inst_diagnostic;
     if (!validate_spirv_no_redundant_glsl_ext_inst(words, &ext_inst_diagnostic)) {
         return _reject_stage("dialect", luisa::format(
@@ -750,6 +769,8 @@ void SpirvCodegenEntry::_build_stage(
     // NoContraction as a per-instruction veto and propagates RelaxedPrecision,
     // so these flags never override a decoration the emitter wrote.
     auto optimizer_options = spirv_optimizer_options_from_environment();
+    optimizer_options.target_env =
+        spv_target_env_for_spirv_min_version(min_spirv_version);
     optimizer_options.enable_fast_math = opt.enable_fast_math;
     optimizer_options.protect_quad_operations = _raster && _raster->info.protect_quad_operations;
     optimizer_options.use_khr_fma = target_features.shader_fma_float32;
@@ -889,6 +910,7 @@ void SpirvCodegenEntry::_build_stage(
     result.constant_ubo_data = std::move(_constant_ubo_data);
           result.required_target_features = _required_target_features;
       result.required_target_features2 = _required_target_features2;
+      result.min_spirv_version = min_spirv_version;
     result.useTex2DBindless = _use_tex2d_bindless;
     result.useTex3DBindless = _use_tex3d_bindless;
     result.useBufferBindless = _use_buffer_bindless;

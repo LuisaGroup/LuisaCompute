@@ -1202,9 +1202,10 @@ private:
             op == CallOp::SINCOS_2PI || op == CallOp::CUDA_PREFETCH_L2) {
             return require(1u, true);
         }
-        if (op == CallOp::CUDA_SET_MAX_NREG) {
-            return require(2u, true);
-        }
+          if (op == CallOp::CUDA_SET_MAX_NREG) {
+              return require(2u, true);
+          }
+          if (op == CallOp::EXPECT) { return require(2u, true); }
         switch (op) {
             case CallOp::SYNCHRONIZE_SUBGROUP:
             case CallOp::WARP_LAST_ACTIVE_LANE:

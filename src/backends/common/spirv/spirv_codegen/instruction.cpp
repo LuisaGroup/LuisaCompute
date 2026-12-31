@@ -7,6 +7,7 @@
 #include "texture_sampling.h"
 #include <luisa/core/logging.h>
 #include <luisa/xir/passes/integer_alignment.h>
+#include <luisa/xir/instructions/assume.h>
 #include <luisa/core/stl/memory.h>
 #include <luisa/core/stl/optional.h>
 #include <SPIRV/GLSL.std.450.h>
@@ -881,21 +882,39 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
     // comparisons, or GLSL.std.450 instructions. Compute all ordinary BF16
     // math in binary32 and round only the BF16 result back to its declared
     // type. Composite transport and SELECT remain native BF16 operations.
-    auto native_bfloat16_transport =
-        inst->op() == xir::ArithmeticOp::SELECT ||
-        inst->op() == xir::ArithmeticOp::AGGREGATE ||
-        inst->op() == xir::ArithmeticOp::SHUFFLE ||
-        inst->op() == xir::ArithmeticOp::INSERT ||
-        inst->op() == xir::ArithmeticOp::EXTRACT;
-    auto promote_bfloat16 = !native_bfloat16_transport &&
-                            spirv_is_bfloat16_scalar_or_vector(inst->type());
-    if (!native_bfloat16_transport) {
-        for (auto i = 0u; i < inst->operand_count(); ++i) {
-            promote_bfloat16 = promote_bfloat16 ||
-                               spirv_is_bfloat16_scalar_or_vector(
-                                   inst->operand(i)->type());
-        }
-    }
+      auto native_bfloat16_transport =
+          inst->op() == xir::ArithmeticOp::SELECT ||
+          inst->op() == xir::ArithmeticOp::AGGREGATE ||
+          inst->op() == xir::ArithmeticOp::SHUFFLE ||
+          inst->op() == xir::ArithmeticOp::INSERT ||
+          inst->op() == xir::ArithmeticOp::EXTRACT;
+      // Native BFloat16DotProductKHR: OpDot on two bfloat16 vectors with a
+      // bfloat16 scalar result is legal only when the capability is enabled.
+        auto native_bfloat16_dot =
+            inst->op() == xir::ArithmeticOp::DOT &&
+            _target_features.shader_bfloat16 &&
+            _target_features.shader_bfloat16_dot_product &&
+          inst->operand_count() == 2u &&
+          inst->operand(0) != nullptr && inst->operand(1) != nullptr &&
+          inst->operand(0)->type() != nullptr &&
+          inst->operand(1)->type() != nullptr &&
+          inst->operand(0)->type()->is_vector() &&
+          inst->operand(1)->type()->is_vector() &&
+          inst->operand(0)->type()->element()->is_bfloat16() &&
+          inst->operand(1)->type()->element()->is_bfloat16() &&
+          inst->operand(0)->type()->dimension() ==
+              inst->operand(1)->type()->dimension() &&
+          inst->type() != nullptr && inst->type()->is_bfloat16();
+      auto promote_bfloat16 = !native_bfloat16_transport &&
+                              !native_bfloat16_dot &&
+                              spirv_is_bfloat16_scalar_or_vector(inst->type());
+      if (!native_bfloat16_transport && !native_bfloat16_dot) {
+          for (auto i = 0u; i < inst->operand_count(); ++i) {
+              promote_bfloat16 = promote_bfloat16 ||
+                                 spirv_is_bfloat16_scalar_or_vector(
+                                     inst->operand(i)->type());
+          }
+      }
     auto computation_type = [&](const Type *value_type) noexcept {
         if (promote_bfloat16 && spirv_is_bfloat16_scalar_or_vector(value_type)) {
             return value_type->is_vector() ?
@@ -921,12 +940,15 @@ void SpirvCodegenEntry::_emit_arithmetic_inst(const xir::ArithmeticInst *inst) n
     auto operand_type = [&](size_t i) noexcept {
         return computation_type(inst->operand(i)->type());
     };
-    auto operand = [&](size_t i) noexcept {
-        auto value = _emit_value(inst->operand(i));
-        return promote_bfloat16 ?
-                   _ensure_type(value, _convert_type(operand_type(i), Usage::READ)) :
-                   value;
-    };
+      auto operand = [&](size_t i) noexcept {
+          auto value = _emit_value(inst->operand(i));
+          if (!promote_bfloat16) { return value; }
+          if (!_target_features.shader_bfloat16 &&
+              spirv_is_bfloat16_scalar_or_vector(inst->operand(i)->type())) {
+              return _bfloat16_to_float32_sw(value);
+          }
+          return _ensure_type(value, _convert_type(operand_type(i), Usage::READ));
+      };
     spv::Id id = spv::NoResult;
 
     auto require_uint32_bit_operation = [&]() noexcept {
@@ -2510,7 +2532,24 @@ GLSLstd450Cos, float_type, {angle});
             id = glsl(GLSLstd450Ldexp, operand(0u), exponent);
             break;
         }
-        case xir::ArithmeticOp::SQRT:
+                  case xir::ArithmeticOp::EXPECT: {
+              // Probability hint: returns operand(0) unchanged. Emit
+              // OpExpectKHR only when SPV_KHR_expect_assume is negotiated;
+              // otherwise the value passes through verbatim.
+              if (_target_features.shader_expect_assume) {
+                  _require_target_feature(
+                      target_feature::shader_expect_assume, true);
+                  _builder.addExtension("SPV_KHR_expect_assume");
+                  _builder.addCapability(spv::Capability::ExpectAssumeKHR);
+                  id = _builder.createOp(
+                      spv::Op::OpExpectKHR, type,
+                      std::vector<spv::Id>{operand(0), operand(1)});
+              } else {
+                  id = operand(0);
+              }
+              break;
+          }
+          case xir::ArithmeticOp::SQRT:
             id = glsl(GLSLstd450Sqrt, operand(0));
             break;
         case xir::ArithmeticOp::RSQRT:
@@ -2573,32 +2612,68 @@ GLSLstd450Cos, float_type, {angle});
         case xir::ArithmeticOp::RINT:
             id = glsl(GLSLstd450RoundEven, operand(0));
             break;
-        case xir::ArithmeticOp::FMA: {
-            auto is_float32 = t->is_float32() ||
-                              (t->is_vector() && t->element()->is_float32());
-            if (is_float32 && _target_features.shader_fma_float32) {
-                _require_target_feature(
-                    target_feature::shader_fma_float32,
-                    _target_features.shader_fma_float32);
-                _builder.addExtension("SPV_KHR_fma");
-                _builder.addCapability(spv::Capability::FMAKHR);
-                id = _builder.createTriOp(
-                    spv::Op::OpFmaKHR, type,
-                    operand(0), operand(1), operand(2));
-            } else {
-                id = glsl(GLSLstd450Fma, operand(0), operand(1), operand(2));
-            }
-            break;
-        }
+          case xir::ArithmeticOp::FMA: {
+              // Dispatch on the scalar element width: OpCapability FMAKHR is
+              // shared by f16/f32/f64, while Vulkan requires the per-width
+              // device feature for each OpFmaKHR result type (VUID
+              // 10977/10978/10979). BFloat16 is never a legal OpFmaKHR result.
+              auto scalar_type = t->is_vector() || t->is_matrix() ?
+                                     t->element() :
+                                     t;
+              auto use_khr_fma = false;
+              if (scalar_type->is_float16()) {
+                  if (_target_features.shader_fma_float16) {
+                      _require_target_feature2(
+                          target_feature_v2::shader_fma_float16, true);
+                      use_khr_fma = true;
+                  }
+              } else if (scalar_type->is_float32()) {
+                  if (_target_features.shader_fma_float32) {
+                      _require_target_feature(
+                          target_feature::shader_fma_float32,
+                          _target_features.shader_fma_float32);
+                      use_khr_fma = true;
+                  }
+              } else if (scalar_type->is_float64()) {
+                  if (_target_features.shader_fma_float64) {
+                      _require_target_feature2(
+                          target_feature_v2::shader_fma_float64, true);
+                      use_khr_fma = true;
+                  }
+              }
+              if (use_khr_fma) {
+                  _builder.addExtension("SPV_KHR_fma");
+                  _builder.addCapability(spv::Capability::FMAKHR);
+                  id = _builder.createTriOp(
+                      spv::Op::OpFmaKHR, type,
+                      operand(0), operand(1), operand(2));
+              } else {
+                    // Strict single-rounding software FMA fallback is
+                    // deferred; GLSL.std.450 Fma preserves the historical
+                    // fast/legacy behaviour for disabled widths.
+                  id = glsl(GLSLstd450Fma, operand(0), operand(1), operand(2));
+              }
+              break;
+          }
         case xir::ArithmeticOp::COPYSIGN:
             id = copy_float_sign(operand(0), operand(1));
             break;
         case xir::ArithmeticOp::CROSS:
             id = glsl(GLSLstd450Cross, operand(0), operand(1));
             break;
-        case xir::ArithmeticOp::DOT:
-            id = emit_dot(operand(0), operand(1), operand_type(0));
-            break;
+          case xir::ArithmeticOp::DOT:
+              if (native_bfloat16_dot) {
+                  _require_target_feature2(
+                      target_feature_v2::shader_bfloat16_dot_product, true);
+                  _builder.addExtension("SPV_KHR_bfloat16");
+                  _builder.addCapability(
+                      spv::Capability::BFloat16DotProductKHR);
+                  id = _builder.createBinOp(
+                      spv::Op::OpDot, type, operand(0), operand(1));
+              } else {
+                  id = emit_dot(operand(0), operand(1), operand_type(0));
+              }
+              break;
         case xir::ArithmeticOp::DOT2ADD: {
             // The dialect handoff verified the exact public signature
             // (half2 a, half2 b, float acc) -> float.
@@ -3319,9 +3394,15 @@ GLSLstd450Cos, float_type, {angle});
          inst->op() == xir::ArithmeticOp::BINARY_MUL)) {
         mark_no_contraction(id);
     }
-    if (t != inst->type()) {
-        id = _ensure_type(id, _convert_type(inst->type(), Usage::READ));
-    }
+      if (t != inst->type()) {
+          if (!_target_features.shader_bfloat16 &&
+              spirv_is_bfloat16_scalar_or_vector(inst->type())) {
+              id = _float32_to_bfloat16_sw(
+                  id, _convert_type(inst->type(), Usage::READ));
+          } else {
+              id = _ensure_type(id, _convert_type(inst->type(), Usage::READ));
+          }
+      }
     if (inst->type() != nullptr) {
         _value_map.emplace(inst, id);
     }
@@ -7833,15 +7914,22 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                                 _target_features.shader_int16);
         _builder.addCapability(spv::Capability::Int16);
     };
-    auto widen_bf16 = [&](spv::Id value, const Type *type) noexcept -> spv::Id {
-        if (!is_bfloat16_value_type(type)) { return value; }
-        return _ensure_type(
-            value, _convert_type(bf16_widened_type(type), Usage::READ));
-    };
-    auto narrow_bf16 = [&](spv::Id value, const Type *type) noexcept -> spv::Id {
-        if (!is_bfloat16_value_type(type)) { return value; }
-        return _ensure_type(value, _convert_type(type, Usage::READ));
-    };
+      auto widen_bf16 = [&](spv::Id value, const Type *type) noexcept -> spv::Id {
+          if (!is_bfloat16_value_type(type)) { return value; }
+          if (!_target_features.shader_bfloat16) {
+              return _bfloat16_to_float32_sw(value);
+          }
+          return _ensure_type(
+              value, _convert_type(bf16_widened_type(type), Usage::READ));
+      };
+      auto narrow_bf16 = [&](spv::Id value, const Type *type) noexcept -> spv::Id {
+          if (!is_bfloat16_value_type(type)) { return value; }
+          auto target_type = _convert_type(type, Usage::READ);
+          if (!_target_features.shader_bfloat16) {
+              return _float32_to_bfloat16_sw(value, target_type);
+          }
+          return _ensure_type(value, target_type);
+      };
     auto bf16_to_bits = [&](spv::Id value, const Type *type) noexcept -> spv::Id {
         if (!is_bfloat16_value_type(type)) { return value; }
         require_bf16_bitshuffle_extended_types();
@@ -8228,25 +8316,22 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
                                  value_type->dimension() == inst->type()->dimension(),
                              "Vector XIR warp_active_all_equal must return a "
                              "same-width bool vector.");
-                auto element_type = value_type->element();
-                auto compute_element_type = bf16_widened_type(element_type);
-                auto element_spv_type =
-                    _convert_type(element_type, Usage::READ);
-                auto compute_element_spv_type =
-                    _convert_type(compute_element_type, Usage::READ);
-                std::vector<spv::Id> equal_components;
-                equal_components.reserve(value_type->dimension());
-                for (auto i = 0u; i < value_type->dimension(); ++i) {
-                    auto component = _builder.createCompositeExtract(
-                        val, element_spv_type, i);
-                    if (compute_element_type != element_type) {
-                        component = _ensure_type(
-                            component, compute_element_spv_type);
-                    }
-                    equal_components.emplace_back(_builder.createOp(
-                        spv::Op::OpGroupNonUniformAllEqual, bool_type,
-                        {subgroup_scope, component}));
-                }
+                  auto element_type = value_type->element();
+                  auto compute_element_type = bf16_widened_type(element_type);
+                  auto element_spv_type =
+                      _convert_type(element_type, Usage::READ);
+                  std::vector<spv::Id> equal_components;
+                  equal_components.reserve(value_type->dimension());
+                  for (auto i = 0u; i < value_type->dimension(); ++i) {
+                      auto component = _builder.createCompositeExtract(
+                          val, element_spv_type, i);
+                      if (compute_element_type != element_type) {
+                          component = widen_bf16(component, element_type);
+                      }
+                      equal_components.emplace_back(_builder.createOp(
+                          spv::Op::OpGroupNonUniformAllEqual, bool_type,
+                          {subgroup_scope, component}));
+                  }
                 id = _builder.createCompositeConstruct(
                     _convert_type(inst->type(), Usage::READ),
                     equal_components);
@@ -9961,10 +10046,16 @@ case xir::DerivedInstructionTag::CAST: {
                                 one = _builder.makeFloatE4M3Constant(1.0f);
                             }
                         } else if (bit_width == 16) {
-                            if (type->is_bfloat16()) {
-                                zero = _builder.makeBFloat16Constant(0.0f);
-                                one = _builder.makeBFloat16Constant(1.0f);
-                            } else {
+                              if (type->is_bfloat16()) {
+                                  if (_target_features.shader_bfloat16) {
+                                      zero = _builder.makeBFloat16Constant(0.0f);
+                                      one = _builder.makeBFloat16Constant(1.0f);
+                                  } else {
+                                      // Software BF16: 0.0 = 0x0000, 1.0 = 0x3f80.
+                                      zero = _builder.makeUint16Constant(0x0000u);
+                                      one = _builder.makeUint16Constant(0x3f80u);
+                                  }
+                              } else {
                                 zero = _builder.makeFloat16Constant(0.0f);
                                 one = _builder.makeFloat16Constant(1.0f);
                             }
@@ -9981,11 +10072,62 @@ case xir::DerivedInstructionTag::CAST: {
                     }
                     return std::pair{zero, one};
                 };
-                auto static_cast_scalar = [&](spv::Id scalar, const Type *source,
-                                              const Type *target) noexcept {
-                    auto spv_target = _convert_type(target, Usage::READ);
-                    if (source == target) { return scalar; }
-                    if (source->is_bool()) {
+                  auto static_cast_scalar = [&](spv::Id scalar, const Type *source,
+                                                const Type *target) noexcept {
+                      auto spv_target = _convert_type(target, Usage::READ);
+                      if (source == target) { return scalar; }
+                      if (!_target_features.shader_bfloat16 &&
+                          (source->is_bfloat16() || target->is_bfloat16())) {
+                          if (source->is_bfloat16() && target->is_bfloat16()) {
+                              return scalar;
+                          }
+                          auto f32_type = _builder.makeFloatType(32);
+                          auto to_f32 = [&](spv::Id value, const Type *src) noexcept -> spv::Id {
+                              if (src->is_bfloat16()) {
+                                  return _bfloat16_to_float32_sw(value);
+                              }
+                              if (src->is_bool()) {
+                                  return _builder.createTriOp(
+                                      spv::Op::OpSelect, f32_type, value,
+                                      _builder.makeFloatConstant(1.0f),
+                                      _builder.makeFloatConstant(0.0f));
+                              }
+                              if (src->is_float()) {
+                                  return src->is_float32() ? value :
+                                         _builder.createUnaryOp(spv::Op::OpFConvert, f32_type, value);
+                              }
+                              if (src->is_int()) {
+                                  return _builder.createUnaryOp(spv::Op::OpConvertSToF, f32_type, value);
+                              }
+                              if (src->is_uint()) {
+                                  return _builder.createUnaryOp(spv::Op::OpConvertUToF, f32_type, value);
+                              }
+                              LUISA_NOT_IMPLEMENTED("SPIR-V software BF16 source cast from {}.",
+                                                    src->description());
+                          };
+                          auto f32_value = to_f32(scalar, source);
+                          if (target->is_bfloat16()) {
+                              return _float32_to_bfloat16_sw(f32_value, spv_target);
+                          }
+                          if (target->is_bool()) {
+                              return _builder.createBinOp(
+                                  spv::Op::OpFUnordNotEqual, spv_target, f32_value,
+                                  _builder.makeFloatConstant(0.0f));
+                          }
+                          if (target->is_float()) {
+                              return target->is_float32() ? f32_value :
+                                     _builder.createUnaryOp(spv::Op::OpFConvert, spv_target, f32_value);
+                          }
+                          if (target->is_int()) {
+                              return _builder.createUnaryOp(spv::Op::OpConvertFToS, spv_target, f32_value);
+                          }
+                          if (target->is_uint()) {
+                              return _builder.createUnaryOp(spv::Op::OpConvertFToU, spv_target, f32_value);
+                          }
+                          LUISA_NOT_IMPLEMENTED("SPIR-V software BF16 target cast to {}.",
+                                                target->description());
+                      }
+                      if (source->is_bool()) {
                         auto [zero, one] = make_scalar_zero_one(target);
                         return _builder.createTriOp(spv::Op::OpSelect, spv_target,
                                                     scalar, one, zero);
@@ -10157,12 +10299,22 @@ case xir::DerivedInstructionTag::CAST: {
                 std::vector<spv::Id>{scope}));
             break;
         }
-        case xir::DerivedInstructionTag::ASSUME:
-            // XIR assumptions are optimization-only hints. A false condition
-            // already gives the shader undefined behavior, so emitting no
-            // instruction preserves every defined result without requiring
-            // SPV_KHR_expect_assume support from the Vulkan device.
-            break;
+          case xir::DerivedInstructionTag::ASSUME: {
+              // A false condition already has undefined behavior. Emit
+              // OpAssumeTrueKHR only when SPV_KHR_expect_assume is negotiated;
+              // otherwise ignoring the hint preserves every defined result.
+              if (_target_features.shader_expect_assume) {
+                  auto *assume = static_cast<const xir::AssumeInst *>(inst);
+                  _require_target_feature(
+                      target_feature::shader_expect_assume, true);
+                  _builder.addExtension("SPV_KHR_expect_assume");
+                  _builder.addCapability(spv::Capability::ExpectAssumeKHR);
+                  auto condition = _emit_value(assume->condition());
+                  _builder.createNoResultOp(
+                      spv::Op::OpAssumeTrueKHR, condition);
+              }
+              break;
+          }
         case xir::DerivedInstructionTag::ASSERT:
             if (!_enable_debug_info) {
                 // Match the release-mode contract of the CUDA, HIP, Metal,
@@ -10612,7 +10764,72 @@ void SpirvCodegenEntry::_emit_ray_query_object_write_inst(const xir::RayQueryObj
     }
 }
 
-spv::Id SpirvCodegenEntry::_ensure_type(spv::Id value, spv::Id target_type) noexcept {
+  spv::Id SpirvCodegenEntry::_bfloat16_to_float32_sw(spv::Id value) noexcept {
+      auto value_type = _builder.getTypeId(value);
+      auto is_vector = _builder.isVectorType(value_type);
+      auto dim = is_vector ? _builder.getNumTypeComponents(value_type) : 1u;
+      auto u32_scalar = _builder.makeUintType(32);
+      auto u32_type = is_vector ?
+                          _builder.makeVectorType(
+                              u32_scalar, static_cast<int32_t>(dim)) :
+                          u32_scalar;
+      auto f32_scalar = _builder.makeFloatType(32);
+      auto f32_type = is_vector ?
+                          _builder.makeVectorType(
+                              f32_scalar, static_cast<int32_t>(dim)) :
+                          f32_scalar;
+      auto widened = _builder.createUnaryOp(spv::Op::OpUConvert, u32_type, value);
+      auto shift_scalar = _builder.makeUintConstant(16u);
+      auto shift = is_vector ?
+                       _builder.smearScalar(spv::NoPrecision, shift_scalar, u32_type) :
+                       shift_scalar;
+      auto shifted = _builder.createBinOp(spv::Op::OpShiftLeftLogical,
+                                          u32_type, widened, shift);
+      return _builder.createUnaryOp(spv::Op::OpBitcast, f32_type, shifted);
+  }
+
+  spv::Id SpirvCodegenEntry::_float32_to_bfloat16_sw(spv::Id value,
+                                                      spv::Id target_type) noexcept {
+      auto value_type = _builder.getTypeId(value);
+      auto is_vector = _builder.isVectorType(value_type);
+      auto dim = is_vector ? _builder.getNumTypeComponents(value_type) : 1u;
+      auto u32_scalar = _builder.makeUintType(32);
+      auto u32_type = is_vector ?
+                          _builder.makeVectorType(u32_scalar, static_cast<int32_t>(dim)) :
+                          u32_scalar;
+      auto bool_scalar = _builder.makeBoolType();
+      auto bool_type = is_vector ?
+                           _builder.makeVectorType(bool_scalar, static_cast<int32_t>(dim)) :
+                           bool_scalar;
+      auto constant = [&](uint32_t v) noexcept {
+          auto scalar = _builder.makeUintConstant(v);
+          return is_vector ?
+                     _builder.smearScalar(spv::NoPrecision, scalar, u32_type) :
+                     scalar;
+      };
+      auto bits = _builder.createUnaryOp(spv::Op::OpBitcast, u32_type, value);
+      auto abs_bits = _builder.createBinOp(
+          spv::Op::OpBitwiseAnd, u32_type, bits, constant(0x7fffffffu));
+      auto is_nan = _builder.createBinOp(
+          spv::Op::OpUGreaterThan, bool_type, abs_bits, constant(0x7f800000u));
+      auto shifted16 = _builder.createBinOp(
+          spv::Op::OpShiftRightLogical, u32_type, bits, constant(16u));
+      auto lsb = _builder.createBinOp(
+          spv::Op::OpBitwiseAnd, u32_type, shifted16, constant(1u));
+      auto biased = _builder.createBinOp(
+          spv::Op::OpIAdd, u32_type, bits, constant(0x7fffu));
+      auto rounded_bits = _builder.createBinOp(
+          spv::Op::OpIAdd, u32_type, biased, lsb);
+      auto truncated = _builder.createBinOp(
+          spv::Op::OpShiftRightLogical, u32_type, rounded_bits, constant(16u));
+      auto nan_bits = _builder.createBinOp(
+          spv::Op::OpBitwiseOr, u32_type, shifted16, constant(0x0040u));
+      auto selected = _builder.createTriOp(
+          spv::Op::OpSelect, u32_type, is_nan, nan_bits, truncated);
+      return _builder.createUnaryOp(spv::Op::OpUConvert, target_type, selected);
+  }
+
+  spv::Id SpirvCodegenEntry::_ensure_type(spv::Id value, spv::Id target_type) noexcept {
     auto value_type = _builder.getTypeId(value);
     if (value_type == target_type) { return value; }
     auto value_is_vector = _builder.isVectorType(value_type);

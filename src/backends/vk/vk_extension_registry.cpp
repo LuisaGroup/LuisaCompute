@@ -70,7 +70,27 @@ template<typename T, VkStructureType StructureType>
     return feature;
 }
 
-// Switch lambdas. Written as named helpers so the table below stays readable.
+  // VK_KHR_shader_bfloat16 feature probe. `shaderBFloat16Type` is the
+  // prerequisite for the dot-product and cooperative-matrix bits, so the
+  // extension fails closed unless it is supported. Supported bits are turned
+  // on individually; the cooperative-matrix bit is enabled separately once the
+  // logical cooperative-matrix extension has been negotiated.
+  [[nodiscard]] bool check_bfloat16_features(void *feature) noexcept {
+      auto value = static_cast<VkPhysicalDeviceShaderBfloat16FeaturesKHR *>(feature);
+      if (value->shaderBFloat16Type != VK_TRUE) {
+          value->shaderBFloat16Type = VK_FALSE;
+          value->shaderBFloat16DotProduct = VK_FALSE;
+          value->shaderBFloat16CooperativeMatrix = VK_FALSE;
+          return false;
+      }
+      value->shaderBFloat16Type = VK_TRUE;
+      value->shaderBFloat16DotProduct =
+          value->shaderBFloat16DotProduct == VK_TRUE ? VK_TRUE : VK_FALSE;
+      value->shaderBFloat16CooperativeMatrix = VK_FALSE;
+      return true;
+  }
+
+  // Switch lambdas. Written as named helpers so the table below stays readable.
 #define LC_VK_OPTIONAL_EXTENSION_SWITCH(Name, Getter)                       \
     [[nodiscard]] inline bool requested_##Name(                            \
         const luisa::compute::VulkanDeviceConfigExt &config) noexcept {    \
@@ -127,7 +147,8 @@ LC_VK_OPTIONAL_EXTENSION_SWITCH(dense_geometry_format, enable_dense_geometry_for
 LC_VK_OPTIONAL_EXTENSION_SWITCH(shader_mixed_float_dot_product, enable_shader_mixed_float_dot_product)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(descriptor_update_template, enable_descriptor_update_template)
 LC_VK_OPTIONAL_EXTENSION_SWITCH(push_descriptor, enable_push_descriptor)
-LC_VK_OPTIONAL_EXTENSION_SWITCH(shader_expect_assume, enable_shader_expect_assume)
+  LC_VK_OPTIONAL_EXTENSION_SWITCH(shader_expect_assume, enable_shader_expect_assume)
+  LC_VK_OPTIONAL_EXTENSION_SWITCH(shader_bfloat16, enable_shader_bfloat16)
 
   // Subgroup policy extensions (plan M5 / Tier 3). The config extension ABI is
   // frozen and has no dedicated switches for these two KHR extensions, so they
@@ -401,16 +422,18 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
      kPost_1_4_321LayerVersion},
 
     // ---- shader capability ----------------------------------------------
-    {OptionalExtension::SHADER_FMA,
-     VK_KHR_SHADER_FMA_EXTENSION_NAME, nullptr, nullptr,
-     requested_shader_fma,
-     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR,
-     make_feature_of<VkPhysicalDeviceShaderFmaFeaturesKHR,
-                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR>,
-     check_single_bit<VkPhysicalDeviceShaderFmaFeaturesKHR,
-                      &VkPhysicalDeviceShaderFmaFeaturesKHR::shaderFmaFloat32>,
-     VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
-     kPost_1_4_321LayerVersion},
+      {OptionalExtension::SHADER_FMA,
+       VK_KHR_SHADER_FMA_EXTENSION_NAME, nullptr, nullptr,
+       requested_shader_fma,
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR,
+       make_feature_of<VkPhysicalDeviceShaderFmaFeaturesKHR,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FMA_FEATURES_KHR>,
+       check_any_bits<VkPhysicalDeviceShaderFmaFeaturesKHR,
+                      &VkPhysicalDeviceShaderFmaFeaturesKHR::shaderFmaFloat16,
+                      &VkPhysicalDeviceShaderFmaFeaturesKHR::shaderFmaFloat32,
+                      &VkPhysicalDeviceShaderFmaFeaturesKHR::shaderFmaFloat64>,
+       VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+       kPost_1_4_321LayerVersion},
     {OptionalExtension::SHADER_64BIT_INDEXING,
      VK_EXT_SHADER_64BIT_INDEXING_EXTENSION_NAME, nullptr, nullptr,
      requested_shader_64bit_indexing,
@@ -763,14 +786,20 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
     // dispatch-bounds predicate in OpExpectKHR. A device without the feature,
     // a device where the switch is off, and an imported logical device all
     // keep the plain predicate.
-    {OptionalExtension::SHADER_EXPECT_ASSUME,
-     VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME, nullptr, nullptr,
-     requested_shader_expect_assume,
-     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR,
-     make_feature_of<VkPhysicalDeviceShaderExpectAssumeFeaturesKHR,
-                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR>,
-     check_single_bit<VkPhysicalDeviceShaderExpectAssumeFeaturesKHR,
-                      &VkPhysicalDeviceShaderExpectAssumeFeaturesKHR::shaderExpectAssume>},
+      {OptionalExtension::SHADER_EXPECT_ASSUME,
+       VK_KHR_SHADER_EXPECT_ASSUME_EXTENSION_NAME, nullptr, nullptr,
+       requested_shader_expect_assume,
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR,
+       make_feature_of<VkPhysicalDeviceShaderExpectAssumeFeaturesKHR,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_EXPECT_ASSUME_FEATURES_KHR>,
+       check_single_bit<VkPhysicalDeviceShaderExpectAssumeFeaturesKHR,
+                        &VkPhysicalDeviceShaderExpectAssumeFeaturesKHR::shaderExpectAssume>,
+       // Vulkan 1.4 promotes shaderExpectAssume into
+       // VkPhysicalDeviceVulkan14Features (OD-6). The KHR feature structure is a
+       // core-struct alias with the same sType, so probing it on a 1.4 device is
+       // legal, while `declare_name` stays false when only core 1.4 supplies the
+       // extension.
+       VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_MAKE_API_VERSION(0, 1, 4, 0)},
     // ---- frame boundary (profiling plan A3) -----------------------------
     // A vendor-neutral frame delimiter for swapchain-less compute submissions.
     // No command entry points: the extension only lets VkFrameBoundaryEXT be
@@ -819,8 +848,21 @@ inline constexpr OptionalExtensionDescriptor optional_extensions[] = {
        requested_unavailable_shader_policy_extension,
        VK_STRUCTURE_TYPE_MAX_ENUM, nullptr, nullptr},
 #endif
+      // ---- shader capability (plan phase 3) --------------------------------
+      // VK_KHR_shader_bfloat16. The registry owns the whole negotiation so the
+      // device never chains a second overlapping feature structure; the
+      // cooperative-matrix bit is turned on after the cooperative-matrix
+      // extension has been negotiated.
+      {OptionalExtension::SHADER_BFLOAT16,
+       VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME, nullptr, nullptr,
+       requested_shader_bfloat16,
+       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR,
+       make_feature_of<VkPhysicalDeviceShaderBfloat16FeaturesKHR,
+                       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR>,
+       check_bfloat16_features,
+       VK_STRUCTURE_TYPE_MAX_ENUM, false, VK_API_VERSION_1_0, nullptr,
+       kPost_1_4_321LayerVersion},
   };
-
 inline constexpr size_t descriptor_count =
     sizeof(optional_extensions) / sizeof(optional_extensions[0]);
 
@@ -1088,6 +1130,18 @@ bool OptionalExtensionRegistry::requested(OptionalExtension ext) const noexcept 
 bool OptionalExtensionRegistry::enabled(OptionalExtension ext) const noexcept {
     return ext != OptionalExtension::COUNT &&
            (_enabled_bits & (uint64_t{1u} << static_cast<uint32_t>(ext))) != 0u;
+}
+
+bool OptionalExtensionRegistry::validation_layer_knows(
+    OptionalExtension ext) const noexcept {
+    if (ext == OptionalExtension::COUNT) { return false; }
+    for (auto const &entry : _entries) {
+        if (entry.desc.id != ext) { continue; }
+        return _validation_layer_version >=
+               optional_extension_detail::required_validation_layer_version(
+                   entry.desc, false);
+    }
+    return false;
 }
 
 OptionalExtensionState const &OptionalExtensionRegistry::state(
