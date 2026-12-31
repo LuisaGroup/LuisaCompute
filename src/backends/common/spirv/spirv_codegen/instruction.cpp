@@ -8522,7 +8522,8 @@ void SpirvCodegenEntry::_emit_thread_group_inst(const xir::ThreadGroupInst *inst
             auto word_msb = [&](uint32_t word_idx) noexcept -> spv::Id {
                 auto w = _builder.createCompositeExtract(mask, uint_type, word_idx);
                 auto msb = _builder.createBuiltinCall(
-                    uint_type, _glsl450, GLSLstd450FindUMsb, {w});
+                    uint_type, _glsl450, GLSLstd450FindUMsb,
+                    std::vector<spv::Id>{w});
                 return word_idx == 0u ?
                            msb :
                            _builder.createBinOp(
