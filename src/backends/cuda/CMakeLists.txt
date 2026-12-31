@@ -1,4 +1,8 @@
-find_package(CUDAToolkit 12.1 COMPONENTS cuda_driver nvrtc_static)
+if (LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN)
+    find_package(CUDAToolkit 12.1 COMPONENTS cuda_driver)
+else ()
+    find_package(CUDAToolkit 12.1 COMPONENTS cuda_driver nvrtc_static)
+endif ()
 
 if (CUDAToolkit_FOUND)
     message(STATUS "Build with CUDA backend: ${CUDAToolkit_VERSION}")
@@ -21,16 +25,38 @@ if (CUDAToolkit_FOUND)
         endif ()
     endfunction()
 
-    # embed CUDA sources with luisa_embed_device_lib
-    file(GLOB LUISA_COMPUTE_CUDA_DEVICE_LIB_SOURCES CONFIGURE_DEPENDS cuda_builtin/*.cu cuda_builtin/*.h)
-    add_custom_target(luisa-compute-backend-cuda-embed
-            COMMAND $<TARGET_FILE:luisa_embed_device_lib> ${LUISA_COMPUTE_CUDA_DEVICE_LIB_SOURCES} --unsigned --prefix luisa_compute_ --remove-carriage -o cuda_builtin_embedded.cpp -h cuda_builtin_embedded.h
-            BYPRODUCTS ${CMAKE_CURRENT_LIST_DIR}/cuda_builtin_embedded.cpp ${CMAKE_CURRENT_LIST_DIR}/cuda_builtin_embedded.h
-            DEPENDS luisa_embed_device_lib ${CMAKE_CURRENT_LIST_FILE}
-            SOURCES ${LUISA_COMPUTE_CUDA_DEVICE_LIB_SOURCES}
-            WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-            COMMENT "Embedding CUDA built-in sources..."
+    # embed CUDA built-in PTX (and NVRTC device headers when AST/NVRTC is enabled)
+    if (LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN)
+        set(LUISA_COMPUTE_CUDA_DEVICE_LIB_SOURCES
+                "${CMAKE_CURRENT_LIST_DIR}/cuda_builtin/cuda_builtin_kernels.ptx")
+    else ()
+        file(GLOB LUISA_COMPUTE_CUDA_DEVICE_LIB_SOURCES CONFIGURE_DEPENDS
+                "${CMAKE_CURRENT_LIST_DIR}/cuda_builtin/cuda_builtin_kernels.ptx"
+                "${CMAKE_CURRENT_LIST_DIR}/cuda_builtin/*.h")
+    endif ()
+    set(_cuda_builtin_embedded_cpp "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_embedded.cpp")
+    set(_cuda_builtin_embedded_h "${CMAKE_CURRENT_BINARY_DIR}/cuda_builtin_embedded.h")
+    if (LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN)
+        set(_cuda_embed_comment "Embedding CUDA built-in PTX...")
+    else ()
+        set(_cuda_embed_comment "Embedding CUDA built-in PTX and NVRTC headers...")
+    endif ()
+    add_custom_command(
+            OUTPUT "${_cuda_builtin_embedded_cpp}" "${_cuda_builtin_embedded_h}"
+            COMMAND $<TARGET_FILE:luisa_embed_device_lib>
+                    ${LUISA_COMPUTE_CUDA_DEVICE_LIB_SOURCES}
+                    --unsigned --prefix luisa_compute_ --remove-carriage
+                    -o "${_cuda_builtin_embedded_cpp}"
+                    -h "${_cuda_builtin_embedded_h}"
+            DEPENDS luisa_embed_device_lib ${CMAKE_CURRENT_LIST_FILE} ${LUISA_COMPUTE_CUDA_DEVICE_LIB_SOURCES}
+            COMMENT "${_cuda_embed_comment}"
             VERBATIM)
+    add_custom_target(luisa-compute-backend-cuda-embed
+            DEPENDS "${_cuda_builtin_embedded_cpp}" "${_cuda_builtin_embedded_h}")
+    set_source_files_properties(
+            "${_cuda_builtin_embedded_cpp}"
+            "${_cuda_builtin_embedded_h}"
+            PROPERTIES GENERATED TRUE SKIP_UNITY_BUILD_INCLUSION TRUE)
 
     set(LUISA_COMPUTE_CUDA_SOURCES
             cuda_error.h
@@ -43,8 +69,7 @@ if (CUDAToolkit_FOUND)
             cuda_host_buffer_pool.cpp cuda_host_buffer_pool.h
             cuda_command_encoder.cpp cuda_command_encoder.h
             cuda_texture.cpp cuda_texture.h
-            cuda_codegen_ast.cpp cuda_codegen_ast.h
-            cuda_compiler.cpp cuda_compiler.h
+            cuda_compiler.h
             cuda_accel.cpp cuda_accel.h
             cuda_primitive.cpp cuda_primitive.h
             cuda_procedural_primitive.cpp cuda_procedural_primitive.h
@@ -72,11 +97,22 @@ if (CUDAToolkit_FOUND)
               cuda_debug_capture.cpp cuda_debug_capture.h
             native_shader_reflection.h
             cuda_callback_context.h
-            cuda_builtin_embedded.cpp cuda_builtin_embedded.h
+            "${_cuda_builtin_embedded_cpp}" "${_cuda_builtin_embedded_h}"
             optix_api.cpp optix_api.h
             default_binary_io.cpp)
 
+    if (NOT LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN)
+        message(WARNING
+                "The CUDA AST/NVRTC codegen path is deprecated and has worse compilation "
+                "and runtime performance than the LLVM codegen path. Enable "
+                "LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN=ON to use LLVM codegen.")
+        list(APPEND LUISA_COMPUTE_CUDA_SOURCES
+                cuda_codegen_ast.cpp cuda_codegen_ast.h
+                cuda_compiler.cpp)
+    endif ()
+
     luisa_compute_add_backend(cuda MODEL GPU SOURCES ${LUISA_COMPUTE_CUDA_SOURCES})
+    add_dependencies(luisa-compute-backend-cuda luisa-compute-backend-cuda-embed)
 
     # Host headers only. The matching driver ABI is loaded at runtime; no
     # OptiX runtime library is linked. A parent project can select its own SDK.
@@ -157,6 +193,7 @@ if (CUDAToolkit_FOUND)
         target_compile_definitions(luisa-compute-backend-cuda PRIVATE LUISA_CUDA_RELOCATABLE_PTX=1)
     endif ()
 
+    if (NOT LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN)
     # device runtime library
     find_library(CUDA_DEVICE_RUNTIME_LIBRARY cudadevrt ${CUDAToolkit_LIBRARY_DIR} NO_DEFAULT_PATH)
     if (CUDA_DEVICE_RUNTIME_LIBRARY)
@@ -244,6 +281,7 @@ if (CUDAToolkit_FOUND)
 
     add_dependencies(luisa-compute-backend-cuda luisa-cuda-nvrtc-standalone-compiler)
     install(TARGETS luisa-cuda-nvrtc-standalone-compiler RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif ()
 
     if (WIN32)
         target_link_libraries(luisa-compute-backend-cuda PRIVATE cfgmgr32)

@@ -92,18 +92,6 @@ const bool LUISA_XIR_ELIMINATE_EARLY_RETURN = _xir_pass_enabled("LUISA_XIR_ELIMI
 #include <llvm/Config/llvm-config.h>
 #include "llvm_codegen/cuda_codegen_llvm.h"
 #include "llvm_codegen/cuda_codegen_llvm_device_bitcode.h"
-namespace luisa::compute::cuda {
-namespace {
-namespace cuda_device_detail_4 {
-const bool LUISA_USE_EXPERIMENTAL_LLVM_CODEGEN = [] {
-    if (auto env = getenv("LUISA_EXPERIMENTAL_LLVM_CODEGEN")) {
-        return luisa::string_view{env} == "1";
-    }
-    return false;
-}();
-}  // namespace cuda_device_detail_4
-}
-}// namespace luisa::compute::cuda
 #endif
 
 namespace luisa::compute::cuda {
@@ -455,7 +443,9 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
 #include "cuda_accel.h"
 #include "cuda_stream.h"
 #include "cuda_event.h"
+#if !defined(LUISA_COMPUTE_ENABLE_LLVM)
 #include "cuda_codegen_ast.h"
+#endif
 #include "cuda_compiler.h"
 #include "cuda_bindless_array.h"
 #include "cuda_command_encoder.h"
@@ -533,7 +523,7 @@ namespace cuda_device_detail_2 {
 static constexpr uint64_t cuda_llvm_cache_revision = 36u;
 
 [[nodiscard]] static uint64_t cuda_llvm_shader_hash(Function kernel, const ShaderOption &option,
-                                                   uint32_t cuda_arch) noexcept {
+                                                   uint32_t cuda_arch, uint32_t driver_version) noexcept {
     static const auto libdevice_hash = luisa::hash64(
         luisa_compute_cuda_libdevice_10,
         static_cast<size_t>(luisa_compute_cuda_libdevice_10_size),
@@ -554,6 +544,7 @@ static constexpr uint64_t cuda_llvm_cache_revision = 36u;
         luisa::hash_value(luisa::string_view{LLVM_VERSION_STRING}),
         libdevice_hash,
         cuda_arch,
+        driver_version,
         OPTIX_VERSION,
         option.enable_fast_math,
         option.enable_debug_info,
@@ -794,20 +785,20 @@ CUDADevice::CUDADevice(Context &&ctx, size_t device_id,
         _io = _default_io.get();
     }
     if (headless) { return; }
+#if !defined(LUISA_COMPUTE_ENABLE_LLVM)
     _compiler = luisa::make_unique<CUDACompiler>(this);
-    auto sm_option = luisa::format("-arch=compute_{}", handle().compute_capability());
-    std::array options{sm_option.c_str(),
-                       "--std=c++17",
-                       "--use_fast_math",
-                       "-default-device",
-                       "-restrict",
-                       "-extra-device-vectorization",
-                       "-dw",
-                       "-w",
-                       "-ewp"};
-    luisa::string builtin_kernel_src;
-    CUDACompiler::process_builtin(builtin_kernel_src, reinterpret_cast<const char *>(luisa_compute_cuda_builtin_kernels), luisa_compute_cuda_builtin_kernels_size);
-    auto builtin_kernel_ptx = _compiler->compile(builtin_kernel_src, "luisa_builtin.cu", options);
+#endif
+    // Load pre-compiled low-SM PTX for built-in update kernels directly without
+    // invoking NVRTC at device initialization.
+    luisa::vector<std::byte> builtin_kernel_ptx;
+    {
+        auto raw_ptr = reinterpret_cast<const std::byte *>(luisa_compute_cuda_builtin_kernels);
+        auto raw_size = static_cast<size_t>(luisa_compute_cuda_builtin_kernels_size);
+        builtin_kernel_ptx.assign(raw_ptr, raw_ptr + raw_size);
+        if (builtin_kernel_ptx.empty() || builtin_kernel_ptx.back() != std::byte{0}) {
+            builtin_kernel_ptx.emplace_back(std::byte{0});
+        }
+    }
     with_handle([&] {
         CUmemAllocationProp prop = {};
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
@@ -831,21 +822,6 @@ CUDADevice::CUDADevice(Context &&ctx, size_t device_id,
         if (error == CUDA_ERROR_UNSUPPORTED_PTX_VERSION) {
             error = retry_with_ptx_version_patched(error, builtin_kernel_ptx);
         }
-        if (error != CUDA_SUCCESS) {
-            const char *error_string = nullptr;
-            cuGetErrorString(error, &error_string);
-            LUISA_WARNING_WITH_LOCATION(
-                "Failed to load built-in kernels: {}. "
-                "Re-trying with lower compute capability...",
-                error_string ? error_string : "Unknown error");
-            _handle.force_compute_capability(60u);
-            options.front() = "-arch=compute_60";
-            builtin_kernel_ptx = _compiler->compile(builtin_kernel_src, "luisa_builtin.cu", options);
-            error = cuModuleLoadData(&_builtin_kernel_module, builtin_kernel_ptx.data());
-            if (error == CUDA_ERROR_UNSUPPORTED_PTX_VERSION) {
-                error = retry_with_ptx_version_patched(error, builtin_kernel_ptx);
-            }
-        }
         LUISA_CHECK_CUDA(error);
         LUISA_CHECK_CUDA(cuModuleGetFunction(
             &_accel_update_function, _builtin_kernel_module,
@@ -859,11 +835,21 @@ CUDADevice::CUDADevice(Context &&ctx, size_t device_id,
     });
 
     // check cudadevrt
-#ifdef LUISA_COMPUTE_ENABLE_CUDADEVRT
+#if defined(LUISA_COMPUTE_ENABLE_CUDADEVRT) && !defined(LUISA_COMPUTE_ENABLE_LLVM)
     if (_device_config_ext != nullptr &&
         !static_cast<CUDADeviceConfigExt *>(_device_config_ext.get())->use_cudadevrt()) { return; }
     _cudadevrt_library = luisa::string_view{reinterpret_cast<const char *>(luisa_compute_cudadevrt), luisa_compute_cudadevrt_size};
     {
+        auto sm_option = luisa::format("-arch=compute_{}", handle().compute_capability());
+        std::array options{sm_option.c_str(),
+                           "--std=c++17",
+                           "--use_fast_math",
+                           "-default-device",
+                           "-restrict",
+                           "-extra-device-vectorization",
+                           "-dw",
+                           "-w",
+                           "-ewp"};
         // TODO: this check can consume hundreds of milliseconds! Is there a better way?
         // generate some non-sense kernel source with dynamic parallelism
         auto dummy_kernel_src = R"(__global__ void a() {} __global__ void b() { a<<<1024,32>>>(); })";
@@ -1395,6 +1381,7 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
 
     // compile if not found in cache
     luisa::filesystem::path src_dump_path;
+#if !defined(LUISA_COMPUTE_ENABLE_LLVM)
     if (ptx.empty()) {
         if (option.enable_debug_info || LUISA_CUDA_DUMP_SOURCE) {
             luisa::span src_data{reinterpret_cast<const std::byte *>(source.data()), source.size()};
@@ -1416,6 +1403,10 @@ ShaderCreationInfo CUDADevice::_load_or_compile_shader(luisa::string name,
             write_cache(ptx_data);
         }
     }
+#else
+    static_cast<void>(source);
+    static_cast<void>(nvrtc_options);
+#endif
 
     if (collect_stats &&
         expected_metadata.code_format == CUDAShaderMetadata::CodeFormat::PTX &&
@@ -1664,8 +1655,9 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
     auto code_format = CUDAShaderMetadata::CodeFormat::PTX;
     bool use_llvm_codegen = false;
 #if defined(LUISA_ENABLE_XIR) && defined(LUISA_COMPUTE_ENABLE_LLVM)
-    use_llvm_codegen = cuda_device_detail_4::LUISA_USE_EXPERIMENTAL_LLVM_CODEGEN;
+    use_llvm_codegen = true;
 #endif
+#if !defined(LUISA_COMPUTE_ENABLE_LLVM)
     if (kernel.requires_autodiff() && !use_llvm_codegen) {
 #ifdef LUISA_ENABLE_XIR
         auto lowered = luisa::compute::backend_detail::lower_autodiff_to_ast(kernel, true);
@@ -1685,6 +1677,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
         LUISA_ERROR_WITH_LOCATION("CUDA inline ray queries require XIR support.");
 #endif
     }
+#endif
     auto texture_sampler_masks = analyze_cuda_texture_sampler_masks(kernel);
     const bool collect_stats = !option.stats_file_path.empty();
     const auto cuda_arch = _handle.compute_capability();
@@ -1747,6 +1740,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
                     kernel.block_size().y,
                     kernel.block_size().z},
                 .cuda_arch = _handle.compute_capability(),
+                .cuda_driver_version = static_cast<uint32_t>(_handle.driver_version()),
                 .enable_fast_math = option.enable_fast_math,
                 .enable_debug_info = option.enable_debug_info,
                 .requires_ray_tracing = kernel.requires_raytracing(),
@@ -1781,7 +1775,9 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
     bool ast_requires_procedural_rq = false;
     uint32_t ast_rq_payload_count = 2u;
     uint32_t ast_rq_payload_rw_mask = 0u;
-    auto print_formats = [&]() -> luisa::vector<std::pair<luisa::string, const Type *>> {
+    luisa::vector<std::pair<luisa::string, const Type *>> print_formats;
+#if !defined(LUISA_COMPUTE_ENABLE_LLVM)
+    print_formats = [&]() -> luisa::vector<std::pair<luisa::string, const Type *>> {
         if (generate_ptx) { return {}; }
         // Software traversal is part of the AST/NVRTC device library only.
         luisa::string fallback_device_lib;
@@ -1819,6 +1815,7 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
         }
         return std::move(codegen).move_print_formats();
     }();
+#endif
 
     // process bound arguments
     luisa::vector<ShaderDispatchCommand::Argument> bound_arguments;
@@ -1851,10 +1848,12 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
     }
 
     // NVRTC nvrtc_options
+    luisa::vector<const char *> nvrtc_options;
+#if !defined(LUISA_COMPUTE_ENABLE_LLVM)
     auto sm_option = luisa::format("-arch=compute_{}", _handle.compute_capability());
     auto nvrtc_version_option = luisa::format("-DLC_NVRTC_VERSION={}", _compiler->nvrtc_version());
     auto optix_version_option = luisa::format("-DLC_OPTIX_VERSION={}", OPTIX_VERSION);
-    luisa::vector<const char *> nvrtc_options{
+    nvrtc_options = {
         sm_option.c_str(),
         nvrtc_version_option.c_str(),
         optix_version_option.c_str(),
@@ -1901,13 +1900,16 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
     if (option.enable_fast_math) {
         nvrtc_options.emplace_back("-use_fast_math");
     }
+#endif
 
     // LLVM identity is independent of CUDA source and can be checked before
     // AST-to-XIR translation. Only the NVRTC route hashes emitted CUDA source.
     auto src_hash = [&] {
 #if defined(LUISA_ENABLE_XIR) && defined(LUISA_COMPUTE_ENABLE_LLVM)
         if (generate_ptx) {
-            auto hash = cuda_device_detail_2::cuda_llvm_shader_hash(kernel, option, _handle.compute_capability());
+            auto hash = cuda_device_detail_2::cuda_llvm_shader_hash(
+                kernel, option, _handle.compute_capability(),
+                static_cast<uint32_t>(_handle.driver_version()));
             // OptiX IR revision 18 emits O3 optimization and fast-math container scalars.
             return code_format == CUDAShaderMetadata::CodeFormat::OPTIX_IR ?
                        luisa::hash_combine({static_cast<uint64_t>(code_format), 18u}, hash) : hash;

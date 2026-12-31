@@ -304,16 +304,6 @@ luisa::vector<std::byte> CUDACompiler::compile(const luisa::string &src, const l
     return ptx;
 }
 
-size_t CUDACompiler::type_size(const Type *type) noexcept {
-    if (type == nullptr) { return 1u; }
-    if (!type->is_custom()) { return type->size(); }
-    // TODO: support custom types
-    if (type->description() == "LC_IndirectKernelDispatch") {
-        LUISA_ERROR_WITH_LOCATION("Not implemented.");
-    }
-    LUISA_ERROR_WITH_LOCATION("Not implemented.");
-}
-
 CUDACompiler::CUDACompiler(const CUDADevice *device) noexcept
     : _device{device},
       _cache{Cache::create(max_cache_item_count)},
@@ -333,21 +323,6 @@ CUDACompiler::CUDACompiler(const CUDADevice *device) noexcept
     // it (see CUDADevice::create_shader), so the generated source - and its
     // hash, and the cached PTX - of every hardware-path kernel is unchanged.
     process_builtin(_fallback_rtx_device_library, reinterpret_cast<const char *>(luisa_compute_cuda_device_fallback_rtx), luisa_compute_cuda_device_fallback_rtx_size);
-}
-
-void CUDACompiler::process_builtin(luisa::string &result, char const *data, size_t size) noexcept {
-    if (size > 0u && data[size - 1] == '\0') { size--; }
-    auto n = size - std::count(data, data + size, '\r');
-    auto old_size = result.size();
-    result.resize(result.size() + n);
-    std::copy_if(data, data + size, result.begin() + old_size,
-                 [](char c) noexcept { return c != '\r'; });
-}
-
-uint64_t CUDACompiler::compute_hash(const string &src, luisa::span<const char *const> options) noexcept {
-    auto hash = hash_value(src);
-    for (auto o : options) { hash = hash_value(luisa::string_view{o}, hash); }
-    return hash;
 }
 
 }// namespace luisa::compute::cuda

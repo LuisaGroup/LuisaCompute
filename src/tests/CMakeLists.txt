@@ -2575,7 +2575,9 @@ endif ()
           target_compile_definitions(test_tile_cuda_ptx PRIVATE LUISA_TEST_TILE_CUDA_TIRX=1)
       endif ()
       add_dependencies(test_tile_cuda_ptx luisa-compute-backend-cuda)
-      add_dependencies(test_tile_cuda_ptx luisa-cuda-nvrtc-standalone-compiler)
+      if (TARGET luisa-cuda-nvrtc-standalone-compiler)
+          add_dependencies(test_tile_cuda_ptx luisa-cuda-nvrtc-standalone-compiler)
+      endif ()
 
       # Deliberately manual: positive verification requires an explicit runtime opt-in.
       luisa_compute_add_test(test_tile_cuda_ir unit/tile/test_tile_cuda_ir.cpp)

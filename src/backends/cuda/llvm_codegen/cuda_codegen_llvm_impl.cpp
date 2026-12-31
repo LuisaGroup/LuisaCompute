@@ -169,7 +169,60 @@ inline void CUDACodegenLLVMImpl::_initialize() noexcept {
             case CUDACodegenLLVMConfig::OptLevel::LEVEL_AGGRESSIVE: opt_level = llvm::CodeGenOptLevel::Aggressive; break;
         }
         auto cpu_name = fmt::format("sm_{}", _config.cuda_arch);
-        auto target_features = llvm::StringRef{_config.target_features.data(), _config.target_features.size()};
+        luisa::string target_features_storage{_config.target_features};
+        if (target_features_storage.find("+ptx") == luisa::string::npos) {
+            auto sm_min_ptx = [](uint32_t arch) noexcept -> uint32_t {
+                if (arch >= 120u) { return 87u; }
+                if (arch >= 100u) { return 86u; }
+                if (arch >= 89u) { return 78u; }
+                if (arch >= 86u) { return 71u; }
+                return 70u;
+            };
+            auto driver_max_ptx = [](uint32_t drv) noexcept -> uint32_t {
+                if (drv >= 13000u) { return 90u; }
+                if (drv >= 12090u) { return 88u; }
+                if (drv >= 12080u) { return 87u; }
+                if (drv >= 12060u) { return 86u; }
+                if (drv >= 12050u) { return 85u; }
+                if (drv >= 12040u) { return 84u; }
+                if (drv >= 12030u) { return 83u; }
+                if (drv >= 12020u) { return 82u; }
+                if (drv >= 12010u) { return 81u; }
+                if (drv >= 12000u) { return 80u; }
+                if (drv >= 11080u) { return 78u; }
+                if (drv >= 11070u) { return 77u; }
+                if (drv >= 11060u) { return 76u; }
+                if (drv >= 11050u) { return 75u; }
+                if (drv >= 11040u) { return 74u; }
+                if (drv >= 11030u) { return 73u; }
+                if (drv >= 11020u) { return 72u; }
+                if (drv >= 11010u) { return 71u; }
+                if (drv >= 11000u) { return 70u; }
+                return 0u;
+            };
+#if LLVM_VERSION_MAJOR >= 22
+            constexpr uint32_t max_llvm_ptx = 90u;
+#elif LLVM_VERSION_MAJOR >= 21
+            constexpr uint32_t max_llvm_ptx = 87u;
+#elif LLVM_VERSION_MAJOR >= 20
+            constexpr uint32_t max_llvm_ptx = 85u;
+#else
+            constexpr uint32_t max_llvm_ptx = 83u;
+#endif
+            auto min_ptx = std::min(sm_min_ptx(_config.cuda_arch), max_llvm_ptx);
+            auto selected_ptx = min_ptx;
+            // Keep OptiX ray-tracing PTX conservative (PTX 7.0 floor / SM minimum)
+            // for OptiX's PTX loader; compute shaders track the live CUDA driver.
+            if (!_config.requires_ray_tracing && _config.cuda_driver_version != 0u) {
+                auto drv_ptx = std::min(driver_max_ptx(_config.cuda_driver_version), max_llvm_ptx);
+                selected_ptx = std::max(min_ptx, drv_ptx);
+            }
+            if (!target_features_storage.empty()) {
+                target_features_storage.push_back(',');
+            }
+            target_features_storage.append(fmt::format("+ptx{}", selected_ptx));
+        }
+        auto target_features = llvm::StringRef{target_features_storage.data(), target_features_storage.size()};
         if (_config.cuda_arch == 100u && target_features.contains("+sm_100a")) {
             // The PTX printer writes the CPU name into `.target`; use the
             // architecture-specific spelling so ptxas accepts f32 redux.

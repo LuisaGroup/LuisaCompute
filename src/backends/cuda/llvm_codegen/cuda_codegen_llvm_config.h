@@ -35,6 +35,9 @@ struct CUDACodegenLLVMConfig {
     luisa::span<const uint32_t> texture_sampler_masks{};
     std::array<uint32_t, 3> block_size{};// {0, 0, 0} if dynamic, must be constant for now
     uint32_t cuda_arch{};
+    // CUDA driver API version from cuDriverGetVersion (e.g. 13000 for 13.0).
+    // Zero leaves compute PTX ISA selection at the architecture baseline.
+    uint32_t cuda_driver_version{0u};
     // Optional NVPTX target feature string. Empty keeps the generic
     // `sm_<cuda_arch>` target; architecture-specific features such as
     // `+sm_100a` must be opted into explicitly.

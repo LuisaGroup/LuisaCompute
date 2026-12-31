@@ -34,7 +34,7 @@ if (LUISA_COMPUTE_CUDA_LINKED_LLVM)
             DEPENDS luisa_embed_device_lib ${CMAKE_CURRENT_LIST_FILE}
             SOURCES ${CUDA_LIBDEVICE_FILE}
             WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
-            COMMENT "Embedding CUDA built-in sources..."
+            COMMENT "Embedding CUDA libdevice bitcode..."
             VERBATIM)
     target_sources(luisa-compute-backend-cuda PRIVATE
             cuda_codegen_llvm_device_bitcode.cpp cuda_codegen_llvm_device_bitcode.h
@@ -61,4 +61,8 @@ if (LUISA_COMPUTE_CUDA_LINKED_LLVM)
             cuda_codegen_llvm_impl_rq.cpp
             cuda_ray_query_callback_sharing.h
     )
+else ()
+    message(FATAL_ERROR
+            "LUISA_COMPUTE_ENABLE_EXPERIMENTAL_CUDA_LLVM_CODEGEN=ON requires "
+            "linking LLVM (with NVPTX target) into the CUDA backend.")
 endif ()

@@ -6,9 +6,9 @@ extern "C" {
     extern const uint8_t _binary_##VAR_NAME##_start[]; \
     extern const uint8_t _binary_##VAR_NAME##_end[];
 
-LUISA_CUDA_DECL_VARNAME(cuda_builtin_kernels_cu)
-#define luisa_compute_cuda_builtin_kernels ((unsigned char *)_binary_cuda_builtin_kernels_cu_start)
-#define luisa_compute_cuda_builtin_kernels_size ((unsigned long long)(_binary_cuda_builtin_kernels_cu_end - _binary_cuda_builtin_kernels_cu_start))
+LUISA_CUDA_DECL_VARNAME(cuda_builtin_kernels_ptx)
+#define luisa_compute_cuda_builtin_kernels ((unsigned char *)_binary_cuda_builtin_kernels_ptx_start)
+#define luisa_compute_cuda_builtin_kernels_size ((unsigned long long)(_binary_cuda_builtin_kernels_ptx_end - _binary_cuda_builtin_kernels_ptx_start))
 LUISA_CUDA_DECL_VARNAME(cuda_device_coop_h)
 #define luisa_compute_cuda_device_coop ((unsigned char *)_binary_cuda_device_coop_h_start)
 #define luisa_compute_cuda_device_coop_size ((unsigned long long)(_binary_cuda_device_coop_h_end - _binary_cuda_device_coop_h_start))

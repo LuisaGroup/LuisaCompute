@@ -619,6 +619,7 @@ ShaderCreationInfo CUDADevice::create_tile_kernel(const ShaderOption &option,
                 }
             }
             src_filename = luisa::to_string(src_dump_path);
+            if (_compiler == nullptr) { return luisa::vector<std::byte>{}; }
             Clock compile_clock;
             auto result = _compiler->compile(
                 metadata.source, src_filename, nvrtc_options);
@@ -988,7 +989,7 @@ ShaderCreationInfo CUDADevice::create_tile_kernel(const ShaderOption &option,
         scan_cost_device.compute_capability = _handle.compute_capability();
         scan_cost_device.driver_api_version = _handle.driver_version();
         scan_cost_device.toolkit_version = CUDA_VERSION;
-        scan_cost_device.nvrtc_version = _compiler->nvrtc_version();
+        scan_cost_device.nvrtc_version = _compiler != nullptr ? _compiler->nvrtc_version() : 0u;
         with_handle([&]() noexcept {
             int processors{}, warp_size{}, resident_threads{};
             if (cuDeviceGetAttribute(&processors, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, _handle.device()) == CUDA_SUCCESS &&
@@ -1215,7 +1216,11 @@ ShaderCreationInfo CUDADevice::create_tile_kernel(const ShaderOption &option,
         auto compile_candidate = [&](cuda_tile_detail::CubScanCompilation &candidate) noexcept {
             candidate.device = this;
             auto &cub = candidate.artifact;
-            if (!cub.ok()) { candidate.disposition = "ineligible"; return; }
+            if (!cub.ok() || _compiler == nullptr) {
+                if (_compiler == nullptr) { cub.error = "nvrtc-disabled"; }
+                candidate.disposition = "ineligible";
+                return;
+            }
             cub.source = luisa::format("// Luisa CUB scan ABI v1; NVRTC {}; SDK {}\n{}",
                                       _compiler->nvrtc_version(), CUDA_VERSION, cub.source);
             candidate.source_key = hash_value(cub.source);

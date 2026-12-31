@@ -96,9 +96,15 @@ target_end()
 target('lc-cuda-backend-builtin')
 set_kind('static')
 add_rules("utils.bin2obj", {
-    extensions = {".cu", ".h"}
+    extensions = {".ptx", ".h"}
 })
-add_files('cuda_builtin/*.cu', 'cuda_builtin/*.h')
+on_load(function(target)
+    target:add("files", "cuda_builtin/cuda_builtin_kernels.ptx")
+    local lc_llvm_path = get_config("lc_llvm_path")
+    if not (type(lc_llvm_path) == "string" and lc_llvm_path ~= "") then
+        target:add("files", "cuda_builtin/*.h")
+    end
+end)
 target_end()
 
 target("lc-backend-cuda")
@@ -143,8 +149,14 @@ on_load(function(target)
     -- LUISA_CUDA_TILE_IR_ENABLED the native Tile path keeps reporting itself as
     -- unavailable and never references nvrtcGetTileIR.
     exclude_files["cuda_tile_ir_compiler.cpp"] = true
+    local lc_llvm_path = get_config("lc_llvm_path")
+    local use_llvm_codegen = type(lc_llvm_path) == "string" and lc_llvm_path ~= ""
     exclude_files["cuda_builtin_embedded.cpp"] = true
-    if os.isfile(path.join(src_path, "cuda_devrt_embedded.cpp")) then
+    if use_llvm_codegen then
+        exclude_files["cuda_codegen_ast.cpp"] = true
+        exclude_files["cuda_compiler.cpp"] = true
+        exclude_files["cuda_devrt_embedded.cpp"] = true
+    elseif os.isfile(path.join(src_path, "cuda_devrt_embedded.cpp")) then
         target:add("defines", "LUISA_COMPUTE_ENABLE_CUDADEVRT=1")
     else
         exclude_files["cuda_devrt_embedded.cpp"] = true
@@ -161,12 +173,15 @@ on_load(function(target)
     end
     -- `--lc_llvm_path=` (empty) is Lua-truthy, so test the value, not the key:
     -- otherwise the LLVM codegen sources are compiled without any LLVM headers.
-    local lc_llvm_path = get_config("lc_llvm_path")
-    if type(lc_llvm_path) == "string" and lc_llvm_path ~= "" then
+    if use_llvm_codegen then
         -- XIR kernels, including autodiff, lower directly to LLVM/PTX.
         target:add("defines", 'LUISA_ENABLE_XIR', 'LUISA_COMPUTE_ENABLE_LLVM')
         -- OptiX IR requires CMake's opt-in LLVM 7 writer; xmake remains PTX-only.
         target:add("files", path.join(os.scriptdir(), 'llvm_codegen/*.cpp|cuda_codegen_llvm_optix_ir*.cpp'))
+    else
+        utils.warning("The CUDA AST/NVRTC codegen path is deprecated and has worse compilation " ..
+                      "and runtime performance than the LLVM codegen path. Configure lc_llvm_path " ..
+                      "to enable LLVM codegen.")
     end
     target:add("defines", "LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN")
     target:add("deps", "lc-vulkan-swapchain", "lc-volk")
@@ -183,7 +198,7 @@ on_load(function(target)
     -- Native Tile IR: the same gate as the standalone compiler below. Without
     -- it tile/cuda_tile_ir.cpp keeps the fail-closed "unavailable" answer and
     -- links no NVRTC Tile symbol, so pre-13.4 toolkits behave as before.
-    local tile_ir = _lc_cuda_tile_ir_sdk(cuda, io.readfile)
+    local tile_ir = not use_llvm_codegen and _lc_cuda_tile_ir_sdk(cuda, io.readfile) or nil
     if tile_ir then
         target:add("defines", "LUISA_CUDA_TILE_IR_ENABLED=1",
                    'LUISA_CUDA_TILE_IR_ASSEMBLER="' .. tile_ir.assembler .. '"')
@@ -243,6 +258,11 @@ _config_project({
     win_runtime = "MT"
 })
 on_load(function(target)
+    local lc_llvm_path = get_config("lc_llvm_path")
+    if type(lc_llvm_path) == "string" and lc_llvm_path ~= "" then
+        target:set("kind", "phony")
+        return
+    end
     import("cuda_sdkdir", {rootdir = get_config("lc_scripts_path")})
     import("detect.sdks.find_cuda")
     local tile_ir = _lc_cuda_tile_ir_sdk(find_cuda(cuda_sdkdir()), io.readfile)
@@ -279,11 +299,18 @@ _config_project({
     project_kind = "binary",
     runtime = "MT"
 })
-if is_plat("windows") then
-    add_syslinks("Ws2_32", "User32", "ntdll")
-end
-set_basename("luisa_nvrtc")
-add_deps("lc-cuda-backend-base")
-add_links("nvrtc_static", "nvrtc-builtins_static", "nvptxcompiler_static")
-add_files("cuda_nvrtc_compiler.cpp")
+on_load(function(target)
+    local lc_llvm_path = get_config("lc_llvm_path")
+    if type(lc_llvm_path) == "string" and lc_llvm_path ~= "" then
+        target:set("kind", "phony")
+        return
+    end
+    if target:is_plat("windows") then
+        target:add("syslinks", "Ws2_32", "User32", "ntdll")
+    end
+    target:set("basename", "luisa_nvrtc")
+    target:add("deps", "lc-cuda-backend-base")
+    target:add("links", "nvrtc_static", "nvrtc-builtins_static", "nvptxcompiler_static")
+    target:add("files", path.join(os.scriptdir(), "cuda_nvrtc_compiler.cpp"))
+end)
 target_end()
