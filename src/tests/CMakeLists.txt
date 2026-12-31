@@ -1933,6 +1933,8 @@ luisa_compute_add_test(test_xir_cache_clone unit/xir/test_xir_cache_clone.cpp LA
 target_include_directories(test_xir_cache_clone PRIVATE ../xir/translators)
 target_sources(test_xir_cache_clone PRIVATE ../xir/translators/ast_xir_cache_clone.cpp)
 luisa_compute_add_test(test_coro_xir_cache unit/coro/test_coro_xir_cache.cpp LABELS "unit;unit_coro;unit_xir")
+target_compile_options(test_coro_xir_cache PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 if (TARGET luisa-compute-backend-fallback)
     add_dependencies(test_ast_xir_cache luisa-compute-backend-fallback)
     add_test(NAME test_ast_xir_cache_fallback COMMAND test_ast_xir_cache fallback)
