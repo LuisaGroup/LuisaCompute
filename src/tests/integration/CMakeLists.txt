@@ -5,6 +5,14 @@ function(luisa_add_regression_fixture name)
     target_include_directories(${name} PRIVATE
         ${PROJECT_SOURCE_DIR}/src/tests ${PROJECT_SOURCE_DIR}/src/tests/common
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/common)
+    # These fixtures bypass luisa_compute_add_test, but instantiate the same
+    # section-heavy Coro DSL templates as the unit tests in MSVC Debug builds.
+    foreach (source IN LISTS ARGN)
+        if (source MATCHES "^coro/")
+            target_compile_options(${name} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+            break()
+        endif ()
+    endforeach ()
 endfunction()
 
 if (LUISA_COMPUTE_ENABLE_GUI)
