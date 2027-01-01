@@ -17,7 +17,12 @@
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Transforms/IPO/AlwaysInliner.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/ModuleInliner.h>
+#include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Scalar/InferAddressSpaces.h>
+#include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
 #include "../../common/llvm_pass_builder.h"
 #include "../../common/llvm_target_options.h"
 
@@ -542,6 +547,72 @@ void CUDACodegenLLVMImpl::_run_optimization_passes(LLVMModulePassManagerCallback
             do_optimize("secondary optimization");
         }
     }
+    // Experimental VK/DXIL-inspired post-O2 NoInline handling:
+    // - STRIP_BEFORE_PTX: remove NoInline right before NVPTX code emission (no extra IR inliner).
+    // - POST_OPT_INLINE: remove NoInline after O2 and run a bounded LLVM ModuleInlinerPass
+    //   + lightweight cleanup so LLVM decides which helpers to inline vs keep as PTX .func.
+    if (_config.noinline_policy == CUDACodegenLLVMConfig::NoInlinePolicy::STRIP_BEFORE_PTX ||
+        _config.noinline_policy == CUDACodegenLLVMConfig::NoInlinePolicy::POST_OPT_INLINE) {
+        llvm::SmallVector<llvm::Function *, 16> deferred_noinline;
+        for (auto &f : *_llvm_module) {
+            if (!f.isDeclaration() && f.getCallingConv() == llvm::CallingConv::PTX_Device &&
+                f.hasFnAttribute(llvm::Attribute::NoInline)) {
+                deferred_noinline.emplace_back(&f);
+            }
+        }
+        if (!deferred_noinline.empty()) {
+            for (auto *f : deferred_noinline) {
+                f->removeFnAttr(llvm::Attribute::NoInline);
+            }
+            if (_config.noinline_policy == CUDACodegenLLVMConfig::NoInlinePolicy::POST_OPT_INLINE) {
+                Clock post_clk;
+                llvm::LoopAnalysisManager LAM;
+                llvm::FunctionAnalysisManager FAM;
+                llvm::CGSCCAnalysisManager CGAM;
+                llvm::ModuleAnalysisManager MAM;
+                llvm::PipelineTuningOptions PTO;
+                auto PB = luisa::compute::detail::make_llvm_pass_builder(
+                    _llvm_module->getContext(), _target_machine, PTO);
+                PB.registerModuleAnalyses(MAM);
+                PB.registerCGSCCAnalyses(CGAM);
+                PB.registerFunctionAnalyses(FAM);
+                PB.registerLoopAnalyses(LAM);
+                PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+#if LLVM_VERSION_MAJOR >= 19
+                _target_machine->registerPassBuilderCallbacks(PB);
+#else
+                _target_machine->registerPassBuilderCallbacks(PB, true);
+#endif
+                auto params = _config.post_opt_inline_threshold > 0 ?
+                                  llvm::getInlineParams(_config.post_opt_inline_threshold) :
+                                  llvm::getInlineParams(2, 0);
+                params.EnableDeferral = false;
+                llvm::ModulePassManager post_mpm;
+                post_mpm.addPass(llvm::ModuleInlinerPass{
+                    params,
+                    llvm::InliningAdvisorMode::Default,
+                    llvm::ThinOrFullLTOPhase::None});
+                llvm::FunctionPassManager fpm;
+                fpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+                fpm.addPass(llvm::InstCombinePass());
+                fpm.addPass(llvm::SimplifyCFGPass());
+                post_mpm.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(fpm)));
+                post_mpm.addPass(llvm::GlobalDCEPass());
+                post_mpm.run(*_llvm_module, MAM);
+                size_t surviving_device_funcs = 0u;
+                for (auto &f : *_llvm_module) {
+                    if (!f.isDeclaration() && f.getCallingConv() == llvm::CallingConv::PTX_Device) {
+                        ++surviving_device_funcs;
+                    }
+                }
+                if (_config.log_ptx_stats) {
+                    LUISA_INFO("CUDA LLVM post-O2 cost inliner (thresh={}, deferred={}, surviving_device_funcs={}): {:.3f} ms ({}).",
+                               _config.post_opt_inline_threshold, deferred_noinline.size(),
+                               surviving_device_funcs, post_clk.toc(), _config.source_file);
+                }
+            }
+        }
+    }
     // Legacy Strict was a codegen policy, not an IR optimization flag. Leave
     // old SDKs on that path, and lower remaining fmuladd only after the IR
     // pipeline when the installed SDK no longer has the target option.
@@ -697,8 +768,14 @@ luisa::string CUDACodegenLLVMImpl::generate(const xir::Module &xir_module) noexc
         // Inline callbacks and helpers into their OptiX entry programs.
         for (auto &&f : *_llvm_module) {
             if (!f.isDeclaration() && f.getCallingConv() == llvm::CallingConv::PTX_Device) {
-                f.removeFnAttr(llvm::Attribute::NoInline);
-                f.addFnAttr(llvm::Attribute::AlwaysInline);
+                const bool preserve_noinline =
+                    _config.noinline_policy != CUDACodegenLLVMConfig::NoInlinePolicy::LEGACY &&
+                    !_llvm_functions_requiring_inline.contains(&f) &&
+                    f.hasFnAttribute(llvm::Attribute::NoInline);
+                if (!preserve_noinline) {
+                    f.removeFnAttr(llvm::Attribute::NoInline);
+                    f.addFnAttr(llvm::Attribute::AlwaysInline);
+                }
             }
         }
     }

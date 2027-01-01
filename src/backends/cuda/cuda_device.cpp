@@ -54,6 +54,10 @@
 #include <luisa/xir/passes/inline.h>
 #include <luisa/xir/passes/unused_callable_removal.h>
 #include <luisa/xir/passes/pass_pipeline.h>
+#include <luisa/xir/instructions/call.h>
+#include <luisa/xir/instructions/ray_query.h>
+#include <luisa/xir/instructions/resource.h>
+#include <luisa/xir/metadata/no_inline.h>
 #include <luisa/xir/verifier.h>
 #include <luisa/core/stl/algorithm.h>
 #include <luisa/core/stl/filesystem.h>
@@ -82,6 +86,72 @@ namespace cuda_device_detail {
         return luisa::string_view{env} == "1";
     }
     return false;
+}
+// VK/DXIL-inspired CUDA XIR selective legalization + NoInlineMD policy:
+//   0 = legacy, 1 = keep, 2 = strip_before_ptx, 3 = post_opt_inline (default).
+// By default applies to compute kernels (!requires_raytracing) with post-O2
+// threshold 40, keeping OptiX modules fully inlined. Override via:
+//   LUISA_CUDA_LLVM_NOINLINE_MODE=legacy|keep|strip_before_ptx|post_opt_inline
+//   LUISA_CUDA_LLVM_NOINLINE_SCOPE=compute|all
+//   LUISA_CUDA_LLVM_POST_INLINE_THRESHOLD=<N|default>
+[[nodiscard]] uint8_t cuda_llvm_noinline_mode_env() noexcept {
+    static const uint8_t mode = []() noexcept -> uint8_t {
+        if (auto env = std::getenv("LUISA_CUDA_LLVM_NOINLINE_MODE")) {
+            const luisa::string_view v{env};
+            if (v == "legacy" || v == "0" || v == "off") { return 0u; }
+            if (v == "keep") { return 1u; }
+            if (v == "strip_before_ptx" || v == "strip") { return 2u; }
+            if (v == "post_opt_inline" || v == "post_inline") { return 3u; }
+        }
+        return 3u;
+    }();
+    return mode;
+}
+[[nodiscard]] int32_t cuda_llvm_post_inline_threshold_env() noexcept {
+    static const int32_t threshold = []() noexcept -> int32_t {
+        if (auto env = std::getenv("LUISA_CUDA_LLVM_POST_INLINE_THRESHOLD")) {
+            const luisa::string_view v{env};
+            if (v == "default" || v == "0") { return 0; }
+            char *end = nullptr;
+            const auto parsed = std::strtol(env, &end, 10);
+            if (end != env && *end == '\0') { return static_cast<int32_t>(parsed); }
+        }
+        return 40;
+    }();
+    return threshold;
+}
+[[nodiscard]] bool cuda_llvm_log_ptx_stats_env() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        if (auto env = std::getenv("LUISA_CUDA_LOG_PTX_STATS")) {
+            return luisa::string_view{env} == "1";
+        }
+        return false;
+    }();
+    return enabled;
+}
+[[nodiscard]] bool cuda_llvm_noinline_scope_all_env() noexcept {
+    static const bool all = []() noexcept -> bool {
+        if (auto env = std::getenv("LUISA_CUDA_LLVM_NOINLINE_SCOPE")) {
+            return luisa::string_view{env} == "all";
+        }
+        return false; // default: compute-only (!requires_raytracing) so OptiX moduleCreate keeps full inline
+    }();
+    return all;
+}
+[[nodiscard]] uint8_t cuda_llvm_effective_noinline_mode(bool requires_raytracing) noexcept {
+    const auto mode = cuda_llvm_noinline_mode_env();
+    if (mode == 0u) { return 0u; }
+    if (requires_raytracing && !cuda_llvm_noinline_scope_all_env()) { return 0u; }
+    return mode;
+}
+[[nodiscard]] bool cuda_xir_mark_single_use_noinline_env() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        if (auto env = std::getenv("LUISA_CUDA_XIR_MARK_SINGLE_NOINLINE")) {
+            return luisa::string_view{env} == "1";
+        }
+        return false;
+    }();
+    return enabled;
 }
 // LLVM consumes plain CFG and PHIs directly after shared ray-query lowering.
 const bool LUISA_XIR_NORMALIZE_CFG = _xir_pass_enabled("LUISA_XIR_NORMALIZE_CFG", true);
@@ -322,6 +392,165 @@ void verify_xir_or_error(const xir::Module *module, luisa::string_view stage,
         // CFG simplification can expose sequential query lifetimes in one
         // block. Reuse the shared normalization pass's idempotent storage proof.
         cfg.add("compact-ray-query-state", normalize_ray_queries);
+        if (cuda_device_detail::cuda_llvm_effective_noinline_mode(kernel.requires_raytracing()) != 0u) {
+            // Selective VK/DXIL-inspired CUDA callable legalization: force-inline
+            // (override_noinline=true) ONLY callables that directly or transitively
+            // use ray-tracing/ray-query ops or RayQuery types, then run ordinary
+            // cost-bounded XIR inlining and preserve/mark costly multi-call legal
+            // callables with NoInlineMD for downstream LLVM O2 passes.
+            cfg.add("cuda-legalize-and-mark-noinline",
+                    [log_stats = cuda_device_detail::cuda_llvm_log_ptx_stats_env(),
+                     mark_single = cuda_device_detail::cuda_xir_mark_single_use_noinline_env(),
+                     kernel_name = option.name](xir::Module *m, xir::PassReport &r) {
+                        auto collect_must_inline = [](xir::Module *mod,
+                                                      luisa::unordered_set<const xir::Function *> &must_inline,
+                                                      luisa::unordered_set<const xir::Function *> &rq_handlers) {
+                            must_inline.clear();
+                            rq_handlers.clear();
+                            for (auto *f : mod->function_list()) {
+                                auto *def = f->definition();
+                                if (def == nullptr) { continue; }
+                                for (auto *block : def->basic_blocks()) {
+                                    for (auto *inst : block->instructions()) {
+                                        const auto tag = inst->derived_instruction_tag();
+                                        if (tag == xir::DerivedInstructionTag::RAY_QUERY_PIPELINE) {
+                                            auto *rq = static_cast<const xir::RayQueryPipelineInst *>(inst);
+                                            if (auto *s = rq->on_surface_function()) { rq_handlers.emplace(s); }
+                                            if (auto *p = rq->on_procedural_function()) { rq_handlers.emplace(p); }
+                                            if (f->isa<xir::CallableFunction>()) { must_inline.emplace(f); }
+                                        } else if (tag == xir::DerivedInstructionTag::RAY_QUERY_OBJECT_READ ||
+                                                   tag == xir::DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE ||
+                                                   tag == xir::DerivedInstructionTag::RAY_QUERY_LOOP ||
+                                                   tag == xir::DerivedInstructionTag::RAY_QUERY_DISPATCH) {
+                                            if (f->isa<xir::CallableFunction>()) { must_inline.emplace(f); }
+                                        } else if (tag == xir::DerivedInstructionTag::RESOURCE_QUERY) {
+                                            switch (static_cast<const xir::ResourceQueryInst *>(inst)->op()) {
+                                                case xir::ResourceQueryOp::RAY_TRACING_TRACE_CLOSEST:
+                                                case xir::ResourceQueryOp::RAY_TRACING_TRACE_ANY:
+                                                case xir::ResourceQueryOp::RAY_TRACING_QUERY_ALL:
+                                                case xir::ResourceQueryOp::RAY_TRACING_QUERY_ANY:
+                                                case xir::ResourceQueryOp::RAY_TRACING_TRACE_CLOSEST_MOTION_BLUR:
+                                                case xir::ResourceQueryOp::RAY_TRACING_TRACE_ANY_MOTION_BLUR:
+                                                case xir::ResourceQueryOp::RAY_TRACING_QUERY_ALL_MOTION_BLUR:
+                                                case xir::ResourceQueryOp::RAY_TRACING_QUERY_ANY_MOTION_BLUR:
+                                                    if (f->isa<xir::CallableFunction>()) { must_inline.emplace(f); }
+                                                    break;
+                                                default: break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if (f->isa<xir::CallableFunction>()) {
+                                    for (auto *arg : f->arguments()) {
+                                        if (arg->type() != nullptr && arg->type()->is_custom() &&
+                                            arg->type()->description().find("RayQuery") != luisa::string_view::npos) {
+                                            must_inline.emplace(f);
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            bool changed = true;
+                            while (changed) {
+                                changed = false;
+                                for (auto *f : mod->function_list()) {
+                                    if (!f->isa<xir::CallableFunction>() || must_inline.contains(f)) { continue; }
+                                    auto *def = f->definition();
+                                    if (def == nullptr) { continue; }
+                                    for (auto *block : def->basic_blocks()) {
+                                        for (auto *inst : block->instructions()) {
+                                            if (inst->derived_instruction_tag() == xir::DerivedInstructionTag::CALL) {
+                                                auto *callee = static_cast<const xir::CallInst *>(inst)->callee();
+                                                if (must_inline.contains(callee)) {
+                                                    must_inline.emplace(f);
+                                                    changed = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (must_inline.contains(f)) { break; }
+                                    }
+                                }
+                            }
+                        };
+                        bool any_changed = false;
+                        size_t legalize_inlined = 0u;
+                        luisa::unordered_set<const xir::Function *> must_inline;
+                        luisa::unordered_set<const xir::Function *> rq_handlers;
+                        for (size_t round = 0u; round < 16u; ++round) {
+                            collect_must_inline(m, must_inline, rq_handlers);
+                            luisa::vector<xir::CallInst *> sites;
+                            for (auto *f : m->function_list()) {
+                                auto *def = f->definition();
+                                if (def == nullptr) { continue; }
+                                def->traverse_instructions([&](xir::Instruction *inst) noexcept {
+                                    if (inst->derived_instruction_tag() == xir::DerivedInstructionTag::CALL) {
+                                        auto *call = static_cast<xir::CallInst *>(inst);
+                                        if (must_inline.contains(call->callee())) {
+                                            sites.emplace_back(call);
+                                        }
+                                    }
+                                });
+                            }
+                            if (sites.empty()) { break; }
+                            auto info = xir::inline_call_sites_pass_run_on_module(
+                                m, luisa::span<xir::CallInst *const>{sites.data(), sites.size()},
+                                {.consume_call_site_diagnostic_metadata = true,
+                                 .override_noinline = true},
+                                &r);
+                            legalize_inlined += info.inlined_call_count;
+                            if (info.inlined_call_count == 0u) { break; }
+                            any_changed = true;
+                        }
+                        auto ord = xir::inline_pass_run_on_module(m, {}, &r);
+                        any_changed |= ord.changed();
+                        auto pruned = xir::unused_callable_removal_pass_run_on_module(m, &r);
+                        any_changed |= pruned.removed_callable_count > 0u;
+                        collect_must_inline(m, must_inline, rq_handlers);
+                        size_t surviving = 0u;
+                        size_t explicit_noinline = 0u;
+                        size_t auto_noinline = 0u;
+                        for (auto *f : m->function_list()) {
+                            if (!f->isa<xir::CallableFunction>() || f->definition() == nullptr) { continue; }
+                            if (must_inline.contains(f) || rq_handlers.contains(f)) { continue; }
+                            ++surviving;
+                            if (f->find_metadata<xir::NoInlineMD>() != nullptr) {
+                                ++explicit_noinline;
+                                continue;
+                            }
+                            size_t call_count = 0u;
+                            for (auto *u : f->use_list()) {
+                                if (u->user() != nullptr && u->user()->isa<xir::CallInst>()) {
+                                    ++call_count;
+                                }
+                            }
+                            size_t inst_count = 0u;
+                            size_t block_count = 0u;
+                            for (auto *block : f->definition()->basic_blocks()) {
+                                ++block_count;
+                                for ([[maybe_unused]] auto *inst : block->instructions()) {
+                                    ++inst_count;
+                                }
+                            }
+                            const bool costly_multi_call =
+                                call_count >= 2u && inst_count >= 25u &&
+                                (block_count > 1u || static_cast<uint64_t>(call_count) * inst_count >= 512u);
+                            const bool costly_single_use =
+                                mark_single && call_count == 1u && inst_count >= 256u;
+                            if (costly_multi_call || costly_single_use) {
+                                static_cast<void>(f->find_or_create_metadata<xir::NoInlineMD>());
+                                ++auto_noinline;
+                                any_changed = true;
+                            }
+                        }
+                        if (log_stats && (legalize_inlined > 0u || ord.inlined_call_count > 0u || surviving > 0u)) {
+                            LUISA_INFO("CUDA XIR legalize+noinline ({}): legalize_inlined={} xir_inlined={} surviving={} explicit_noinline={} auto_noinline={}.",
+                                       kernel_name, legalize_inlined, ord.inlined_call_count,
+                                       surviving, explicit_noinline, auto_noinline);
+                        }
+                        return any_changed;
+                    });
+        }
     }
     cfg.add("fast-math-simplify", [fast_math = option.enable_fast_math](xir::Module *m, xir::PassReport &r) {
         auto info = xir::fast_math_simplify_pass_run_on_module(m, {.enable_fast_math = fast_math}, &r);
@@ -1749,6 +1978,10 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
                 .requires_ray_query = kernel.propagated_builtin_callables().uses_ray_query(),
                 .output_format = code_format == CUDAShaderMetadata::CodeFormat::OPTIX_IR ? CUDACodegenLLVMConfig::OutputFormat::OPTIX_IR : CUDACodegenLLVMConfig::OutputFormat::PTX,
                 .collect_cost_metrics = collect_stats,
+                .noinline_policy = static_cast<CUDACodegenLLVMConfig::NoInlinePolicy>(
+                    cuda_device_detail::cuda_llvm_effective_noinline_mode(kernel.requires_raytracing())),
+                .post_opt_inline_threshold = cuda_device_detail::cuda_llvm_post_inline_threshold_env(),
+                .log_ptx_stats = cuda_device_detail::cuda_llvm_log_ptx_stats_env(),
             };
             auto result = luisa_compute_cuda_codegen_llvm(*xir_module, config);
             generated_metadata.ray_query_payload_count = result.ray_query_payload_count;
@@ -1912,6 +2145,16 @@ ShaderCreationInfo CUDADevice::create_shader(const ShaderOption &option, Functio
             auto hash = cuda_device_detail_2::cuda_llvm_shader_hash(
                 kernel, option, _handle.compute_capability(),
                 static_cast<uint32_t>(_handle.driver_version()));
+            const auto effective_noinline_mode =
+                cuda_device_detail::cuda_llvm_effective_noinline_mode(kernel.requires_raytracing());
+            if (effective_noinline_mode != 0u) {
+                const auto post_thresh = static_cast<uint64_t>(
+                    static_cast<uint32_t>(cuda_device_detail::cuda_llvm_post_inline_threshold_env()));
+                const auto single_flag = cuda_device_detail::cuda_xir_mark_single_use_noinline_env() ? 1ull : 0ull;
+                hash = luisa::hash_combine(
+                    {0x4e4f494e4c494e45ull, static_cast<uint64_t>(effective_noinline_mode), post_thresh, single_flag},
+                    hash);
+            }
             // OptiX IR revision 18 emits O3 optimization and fast-math container scalars.
             return code_format == CUDAShaderMetadata::CodeFormat::OPTIX_IR ?
                        luisa::hash_combine({static_cast<uint64_t>(code_format), 18u}, hash) : hash;

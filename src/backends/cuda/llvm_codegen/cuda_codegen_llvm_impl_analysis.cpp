@@ -13,6 +13,7 @@ void CUDACodegenLLVMImpl::_analyze_ray_tracing_usage(const xir::Module &module) 
     _rt_analysis.uses_ray_tracing = _config.requires_ray_tracing || _config.requires_ray_query;
     _rt_analysis.uses_ray_query = _config.requires_ray_query;
     _rt_analysis.ray_query_pipeline_count = 0u;
+    _rt_analysis.functions_requiring_inline.clear();
     llvm::DenseSet<const xir::Function *> visited;
     for (auto f : module.function_list()) {
         // Count every RayQueryPipelineInst across defined functions matching generate()'s translation loop.
@@ -21,13 +22,72 @@ void CUDACodegenLLVMImpl::_analyze_ray_tracing_usage(const xir::Module &module) 
                 for (auto inst : block->instructions()) {
                     if (inst->derived_instruction_tag() == xir::DerivedInstructionTag::RAY_QUERY_PIPELINE) {
                         _rt_analysis.ray_query_pipeline_count++;
+                        auto pipeline = static_cast<const xir::RayQueryPipelineInst *>(inst);
+                        if (auto s = pipeline->on_surface_function()) {
+                            _rt_analysis.functions_requiring_inline.insert(s);
+                        }
+                        if (auto p = pipeline->on_procedural_function()) {
+                            _rt_analysis.functions_requiring_inline.insert(p);
+                        }
+                        _rt_analysis.functions_requiring_inline.insert(f);
+                    } else if (inst->derived_instruction_tag() == xir::DerivedInstructionTag::RAY_QUERY_OBJECT_READ ||
+                               inst->derived_instruction_tag() == xir::DerivedInstructionTag::RAY_QUERY_OBJECT_WRITE ||
+                               inst->derived_instruction_tag() == xir::DerivedInstructionTag::RAY_QUERY_LOOP ||
+                               inst->derived_instruction_tag() == xir::DerivedInstructionTag::RAY_QUERY_DISPATCH) {
+                        _rt_analysis.functions_requiring_inline.insert(f);
+                    } else if (inst->derived_instruction_tag() == xir::DerivedInstructionTag::RESOURCE_QUERY) {
+                        switch (static_cast<const xir::ResourceQueryInst *>(inst)->op()) {
+                            case xir::ResourceQueryOp::RAY_TRACING_TRACE_CLOSEST:
+                            case xir::ResourceQueryOp::RAY_TRACING_TRACE_ANY:
+                            case xir::ResourceQueryOp::RAY_TRACING_QUERY_ALL:
+                            case xir::ResourceQueryOp::RAY_TRACING_QUERY_ANY:
+                            case xir::ResourceQueryOp::RAY_TRACING_TRACE_CLOSEST_MOTION_BLUR:
+                            case xir::ResourceQueryOp::RAY_TRACING_TRACE_ANY_MOTION_BLUR:
+                            case xir::ResourceQueryOp::RAY_TRACING_QUERY_ALL_MOTION_BLUR:
+                            case xir::ResourceQueryOp::RAY_TRACING_QUERY_ANY_MOTION_BLUR:
+                                _rt_analysis.functions_requiring_inline.insert(f);
+                                break;
+                            default: break;
+                        }
                     }
+                }
+            }
+            for (auto arg : f->arguments()) {
+                if (arg->type() != nullptr && arg->type()->is_custom() &&
+                    arg->type()->description().find("RayQuery") != luisa::string_view::npos) {
+                    _rt_analysis.functions_requiring_inline.insert(f);
                 }
             }
         }
         // we only start from kernel functions so that unused functions are not analyzed
         if (f->isa<xir::KernelFunction>()) {
             _analyze_ray_tracing_in_function(f, visited);
+        }
+    }
+    // Propagate bottom-up across the call graph: any callable invoking a
+    // ray-tracing/ray-query callable must also be inlined into the OptiX entry.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (auto f : module.function_list()) {
+            if (!f->isa<xir::CallableFunction>() || _rt_analysis.functions_requiring_inline.contains(f)) {
+                continue;
+            }
+            auto def = f->definition();
+            if (def == nullptr) { continue; }
+            for (auto block : def->basic_blocks()) {
+                for (auto inst : block->instructions()) {
+                    if (inst->derived_instruction_tag() == xir::DerivedInstructionTag::CALL) {
+                        auto callee = static_cast<const xir::CallInst *>(inst)->callee();
+                        if (_rt_analysis.functions_requiring_inline.contains(callee)) {
+                            _rt_analysis.functions_requiring_inline.insert(f);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                if (_rt_analysis.functions_requiring_inline.contains(f)) { break; }
+            }
         }
     }
 }

@@ -26,6 +26,13 @@ struct CUDACodegenLLVMConfig {
         OPTIX_IR,
     };
 
+    enum struct NoInlinePolicy : uint8_t {
+        LEGACY = 0,
+        KEEP,
+        STRIP_BEFORE_PTX,
+        POST_OPT_INLINE,
+    };
+
     luisa::string source_file{};
     // Unique PTX entry point for a compute kernel (see cuda_kernel_entry.h).
     // Empty keeps the legacy `kernel_main` symbol for host tools that build a
@@ -49,6 +56,9 @@ struct CUDACodegenLLVMConfig {
     bool requires_ray_query{false};
     OutputFormat output_format{OutputFormat::PTX};
     bool collect_cost_metrics{false};
+    NoInlinePolicy noinline_policy{NoInlinePolicy::LEGACY};
+    int32_t post_opt_inline_threshold{40};
+    bool log_ptx_stats{false};
 };
 
 }// namespace luisa::compute::cuda

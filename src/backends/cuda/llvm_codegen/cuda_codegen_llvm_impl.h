@@ -107,6 +107,7 @@ public:
         bool uses_motion_blur = false;
         uint32_t ray_query_pipeline_count = 0u;
         CurveBasisSet curve_basis_set = CurveBasisSet::make_none();
+        llvm::DenseSet<const xir::Function *> functions_requiring_inline;
     };
 
     static constexpr auto llvm_buffer_type_ptr_index = 0;
@@ -231,6 +232,7 @@ private:
       bool _huge_ir_throttled{false};
     llvm::DenseMap<const Type *, std::unique_ptr<LLVMTypeInfo>> _xir_to_llvm_type;
     llvm::DenseMap<const xir::Value *, llvm::Constant *> _xir_to_llvm_global;
+    llvm::DenseSet<const llvm::Function *> _llvm_functions_requiring_inline;
     llvm::DenseMap<const xir::KernelFunction *, std::unique_ptr<KernelArgumentStruct>> _kernel_arg_struct_types;
 
     template<typename T = llvm::Value>

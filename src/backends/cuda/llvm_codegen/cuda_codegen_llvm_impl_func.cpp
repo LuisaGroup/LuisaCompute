@@ -77,7 +77,15 @@ llvm::Function *CUDACodegenLLVMImpl::_declare_llvm_callable_function(const xir::
     auto llvm_func = llvm::Function::Create(llvm_func_type, llvm::Function::PrivateLinkage, 0,
                                             func->name().value_or("callable"), _llvm_module.get());
     llvm_func->setCallingConv(llvm::CallingConv::PTX_Device);
-    if (!_rt_analysis.uses_ray_tracing && func->find_metadata<xir::NoInlineMD>() != nullptr) {
+    const bool must_inline = _rt_analysis.functions_requiring_inline.contains(func);
+    if (must_inline) {
+        _llvm_functions_requiring_inline.insert(llvm_func);
+    }
+    const bool allow_noinline =
+        _config.noinline_policy == CUDACodegenLLVMConfig::NoInlinePolicy::LEGACY ?
+            !_rt_analysis.uses_ray_tracing :
+            !must_inline;
+    if (allow_noinline && func->find_metadata<xir::NoInlineMD>() != nullptr) {
         llvm_func->addFnAttr(llvm::Attribute::NoInline);
     }
     return llvm_func;
