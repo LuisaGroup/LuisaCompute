@@ -21,7 +21,6 @@
 #include <luisa/coro/schedulers/detail/wavefront_multidomain.h>
 #include <luisa/coro/coro_scheduler.h>
 #include <luisa/coro/schedulers/detail/wavefront_hint.h>
-#include <luisa/coro/schedulers/wavefront_auxiliary.h>
 #include <luisa/coro/schedulers/wavefront_extension.h>
 #include <luisa/coro/schedulers/wavefront_extension_batch.h>
 #include <luisa/core/clock.h>
@@ -206,13 +205,6 @@ struct WavefrontCoroContinuationStats {
     uint64_t direct_resume_lanes{0u};
 };
 
-struct WavefrontCoroAuxiliaryStats {
-    luisa::string name;
-    uint64_t dispatch_count{0u};
-    uint64_t executed_count{0u};
-    uint peak_queued_count{0u};
-};
-
 struct WavefrontCoroExtensionStats {
     size_t queue_index{0u};
     size_t boundary_index{0u};
@@ -257,7 +249,6 @@ struct WavefrontCoroDispatchStats {
     double elapsed_ms{0.0};
     luisa::vector<WavefrontCoroContinuationStats> continuations;
     luisa::vector<WavefrontCoroExtensionStats> extensions;
-    luisa::vector<WavefrontCoroAuxiliaryStats> auxiliary_work;
     bool online_timing_active{false};
     bool online_timing_hw_timestamps{false};
     double online_sync_bubble_ms{0.0};
@@ -285,13 +276,6 @@ public:
     using ExtensionHandler = WavefrontCoroSchedulerExtensionHandler;
 
 private:
-    using AuxiliaryWork = WavefrontCoroAuxiliaryWork<Args...>;
-    struct RegisteredAuxiliaryWork {
-        luisa::shared_ptr<AuxiliaryWork> work;
-        luisa::vector<uint> max_emitted_per_continuation;
-        uint stage_count{0u};
-        size_t stats_offset{0u};
-    };
     struct RegisteredExtensionStage {
         WavefrontCoroExtensionStage stage;
         luisa::unique_ptr<ExtensionHandler> handler;
@@ -528,7 +512,6 @@ private:
     };
     luisa::vector<SideExtStage> _side_extension_stages;
     luisa::vector<luisa::vector<ExtensionRoute>> _side_extension_routes;
-    luisa::vector<RegisteredAuxiliaryWork> _auxiliary_work;
     Device *_device{nullptr};
     uint _continuation_count{0u};
     uint _d0_ext_queue_end{0u};
@@ -549,7 +532,6 @@ private:
     bool _timeline_labels_registered{false};
     uint64_t _continuation_dispatch_seq{0ull};
     uint64_t _async_consumer_dispatch_seq{0ull};
-    uint64_t _auxiliary_dispatch_seq{0ull};
     uint64_t _next_async_generation{0ull};
     uint64_t _next_async_submit_seq{0ull};
     luisa::vector<QueueTimingModel> _timing_models;
@@ -3105,8 +3087,7 @@ private:
             online_timing_active && has_blocking_async &&
             parse_bool_env("LUISA_CORO_TIME_BUDGET_SCHED",
                            _config.enable_time_budget_scheduling);
-        const size_t total_timing_models =
-            static_cast<size_t>(_queue_count) + _last_dispatch_stats.auxiliary_work.size();
+        const size_t total_timing_models = _queue_count;
         if (_timing_models.size() < total_timing_models) {
             _timing_models.resize(total_timing_models);
         }
@@ -3359,11 +3340,6 @@ private:
             extension.executed_count = 0u;
             extension.peak_queued_count = 0u;
         }
-        for (auto &work : _last_dispatch_stats.auxiliary_work) {
-            work.dispatch_count = 0u;
-            work.executed_count = 0u;
-            work.peak_queued_count = 0u;
-        }
         // `thread_count` is the allocated frame-pool ceiling, not a mandate to
         // initialize and scan every slot. A paper-scale pool (2^24 frames) is
         // intentionally much larger than many tiled or diagnostic dispatches;
@@ -3472,9 +3448,6 @@ private:
                     luisa::span{_side_ext_route_table});
             }
         }
-        for (auto &&registered : _auxiliary_work) {
-            registered.work->encode_reset(stream, pending_commands);
-        }
         _has_dispatched = true;
 
         auto dispatch_counter = 0u;
@@ -3495,7 +3468,7 @@ private:
         uint64_t count_epoch = 0u;
         // Domain extraction may fold all children into the parent. The
         // same count snapshot and completion event still cover root work.
-        const bool batch_snapshot = side_rt.batch_group_entries && _auxiliary_work.empty();
+        const bool batch_snapshot = side_rt.batch_group_entries;
         if (batch_snapshot) {
             auto caps = _device->query<DeviceExecutionInfo>();
             if (caps && caps->stream_signal_event_cmd) {
@@ -3504,8 +3477,6 @@ private:
         }
         const bool post_batch_chain_enabled = parse_bool_env(
             "LUISA_CORO_WAVEFRONT_POST_BATCH_CHAIN", true);
-        const bool defer_aux_until_needed = parse_bool_env(
-            "LUISA_CORO_WAVEFRONT_DEFER_AUX", true);
         auto parse_uint_env = [](const char *name, uint default_val) noexcept -> uint {
             const char *v = std::getenv(name);
             if (v == nullptr || *v == '\0') { return default_val; }
@@ -3567,23 +3538,7 @@ private:
         if (_config.incremental_continuation_counts &&
             _config.fused_continuation_counts && !verify_queues) {
             for (size_t c = 1u; c < nc; ++c) {
-                if (!_is_terminal_continuation[c]) { continue; }
-                bool emits_aux = false;
-                for (auto &&registered : _auxiliary_work) {
-                    if (registered.max_emitted_per_continuation[c] != 0u) {
-                        emits_aux = true;
-                        break;
-                    }
-                }
-                deterministic_sink_continuation[c] = !emits_aux;
-            }
-        }
-        bool entry_emits_aux = false;
-        for (auto &&registered : _auxiliary_work) {
-            if (!registered.max_emitted_per_continuation.empty() &&
-                registered.max_emitted_per_continuation[0u] != 0u) {
-                entry_emits_aux = true;
-                break;
+                deterministic_sink_continuation[c] = _is_terminal_continuation[c];
             }
         }
         auto gather_scan_count = uint64_t{0u};
@@ -3642,7 +3597,6 @@ private:
         auto &next_async_submit_seq = _next_async_submit_seq;
         auto &continuation_dispatch_seq = _continuation_dispatch_seq;
         auto &async_consumer_dispatch_seq = _async_consumer_dispatch_seq;
-        auto &auxiliary_dispatch_seq = _auxiliary_dispatch_seq;
         size_t in_flight_compaction_blocking_count = 0u;
         luisa::vector<uint> filtered_zero_streak(_extension_stages.size(), 0u);
         size_t pending_filtered_stage = _extension_stages.size();
@@ -3732,8 +3686,6 @@ private:
         const bool init_clean_counts =
             _config.incremental_continuation_counts && !verify_queues;
         bool main_counts_dirty = !init_clean_counts;
-        luisa::vector<uint8_t> aux_counts_dirty(
-            _auxiliary_work.size(), init_clean_counts ? uint8_t{0u} : uint8_t{1u});
         auto resume = [&](size_t continuation, uint source_queue,
                           BufferView<uint> indices, uint count) noexcept {
             pending_commands << _resume_kernels[continuation](
@@ -3755,12 +3707,6 @@ private:
             }
             resumed_count += count;
             main_counts_dirty = true;
-            for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                if (continuation < _auxiliary_work[a].max_emitted_per_continuation.size() &&
-                    _auxiliary_work[a].max_emitted_per_continuation[continuation] != 0u) {
-                    aux_counts_dirty[a] = 1u;
-                }
-            }
             stamp_pending_timing(continuation, count, in_flight_async_count > 0u);
             if (report_stats) {
                 auto &stat = _last_dispatch_stats.continuations[continuation];
@@ -3776,22 +3722,12 @@ private:
         };
         // A consumer must observe all results published by its declared queues.
         // Speculative multi-queue execution cannot establish this ordering.
-        luisa::vector<luisa::vector<size_t>> drain_dependencies(nc);
-        bool has_drain_dependencies = false;
-        for (size_t c = 1u; c < nc; ++c) {
-            for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                if (_auxiliary_work[a].work->drain_before(_last_dispatch_stats.continuations[c].name)) {
-                    drain_dependencies[c].push_back(a);
-                    has_drain_dependencies = true;
-                }
-            }
-        }
         auto queue_is_batchable_main = [&](size_t q) noexcept -> bool {
             if (q < 1u || q >= nq_ext_end || _host_count[q] == 0u) { return false; }
             if (q < _queue_deferred.size() && _queue_deferred[q] != 0u) { return false; }
             if (is_queue_async_unavailable(q)) { return false; }
             const auto owner = queue_owner(q);
-            if (owner >= nc || logical_members[owner] != 1u || !drain_dependencies[owner].empty()) { return false; }
+            if (owner >= nc || logical_members[owner] != 1u) { return false; }
             if (_hint_plan.at(owner)) {
                 return false;
             }
@@ -3811,7 +3747,7 @@ private:
         };
         bool tail_unroll_graph_eligible =
             !_md_plan.has_spawn &&
-            !has_drain_dependencies && _tail_unroll_supported &&
+            _tail_unroll_supported &&
             tail_unroll_threshold != 0u &&
             _config.largest_continuation_first &&
             _config.incremental_continuation_counts &&
@@ -3838,7 +3774,6 @@ private:
         luisa::vector<uint8_t> tail_queue_used(nq, 0u);
         luisa::vector<luisa::vector<size_t>> cont_dst_queues(nc);
         luisa::vector<size_t> tail_queues;
-        luisa::vector<uint> tail_aux_bound_per_round(_auxiliary_work.size(), 0u);
         if (_tail_unroll_supported) {
             for (size_t s = 0u; s < nc; ++s) {
                 if (s >= _continuation_targets.size()) { continue; }
@@ -3910,32 +3845,6 @@ private:
                     effective_tail_threshold =
                         tail_queues.size() <= 6u ? 20480u : 8192u;
                 }
-                for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                    const auto &reg = _auxiliary_work[a];
-                    uint max_bound = 0u;
-                    uint sum_bound = 0u;
-                    bool has_forward_chain_to_aux = false;
-                    for (size_t i = 0u; i < tail_queues.size(); ++i) {
-                        const size_t ci = _queue_continuation[tail_queues[i]];
-                        const uint bi = ci < reg.max_emitted_per_continuation.size() ?
-                                            reg.max_emitted_per_continuation[ci] :
-                                            0u;
-                        if (bi == 0u) { continue; }
-                        max_bound = std::max(max_bound, bi);
-                        sum_bound += bi;
-                        for (size_t j = i; j < tail_queues.size(); ++j) {
-                            const size_t cj = _queue_continuation[tail_queues[j]];
-                            const uint bj = cj < reg.max_emitted_per_continuation.size() ?
-                                                reg.max_emitted_per_continuation[cj] :
-                                                0u;
-                            if (bj != 0u && can_produce_into(ci, cj)) {
-                                has_forward_chain_to_aux = true;
-                            }
-                        }
-                    }
-                    tail_aux_bound_per_round[a] =
-                        has_forward_chain_to_aux ? sum_bound : max_bound;
-                }
             }
         }
         constexpr size_t gather_width = 4u;
@@ -3974,7 +3883,7 @@ private:
             auto target = _deterministic_target[source];
             if (target == 0u || logical_members[target] != 0u ||
                 _host_count[target] != 0u || queue_owner(target) != target ||
-                !drain_dependencies[target].empty() || is_queue_async_unavailable(target) ||
+                is_queue_async_unavailable(target) ||
                 _hint_plan.at(target) ||
                 (_has_block_local_sort && target < _block_local_sort_at.size() && _block_local_sort_at[target]) ||
                 (target < _queue_deferred.size() && _queue_deferred[target] != 0u) ||
@@ -4147,36 +4056,6 @@ private:
             return continuation < deterministic_sink_continuation.size() &&
                    deterministic_sink_continuation[continuation];
         };
-        auto encode_aux_stage = [&](size_t aux_idx, uint aux_stage,
-                                    const WavefrontCoroSchedulerSnapshot &snap) noexcept -> bool {
-            auto &&registered = _auxiliary_work[aux_idx];
-            auto count = registered.work->stage_host_count(aux_stage);
-            LUISA_ASSERT(count != 0u,
-                         "Selected an empty wavefront auxiliary "
-                         "queue '{}'.",
-                         registered.work->name());
-            {
-                detail::WavefrontCoroSchedulerSnapshotScope snapshot_scope{snap};
-                registered.work->encode_dispatch_stage(aux_stage, stream, pending_commands, args...);
-            }
-            ++auxiliary_dispatch_seq;
-            aux_counts_dirty[aux_idx] = 1u;
-            stamp_pending_timing(
-                static_cast<size_t>(nq) + registered.stats_offset + aux_stage,
-                count, in_flight_async_count > 0u);
-            if (report_stats) {
-                auto &work = _last_dispatch_stats
-                                 .auxiliary_work[registered.stats_offset + aux_stage];
-                work.dispatch_count++;
-                work.executed_count += count;
-            }
-            if (_config.incremental_continuation_counts && !verify_queues &&
-                registered.work->try_predict_stage_transition(aux_stage)) {
-                aux_counts_dirty[aux_idx] = 0u;
-                return true;
-            }
-            return false;
-        };
         Clock dispatch_clock;
         while (true) {
             iteration_count++;
@@ -4185,29 +4064,12 @@ private:
             // consumers from the previous iteration. The scheduler's normal
             // main-queue synchronization below also completes these copies,
             // so observing side queues adds no host synchronization point.
-            bool any_aux_dirty = false;
-            for (auto d : aux_counts_dirty) {
-                if (d != 0u) {
-                    any_aux_dirty = true;
-                    break;
-                }
-            }
             auto skip_readback =
                 _config.incremental_continuation_counts &&
-                counts_known_on_host && !verify_queues && !any_aux_dirty &&
+                counts_known_on_host && !verify_queues &&
                 !side_rt.tails_dirty;
             bool need_sync_readback = false;
             bool count_copy_in_flight = false;
-            if (!skip_readback) {
-                for (size_t i = 0u; i < _auxiliary_work.size(); ++i) {
-                    if (verify_queues || !_config.incremental_continuation_counts ||
-                        aux_counts_dirty[i] != 0u) {
-                        _auxiliary_work[i].work->encode_count_readback(stream, pending_commands);
-                        aux_counts_dirty[i] = 0u;
-                        need_sync_readback = true;
-                    }
-                }
-            }
             if (_config.incremental_continuation_counts) {
                 if (!skip_readback) {
                     if (verify_queues || main_counts_dirty) {
@@ -4428,52 +4290,6 @@ private:
                     deferred_count += _host_count[slot.parked_token];
                 }
             }
-            auto auxiliary_active_count = uint64_t{0u};
-            auto selected_auxiliary = _auxiliary_work.size();
-            auto selected_auxiliary_stage = 0u;
-            auto selected_auxiliary_count = 0u;
-            for (size_t i = 0u; i < _auxiliary_work.size(); ++i) {
-                auto &&registered = _auxiliary_work[i];
-                auto count = registered.work->host_count();
-                LUISA_ASSERT(
-                    count <= registered.work->capacity(),
-                    "Wavefront auxiliary queue '{}' contains {} items, "
-                    "exceeding its capacity {}.",
-                    registered.work->name(), count,
-                    registered.work->capacity());
-                auxiliary_active_count += count;
-                LUISA_ASSERT(registered.stage_count == registered.work->stage_count(),
-                             "Wavefront auxiliary stage count changed after registration.");
-                auto stage_total = uint64_t{0u};
-                for (auto stage = 0u; stage < registered.stage_count; ++stage) {
-                    auto stage_count = registered.work->stage_host_count(stage);
-                    stage_total += stage_count;
-                    if (report_stats) {
-                        auto &work = _last_dispatch_stats.auxiliary_work[
-                            registered.stats_offset + stage];
-                        work.peak_queued_count = std::max(
-                            work.peak_queued_count, stage_count);
-                    }
-                    bool stage_is_async_blocked = false;
-                    for (size_t d = 0u; d < domain_async_in_flight.size(); ++d) {
-                        if (domain_async_in_flight[d] != 0u &&
-                            registered.work->stage_blocks_async_domain(
-                                stage, _async_domain_names[d])) {
-                            stage_is_async_blocked = true;
-                            break;
-                        }
-                    }
-                    if (!stage_is_async_blocked &&
-                        stage_count > selected_auxiliary_count) {
-                        selected_auxiliary = i;
-                        selected_auxiliary_stage = stage;
-                        selected_auxiliary_count = stage_count;
-                    }
-                }
-                LUISA_ASSERT(stage_total == count,
-                             "Wavefront auxiliary '{}' stage sum {} differs from live count {}.",
-                             registered.work->name(), stage_total, count);
-            }
             LUISA_ASSERT(active_count <= scan_count,
                          "Wavefront coroutine queue invariant violation: active frames ({}) exceed scanned frame prefix ({}).",
                          active_count, scan_count);
@@ -4546,7 +4362,7 @@ private:
 
             recompute_host_offsets();
             if (dispatch_counter == N && active_count == 0u &&
-                auxiliary_active_count == 0u && in_flight_async_count == 0u &&
+                in_flight_async_count == 0u &&
                 side_active_count == 0u) {
                 if (report_stats || !side_rt.pending_uploads.empty() ||
                     !side_rt.retired_async_buffers.empty()) {
@@ -4911,7 +4727,6 @@ private:
                         active_count >= deferred_count ? active_count - deferred_count : 0u,
                     .non_deferred_largest = 0u,
                     .deferred_blocker_frames = deferred_blocker_frames,
-                    .auxiliary_ready_frames = auxiliary_active_count,
                     .unspawned_threads =
                         N >= dispatch_counter ? N - dispatch_counter : 0u,
                     .empty_frame_slots = empty_count,
@@ -4922,7 +4737,6 @@ private:
                     .valid = true,
                     .continuation_dispatch_seq = continuation_dispatch_seq,
                     .async_consumer_dispatch_seq = async_consumer_dispatch_seq,
-                    .auxiliary_dispatch_seq = auxiliary_dispatch_seq,
                     .in_flight_async_batches = static_cast<uint>(
                         in_flight_async_count + side_rt.in_flight_async.size()),
                     .max_async_batch_slots = _global_async_max_slots};
@@ -5156,23 +4970,6 @@ private:
                 return owner < _queue_is_async_consumer.size() &&
                        _queue_is_async_consumer[owner] != 0u;
             };
-            auto stage_blocked_by_in_flight_async =
-                [&](size_t aux_idx, uint aux_stage) noexcept -> bool {
-                if (in_flight_async_count == 0u) { return false; }
-                const auto &reg = _auxiliary_work[aux_idx];
-                for (const auto &slot : async_slots) {
-                    if (!slot.active ||
-                        slot.async_domain_index >= _async_domain_names.size()) {
-                        continue;
-                    }
-                    if (reg.work->stage_blocks_async_domain(
-                            aux_stage,
-                            _async_domain_names[slot.async_domain_index])) {
-                        return true;
-                    }
-                }
-                return false;
-            };
             const auto min_async_overlap_count =
                 (min_async_overlap_pct == 0u) ?
                     0u :
@@ -5304,29 +5101,6 @@ private:
                                     static_cast<double>(_host_count[q]) * 1e-5;
                             }
                         }
-                        for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                            const auto &reg = _auxiliary_work[a];
-                            for (uint s = 0u; s < reg.stage_count; ++s) {
-                                const uint c = reg.work->stage_host_count(s);
-                                if (c == 0u || c < indep_floor_n) { continue; }
-                                if (dom < _async_domain_names.size() &&
-                                    reg.work->stage_blocks_async_domain(
-                                        s, _async_domain_names[dom])) {
-                                    continue;
-                                }
-                                if (stage_blocked_by_in_flight_async(a, s)) {
-                                    continue;
-                                }
-                                const size_t model_idx =
-                                    static_cast<size_t>(nq) + reg.stats_offset + s;
-                                if (model_idx < timing_models.size() &&
-                                    timing_models[model_idx].samples >= 2u) {
-                                    t_indep_fuel_ms += timing_models[model_idx].predict_ms(c);
-                                } else {
-                                    t_indep_fuel_ms += static_cast<double>(c) * 1e-5;
-                                }
-                            }
-                        }
                         const uint floor_count = std::max<uint>(
                             1u, static_cast<uint>((uint64_t{active_count} * 15ull) / 100ull));
                         trigger_proactive =
@@ -5355,23 +5129,16 @@ private:
                 poll_all_ready_async(scan_count, early_snapshot)) {
                 continue;
             }
-            auto time_budget_aux_winner = _auxiliary_work.size();
-            auto time_budget_aux_stage = 0u;
-            bool time_budget_winner_is_main = false;
             bool found_overlap_winner = false;
             if (!proactive_async_launch && in_flight_async_count > 0u && time_budget_active) {
                 bool best_calibrated = false;
                 double best_score = -1.0;
-                bool best_is_aux = false;
                 size_t best_main_owner = nq;
                 size_t best_main_selected = nq;
                 uint best_main_count = 0u;
-                size_t best_aux_idx = _auxiliary_work.size();
-                uint best_aux_stage = 0u;
                 auto accept_candidate =
-                    [&](const OverlapEvalResult &ev, bool is_aux, size_t main_owner,
-                        size_t main_selected, uint main_count, size_t aux_idx,
-                        uint aux_stage) noexcept {
+                    [&](const OverlapEvalResult &ev, size_t main_owner,
+                        size_t main_selected, uint main_count) noexcept {
                     if (!ev.eligible) { return; }
                     if (!found_overlap_winner ||
                         (ev.calibrated && !best_calibrated) ||
@@ -5379,12 +5146,9 @@ private:
                         found_overlap_winner = true;
                         best_calibrated = ev.calibrated;
                         best_score = ev.score;
-                        best_is_aux = is_aux;
                         best_main_owner = main_owner;
                         best_main_selected = main_selected;
                         best_main_count = main_count;
-                        best_aux_idx = aux_idx;
-                        best_aux_stage = aux_stage;
                     }
                 };
                 for (size_t owner = 1u; owner < nq; ++owner) {
@@ -5407,37 +5171,12 @@ private:
                     if (first_q >= nq) { continue; }
                     const auto ev = eval_overlap_candidate(
                         owner, logical_count[owner], !owner_is_async_consumer(owner));
-                    accept_candidate(
-                        ev, false, owner, first_q, logical_count[owner],
-                        _auxiliary_work.size(), 0u);
-                }
-                for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                    const auto &reg = _auxiliary_work[a];
-                    for (uint s = 0u; s < reg.stage_count; ++s) {
-                        const uint c = reg.work->stage_host_count(s);
-                        if (c == 0u || stage_blocked_by_in_flight_async(a, s)) {
-                            continue;
-                        }
-                        const size_t model_idx =
-                            static_cast<size_t>(nq) + reg.stats_offset + s;
-                        const auto ev = eval_overlap_candidate(model_idx, c, true);
-                        accept_candidate(
-                            ev, true, nq, nq, 0u, a, s);
-                    }
+                    accept_candidate(ev, owner, first_q, logical_count[owner]);
                 }
                 if (found_overlap_winner) {
-                    if (best_is_aux) {
-                        time_budget_aux_winner = best_aux_idx;
-                        time_budget_aux_stage = best_aux_stage;
-                        selected = nq;
-                        selected_count = 0u;
-                        selected_priority = nq;
-                    } else {
-                        selected = best_main_selected;
-                        selected_count = best_main_count;
-                        selected_priority = best_main_owner;
-                        time_budget_winner_is_main = true;
-                    }
+                    selected = best_main_selected;
+                    selected_count = best_main_count;
+                    selected_priority = best_main_owner;
                 }
             }
             const auto deferred_threshold =
@@ -5445,7 +5184,7 @@ private:
             if (!proactive_async_launch && !found_overlap_winner) {
                 if (_config.largest_continuation_first &&
                     eligible_deferred_count != 0u &&
-                    std::max(selected_count, selected_auxiliary_count) < deferred_threshold) {
+                    selected_count < deferred_threshold) {
                     if (eligible_blocker_nonempty) {
                         select_blocker_queue();
                         selected_blocker_override = selected_count != 0u;
@@ -5456,122 +5195,16 @@ private:
                         select_deferred_queue(false);
                         selected_is_deferred = selected_count != 0u;
                     }
-                } else if (selected_count == 0u && selected_auxiliary_count == 0u) {
+                } else if (selected_count == 0u) {
                     select_deferred_queue(false);
                     selected_is_deferred = selected_count != 0u;
                 }
             }
-            auto selected_continuation = selected_priority < nc ? selected_priority : nc;
-
-            // Individual side stages compete with main continuations by
-            // cardinality, but admission accounts for ALL live stages sharing
-            // a capacity. Only if the greedy winner is a main producer do we
-            // substitute its capacity owner's requested drain stage.
-            auto forced_auxiliary = _auxiliary_work.size();
-            auto forced_auxiliary_stage = 0u;
-            auto forced_auxiliary_count = 0u;
-            if (selected_continuation < nc) {
-                for (auto a : drain_dependencies[selected_continuation]) {
-                    auto count = _auxiliary_work[a].work->host_count();
-                    if (count > forced_auxiliary_count) {
-                        forced_auxiliary = a;
-                        forced_auxiliary_count = count;
-                    }
-                }
-            }
-            luisa::vector<uint8_t> aux_prepared(_auxiliary_work.size(), 0u);
-            auto ensure_aux_prepared = [&](size_t a) noexcept -> uint64_t {
-                auto &registered = _auxiliary_work[a];
-                const auto queued = registered.work->host_count();
-                const auto capacity = registered.work->capacity();
-                if (aux_prepared[a] == 0u) {
-                    registered.work->encode_prepare_for_admission(stream, pending_commands);
-                    aux_prepared[a] = 1u;
-                }
-                const auto available = registered.work->host_available_slots();
-                LUISA_ASSERT(registered.work->host_count() == queued &&
-                                 registered.work->capacity() == capacity &&
-                                 available <= capacity - queued &&
-                                 (queued != 0u || available == capacity),
-                             "Auxiliary '{}' admission preparation changed occupancy/capacity "
-                             "or supplied invalid materializable storage.", registered.work->name());
-                return std::min<uint64_t>(
-                    available, capacity >= queued ? capacity - queued : 0ull);
-            };
-            const bool defer_aux_active =
-                defer_aux_until_needed &&
-                _config.largest_continuation_first &&
-                _config.incremental_continuation_counts &&
-                _config.fused_continuation_counts &&
-                in_flight_async_count == 0u &&
-                !online_timing_active;
-            if (selected_continuation < nc && selected_count != 0u &&
-                (selected_blocker_override || time_budget_winner_is_main ||
-                 defer_aux_active || selected_auxiliary_count <= selected_count)) {
-                for (size_t i = 0u; i < _auxiliary_work.size(); ++i) {
-                    auto &&registered = _auxiliary_work[i];
-                    auto bound =
-                        registered.max_emitted_per_continuation[selected_continuation];
-                    if (bound == 0u) { continue; }
-                    auto queued = registered.work->host_count();
-                    auto capacity = registered.work->capacity();
-                    const auto available = ensure_aux_prepared(i);
-                    auto required =
-                        static_cast<uint64_t>(selected_count) * bound;
-                    if (!wavefront_auxiliary_queue_can_admit(
-                            capacity, queued, selected_count, bound) ||
-                        required > available) {
-                        LUISA_ASSERT(
-                            queued != 0u,
-                            "Wavefront auxiliary queue '{}' cannot admit "
-                            "continuation '{}' even while empty (required={}, "
-                            "capacity={}, available={}).",
-                            registered.work->name(),
-                            _last_dispatch_stats.continuations[selected_continuation].name,
-                            required, capacity, available);
-                        if (queued > forced_auxiliary_count) {
-                            forced_auxiliary = i;
-                            forced_auxiliary_count = queued;
-                        }
-                    }
-                }
-            }
-            if (forced_auxiliary != _auxiliary_work.size()) {
-                auto &&registered = _auxiliary_work[forced_auxiliary];
-                forced_auxiliary_stage = registered.work->admission_stage();
-                LUISA_ASSERT(
-                    forced_auxiliary_stage < registered.stage_count &&
-                        registered.work->stage_host_count(forced_auxiliary_stage) != 0u,
-                    "Wavefront auxiliary '{}' supplied an empty admission stage.",
-                    registered.work->name());
-            }
-            const bool greedy_aux =
-                !time_budget_winner_is_main &&
-                !selected_is_deferred && !selected_blocker_override &&
-                (selected_count == 0u ?
-                     (selected_auxiliary_count != 0u) :
-                     (!defer_aux_active && selected_auxiliary_count > selected_count));
-            auto dispatch_auxiliary =
-                forced_auxiliary != _auxiliary_work.size() ?
-                    forced_auxiliary :
-                    (time_budget_aux_winner != _auxiliary_work.size() ?
-                         time_budget_aux_winner :
-                         (greedy_aux ?
-                              selected_auxiliary :
-                              _auxiliary_work.size()));
-            auto dispatch_auxiliary_stage =
-                forced_auxiliary != _auxiliary_work.size() ?
-                    forced_auxiliary_stage :
-                    (time_budget_aux_winner != _auxiliary_work.size() ?
-                         time_budget_aux_stage :
-                         selected_auxiliary_stage);
-
             // The legacy counter/gather path materializes every queue before
             // the refill decision because compaction may need queue zero's
             // empty-slot indices. Keep that established ordering unchanged;
             // only the incremental policy defers a selected-token gather.
-            if (dispatch_auxiliary == _auxiliary_work.size() &&
-                !_config.incremental_continuation_counts &&
+            if (!_config.incremental_continuation_counts &&
                 !_config.gather_by_sorting && scan_count != 0u) {
                 pending_commands << _resume_offset.copy_from(
                     luisa::span{_host_offset.data(),
@@ -5596,7 +5229,6 @@ private:
                     active_count >= deferred_count ? active_count - deferred_count : 0u,
                 .non_deferred_largest = non_deferred_largest,
                 .deferred_blocker_frames = deferred_blocker_frames,
-                .auxiliary_ready_frames = auxiliary_active_count,
                 .unspawned_threads =
                     N >= dispatch_counter ? N - dispatch_counter : 0u,
                 .empty_frame_slots = empty_count,
@@ -5606,7 +5238,6 @@ private:
                 .valid = true,
                 .continuation_dispatch_seq = continuation_dispatch_seq,
                 .async_consumer_dispatch_seq = async_consumer_dispatch_seq,
-                .auxiliary_dispatch_seq = auxiliary_dispatch_seq,
                 .in_flight_async_batches = static_cast<uint>(
                     in_flight_async_count + side_rt.in_flight_async.size()),
                 .max_async_batch_slots = _global_async_max_slots};
@@ -5623,7 +5254,6 @@ private:
                 active_count == 0u ||
                 (active_count < refill_threshold && !deferred_backpressure);
             const bool compact_for_resume = _config.resume_compaction_divisor >= 2u &&
-                dispatch_auxiliary == _auxiliary_work.size() &&
                 !(should_refill && refill_aligned && dispatch_counter < N) &&
                 active_count <= scan_count / _config.resume_compaction_divisor;
             const bool compact_for_tail = dispatch_counter == N &&
@@ -5719,10 +5349,7 @@ private:
                 active_count > 0u &&
                 active_count <= effective_tail_threshold &&
                 scan_count != 0u &&
-                !tail_queues.empty() &&
-                (defer_aux_active ||
-                 !(selected_auxiliary_count > effective_tail_threshold * 2u &&
-                   selected_auxiliary_count > active_count * 2u))) {
+                !tail_queues.empty()) {
                 bool all_active_queues_in_tail = true;
                 for (size_t q = 1u; q < nq; ++q) {
                     if (_host_count[q] != 0u && tail_queue_used[q] == 0u) {
@@ -5741,29 +5368,7 @@ private:
                     } else {
                         target_rounds = (active_count <= 512u) ? 3u : 2u;
                     }
-                    uint admissible_rounds = target_rounds;
-                    for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                        const uint64_t per_round_req =
-                            static_cast<uint64_t>(active_count) *
-                            tail_aux_bound_per_round[a];
-                        if (per_round_req == 0ull) { continue; }
-                        const uint64_t usable = ensure_aux_prepared(a);
-                        admissible_rounds = std::min<uint>(
-                            admissible_rounds,
-                            static_cast<uint>(usable / per_round_req));
-                    }
-                    if (admissible_rounds >= 2u) {
-                        for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                            if (tail_aux_bound_per_round[a] == 0u) { continue; }
-                            const uint64_t total_req =
-                                static_cast<uint64_t>(admissible_rounds) *
-                                static_cast<uint64_t>(active_count) *
-                                tail_aux_bound_per_round[a];
-                            _auxiliary_work[a].work->encode_prepare_for_producer(
-                                stream, pending_commands,
-                                static_cast<uint>(total_req));
-                            aux_counts_dirty[a] = 1u;
-                        }
+                    if (target_rounds >= 2u) {
                         luisa::vector<uint8_t> may_be_nonempty(nq, 0u);
                         for (size_t q = 1u; q < nq; ++q) {
                             if (_host_count[q] != 0u) {
@@ -5774,24 +5379,12 @@ private:
                             _gather_selected_4x ?
                                 ((scan_count + 1023u) / 1024u) * 256u :
                                 scan_count;
-                        for (uint r = 0u; r < admissible_rounds; ++r) {
+                        for (uint r = 0u; r < target_rounds; ++r) {
                             bool any_dispatched_round = false;
                             for (const size_t q : tail_queues) {
                                 if (may_be_nonempty[q] == 0u) { continue; }
                                 any_dispatched_round = true;
                                 const size_t cont = _queue_continuation[q];
-                                for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                                    const auto &reg = _auxiliary_work[a];
-                                    if (cont < reg.max_emitted_per_continuation.size() &&
-                                        reg.max_emitted_per_continuation[cont] != 0u) {
-                                        LUISA_ASSERT(
-                                            tail_aux_bound_per_round[a] != 0u &&
-                                                aux_counts_dirty[a] == 1u,
-                                            "Tail unroll dispatched aux-producing continuation {} "
-                                            "without auxiliary admission/dirty marking.",
-                                            cont);
-                                    }
-                                }
                                 const auto count_slot = global_count_slot;
                                 global_count_slot ^= 1u;
                                 pending_commands << _gather_selected_shader(
@@ -5827,7 +5420,6 @@ private:
                 _config.frame_buffer_compaction && active_count != 0u &&
                 compact_empty_count != 0u && d0_compact_blocked_by_side_async;
             const bool d0_can_refill =
-                dispatch_auxiliary == _auxiliary_work.size() &&
                 !proactive_async_launch &&
                 in_flight_compaction_blocking_count == 0u &&
                 !d0_refill_compact_blocked &&
@@ -5835,7 +5427,6 @@ private:
                 dispatch_counter < N;
             const bool d0_has_runnable =
                 d0_can_refill ||
-                (dispatch_auxiliary != _auxiliary_work.size()) ||
                 (selected_count != 0u);
             // Waiters occupy real slots, even when spread across many sites
             // whose individual child pools are far from full. Count each
@@ -5982,18 +5573,12 @@ private:
                 dispatch_counter += gen_count;
                 generated_count += gen_count;
                 main_counts_dirty = true;
-                for (size_t a = 0u; a < _auxiliary_work.size(); ++a) {
-                    if (!_auxiliary_work[a].max_emitted_per_continuation.empty() &&
-                        _auxiliary_work[a].max_emitted_per_continuation[0u] != 0u) {
-                        aux_counts_dirty[a] = 1u;
-                    }
-                }
                 stamp_pending_timing(0u, gen_count, in_flight_async_count > 0u);
                 ++continuation_dispatch_seq;
                 if (_config.frame_buffer_compaction) {
                     _used_frame_count = frame_offset + gen_count;
                 }
-                if (_deterministic_target.front() != 0u && !entry_emits_aux &&
+                if (_deterministic_target.front() != 0u &&
                     _config.incremental_continuation_counts &&
                     _config.fused_continuation_counts && !verify_queues) {
                     _host_count[_deterministic_target.front()] += gen_count;
@@ -6002,42 +5587,22 @@ private:
                 }
             } else {
                 const bool selected_is_eligible_async_submit =
-                    dispatch_auxiliary == _auxiliary_work.size() &&
                     selected >= nc && selected < nq_ext_end &&
                     _extension_stages[selected - nc].is_blocking_async &&
                     !is_queue_async_unavailable(selected);
                 if (in_flight_async_count > 0u && !selected_is_eligible_async_submit) {
-                    uint candidate_overlap_count = 0u;
-                    size_t candidate_model_idx = total_timing_models;
-                    bool candidate_indep = false;
-                    bool candidate_blocked = false;
-                    if (dispatch_auxiliary != _auxiliary_work.size()) {
-                        const auto &reg = _auxiliary_work[dispatch_auxiliary];
-                        candidate_overlap_count =
-                            reg.work->stage_host_count(dispatch_auxiliary_stage);
-                        candidate_model_idx =
-                            static_cast<size_t>(nq) + reg.stats_offset +
-                            dispatch_auxiliary_stage;
-                        candidate_blocked =
-                            stage_blocked_by_in_flight_async(
-                                dispatch_auxiliary, dispatch_auxiliary_stage);
-                        candidate_indep = !candidate_blocked;
-                    } else {
-                        candidate_overlap_count = selected_count;
-                        candidate_model_idx =
-                            (selected < nq) ?
-                                ((selected >= nc && selected < nq_ext_end &&
-                                  !_extension_stages[selected - nc].before_resume_chain.empty()) ?
-                                     queue_owner(selected) :
-                                     selected) :
-                                total_timing_models;
-                        candidate_indep =
-                            (selected < nq) && !owner_is_async_consumer(selected);
-                    }
+                    const uint candidate_overlap_count = selected_count;
+                    const size_t candidate_model_idx =
+                        (selected < nq) ?
+                            ((selected >= nc && selected < nq_ext_end &&
+                              !_extension_stages[selected - nc].before_resume_chain.empty()) ?
+                                 queue_owner(selected) : selected) :
+                            total_timing_models;
+                    const bool candidate_indep = selected < nq && !owner_is_async_consumer(selected);
                     const auto gate_eval = eval_overlap_candidate(
                         candidate_model_idx, candidate_overlap_count, candidate_indep);
                     const bool gate_wait =
-                        candidate_overlap_count == 0u || candidate_blocked || !gate_eval.eligible;
+                        candidate_overlap_count == 0u || !gate_eval.eligible;
                     if (!gate_wait && online_timing_active) {
                         ++time_budget_overlap_dispatches;
                     }
@@ -6050,7 +5615,6 @@ private:
                             continue;
                         }
                         bool launched_async_before_wait = false;
-                        bool launched_from_aux = false;
                         if (in_flight_async_count < _async_slot_count &&
                             (in_flight_async_count + side_rt.in_flight_async.size()) <
                                 _global_async_max_slots &&
@@ -6063,11 +5627,8 @@ private:
                                 selected_count >= std::max<uint>(min_async_overlap_count, 1u) &&
                                 !(_extension_stages[selected - nc].handler != nullptr &&
                                   _extension_stages[selected - nc].handler->prefer_deferred_entry_drain())) {
-                                launched_from_aux = (dispatch_auxiliary != _auxiliary_work.size());
                                 selected_is_deferred = true;
-                                dispatch_auxiliary = _auxiliary_work.size();
                                 selected_priority = selected;
-                                selected_continuation = nc;
                                 launched_async_before_wait = true;
                             }
                         }
@@ -6081,139 +5642,7 @@ private:
                             }
                             continue;
                         }
-                        if (launched_from_aux &&
-                            !_config.incremental_continuation_counts &&
-                            !_config.gather_by_sorting && scan_count != 0u) {
-                            pending_commands << _resume_offset.copy_from(
-                                luisa::span{_host_offset.data(),
-                                            _host_offset.size()});
-                            pending_commands << _gather_shader(
-                                                    _config.thread_count,
-                                                    _resume_index, _resume_offset, scan_count)
-                                                    .dispatch(scan_count);
-                        }
                     }
-                }
-                if (dispatch_auxiliary != _auxiliary_work.size()) {
-                    auto &&registered =
-                        _auxiliary_work[dispatch_auxiliary];
-                    bool aux_domain_blocked = false;
-                    size_t blocking_domain = domain_async_in_flight.size();
-                    for (size_t d = 0u; d < domain_async_in_flight.size(); ++d) {
-                        if (domain_async_in_flight[d] != 0u &&
-                            registered.work->stage_blocks_async_domain(
-                                dispatch_auxiliary_stage, _async_domain_names[d])) {
-                            aux_domain_blocked = true;
-                            blocking_domain = d;
-                            break;
-                        }
-                    }
-                    if (aux_domain_blocked) {
-                        if (!wait_and_complete_one_async(
-                                scan_count, scheduler_snapshot, blocking_domain) &&
-                            _md_plan.has_spawn && !side_rt.in_flight_async.empty()) {
-                            static_cast<void>(_poll_side_async(
-                                stream, pending_commands, side_rt, scheduler_snapshot,
-                                true, report_stats));
-                        }
-                        continue;
-                    }
-                    const uint aux_stage_count =
-                        (dispatch_auxiliary < _auxiliary_work.size() &&
-                         _auxiliary_work[dispatch_auxiliary].work != nullptr) ?
-                            _auxiliary_work[dispatch_auxiliary].work->stage_host_count(
-                                dispatch_auxiliary_stage) :
-                            0u;
-                    const bool aux_predicted = encode_aux_stage(
-                        dispatch_auxiliary, dispatch_auxiliary_stage, scheduler_snapshot);
-                    if (aux_predicted) {
-                        counts_known_on_host = true;
-                        continue;
-                    }
-                    if (batch_queues_enabled &&
-                        _config.largest_continuation_first &&
-                        _config.incremental_continuation_counts &&
-                        _config.fused_continuation_counts &&
-                        in_flight_async_count == 0u &&
-                        !online_timing_active &&
-                        scan_count != 0u) {
-                        const uint batch_min_count = compute_batch_min_count(scan_count);
-                        bool any_non_collect_nonempty = false;
-                        for (size_t q = 1u; q < nq; ++q) {
-                            if (_host_count[q] == 0u) { continue; }
-                            if (q < _queue_deferred.size() && _queue_deferred[q] != 0u) { continue; }
-                            if (!(q < _collect_at.size() && _collect_at[q])) {
-                                any_non_collect_nonempty = true;
-                                break;
-                            }
-                        }
-                        luisa::vector<size_t> piggy_cands;
-                        for (size_t q = 1u; q < nq; ++q) {
-                            if (!queue_is_batchable_main(q)) { continue; }
-                            if (aux_stage_count >= batch_min_count &&
-                                _host_count[q] < batch_min_count) {
-                                continue;
-                            }
-                            const auto cont = _queue_continuation[q];
-                            bool emits_aux = false;
-                            for (const auto &reg : _auxiliary_work) {
-                                if (cont < reg.max_emitted_per_continuation.size() &&
-                                    reg.max_emitted_per_continuation[cont] != 0u) {
-                                    emits_aux = true;
-                                    break;
-                                }
-                            }
-                            if (emits_aux) { continue; }
-                            if (dispatch_counter < N && should_refill &&
-                                q < _refill_at.size() && _refill_at[q]) {
-                                continue;
-                            }
-                            if (any_non_collect_nonempty &&
-                                q < _collect_at.size() && _collect_at[q]) {
-                                continue;
-                            }
-                            piggy_cands.emplace_back(q);
-                        }
-                        std::sort(piggy_cands.begin(), piggy_cands.end(),
-                                  [&](size_t a, size_t b) noexcept {
-                                      if (_host_count[a] != _host_count[b]) {
-                                          return _host_count[a] > _host_count[b];
-                                      }
-                                      return queue_owner(a) < queue_owner(b);
-                                  });
-                        luisa::vector<size_t> piggy_batch;
-                        luisa::vector<size_t> blocked;
-                        for (size_t q : piggy_cands) {
-                            const auto cont_q = _queue_continuation[q];
-                            bool is_blocked = false;
-                            for (size_t b : blocked) {
-                                if (can_produce_into(_queue_continuation[b], cont_q)) {
-                                    is_blocked = true;
-                                    break;
-                                }
-                            }
-                            if (is_blocked) {
-                                blocked.emplace_back(q);
-                                continue;
-                            }
-                            piggy_batch.emplace_back(q);
-                            blocked.emplace_back(q);
-                        }
-                        bool all_piggy_sinks = !piggy_batch.empty();
-                        for (size_t q : piggy_batch) {
-                            if (!encode_single_member_main_queue(
-                                    q, scan_count, scheduler_snapshot)) {
-                                all_piggy_sinks = false;
-                            }
-                        }
-                        if (!piggy_batch.empty() && all_piggy_sinks) {
-                            for (size_t q : piggy_batch) {
-                                _host_count[q] = 0u;
-                            }
-                            main_counts_dirty = false;
-                        }
-                    }
-                    continue;
                 }
                 if (selected_count == 0u) {
                     if (_md_plan.has_spawn && !side_rt.in_flight_async.empty()) {
@@ -6225,8 +5654,8 @@ private:
                     LUISA_ASSERT(in_flight_async_count > 0u ||
                                      (_md_plan.has_spawn && !side_rt.in_flight_async.empty()),
                                  "Wavefront scheduler has no eligible ready queue at iteration {} "
-                                 "(active={}, aux={}, side={}).",
-                                 iteration_count, active_count, auxiliary_active_count,
+                                 "(active={}, side={}).",
+                                 iteration_count, active_count,
                                  side_active_count);
                     if (in_flight_async_count > 0u) {
                         wait_and_complete_one_async(
@@ -6247,28 +5676,6 @@ private:
                     scan_count != 0u &&
                     queue_is_batchable_main(selected);
                 if (try_main_batch) {
-                    const size_t num_aux = _auxiliary_work.size();
-                    luisa::vector<uint64_t> rem_cap(num_aux, 0ull);
-                    luisa::vector<uint64_t> rem_avail(num_aux, 0ull);
-                    luisa::vector<uint64_t> batch_req(num_aux, 0ull);
-                    for (size_t a = 0u; a < num_aux; ++a) {
-                        const auto &reg = _auxiliary_work[a];
-                        const uint64_t cap = reg.work->capacity();
-                        const uint64_t queued = reg.work->host_count();
-                        rem_cap[a] = cap >= queued ? cap - queued : 0ull;
-                        rem_avail[a] = aux_prepared[a] ?
-                                           static_cast<uint64_t>(reg.work->host_available_slots()) :
-                                           0ull;
-                        if (selected_continuation < reg.max_emitted_per_continuation.size()) {
-                            const uint64_t bound = reg.max_emitted_per_continuation[selected_continuation];
-                            if (bound != 0u) {
-                                const uint64_t req = static_cast<uint64_t>(selected_count) * bound;
-                                batch_req[a] += req;
-                                rem_cap[a] = rem_cap[a] >= req ? rem_cap[a] - req : 0ull;
-                                rem_avail[a] = rem_avail[a] >= req ? rem_avail[a] - req : 0ull;
-                            }
-                        }
-                    }
                     luisa::vector<size_t> batch{selected};
                     const bool selected_is_collect_or_refill =
                         (selected < _collect_at.size() && _collect_at[selected]) ||
@@ -6312,63 +5719,8 @@ private:
                                 blocked.emplace_back(q);
                                 continue;
                             }
-                            bool admissible = true;
-                            for (size_t a = 0u; a < num_aux; ++a) {
-                                auto &reg = _auxiliary_work[a];
-                                const uint64_t bound =
-                                    cont_q < reg.max_emitted_per_continuation.size() ?
-                                        reg.max_emitted_per_continuation[cont_q] :
-                                        0ull;
-                                if (bound == 0u) { continue; }
-                                const uint64_t req = static_cast<uint64_t>(_host_count[q]) * bound;
-                                if (req > rem_cap[a]) {
-                                    admissible = false;
-                                    break;
-                                }
-                                if (aux_prepared[a] == 0u) {
-                                    const auto queued = reg.work->host_count();
-                                    const auto capacity = reg.work->capacity();
-                                    reg.work->encode_prepare_for_admission(stream, pending_commands);
-                                    const auto available = reg.work->host_available_slots();
-                                    LUISA_ASSERT(reg.work->host_count() == queued &&
-                                                     reg.work->capacity() == capacity &&
-                                                     available <= capacity - queued &&
-                                                     (queued != 0u || available == capacity),
-                                                 "Auxiliary '{}' admission preparation changed occupancy/capacity "
-                                                 "or supplied invalid materializable storage.",
-                                                 reg.work->name());
-                                    rem_avail[a] = available >= batch_req[a] ? available - batch_req[a] : 0ull;
-                                    aux_prepared[a] = 1u;
-                                }
-                                if (req > rem_avail[a]) {
-                                    admissible = false;
-                                    break;
-                                }
-                            }
-                            if (!admissible) {
-                                blocked.emplace_back(q);
-                                continue;
-                            }
-                            for (size_t a = 0u; a < num_aux; ++a) {
-                                const auto &reg = _auxiliary_work[a];
-                                const uint64_t bound =
-                                    cont_q < reg.max_emitted_per_continuation.size() ?
-                                        reg.max_emitted_per_continuation[cont_q] :
-                                        0ull;
-                                if (bound == 0u) { continue; }
-                                const uint64_t req = static_cast<uint64_t>(_host_count[q]) * bound;
-                                batch_req[a] += req;
-                                rem_cap[a] -= req;
-                                rem_avail[a] -= req;
-                            }
                             batch.emplace_back(q);
                             blocked.emplace_back(q);
-                        }
-                    }
-                    for (size_t a = 0u; a < num_aux; ++a) {
-                        if (batch_req[a] != 0u) {
-                            _auxiliary_work[a].work->encode_prepare_for_producer(
-                                stream, pending_commands, static_cast<uint>(batch_req[a]));
                         }
                     }
                     // Sorted and extension queues own their own ordering or
@@ -6398,7 +5750,7 @@ private:
                         main_counts_dirty = false;
                     } else {
                         const bool can_post_batch_chain =
-                            successor == 0u && !has_drain_dependencies && post_batch_chain_enabled &&
+                            successor == 0u && post_batch_chain_enabled &&
                             _tail_unroll_supported &&
                             !verify_queues &&
                             in_flight_async_count == 0u &&
@@ -6436,16 +5788,6 @@ private:
                                       (logical_members[fq] == 1u && _host_count[fq] != 0u))) {
                                     continue;
                                 }
-                                bool fq_emits_aux = false;
-                                for (size_t a = 0u; a < num_aux; ++a) {
-                                    const auto &reg = _auxiliary_work[a];
-                                    if (fq < reg.max_emitted_per_continuation.size() &&
-                                        reg.max_emitted_per_continuation[fq] != 0u) {
-                                        fq_emits_aux = true;
-                                        break;
-                                    }
-                                }
-                                if (fq_emits_aux) { continue; }
                                 if (fq < _collect_at.size() && _collect_at[fq]) {
                                     bool blocked_by_unbatched = false;
                                     for (size_t uq = 1u; uq < nq; ++uq) {
@@ -6588,28 +5930,6 @@ private:
                                         }
                                         const uint cand_bound = q_bound[fq];
                                         if (cand_bound < _config.successor_chain_min_count) { continue; }
-                                        bool aux_ok = true;
-                                        for (size_t a = 0u; a < num_aux; ++a) {
-                                            auto &reg = _auxiliary_work[a];
-                                            const uint64_t b =
-                                                fq < reg.max_emitted_per_continuation.size() ?
-                                                    reg.max_emitted_per_continuation[fq] : 0ull;
-                                            if (b == 0u) { continue; }
-                                            const uint64_t req = static_cast<uint64_t>(cand_bound) * b;
-                                            if (req > rem_cap[a]) {
-                                                aux_ok = false;
-                                                break;
-                                            }
-                                            if (aux_prepared[a] == 0u) {
-                                                const auto avail = ensure_aux_prepared(a);
-                                                rem_avail[a] = avail >= batch_req[a] ? avail - batch_req[a] : 0ull;
-                                            }
-                                            if (req > rem_avail[a]) {
-                                                aux_ok = false;
-                                                break;
-                                            }
-                                        }
-                                        if (!aux_ok) { continue; }
                                         if (fed_by_prev[fq] > best_fed ||
                                             (fed_by_prev[fq] == best_fed && cand_bound > best_bound)) {
                                             best_fq = fq;
@@ -6618,20 +5938,6 @@ private:
                                         }
                                     }
                                     if (best_fq >= nc) { break; }
-                                    for (size_t a = 0u; a < num_aux; ++a) {
-                                        const auto &reg = _auxiliary_work[a];
-                                        const uint64_t b =
-                                            best_fq < reg.max_emitted_per_continuation.size() ?
-                                                reg.max_emitted_per_continuation[best_fq] : 0ull;
-                                        if (b == 0u) { continue; }
-                                        const uint64_t req = static_cast<uint64_t>(best_bound) * b;
-                                        reg.work->encode_prepare_for_producer(
-                                            stream, pending_commands, static_cast<uint>(req));
-                                        aux_counts_dirty[a] = 1u;
-                                        rem_cap[a] -= req;
-                                        rem_avail[a] -= req;
-                                        batch_req[a] += req;
-                                    }
                                     const auto count_slot = global_count_slot;
                                     global_count_slot ^= 1u;
                                     const bool use_block_local_sorted =
@@ -6686,33 +5992,8 @@ private:
                                 }
                             }
                         }
-                        if (selected_auxiliary < num_aux &&
-                            selected_auxiliary_count != 0u &&
-                            batch_req[selected_auxiliary] == 0u) {
-                            const auto &aux_work = _auxiliary_work[selected_auxiliary].work;
-                            const bool aux_needs_drain =
-                                !defer_aux_active ||
-                                aux_work->host_count() * 2u >= aux_work->capacity() ||
-                                aux_work->host_available_slots() * 2u <= aux_work->capacity();
-                            if (aux_needs_drain) {
-                                static_cast<void>(encode_aux_stage(
-                                    selected_auxiliary, selected_auxiliary_stage, scheduler_snapshot));
-                            }
-                        }
                     }
                     continue;
-                }
-                if (selected_continuation < nc && selected_count != 0u) {
-                    for (auto &&registered : _auxiliary_work) {
-                        auto bound = registered.max_emitted_per_continuation[selected_continuation];
-                        if (bound != 0u) {
-                            // Admission has proved this product fits capacity
-                            // (and therefore uint). Storage-only preparation
-                            // is ordered before the producer, not before refill.
-                            registered.work->encode_prepare_for_producer(
-                                stream, pending_commands, static_cast<uint>(uint64_t{selected_count} * bound));
-                        }
-                    }
                 }
                 bool fused_extension_gather = false;
                 bool use_identity_selected = false;
@@ -7384,14 +6665,6 @@ private:
                     extension.executed_count,
                     extension.peak_queued_count);
             }
-            for (auto &&work :
-                 _last_dispatch_stats.auxiliary_work) {
-                LUISA_INFO(
-                    "Wavefront auxiliary: name='{}' dispatches={} "
-                    "executed={} peak_queued={}.",
-                    work.name, work.dispatch_count,
-                    work.executed_count, work.peak_queued_count);
-            }
         }
     }
 
@@ -7436,85 +6709,6 @@ public:
                      "the first dispatch.");
         auto &&prepare_facade = prepare;
         _claim_extension_stages(stream, prepare_facade);
-    }
-    void register_auxiliary_work(
-        luisa::shared_ptr<AuxiliaryWork> work) noexcept {
-        LUISA_ASSERT(!_md_plan.has_spawn,
-                     "Wavefront auxiliary work is not supported on multi-domain $await coroutines.");
-        LUISA_ASSERT(work != nullptr,
-                     "Cannot register null wavefront auxiliary work.");
-        LUISA_ASSERT(!_has_dispatched,
-                     "Wavefront auxiliary work must be registered before "
-                     "the first dispatch.");
-        LUISA_ASSERT(
-            _config.largest_continuation_first,
-            "Wavefront auxiliary admission control requires greedy "
-            "one-continuation-at-a-time scheduling.");
-        LUISA_ASSERT(work->capacity() != 0u,
-                     "Wavefront auxiliary queue '{}' must have positive "
-                     "capacity.",
-                     work->name());
-        for (auto &&registered : _auxiliary_work) {
-            LUISA_ASSERT(
-                registered.work->name() != work->name(),
-                "Duplicate wavefront auxiliary queue name '{}'.",
-                work->name());
-        }
-        RegisteredAuxiliaryWork registered{
-            .work = std::move(work),
-            .max_emitted_per_continuation =
-                luisa::vector<uint>(
-                    _last_dispatch_stats.continuations.size(), 0u)};
-        for (auto &&producer : registered.work->producers()) {
-            LUISA_ASSERT(
-                producer.max_emitted_per_invocation != 0u,
-                "Wavefront auxiliary producer '{}' for queue '{}' must "
-                "have a positive emission bound.",
-                producer.continuation, registered.work->name());
-            bool matched = false;
-            for (size_t i = 1u; i < _last_dispatch_stats.continuations.size(); ++i) {
-                if (_last_dispatch_stats.continuations[i].name == producer.continuation) {
-                    LUISA_ASSERT(registered.max_emitted_per_continuation[i] == 0u,
-                                 "Wavefront auxiliary queue '{}' repeats producer '{}'.",
-                                 registered.work->name(), producer.continuation);
-                    registered.max_emitted_per_continuation[i] = producer.max_emitted_per_invocation;
-                    matched = true;
-                }
-            }
-            LUISA_ASSERT(matched, "Unknown auxiliary producer '{}'.", producer.continuation);
-            auto maximum_full_queue_emission =
-                static_cast<uint64_t>(_config.thread_count) *
-                producer.max_emitted_per_invocation;
-            LUISA_ASSERT(
-                wavefront_auxiliary_queue_can_admit(
-                    registered.work->capacity(), 0u,
-                    _config.thread_count,
-                    producer.max_emitted_per_invocation),
-                "Wavefront auxiliary queue '{}' capacity {} cannot admit "
-                "the proven full-queue emission bound {} from '{}'.",
-                registered.work->name(), registered.work->capacity(),
-                maximum_full_queue_emission, producer.continuation);
-        }
-        LUISA_ASSERT(
-            !registered.work->producers().empty(),
-            "Wavefront auxiliary queue '{}' has no producers.",
-            registered.work->name());
-        registered.stage_count = registered.work->stage_count();
-        registered.stats_offset = _last_dispatch_stats.auxiliary_work.size();
-        LUISA_ASSERT(registered.stage_count != 0u,
-                     "Wavefront auxiliary work must expose at least one stage.");
-        for (auto stage = 0u; stage < registered.stage_count; ++stage) {
-            auto name = registered.work->stage_name(stage);
-            LUISA_ASSERT(!name.empty(), "Wavefront auxiliary stage name must not be empty.");
-            for (auto prior = 0u; prior < stage; ++prior) {
-                LUISA_ASSERT(name != registered.work->stage_name(prior),
-                             "Duplicate stage '{}' in wavefront auxiliary '{}'.",
-                             name, registered.work->name());
-            }
-            _last_dispatch_stats.auxiliary_work.emplace_back(
-                WavefrontCoroAuxiliaryStats{.name = luisa::string{name}});
-        }
-        _auxiliary_work.emplace_back(std::move(registered));
     }
     void finalize() noexcept override { _finalize_extension_handlers(); }
 

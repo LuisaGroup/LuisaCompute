@@ -87,7 +87,6 @@ struct WavefrontCoroSchedulerSnapshot {
     uint non_deferred_frames{0u};
     uint non_deferred_largest{0u};
     uint deferred_blocker_frames{0u};
-    uint64_t auxiliary_ready_frames{0u};
     uint unspawned_threads{0u};
     uint empty_frame_slots{0u};
     uint active_frame_capacity{0u};
@@ -96,7 +95,6 @@ struct WavefrontCoroSchedulerSnapshot {
     bool valid{false};
     uint64_t continuation_dispatch_seq{0u};
     uint64_t async_consumer_dispatch_seq{0u};
-    uint64_t auxiliary_dispatch_seq{0u};
     uint in_flight_async_batches{0u};
     uint max_async_batch_slots{1u};
 };
@@ -235,7 +233,7 @@ public:
         return gathers_selected_frames();
     }
     /// Hint that this independent `stage` handler prefers to run only after
-    /// non-deferred continuation/auxiliary queues drain, coalescing misses and
+    /// non-deferred continuation queues drain, coalescing misses and
     /// letting active consumers finish using resident resources before eviction.
     [[nodiscard]] virtual bool defer_while_other_queues_nonempty() const noexcept {
         return false;

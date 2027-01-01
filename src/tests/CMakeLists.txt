@@ -2181,8 +2181,8 @@ luisa_compute_add_test(test_coro_persistent_opt unit/coro/test_coro_persistent_o
 luisa_compute_add_test(test_coro_persistent_integration unit/coro/test_coro_persistent_integration.cpp)
 luisa_compute_add_test(test_coro_soa_layout     unit/coro/test_coro_soa_layout.cpp)
 luisa_compute_add_test(test_coro_wavefront      unit/coro/test_coro_wavefront.cpp)
-luisa_compute_add_test(test_coro_wavefront_auxiliary_pipeline
-        unit/coro/test_coro_wavefront_auxiliary_pipeline.cpp)
+luisa_compute_add_test(test_coro_wavefront_pipeline
+        unit/coro/test_coro_wavefront_pipeline.cpp)
 luisa_compute_add_test(test_coro_wavefront_resume_annotation
         unit/coro/test_coro_wavefront_resume_annotation.cpp)
 luisa_compute_add_test(test_coro_wavefront_resume_batching
@@ -2217,12 +2217,13 @@ if(TEST test_coro_wavefront_resume_batching_vk)
     set_property(TEST test_coro_wavefront_resume_batching_vk APPEND PROPERTY ENVIRONMENT
             "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
 endif()
-luisa_compute_add_test(test_coro_wavefront_auxiliary_admission
-        unit/coro/test_coro_wavefront_auxiliary_admission.cpp)
+luisa_compute_add_test(test_coro_wavefront_admission
+        unit/coro/test_coro_wavefront_admission.cpp)
 luisa_compute_add_test(test_coro_radix_sort     unit/coro/test_coro_radix_sort.cpp)
 luisa_compute_add_test(test_coro_all_schedulers unit/coro/test_coro_all_schedulers.cpp)
 luisa_compute_add_test(test_coro_packed_word unit/coro/test_coro_packed_word.cpp)
-foreach(_hint_target IN ITEMS test_coro_wavefront test_coro_packed_word)
+foreach(_hint_target IN ITEMS test_coro_wavefront test_coro_packed_word
+        test_coro_wavefront_pipeline test_coro_wavefront_admission)
     foreach(_hint_backend IN ITEMS fallback vk)
         if(_hint_backend STREQUAL "vk")
             set(_hint_option VULKAN)
