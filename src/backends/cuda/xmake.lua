@@ -95,6 +95,8 @@ target_end()
 
 target('lc-cuda-backend-builtin')
 set_kind('static')
+-- A bin2obj-only target has no C/C++ rule to export its archive to dependents.
+add_rules("utils.inherit.links")
 add_rules("utils.bin2obj", {
     extensions = {".ptx", ".h"}
 })
