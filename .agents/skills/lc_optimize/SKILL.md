@@ -1756,3 +1756,108 @@ Eleven optimization techniques from the downloaded vendor/community corpus (`opt
 - **`Constant<T>` regresses 2–3× on L2-resident divergent per-lane LUT indices** (CUDA 0.015 → 0.042 ms; VK/DX likewise): constant banks serialize 32 distinct addresses/warp, while a 1 KiB `Buffer<T>` stays L1-resident. Neutral when DRAM-bound. Reserve `Constant<T>` for warp-uniform scalars/tables.
 - **`prefetch_l2` does not help high-occupancy Ada streams**: −2% at 8-stride lookahead; −16.9% REGRESSED at 32 strides (L2 thrash). Hardware prefetch + TLP already saturate ~527 GB/s. CUDA-only.
 - **Harness gotchas**: `.dispatch(n)` takes total threads; CUDA AST early-returns threads past `dispatch_size`, so `sync_block()`/`Shared<T>` kernels must launch whole-block multiples (`make_grid_split`) and guard `i < n` inside. On CUDA, `warp_active_sum` lowers to `__activemask + fns.b32 + shfl.sync` (~24–28 regs): wrapping a 1-element/thread DRAM-bound block reduction regressed 36%, whereas warp-per-row reduction with zero barriers/shared memory improved **3.13× CUDA / 2.66× VK / 3.13× DX** (`benchmark_ab_harness`). Multi-kernel arms (unfused chain) time all dispatches of the arm inside one `run_ab` lambda.
+---
+
+## 29. Subgroup Tier 1/2 & EXPECT Verification (Measured on RTX 4080 SUPER, cuda/vk/dx)
+
+All 34 CallOps appended after `include/luisa/ast/op.h:733` (33 subgroup/warp ops + `EXPECT`) plus
+`expect`/`$if_assume` (plus thin forwarding wrappers `likely`/`unlikely`/`$elif_assume`), `warp_lane_mask_*`, `subgroup_id/count` are covered by
+43 paired A/B cases in `src/tests/benchmark/benchmark_subgroup_expect.cpp` + `subgroup_expect_{cases.h,tier1,tier2,hint}.cpp`
+(`--warmup 5 --iterations 21 --threshold 5%`, pre/post host-oracle + ragged shapes + NaN canaries, `--verify-only`
+passes on cuda, vk, vk `--vk-expect-assume=0` and dx). **Full lowering matrix, 43-case tables for all three
+backends + VK ON/OFF, NCU counters, PTX/SASS/SPIR-V/DXIL snippets, recipes and boundaries:
+[subgroup_expect_ab_reference.md](subgroup_expect_ab_reference.md).**
+
+| Family / case | cuda | vk | dx |
+|---|---|---|---|
+| T1 `warp_broadcast` vs shared staging | **1.28× (+22%)** | **3.77× (+74%)** | **4.48× (+78%)** |
+| T1 `warp_broadcast` vs `warp_read_lane` | 1.00× NEUTRAL | INCONCLUSIVE | 1.02× NEUTRAL |
+| T1 `warp_shuffle_up` / `shuffle_down` | **+14.7% / +15.8%** | **+31.8% / +9.7%** | NEUTRAL / **−39.1% REGRESSED** |
+| T1 `warp_shuffle_xor` butterfly | **−12.7% REGRESSED** | **+6.8%** | NEUTRAL |
+| T1 `prefix_sum/product_inclusive` | NEUTRAL (identical PTX) | **+26.9% / +24.6%** | NEUTRAL (identical DXIL) |
+| T1 `prefix_count_bits_inclusive` | **+7.9%** | NEUTRAL | NEUTRAL |
+| T1 `warp_lane_mask_*` vs manual bit math | **+12.9%** | **+69.5%** | **+64.5%** |
+| T1 last_active / ballot_find_msb / inverse_ballot | NEUTRAL / NEUTRAL / NEUTRAL | NEUTRAL / NEUTRAL / **+12.2%** | NEUTRAL / NEUTRAL / **+19.3%** |
+| T1 `ballot_bit_extract` | **−14.2% REGRESSED** | **+11.8%** | **+9.3%** |
+| T1 `sync_subgroup` vs `sync_block` | **+13.0%** | **+60.4%** | **+56.3% (no-op)** |
+| T2 `warp_match_any` high / low cardinality | **3.25× / 1.59×** | **2.69×** / **1.21× (+17.2%; 51-iter +2.7% INCO)** | **2.68× / 1.07×** |
+| T2 `warp_multi_prefix_{sum,prod,bit_*}` | **2.16–2.32× (+54–57%)** | **6.1–6.6× (+84%)** | **6.9–7.3× (+86%)** |
+| T2 `warp_multi_prefix_count_bits` | NEUTRAL (identical PTX) | INCONCLUSIVE | **−69.3% REGRESSED** |
+| T2 `warp_clustered_*` (cluster 8) | **0.08–0.09× (−1047..−1081%) REGRESSED** | NEUTRAL | SKIP (no flag) |
+| T2 `clustered` vs shared tile | **0.30× (−238.6%) REGRESSED** | +7–21% noisy | SKIP |
+| T2 `quad_read_lane_at` / `quad_swap_{x,y,diag}` | NEUTRAL | NEUTRAL/INCONCLUSIVE (±5%) | NEUTRAL / **−24.7, −11.3, −9.4% REGRESSED** |
+| T2 `quad_all` / `quad_any` | NEUTRAL | **+20.6% / +10.9%** | **+19.9% / +23.2%** |
+| T2 `warp_rotate` full / clustered | NEUTRAL (shfl.idx) | INCONCLUSIVE (shuffle fallback) | SKIP (no flag) |
+| EXPECT / likely / unlikely / `$if_assume` / vector | NEUTRAL, PTX identical | INCONCLUSIVE ±5–7% (OpExpectKHR emitted) | NEUTRAL, DXIL identical |
+
+### 29.1 Proven Rules (only where measured IMPROVED)
+
+1. **Replace shared-memory broadcast staging + `sync_block()` with `warp_broadcast(v, lane)`**: CUDA +22%,
+   VK +74%, DX +78%. NCU on CUDA: 4.19M shared ld/st → 0, barrier stall 45.5% → 0. Use runtime-uniform lane.
+2. **Use `warp_shuffle_up/down` for warp scans/reductions on CUDA/VK**: CUDA +14.7/+15.8%, VK +31.8/+9.7%
+   (native `shfl.sync.up/down`, `OpGroupNonUniformShuffleUp/Down`). **DX exception:** codegen recomputes
+   `waveGetLaneIndex`/`waveGetLaneCount` + bounds select every stage, so `shuffle_down` regressed −39.1%;
+   keep explicit `warp_read_lane(v, src)` on DX.
+3. **Use `warp_prefix_sum/product_inclusive` instead of exclusive+op on VK**: VK native
+   `OpGroupNonUniformIAdd/IMul InclusiveScan` gives +26.9%/+24.6%; CUDA/DX lower both forms identically
+   (NEUTRAL).
+4. **Use `warp_lane_mask_{eq,ge,gt,le,lt}()` over manual mask construction**: CUDA +12.9%, VK +69.5%,
+   DX +64.5% (VK/DX fold them to compact arithmetic selects).
+5. **Use `warp_match_any` for sparse/high-cardinality keys (≥~16 distinct/warp)**: 3.25× CUDA, 2.69× VK,
+   2.68× DX; CUDA NCU warp instructions 17.7M → 0.69M (`match.any.sync`). At 4 buckets/warp: CUDA +37%,
+   DX +6.6%, VK neutral/noisy.
+6. **Use `warp_multi_prefix_{sum,product,bit_and,bit_or,bit_xor}` for partitioned scans**: native on VK
+   (PartitionEXT + PartitionedExclusiveScanEXT) +84–85% and DX (WaveMultiPrefixOp) +85–86%; CUDA emulated
+   (`match.any + 5×fns.b32 + 6×shfl`) still +54–57% vs a naive 32-iteration peel loop (regs 17→28).
+   **Do not use `warp_multi_prefix_count_bits` on DX** (−69.3% REGRESSED); CUDA is identical PTX to
+   `popcount(ballot & mask & lane_mask_lt)` (NEUTRAL); VK inconclusive.
+7. **Use `quad_all` / `quad_any` instead of manual quad ballots**: VK +20.6/+10.9%, DX +19.9/+23.2%
+   (both lower to two ballots + nibble math, but fewer instructions than manual); CUDA neutral.
+8. **Use `sync_subgroup()` where no cross-warp memory dependency exists**: CUDA `bar.warp.sync` +13%,
+   VK subgroup-scope `OpControlBarrier` +60%, DX no-op removes `dx.op.barrier` +56%. **Never use it for
+   memory visibility on DX** (0 instructions emitted); on VK it still carries Vulkan memory semantics.
+9. **`warp_inverse_ballot` on VK/DX (+12.2%/+19.3%)** instead of manual bit test; `ballot_bit_extract`
+   wins on VK (+11.8%) and DX (+9.3%) but regressed on CUDA (−14.2%, extra 128-bit range check).
+
+### 29.2 Emulation, Neutral, Regressed & Harness Lessons
+
+- **CUDA LLVM `fns.b32` expansion makes `warp_clustered_*` 11–12× slower**: PTX emits 5 `fns.b32` + 6
+  `shfl.sync.idx` (baseline 3-shuffle butterfly is 3 `shfl.idx`); ptxas expands each `fns` into a long
+  POPC/PRMT/SHF/SEL sequence → SASS static 256 vs 80 instr, 398M vs 28.9M executed warp instr, 30 vs 16
+  regs, math-pipe throttle 40.5%, 63.9 → 739.5 µs. On CUDA use an explicit `log2(cluster_size)` butterfly
+  or shared staging. VK native `ClusteredReduce` is only neutral vs 3-shuffle at cluster 8 (±0.6%);
+  `clustered_vs_shared_tile` VK is +7–21% noisy; DX lacks Clustered → clean SKIP.
+- **CUDA `warp_shuffle_xor` (`SHFL.BFLY`) regressed −12.7% vs `warp_read_lane(v, lane^d)` (`SHFL.IDX`)**
+  despite 11% fewer executed instructions (83.4M vs 93.9M); NCU math-pipe throttle rose 6.3→24.4%,
+  short-scoreboard fell 28→14%. Do not assume the intrinsic beats the indexed shuffle on sm_89 LLVM PTX.
+- **CUDA `ballot_bit_extract` −14.2%**: lowering adds `lane<128` range predicates (`setp.lt 128`, `and.pred`,
+  `selp`) to honor the 128-bit external-mask contract; inline word shift is faster for lane<32.
+- **Vulkan compute-target feature mask disables subgroup rotate**: `query_subgroup_capabilities()`
+  reports `Rotate`, but `shader_serializer.cpp:262-265` clears `subgroup_rotate` bits → `warp_rotate`
+  falls back to `OpGroupNonUniformShuffle` (no `SPV_KHR_subgroup_rotate`/`OpGroupNonUniformRotateKHR`)
+  and measured neutral. Also VK `ballot_find_msb`/`ballot_bit_extract`/lane_masks use software/arithmetic
+  lowering (not `BallotFindMSB`/`BallotBitExtract`); `quad_all/any` use two ballots, not QuadAll.
+- **DX quad swaps regressed −9..−25%** (`dx.op.quadOp` is slower than `dx.op.waveReadLaneAt` used by the
+  manual `lane ^ 1/2/3` baseline); prefer read-lane on DX. DX `quad_all/any` emits two `waveActiveBallot`
+  calls and still beats manual ballots.
+- **EXPECT is a pass-through outside Vulkan**: CUDA PTX and DXIL are identical (normalized) between arms
+  for hot/cold, skewed-false, switch, mis-hint and vector cases; CUDA NCU identical 3.82M inst; measured
+  NEUTRAL on CUDA/DX. Only Vulkan emits `OpExpectKHR` (verified boolean/int/`v4uint` + extension/capability
+  6030 via `luisa-validate-spirv` + AMD `spirv-dis` v2026.3; SDK v2025.3 cannot parse capability 6030).
+  VK adds the backend dispatch-bounds `OpExpectKHR %bool ... %false` to every compute kernel when ON;
+  cross-process ON vs OFF baseline medians differ by <1% median across 43 cases, and EXPECT cases are
+  INCONCLUSIVE ±5–7% (101-iter rerun still no consistent effect). Safe metadata (never substitutes
+  `expected`), but no measurable speedup or wrong-hint penalty on this GPU/driver; never replace
+  `assume()` with it where UB-based simplification is required.
+- **Vulkan single-Device-per-process**: test `enable_shader_expect_assume()` ON/OFF with `--vk-expect-assume=0|1`
+  in two separate processes, not two devices in one process.
+- **Harness builds/gotchas**: `benchmark_subgroup_expect` is registered in both `src/tests/xmake.lua` and
+  `src/tests/CMakeLists.txt` (no CTest; GPU needed). `Kernel1D.dispatch(total_threads)` must be rounded up to
+  whole blocks for collectives/barriers so CUDA does not early-return partial-warp lanes. CUDA LLVM crashed
+  on a `uint4` phi assigned in `$if/$elif` branches (`t1_lane_masks`); accumulating scalars inside each
+  branch avoided it. VK pipeline compile/caps queries log `Rotate` and extension state. VK sub-30 µs kernels
+  showed 20–70% WDDM dispersion: rerun borderline cases with 51–101 iterations, run one GPU benchmark at a
+  time (concurrent runs produced 40–120% dispersion), and keep `--artifact-dir` to verify actual emitted ops.
+- **Pre-existing baseline caveat (not caused by this suite)**: `test_subgroup_tier12` passes on vk/dx but
+  fails on the CUDA LLVM route with `FPTrunc only produces an FP` (fptrunc float to i16) in LLVM module
+  verification; the new benchmark suite does not hit this path.

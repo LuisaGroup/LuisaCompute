@@ -736,6 +736,22 @@ test_proj("benchmark_doc_optimizations", {
     "benchmark/doc_opt_compute.cpp",
     "benchmark/doc_opt_control.cpp",
 })
+-- Subgroup Tier 1 / Tier 2 + EXPECT paired A/B suite (all 33 subgroup/warp
+-- CallOps + EXPECT appended after line 733 of include/luisa/ast/op.h; see
+-- .agents/skills/lc_optimize/subgroup_expect_ab_reference.md); run with
+-- `xmake run -w . benchmark_subgroup_expect <backend> [--case NAME] [--quick]
+-- [--json out.json] [--vk-expect-assume=0|1]`.
+test_proj("benchmark_subgroup_expect", {
+    "benchmark/benchmark_subgroup_expect.cpp",
+    "benchmark/subgroup_expect_tier1.cpp",
+    "benchmark/subgroup_expect_tier2.cpp",
+    "benchmark/subgroup_expect_hint.cpp",
+}, false, function()
+    if has_volk then
+        add_deps("lc-volk")
+        add_defines("LUISA_BENCHMARK_HAS_VK_CONFIG_EXT=1")
+    end
+end)
 -- cuda-backend dispatch vs. CUDA kernels launched through the Vulkan runtime
 -- (VK_NV_cuda_kernel_launch) with the reorder pass on/off; run with
 -- `xmake run benchmark_cuda_vs_vk_cuda_reorder vk`. It needs both the vk and the

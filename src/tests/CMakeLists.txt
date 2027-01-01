@@ -600,6 +600,20 @@ target_sources(benchmark_doc_optimizations PRIVATE
         benchmark/doc_opt_memory.cpp
         benchmark/doc_opt_compute.cpp
         benchmark/doc_opt_control.cpp)
+# Subgroup Tier 1 / Tier 2 + EXPECT paired A/B suite (all 33 subgroup/warp
+# CallOps + EXPECT appended after line 733 of include/luisa/ast/op.h; needs a
+# GPU device, so it is not CTest-registered):
+# benchmark_subgroup_expect <backend> [--case NAME] [--quick] [--json out.json]
+# [--vk-expect-assume=0|1]
+luisa_compute_add_test(benchmark_subgroup_expect benchmark/benchmark_subgroup_expect.cpp)
+target_sources(benchmark_subgroup_expect PRIVATE
+        benchmark/subgroup_expect_tier1.cpp
+        benchmark/subgroup_expect_tier2.cpp
+        benchmark/subgroup_expect_hint.cpp)
+if (TARGET luisa-compute-ext-volk)
+    target_link_libraries(benchmark_subgroup_expect PRIVATE luisa-compute-ext-volk)
+    target_compile_definitions(benchmark_subgroup_expect PRIVATE LUISA_BENCHMARK_HAS_VK_CONFIG_EXT=1)
+endif ()
 # Plan P5.1: cold/warm create benchmark for ordered parallel shader compilation.
 # Needs a GPU device, so it is not CTest-registered:
 #   benchmark_vk_shader_compile vk [--shaders N] [--workers 0|1|N] [--rounds R]

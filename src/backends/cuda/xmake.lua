@@ -115,6 +115,9 @@ _config_project({
     batch_size = 4
 })
 add_deps("lc-runtime", "lc-cuda-backend-base", 'lc-cuda-backend-builtin', "lc-tile", "lc-shader-cost")
+-- The bin2obj-only builtin archive has no C/C++ source kind, so xmake does not
+-- consume it through the implicit deps-to-links pass; reference it explicitly.
+add_links("lc-cuda-backend-builtin")
 
 add_rules('lc_llvm')
 lc_set_pcxxheader("lc_cuda_pch.h")
