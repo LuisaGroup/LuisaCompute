@@ -496,6 +496,9 @@ SpirvCodegenEntry::compile_spirv_dispatch_variants(
                 *direct.cost_report, opt.stats_file_path));
         }
     }
+    if (opt.direct_dispatch_only) {
+        return {.direct = std::move(direct), .indirect = {}};
+    }
     auto indirect_opt = opt;
     indirect_opt.stats_file_path.clear();
     auto indirect = compile_spirv_xir(
@@ -516,6 +519,15 @@ SpirvResult SpirvCodegenEntry::compile_spirv_xir(
     SpirvResult result;
     codegen._prepare_stage(kernel, xir_module, opt, target_features, result);
     codegen._build_stage(kernel, xir_module, opt, result, write_stats_file);
+    if (opt.direct_dispatch_only && !allow_indirect_dispatch) {
+        // Native compute artifacts share the descriptor layout, even when
+        // only the direct binary is present. Add its reserved slot after
+        // emission so the module itself never reads an indirect buffer.
+        auto &properties = result.properties;
+        properties.insert(properties.begin() + codegen._dispatch_property_index,
+                          Property{ShaderVariableType::SPIRVIndirectDispatch,
+                                   0u, codegen._dispatch_register, 1u});
+    }
     return result;
 }
 

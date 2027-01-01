@@ -6179,7 +6179,8 @@ namespace vk_device_detail_2 {
         (static_cast<uint64_t>(option.enable_fast_math) << 0u) |
         (static_cast<uint64_t>(option.enable_debug_info) << 1u) |
         (static_cast<uint64_t>(option.enable_extended_accel_limits) << 2u) |
-        (static_cast<uint64_t>(option.enable_scalarizer) << 3u);
+        (static_cast<uint64_t>(option.enable_scalarizer) << 3u) |
+        (static_cast<uint64_t>(option.direct_dispatch_only) << 4u);
     auto block_size = kernel.block_size();
     // A captured image's pixel storage is not part of the AST (two kernels that
     // capture a BYTE4 and a FLOAT4 image of the same shape hash identically), but
@@ -6824,6 +6825,10 @@ detail::PreparedComputeShader Device::_prepare_compute_shader(
                 codegen_ms);
         }
         auto &direct = variants.direct;
+        if (option.direct_dispatch_only) {
+            // The code generator retained the shared descriptor layout.
+            return std::move(direct);
+        }
         auto &indirect = variants.indirect;
         auto property_types = [](auto const &properties) noexcept {
             luisa::string text;

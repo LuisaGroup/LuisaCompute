@@ -152,6 +152,8 @@ private:
     bool _allow_indirect_dispatch;
     bool _requires_printing{false};
     SpirvResult::Properties _properties;
+    size_t _dispatch_property_index{};
+    uint32_t _dispatch_register{};
     luisa::vector<spv::Id> _property_ids;
     static constexpr size_t invalid_resource_property_index = ~size_t{0u};
     // A logical kernel resource may require multiple Vulkan descriptors. The
@@ -608,7 +610,9 @@ public:
     };
     // Compiles the direct-only and indirect-capable SPIR-V variants from one
     // AST-to-XIR lowering. Both variants share argument bindings except for the
-    // trailing indirect-dispatch property in the indirect variant.
+    // trailing indirect-dispatch property in the indirect variant. When
+    // direct_dispatch_only is requested the indirect result stays empty
+    // and the direct result carries the shared runtime descriptor table.
     [[nodiscard]] static SpirvDispatchVariantPair compile_spirv_dispatch_variants(
         Function kernel, const ShaderOption &option,
         SpirvTargetFeatures target_features = {},

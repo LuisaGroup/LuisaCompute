@@ -725,6 +725,8 @@ SpirvCodegenEntry::BindingPlan SpirvCodegenEntry::_plan_bindings(
         }
         if (_raster) { _raster->resources.emplace_back(SpirvRasterStage::Range{begin, _properties.size()}); }
     }
+    _dispatch_property_index = _properties.size();
+    _dispatch_register = reg_count;
     if (_allow_indirect_dispatch) {
         add_property(
             Property{

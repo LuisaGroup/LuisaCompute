@@ -284,6 +284,10 @@ struct ShaderOption {
     ///   raises `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` on the loaded
     ///   function. Fails closed on non-CUDA backends.
     uint32_t dynamic_shared_memory_bytes{0u};
+    /// \brief The caller will always supply the dispatch extent directly.
+    /// \details Backends may omit the indirect variant. Leave this unset for
+    ///   shaders that can be launched through an IndirectDispatchBuffer.
+    bool direct_dispatch_only{false};
 };
 
 /// \brief Returns the name of the first CUDA-only ShaderOption launch attribute
@@ -504,6 +508,7 @@ struct hash<compute::ShaderOption> {
         constexpr auto enable_ray_query_pipeline_shift = 7u;
         constexpr auto force_ray_query_pipeline_shift = 8u;
         constexpr auto assume_no_packed_textures_shift = 9u;
+        constexpr auto direct_dispatch_only_shift = 10u;
         auto opt_hash = hash_value((static_cast<uint>(option.enable_cache) << enable_cache_shift) |
                                        (static_cast<uint>(option.enable_fast_math) << enable_fast_math_shift) |
                                        (static_cast<uint>(option.enable_debug_info) << enable_debug_info_shift) |
@@ -513,7 +518,8 @@ struct hash<compute::ShaderOption> {
                                        (static_cast<uint>(option.enable_scalarizer) << enable_scalarizer_shift) |
                                        (static_cast<uint>(option.enable_ray_query_pipeline) << enable_ray_query_pipeline_shift) |
                                        (static_cast<uint>(option.force_ray_query_pipeline) << force_ray_query_pipeline_shift) |
-                                       (static_cast<uint>(option.assume_no_packed_textures) << assume_no_packed_textures_shift),
+                                       (static_cast<uint>(option.assume_no_packed_textures) << assume_no_packed_textures_shift) |
+                                       (static_cast<uint>(option.direct_dispatch_only) << direct_dispatch_only_shift),
                                    seed);
         // `stats_file_path` (like `time_trace`) is intentionally excluded from the
         // hash so shader cache identity and AOT binary keys are unaffected.

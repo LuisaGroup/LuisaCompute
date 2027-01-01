@@ -1980,6 +1980,25 @@ void check_dispatch_variant_pair(Function kernel,
         kernel,
         ShaderOption{.enable_cache = false, .enable_fast_math = false},
         {}, /*write_stats_file=*/false);
+    auto explicit_only = lc::spirv::SpirvCodegenEntry::compile_spirv_dispatch_variants(
+        kernel, ShaderOption{.enable_cache = false, .enable_fast_math = false,
+                             .direct_dispatch_only = true},
+        {}, /*write_stats_file=*/false);
+    expect(!variants.indirect.spv_bin.empty());
+    expect(explicit_only.indirect.spv_bin.empty());
+    expect(explicit_only.indirect.properties.empty());
+    expect(explicit_only.direct.spv_bin == variants.direct.spv_bin);
+    expect(explicit_only.direct.properties.size() == variants.indirect.properties.size());
+    if (explicit_only.direct.properties.size() == variants.indirect.properties.size()) {
+        for (auto i = 0u; i < variants.indirect.properties.size(); ++i) {
+            auto const &a = explicit_only.direct.properties[i];
+            auto const &b = variants.indirect.properties[i];
+            expect(a.type == b.type && a.space_index == b.space_index &&
+                   a.register_index == b.register_index && a.array_size == b.array_size)
+                << std::string{context} << ": direct-only runtime property mismatch at " << i;
+        }
+    }
+    expect(explicit_only.direct.push_constant_size == expected_push_constant_size);
     expect(variants.direct.push_constant_size == expected_push_constant_size)
         << std::string{context} << ": direct variant push_constant_size is "
         << variants.direct.push_constant_size << ", expected "
@@ -8732,6 +8751,46 @@ uint lc_empty_indirect_fallback_marker(uint value) { return value; }
         expect(h_output == expected)
             << "direct and indirect subview dispatch must both apply nonzero "
                "descriptor biases exactly";
+    };
+    "vk_scheduler_direct_and_indirect_cache_order"_test = [&] {
+        ScopedEnvironmentVariable require_native{
+            "LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV", "1"};
+        ScopedTemporaryCurrentPath work_dir{
+            "luisa_vk_spirv_direct_and_indirect_cache"};
+        auto dc = luisa::test::create_device(argc, argv);
+        auto &device = dc.device;
+        auto stream = device.create_stream();
+        Kernel1D kernel = [](BufferUInt out, UInt bias) noexcept {
+            set_block_size(64u);
+            out.write(dispatch_x(), bias + dispatch_x());
+        };
+        Kernel1D author = [](Var<IndirectDispatchBuffer> commands) noexcept {
+            commands.set_dispatch_count(1u);
+            commands.set_kernel(0u, make_uint3(64u, 1u, 1u),
+                                make_uint3(13u, 1u, 1u), 0u);
+        };
+        auto commands = device.create_indirect_dispatch_buffer(1u);
+        auto prepare = device.compile(author, ShaderOption{.direct_dispatch_only = true});
+        stream << prepare(commands).dispatch(1u);
+        auto output = device.create_buffer<uint32_t>(32u);
+        // The same kernel and arguments need distinct artifacts. Load both
+        // again in the same directory to exercise both sets of descriptors.
+        for (auto iteration = 0u; iteration < 2u; ++iteration) {
+            auto direct = device.compile(kernel, ShaderOption{.direct_dispatch_only = true});
+            auto general = device.compile(kernel);
+            std::array<uint32_t, 32u> data{};
+            auto bias = 50u + 100u * iteration;
+            stream << output.copy_from(luisa::span{data})
+                   << direct(output.view(1u, 13u), bias).dispatch(13u)
+                   << general(output.view(17u, 13u), bias + 20u).dispatch(commands)
+                   << output.copy_to(luisa::span{data})
+                   << synchronize();
+            for (auto i = 0u; i < data.size(); ++i) {
+                auto expected = (i >= 1u && i < 14u) ? bias + i - 1u :
+                                (i >= 17u && i < 30u) ? bias + 20u + i - 17u : 0u;
+                expect(data[i] == expected);
+            }
+        }
     };
     "vk_user_compute_captured_subview_push_bias"_test = [&] {
         ScopedEnvironmentVariable require_native{

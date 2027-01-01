@@ -63,6 +63,12 @@ void reg_coro_scheduler_base() {
             .name = "path"};
         auto staged = coro::detail::coro_scheduler_shader_option(
             base, "resume_2");
+        expect(!base.direct_dispatch_only);
+        expect(staged.direct_dispatch_only);
+        auto generic = staged;
+        generic.direct_dispatch_only = false;
+        auto option_hash = luisa::hash<ShaderOption>{};
+        expect(option_hash(generic) != option_hash(staged));
         expect(!staged.enable_cache);
         expect(!staged.enable_fast_math);
         expect(staged.enable_debug_info);
@@ -74,6 +80,7 @@ void reg_coro_scheduler_base() {
         base.name.clear();
         staged = coro::detail::coro_scheduler_shader_option(
             base, "resume_2");
+        expect(staged.direct_dispatch_only);
         expect(staged.name.empty())
             << "unnamed shaders must retain hash-based caching";
     };

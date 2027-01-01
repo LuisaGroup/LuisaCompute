@@ -218,6 +218,9 @@ struct CoroAsyncTransientStageInfo {
     const ShaderOption &base,
     luisa::string_view stage) noexcept {
     auto result = base;
+    // Scheduler kernels launch with an explicit extent. A count read inside
+    // the kernel narrows that extent without an indirect dispatch buffer.
+    result.direct_dispatch_only = true;
     if (!result.name.empty()) {
         result.name = luisa::format("{}_{}", result.name, stage);
     }
