@@ -23,6 +23,11 @@ function(luisa_compute_add_test name source)
     # below, and "common/foo.h" continues to work. Add common/ explicitly so plain
     # #include "test_device.h" / "reference_image.h" / "cornell_box.h" all resolve.
     target_include_directories(${name} PRIVATE ./ ./common)
+    # Coro unit tests instantiate enough DSL templates to exceed MSVC's
+    # standard COFF section limit in Debug. Cover new tests in this suite too.
+    if (source MATCHES "^unit/coro/")
+        target_compile_options(${name} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
+    endif ()
     if (CT_LABELS)
         add_test(NAME ${name} COMMAND ${name} ${CT_ARGS})
         # PARSE_ARGV preserves literal semicolons as \; inside a single
@@ -1955,8 +1960,6 @@ luisa_compute_add_test(test_xir_cache_clone unit/xir/test_xir_cache_clone.cpp LA
 target_include_directories(test_xir_cache_clone PRIVATE ../xir/translators)
 target_sources(test_xir_cache_clone PRIVATE ../xir/translators/ast_xir_cache_clone.cpp)
 luisa_compute_add_test(test_coro_xir_cache unit/coro/test_coro_xir_cache.cpp LABELS "unit;unit_coro;unit_xir")
-target_compile_options(test_coro_xir_cache PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 if (TARGET luisa-compute-backend-fallback)
     add_dependencies(test_ast_xir_cache luisa-compute-backend-fallback)
     add_test(NAME test_ast_xir_cache_fallback COMMAND test_ast_xir_cache fallback)
@@ -2076,8 +2079,6 @@ luisa_compute_add_test(test_coro_frame_runtime unit/dsl/test_coro_frame_runtime.
 luisa_compute_add_test(test_coro_compile_trigger unit/dsl/test_coro_compile_trigger.cpp LABELS "unit;unit_xir;unit_coro")
 luisa_compute_add_test(test_coro_func            unit/dsl/test_coro_func.cpp            LABELS "unit;unit_xir;unit_coro")
 luisa_compute_add_test(test_coro_readonly_forwarding unit/coro/test_coro_readonly_forwarding.cpp)
-target_compile_options(test_coro_readonly_forwarding PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(_readonly_backend IN ITEMS hip fallback vk)
     string(TOUPPER "${_readonly_backend}" _readonly_backend_option)
     if(_readonly_backend STREQUAL "vk")
@@ -2096,8 +2097,6 @@ if(TEST test_coro_readonly_forwarding_vk)
         "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
 endif()
 luisa_compute_add_test(test_coro_replayable_merge_branch unit/coro/test_coro_replayable_merge_branch.cpp)
-target_compile_options(test_coro_replayable_merge_branch PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(_replayable_backend IN ITEMS hip fallback vk)
     string(TOUPPER "${_replayable_backend}" _replayable_backend_option)
     if(_replayable_backend STREQUAL "vk")
@@ -2126,8 +2125,6 @@ target_sources(test_coro_spawn_lowering PRIVATE
         ../coro/coro_spawn_analysis.cpp)
 target_include_directories(test_coro_spawn_lowering PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../coro)
-target_compile_options(test_coro_spawn_lowering PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(_spawn_lower_backend IN ITEMS fallback vk)
     string(TOUPPER "${_spawn_lower_backend}" _spawn_lower_backend_option)
     if(_spawn_lower_backend STREQUAL "vk")
@@ -2146,8 +2143,6 @@ if(TEST test_coro_spawn_lowering_vk)
         "LUISA_VULKAN_USE_XIR=1;LUISA_VULKAN_REQUIRE_NATIVE_XIR_SPIRV=1;LUISA_VULKAN_DISABLE_DXC=1")
 endif()
 luisa_compute_add_test(test_coro_fused_scheduler unit/coro/test_coro_fused_scheduler.cpp)
-target_compile_options(test_coro_fused_scheduler PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 foreach(_fused_backend IN ITEMS fallback vk)
     string(TOUPPER "${_fused_backend}" _fused_backend_option)
     if(_fused_backend STREQUAL "vk")
@@ -2246,22 +2241,11 @@ foreach(_hint_target IN ITEMS test_coro_wavefront test_coro_packed_word)
         endif()
     endforeach()
 endforeach()
-foreach (_target test_coro_soa_layout test_coro_wavefront test_coro_all_schedulers
-                 test_coro_wavefront_resume_annotation)
-    target_compile_options(${_target} PRIVATE
-            $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
-endforeach ()
 luisa_compute_add_test(test_coro_multisplit     unit/coro/test_coro_multisplit.cpp     LABELS "unit;unit_coro")
 luisa_compute_add_test(test_coro_compaction    unit/coro/test_coro_compaction.cpp    LABELS "unit;unit_coro")
 luisa_compute_add_test(test_coro_wavefront_integration unit/coro/test_coro_wavefront_integration.cpp)
-target_compile_options(test_coro_wavefront_integration PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 luisa_compute_add_test(test_coro_pipeline_1suspend unit/coro/test_coro_pipeline_1suspend.cpp)
 luisa_compute_add_test(test_coro_pipeline_3suspend unit/coro/test_coro_pipeline_3suspend.cpp)
-foreach (_target test_coro_pipeline_1suspend test_coro_pipeline_3suspend)
-    target_compile_options(${_target} PRIVATE
-            $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
-endforeach ()
 luisa_compute_add_test(test_xir_pass_destructure_cfg unit/xir/test_xir_pass_destructure_cfg.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_xir_pass_simplify_cfg unit/xir/test_xir_pass_simplify_cfg.cpp LABELS "unit;unit_xir")
 luisa_compute_add_test(test_break_critical_edges unit/xir/test_break_critical_edges.cpp LABELS "unit;unit_xir")
@@ -2833,8 +2817,6 @@ if (TARGET luisa-compute-backend-simd)
 endif ()
 
 luisa_compute_add_test(test_coro_shared_callable unit/coro/test_coro_shared_callable.cpp)
-target_compile_options(test_coro_shared_callable PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/bigobj>)
 
 foreach (backend fallback vk metal metal4)
     if (TARGET luisa-compute-backend-${backend})
