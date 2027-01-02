@@ -832,6 +832,7 @@ void coro_call_structure_continuation(Function *function) {
     BasicBlock *next = nullptr;
     BasicBlock *loop_preheader = nullptr;
     luisa::vector<BasicBlock *> dispatch_blocks;
+    luisa::vector<BasicBlock *> arm_merges;
     luisa::unordered_map<BasicBlock *, uint32_t> dispatch_ids;
     auto constant_id = [&](uint32_t id) noexcept -> Value * {
         return module->create_constant(Type::of<uint32_t>(), &id);
@@ -876,18 +877,53 @@ void coro_call_structure_continuation(Function *function) {
         auto *dispatch = definition->create_basic_block();
         auto *loop_exit = definition->create_basic_block();
         next = definition->create_basic_block();
-        auto *invalid = definition->create_basic_block();
         loop->set_body_block(dispatch);
         loop->set_merge_block(loop_exit);
-        b.set_insertion_point(dispatch);
-        auto *choice = b.switch_(b.load(Type::of<uint32_t>(), pc));
-        choice->set_merge_block(next);
-        choice->set_default_block(invalid);
-        for (auto *block : dispatch_blocks) { choice->add_case(dispatch_ids.at(block), block); }
-        if (has_return) {
+
+        // A single large switch forces one incoming value per arm for every
+        // promoted local at its merge. Route high selector bits first so a
+        // local touched in one group has no phi in unrelated groups.
+        constexpr auto digit_bits = 4u;
+        auto shift = 0u;
+        while (((exit_id - 1u) >> shift) >= (1u << digit_bits)) { shift += digit_bits; }
+        arm_merges.resize(exit_id);
+        auto emit_switch = [&](auto &&self, BasicBlock *head, BasicBlock *merge,
+                               uint32_t first, uint32_t end, uint32_t bits) noexcept -> void {
+            b.set_insertion_point(head);
+            Value *key = b.load(Type::of<uint32_t>(), pc);
+            if (bits != 0u) {
+                key = b.call(Type::of<uint32_t>(), ArithmeticOp::BINARY_SHIFT_RIGHT,
+                             {key, constant_id(bits)});
+            }
+            auto *choice = b.switch_(key);
+            auto *invalid = definition->create_basic_block();
+            choice->set_merge_block(merge);
+            choice->set_default_block(invalid);
             b.set_insertion_point(invalid);
-            b.store(pc, constant_id(exit_id));
-            b.break_(next);
+            if (has_return) {
+                b.store(pc, constant_id(exit_id));
+                b.break_(merge);
+            } else {
+                b.unreachable_("Invalid continuation block selector.");
+            }
+            for (auto i = first; i < end;) {
+                if (bits == 0u) {
+                    choice->add_case(i, dispatch_blocks[i]);
+                    arm_merges[i++] = merge;
+                } else {
+                    auto *sub = definition->create_basic_block();
+                    auto *done = definition->create_basic_block();
+                    choice->add_case(i >> bits, sub);
+                    auto stop = i + std::min(end - i, 1u << bits);
+                    self(self, sub, done, i, stop, bits - digit_bits);
+                    b.set_insertion_point(done);
+                    b.break_(merge);
+                    i = stop;
+                }
+            }
+        };
+        emit_switch(emit_switch, dispatch, next, 0u, exit_id, shift);
+        if (has_return) {
             b.set_insertion_point(loop_exit);
             if (return_slot != nullptr) {
                 b.return_(b.load(function->type(), return_slot));
@@ -912,8 +948,6 @@ void coro_call_structure_continuation(Function *function) {
             b.set_insertion_point(after_if);
             b.continue_(dispatch);
         } else {
-            b.set_insertion_point(invalid);
-            b.unreachable_("Invalid continuation block selector.");
             b.set_insertion_point(loop_exit);
             b.unreachable_();
             b.set_insertion_point(next);
@@ -1291,8 +1325,8 @@ void coro_call_structure_continuation(Function *function) {
         if (hoist_entry) {
             run_emitter(old_entry, ExitKind::BranchToMerge, loop_preheader);
         }
-        for (auto *arm : dispatch_blocks) {
-            run_emitter(arm, ExitKind::BreakToMerge, next);
+        for (size_t i = 0u; i < dispatch_blocks.size(); ++i) {
+            run_emitter(dispatch_blocks[i], ExitKind::BreakToMerge, arm_merges[i]);
         }
     }
 }

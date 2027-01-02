@@ -3449,6 +3449,64 @@ void reg_coro_cfg_distill() {
         expect(xir_verify_module(&m).succeeded());
     };
 
+    "coro_continuation_limits_merge_fan_in_after_promotion"_test = [] {
+        for (auto count : {1u, 16u, 17u, 257u, 349u}) {
+            Module m;
+            auto *u32 = Type::of<uint32_t>();
+            auto *f = m.create_callable(u32);
+            auto *limit = f->create_value_argument(u32);
+            auto *entry = f->create_body_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            auto one = 1u;
+            auto *step = m.create_constant(u32, &one);
+            auto *acc = b.alloca_local(u32);
+            b.store(acc, m.create_constant_zero(u32));
+            auto *head = f->create_basic_block();
+            b.br(head);
+            for (auto i = 0u; i < count; ++i) {
+                b.set_insertion_point(head);
+                auto *after = f->create_basic_block();
+                auto *value = b.call(u32, ArithmeticOp::BINARY_ADD, {b.load(u32, acc), step});
+                b.store(acc, value);
+                auto *again = b.call(Type::of<bool>(), ArithmeticOp::BINARY_LESS, {value, limit});
+                b.cond_br(again, head, after);
+                head = after;
+            }
+            b.set_insertion_point(head);
+            b.return_(b.load(u32, acc));
+            expect(xir_verify_module(&m).succeeded());
+            coro_call_structure_continuation(f);
+            expect(xir_verify_module(
+                       &m, {.require_no_phi = true,
+                            .require_no_unstructured_control_flow = true,
+                            .require_unique_merge_blocks = true,
+                            .require_canonical_break_continue_targets = true})
+                       .succeeded());
+            expect(xir_to_ast_translate(*f->definition(), {.strict = true}) != nullptr);
+            size_t largest_switch = 0u;
+            for (auto *block : f->basic_blocks()) {
+                auto *t = block->terminator();
+                if (t != nullptr && t->isa<SwitchInst>()) {
+                    largest_switch = std::max(largest_switch, static_cast<SwitchInst *>(t)->case_count());
+                }
+            }
+            expect(largest_switch > 0u && largest_switch <= 16u);
+            auto promoted = mem2reg_pass_run_on_function(f);
+            expect(promoted.promoted_alloca_count > 0u);
+            expect(xir_verify_module(&m).succeeded());
+            size_t largest_phi = 0u;
+            for (auto *block : f->basic_blocks()) {
+                for (auto *inst : block->instructions()) {
+                    if (inst->isa<PhiInst>()) {
+                        largest_phi = std::max(largest_phi, static_cast<PhiInst *>(inst)->incoming_count());
+                    }
+                }
+            }
+            expect(largest_phi > 0u && largest_phi <= 17u);
+        }
+    };
+
     "coro_call_structure_continuation_keeps_branching_prefix_in_dispatcher"_test = [] {
         for (auto has_linear_prefix : {false, true}) {
             Module m;
