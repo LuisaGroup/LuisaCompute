@@ -40,6 +40,30 @@ struct AsyncScalars {
 };
 LUISA_STRUCT(AsyncScalars, transform, inverse, offset, limit) {};
 
+static auto continuation_layout(const auto &task) {
+    // Count actual storage and cut I/O even after scalarization.
+    auto &graph = task.graph();
+    auto domain_frame = [&](size_t id) -> const CoroFrameDesc & {
+        return id == 0u ? task.frame_desc() : graph.frame_domain(id).frame_desc;
+    };
+    luisa::vector<size_t> layout;
+    for (size_t d = 0u; d < std::max<size_t>(1u, graph.frame_domain_count()); ++d) {
+        layout.emplace_back(domain_frame(d).frame_type()->size());
+    }
+    for (const auto &node : graph.nodes()) {
+        const auto &frame = domain_frame(node.domain_id);
+        auto bytes = [&](auto fields) {
+            size_t n = 0u;
+            for (auto i : fields) { n += frame.frame_field_type(i)->size(); }
+            return n;
+        };
+        layout.emplace_back(bytes(node.input_field_span()));
+        layout.emplace_back(bytes(node.output_field_span()));
+        layout.emplace_back(bytes(node.relocation_field_span()));
+    }
+    return layout;
+}
+
 static bool continuation_reads_lane(Function fn) {
     for (auto var : fn.builtin_variables()) {
         if (var.tag() == Variable::Tag::WARP_LANE_ID) { return true; }
@@ -725,24 +749,7 @@ void test_await_lvalues(Device &device, Stream &stream) {
             StateMachineCoroScheduler serial{device, task};
             check(serial);
 
-            // Count actual bytes even when an aggregate is scalarized. Keep
-            // separate totals for the parent and child and for each cut.
-            luisa::vector<size_t> layout;
-            for (size_t d = 0u; d < graph.frame_domain_count(); ++d) {
-                layout.emplace_back(graph.frame_domain(d).frame_desc.frame_type()->size());
-            }
-            for (const auto &node : graph.nodes()) {
-                const auto &frame = graph.frame_domain(node.domain_id).frame_desc;
-                auto bytes = [&](auto fields) {
-                    size_t n = 0u;
-                    for (auto i : fields) { n += frame.frame_field_type(i)->size(); }
-                    return n;
-                };
-                layout.emplace_back(bytes(node.input_field_span()));
-                layout.emplace_back(bytes(node.output_field_span()));
-                layout.emplace_back(bytes(node.relocation_field_span()));
-            }
-            return layout;
+            return continuation_layout(task);
         };
         for (bool mutate : {false, true}) {
             auto small = exercise(AsyncScalars{2.0f, 0.5f, make_float4(4.0f), 37u}, mutate);
@@ -750,6 +757,63 @@ void test_await_lvalues(Device &device, Stream &stream) {
                                                 make_float4(4.0f), 37u}, mutate);
             expect(small == wide) << "Uniform matrix width must not change per-path storage or I/O";
         }
+    };
+
+    "two_call_sites_replay_the_same_dispatch_fields"_test = [&] {
+        constexpr uint count = 53u;
+        auto exercise = [&]<typename Parameters>(Parameters inputs) {
+            Callable<float(Parameters)> read = [](Var<Parameters> p) {
+                if constexpr (std::is_same_v<Parameters, AsyncTransform>) {
+                    return p.transform[0][0] + p.inverse[1][1] + p.offset.x;
+                } else {
+                    return p.transform + p.inverse + p.offset.x;
+                }
+            };
+            Coroutine<void(Buffer<float>, Parameters)> task =
+                [&](BufferFloat output, Var<Parameters> p) {
+                    UInt lane = dispatch_x();
+                    Float result = 0.0f;
+                    p.offset.x += cast<float>(lane);
+                    Callable<void(uint, float &)> walk = [&](UInt id, Float &value) {
+                        UInt turn = 0u;
+                        $while (turn < 2u) {
+                            $suspend("trace");
+                            $if (id < p.limit) { value += read(p); };
+                            turn += 1u;
+                        };
+                    };
+                    $if (lane % 2u == 0u) {
+                        walk(lane + 2u, result);
+                    } $else {
+                        walk(lane, result);
+                    };
+                    output.write(lane, result);
+                };
+            auto &graph = task.graph();
+            expect(graph.node_by_name("trace", 0u) != nullptr) << fatal;
+            auto out = device.create_buffer<float>(count);
+            auto check = [&](auto &scheduler) {
+                luisa::vector<float> host(count, -1.0f);
+                stream << out.copy_from(host.data());
+                stream << scheduler(out, inputs).dispatch(count);
+                stream << out.copy_to(host.data()) << synchronize();
+                for (uint lane = 0u; lane < count; ++lane) {
+                    auto id = lane + (lane % 2u == 0u ? 2u : 0u);
+                    auto value = id < inputs.limit ? 2.0f * (6.5f + static_cast<float>(lane)) : 0.0f;
+                    expect(host[lane] == value) << lane;
+                }
+            };
+            WavefrontCoroScheduler wave{
+                device, task, WavefrontCoroSchedulerConfig{.thread_count = 17u}};
+            StateMachineCoroScheduler serial{device, task};
+            check(wave);
+            check(serial);
+            return continuation_layout(task);
+        };
+        auto scalars = exercise(AsyncScalars{2.0f, 0.5f, make_float4(4.0f), 37u});
+        auto matrices = exercise(AsyncTransform{make_float4x4(2.0f), make_float4x4(0.5f),
+                                                make_float4(4.0f), 37u});
+        expect(scalars == matrices) << "Call sites must share the dispatch source across suspends";
     };
 
     "wide_shared_inputs_stay_in_the_ready_prefix"_test = [&] {

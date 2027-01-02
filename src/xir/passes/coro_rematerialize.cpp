@@ -8,6 +8,7 @@
 #include <luisa/xir/builder.h>
 #include <luisa/xir/function.h>
 #include <luisa/xir/instructions/alloca.h>
+#include <luisa/xir/instructions/arithmetic.h>
 #include <luisa/xir/instructions/coro.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/load.h>
@@ -39,6 +40,48 @@ struct LocalStateCandidate {
     luisa::vector<LoadProjection> loads;
     size_t replay_cost{0u};
     bool replay_stored_values{false};
+    Value *projection_base{nullptr};
+
+    [[nodiscard]] Value *definition(StoreInst *store) const noexcept {
+        return projection_base ? projection_base : store->value();
+    }
+
+    // Multiple calls can initialize the same lowered parameter from separate
+    // EXTRACT instructions. Replay from the argument at the use. Neither
+    // branch-local instruction dominates the common continuation.
+    void normalize_argument_projection() noexcept {
+        auto extract = [](StoreInst *store) noexcept -> ArithmeticInst * {
+            auto *v = store->value();
+            if (!v->isa<Instruction>()) { return nullptr; }
+            auto *inst = static_cast<Instruction *>(v);
+            if (!inst->isa<ArithmeticInst>()) { return nullptr; }
+            auto *op = static_cast<ArithmeticInst *>(inst);
+            return op->op() == ArithmeticOp::EXTRACT ? op : nullptr;
+        };
+        auto *first = extract(stores.front());
+        if (!first || first->operand_count() < 2u) { return; }
+        auto *base = first->operand(0u);
+        if (base->derived_value_tag() != DerivedValueTag::ARGUMENT ||
+            base->is_lvalue()) { return; }
+        for (auto *store : stores) {
+            auto *op = extract(store);
+            if (!op || op->operand_count() != first->operand_count() ||
+                op->operand(0u) != base) { return; }
+            for (auto i = 1u; i < op->operand_count(); ++i) {
+                auto *index = op->operand(i);
+                if (index != first->operand(i) ||
+                    index->derived_value_tag() != DerivedValueTag::CONSTANT) { return; }
+            }
+        }
+        // Definite initialization is still required on every incoming edge.
+        // Keep each store in the dataflow; only normalize the reaching value.
+        projection_base = base;
+        for (auto &load : loads) {
+            for (auto i = first->operand_count(); i > 1u; --i) {
+                load.indices.insert(load.indices.begin(), first->operand(i - 1u));
+            }
+        }
+    }
 };
 
 enum class ReachingValueTag : uint8_t {
@@ -273,7 +316,7 @@ struct ReachingValue {
         auto outgoing = last_stores[block_id] == nullptr ?
                             incoming :
                             ReachingValue::unique(
-                                last_stores[block_id]->value());
+                                candidate.definition(last_stores[block_id]));
         if (outgoing == block_outputs[block_id]) { continue; }
         block_outputs[block_id] = outgoing;
         for (auto successor : graph.successors(block_id)) {
@@ -296,7 +339,7 @@ struct ReachingValue {
             if (instruction->isa<StoreInst>()) {
                 auto *store = static_cast<StoreInst *>(instruction);
                 if (store->variable() == candidate.alloca) {
-                    state = ReachingValue::unique(store->value());
+                    state = ReachingValue::unique(candidate.definition(store));
                 }
             } else if (instruction->isa<LoadInst>()) {
                 auto *load = static_cast<LoadInst *>(instruction);
@@ -538,7 +581,7 @@ struct ReachingValueWorkspace {
             for (auto event : workspace.block_events[block_id]) {
                 if (event.load == nullptr) {
                     auto *store = static_cast<StoreInst *>(event.instruction);
-                    state = ReachingValue::unique(store->value());
+                    state = ReachingValue::unique(candidate.definition(store));
                 } else if (state.tag == ReachingValueTag::UNIQUE) {
                     event.load->reaching_value = state.value;
                     event.load->reaches_across_suspend = state.crossed_suspend;
@@ -556,9 +599,9 @@ struct ReachingValueWorkspace {
     {
         auto &store_ids = workspace.store_block_ids;
         for (size_t i = 0u; i < store_ids.size() && !has_duplicate_store_value; ++i) {
-            auto *vi = workspace.last_store(store_ids[i])->value();
+            auto *vi = candidate.definition(workspace.last_store(store_ids[i]));
             for (size_t j = i + 1u; j < store_ids.size(); ++j) {
-                if (workspace.last_store(store_ids[j])->value() == vi) {
+                if (candidate.definition(workspace.last_store(store_ids[j])) == vi) {
                     has_duplicate_store_value = true;
                     break;
                 }
@@ -638,7 +681,7 @@ struct ReachingValueWorkspace {
                         false;
                 workspace.resolved_epoch[load_block] = epoch;
                 workspace.block_inputs[load_block] = ReachingValue::unique(
-                    workspace.last_store(best_dom_store)->value(), crossed);
+                    candidate.definition(workspace.last_store(best_dom_store)), crossed);
                 ++active_block_count;
                 ++block_evaluation_count;
                 continue;
@@ -680,7 +723,7 @@ struct ReachingValueWorkspace {
                 }
                 auto is_suspend = graph.is_suspend_edge(predecessor, cur);
                 if (auto *store = workspace.last_store(predecessor)) {
-                    auto *v = store->value();
+                    auto *v = candidate.definition(store);
                     if (unique_val == nullptr) {
                         unique_val = v;
                     } else if (unique_val != v) {
@@ -765,7 +808,7 @@ struct ReachingValueWorkspace {
         for (auto event : workspace.block_events[block_id]) {
             if (event.load == nullptr) {
                 auto *store = static_cast<StoreInst *>(event.instruction);
-                state = ReachingValue::unique(store->value());
+                state = ReachingValue::unique(candidate.definition(store));
             } else if (state.tag == ReachingValueTag::UNIQUE) {
                 event.load->reaching_value = state.value;
                 event.load->reaches_across_suspend =
@@ -986,6 +1029,9 @@ coro_rematerialize_local_state_pass_run_on_function(
             }
         }
 
+        if (candidate.stores.size() > 1u && all_store_values_replayable) {
+            candidate.normalize_argument_projection();
+        }
         auto unresolved = size_t{0u};
         if (candidate.stores.size() == 1u) {
             unresolved = detail::resolve_single_store_loads(
@@ -1008,7 +1054,8 @@ coro_rematerialize_local_state_pass_run_on_function(
             }
             continue;
         }
-        if (options.replay_invariants_only && candidate.stores.size() != 1u) { continue; }
+        if (options.replay_invariants_only &&
+            candidate.stores.size() != 1u && !candidate.projection_base) { continue; }
 
         // A non-replayable value may still replace a direct local load. It is
         // computed exactly once at the original store and subsequently becomes

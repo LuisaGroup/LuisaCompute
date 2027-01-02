@@ -26,8 +26,9 @@ struct CoroRematerializeOptions {
     // memory until its shared effects have been resolved. Only forward a
     // single replayable definition that dominates every use.
     bool preserve_task_storage{false};
-    // After decomposition, forward single immutable definitions and
-    // rebuild zero-cost defaults. Keep all other versioning decisions.
+    // After decomposition, forward immutable definitions, including
+    // identical argument projections at multiple call sites. Rebuild
+    // zero-cost defaults and keep all other versioning decisions.
     bool replay_invariants_only{false};
 };
 

@@ -379,6 +379,67 @@ void register_coro_rematerialize_tests() {
         expect(xir_verify_module(&module).succeeded());
     };
 
+    "same_argument_field_replays_only_with_complete_definitions"_test = [] {
+        enum class Case { same, different_argument, different_field, missing, dynamic, siblings };
+        for (auto test : {Case::same, Case::different_argument, Case::different_field,
+                          Case::missing, Case::dynamic, Case::siblings}) {
+            Module module;
+            BasicBlock *entry;
+            auto *kernel = make_kernel(module, entry);
+            auto *pair = Type::array(Type::of<float4>(), 2u);
+            auto *a = kernel->create_argument(pair, false);
+            auto *b = kernel->create_argument(pair, false);
+            auto *flag = kernel->create_argument(Type::of<bool>(), false);
+            auto *index = kernel->create_argument(Type::of<uint>(), false);
+            auto *left = kernel->create_basic_block();
+            auto *right = kernel->create_basic_block();
+            auto *suspend = kernel->create_basic_block();
+            auto *resume = kernel->create_basic_block();
+            auto *zero = module.create_constant_zero(Type::of<uint>());
+            auto *one = module.create_constant_one(Type::of<uint>());
+            XIRBuilder builder;
+            builder.set_insertion_point(entry);
+            auto *state = builder.alloca_local(Type::of<float4>());
+            builder.cond_br(flag, left, right);
+            auto bind = [&](BasicBlock *bb, Value *arg, Value *field) {
+                builder.set_insertion_point(bb);
+                if (bb != right || test != Case::missing) {
+                    if (test == Case::dynamic) { field = index; }
+                    auto *v = builder.call(Type::of<float4>(), ArithmeticOp::EXTRACT, {arg, field});
+                    builder.store(state, v);
+                }
+                builder.br(suspend);
+            };
+            bind(left, a, zero);
+            bind(right, test == Case::different_argument ? b : a,
+                 test == Case::different_field ? one : zero);
+            builder.set_insertion_point(suspend);
+            builder.coro_suspend(45u, "read", nullptr);
+            builder.set_insertion_point(resume);
+            builder.coro_resume(45u, nullptr);
+            auto *ptr = builder.gep(Type::of<float>(), state, {one});
+            static_cast<void>(builder.load(Type::of<float>(), ptr));
+            builder.return_void();
+            expect(xir_verify_module(&module).succeeded()) << fatal;
+            auto info = coro_rematerialize_local_state_pass_run_on_function(
+                kernel, {.verify_dense_reaching_values = true,
+                         .preserve_task_storage = test == Case::siblings,
+                         .replay_invariants_only = true});
+            expect(info.replaced_load_count == (test == Case::same ? 1u : 0u));
+            if (test == Case::same) {
+                auto *last = resume->terminator()->prev();
+                expect(last->isa<ArithmeticInst>()) << fatal;
+                auto *projection = static_cast<ArithmeticInst *>(last);
+                expect(projection->op() == ArithmeticOp::EXTRACT);
+                expect(projection->operand_count() == 3u) << fatal;
+                expect(projection->operand(0u) == a);
+                expect(projection->operand(1u) == zero);
+                expect(projection->operand(2u) == one);
+            }
+            expect(xir_verify_module(&module).succeeded());
+        }
+    };
+
     "branch_stores_of_distinct_values_conflict"_test = [] {
         Module module;
         BasicBlock *entry;
