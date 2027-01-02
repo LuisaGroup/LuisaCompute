@@ -1,4 +1,5 @@
 #include <luisa/xir/passes/coro_call.h>
+#include <luisa/xir/passes/coro_rematerialize.h>
 #include "coro_replayable.h"
 #include <luisa/xir/passes/destructure_cfg.h>
 #include <luisa/xir/passes/dom_tree.h>
@@ -181,6 +182,12 @@ public:
         };
         _info.graph.functions.emplace_back();
         normalize(_root);
+        // Resolve invariant locals while a definition still dominates its
+        // uses. Sharing the callee merges return paths from different sites
+        // and can hide this proof from the later fixed point.
+        while (coro_rematerialize_local_state_pass_run_on_function(
+                   _root, {.preserve_task_storage = true, .replay_invariants_only = true})
+                   .changed()) {}
         for (auto *f : _order) { normalize(f); }
         for (auto *bb : _root->definition()->basic_blocks()) {
             for (auto *inst : bb->instructions()) {

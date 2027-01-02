@@ -759,6 +759,67 @@ void test_await_lvalues(Device &device, Stream &stream) {
         }
     };
 
+    "shared_suspended_call_preserves_the_live_loop_state"_test = [&] {
+        // The calls return to different sites. Neither branch payload can be
+        // inherited by the loop head, even if it is live across the call.
+        Callable<uint(uint)> query = [](UInt x) {
+            $suspend("query");
+            return x * 3u + 1u;
+        };
+        Coroutine<void(Buffer<uint>, uint)> walk = [&](BufferUInt data, UInt count) {
+            UInt id = dispatch_x();
+            $if ((id & 1u) == 0u) {
+                data.write(id, query(id));
+            };
+            UInt bound = count + 2u;
+            UInt step = 0u;
+            $while (step < bound) {
+                $suspend("walk");
+                $if (((id ^ step) & 1u) == 0u) {
+                    UInt first = data.read(id);
+                    UInt v = query(step);
+                    data.write(id, first + v);
+                }
+                $else {
+                    UInt second = data.read(id);
+                    UInt v = query(id + step);
+                    data.write(id, second ^ v);
+                };
+                step += 1u;
+            };
+        };
+        auto *entry = walk.graph().node_by_name("walk");
+        expect(entry != nullptr) << fatal;
+        size_t payload = 0u;
+        for (auto index : entry->input_fields) {
+            if (index >= CoroFrameDesc::reserved_field_count) {
+                payload += walk.frame_desc().frame_field_type(index)->size();
+            }
+        }
+        // Only the mutable loop counter needs to cross this cut.
+        expect(payload <= sizeof(uint)) << payload;
+        constexpr uint lanes = 53u;
+        constexpr uint count = 4u;
+        luisa::vector<uint> values(lanes, 7u);
+        auto data = device.create_buffer<uint>(lanes);
+        WavefrontCoroScheduler scheduler{
+            device, walk, WavefrontCoroSchedulerConfig{.thread_count = 17u}};
+        stream << data.copy_from(values.data());
+        stream << scheduler(data, count).dispatch(lanes);
+        stream << data.copy_to(values.data()) << synchronize();
+        for (uint id = 0u; id < lanes; ++id) {
+            uint value = (id & 1u) == 0u ? id * 3u + 1u : 7u;
+            for (uint step = 0u; step < count + 2u; ++step) {
+                if (((id ^ step) & 1u) == 0u) {
+                    value += step * 3u + 1u;
+                } else {
+                    value ^= (id + step) * 3u + 1u;
+                }
+            }
+            expect(values[id] == value) << id;
+        }
+    };
+
     "await_replays_read_only_references_through_a_suspending_caller"_test = [&] {
         // Before lowering the outer call the reader sees reference arguments,
         // not the distinct allocations at the actual call site.

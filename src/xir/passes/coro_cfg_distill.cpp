@@ -1417,6 +1417,13 @@ static void analyze_live_variables(
             // and suspension inputs in the actual store set before testing.
             propagated.intersect_with(store);
             propagated.intersect_with(scope_touched[s]);
+            // A shared call can return to several sites. The edge may be
+            // reachable with a fresh definition, but not with an inherited
+            // value for that site. Only reload values that can enter this
+            // scope along a matched call/return path.
+            if (call_contexts.state_count != 0u) {
+                propagated.intersect_with(live_begin[s]);
+            }
             live_in[s].union_with(propagated);
             edge_data[edge_index].store = std::move(store);
             live_out[s].union_with(edge_data[edge_index].store);
