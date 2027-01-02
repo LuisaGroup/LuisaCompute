@@ -1393,9 +1393,6 @@ static void analyze_live_variables(
             auto propagated = edge_live_in;
             propagated.subtract(
                 edge_data[edge_index].source_killed);
-            auto reload = propagated;
-            reload.intersect_with(scope_touched[s]);
-            live_in[s].union_with(reload);
             auto store = edge_live_in;
             store.intersect_with(edge_data[edge_index].touched);
             // Extension operands that reach the boundary before any earlier
@@ -1415,11 +1412,70 @@ static void analyze_live_variables(
             edge_data[edge_index].live.union_with(
                 edge_data[edge_index].bridge_live);
             store.union_with(edge_data[edge_index].designated);
+            // An untouched exit inherits the slot in place. A store on
+            // another branch needs no reload here. Include forced exports
+            // and suspension inputs in the actual store set before testing.
+            propagated.intersect_with(store);
+            propagated.intersect_with(scope_touched[s]);
+            live_in[s].union_with(propagated);
             edge_data[edge_index].store = std::move(store);
             live_out[s].union_with(edge_data[edge_index].store);
         }
     }
 
+    // Do not fetch the old contents of a private slot if no path to this
+    // entry can ever have stored it. This is a may property over every
+    // incoming edge, including back-edges. Keep the residency, write, and
+    // extension contracts intact. Boundary fields can also be initialized
+    // outside the current function and are never eligible for this proof.
+    DenseValueSet eligible{value_count};
+    for (const auto &fields : live_in) {
+        fields.for_each_set_bit([&](size_t i) noexcept {
+            auto *value = value_domain.atom(i).root;
+            if (value != nullptr && value->isa<AllocaInst>()) {
+                auto *local = static_cast<AllocaInst *>(value);
+                if (local->is_local() && !local->coro_dedicated_slot()) {
+                    eligible.set(i);
+                }
+            }
+        });
+    }
+    eligible.subtract(designated_atoms);
+    for (auto &dense : edge_data) {
+        eligible.subtract(dense.extension_live);
+        eligible.subtract(dense.bridge_live);
+    }
+    if (eligible.count_size() != 0u) {
+        luisa::vector<DenseValueSet> reached(n, DenseValueSet{value_count});
+        for (size_t i = 0u; i < edge_data.size(); ++i) {
+            auto target = result.transition_edges[i].to_scope;
+            reached[target].union_with(edge_data[i].store);
+        }
+        luisa::deque<size_t> pending;
+        luisa::vector<uint8_t> active(n, 1u);
+        for (size_t s = 0u; s < n; ++s) { pending.emplace_back(s); }
+        while (!pending.empty()) {
+            auto s = pending.front();
+            pending.pop_front();
+            active[s] = 0u;
+            for (auto i : outgoing_edges[s]) {
+                auto target = result.transition_edges[i].to_scope;
+                auto next = reached[target];
+                next.union_with(reached[s]);
+                if (next == reached[target]) { continue; }
+                reached[target] = std::move(next);
+                if (active[target] == 0u) {
+                    pending.emplace_back(target);
+                    active[target] = 1u;
+                }
+            }
+        }
+        for (size_t s = 0u; s < n; ++s) {
+            auto missing = eligible;
+            missing.subtract(reached[s]);
+            live_in[s].subtract(missing);
+        }
+    }
     profiler.checkpoint("inter-scope liveness");
     auto frame_value_set = DenseValueSet{value_count};
     for (size_t i = 0u; i < n; ++i) {
@@ -1843,9 +1899,6 @@ static void analyze_live_variables(
                 auto propagated = difference(
                     edge_live_in,
                     oracle_edge_source_killed[edge_index]);
-                auto reload = intersection(
-                    propagated, oracle_touched[scope]);
-                append(oracle_live_in[scope], reload);
                 oracle_edge_live[edge_index] =
                     oracle_live_begin[edge.to_scope];
                 append(oracle_edge_live[edge_index],
@@ -1865,11 +1918,34 @@ static void analyze_live_variables(
                        extension_input);
                 append(oracle_edge_store[edge_index],
                        oracle_edge_designated[edge_index]);
+                auto reload = intersection(
+                    propagated, oracle_touched[scope]);
+                append(oracle_live_in[scope], intersection(
+                    reload, oracle_edge_store[edge_index]));
                 append(oracle_live_out[scope],
                        oracle_edge_store[edge_index]);
             }
         }
 
+        // Verify the forward worklist against a reverse traversal for
+        // each destination. A cycle can carry values across visits.
+        for (size_t s = 0u; s < n; ++s) {
+            auto missing = to_pointer_set(eligible);
+            luisa::unordered_set<size_t> seen;
+            luisa::vector<size_t> pending{s};
+            while (!pending.empty() && !missing.empty()) {
+                auto target = pending.back();
+                pending.pop_back();
+                if (!seen.emplace(target).second) { continue; }
+                for (size_t i = 0u; i < result.transition_edges.size(); ++i) {
+                    const auto &edge = result.transition_edges[i];
+                    if (edge.to_scope != target) { continue; }
+                    pending.emplace_back(edge.from_scope);
+                    for (auto index : oracle_edge_store[i]) { missing.erase(index); }
+                }
+            }
+            for (auto index : missing) { oracle_live_in[s].erase(index); }
+        }
         for (size_t scope = 0u; scope < n; ++scope) {
             LUISA_ASSERT(
                 distill_same_set(to_pointer_set(live_begin[scope]),

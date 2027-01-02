@@ -2519,6 +2519,204 @@ void reg_coro_cfg_distill() {
         expect(result.scopes[1u].live_in_values.empty());
     };
 
+    "preserved_fields_are_reloaded_only_on_edges_that_can_update_them"_test = [] {
+        // On the first path a store terminates, the other path suspends
+        // with the resident value untouched. With a common suspension,
+        // both paths share a store, so the old value must be preserved.
+        for (auto mode : {0, 1, 2}) {
+            const auto common_exit = mode == 1;
+            const auto observe = mode == 2;
+            Module m;
+            BasicBlock *entry;
+            auto *kernel = make_kernel_with_body(m, entry);
+            auto *condition = kernel->create_value_argument(Type::of<bool>());
+            auto *middle = kernel->create_basic_block();
+            auto *update = kernel->create_basic_block();
+            auto *through = kernel->create_basic_block();
+            auto *last = kernel->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            auto *state = b.alloca_local(Type::of<uint>());
+            b.store(state, m.create_constant_one(Type::of<uint>()));
+            b.coro_suspend(201u, "middle", nullptr);
+            b.set_insertion_point(middle);
+            b.coro_resume(201u, nullptr);
+            b.cond_br(condition, update, through);
+            b.set_insertion_point(update);
+            if (observe) { static_cast<void>(b.load(Type::of<uint>(), state)); }
+            b.store(state, m.create_constant_zero(Type::of<uint>()));
+            if (common_exit) {
+                b.br(through);
+            } else {
+                b.return_void();
+            }
+            b.set_insertion_point(through);
+            b.coro_suspend(202u, "last", nullptr);
+            b.set_insertion_point(last);
+            b.coro_resume(202u, nullptr);
+            static_cast<void>(b.load(Type::of<uint>(), state));
+            b.return_void();
+            expect(xir_verify_module(&m).succeeded());
+            auto result = coro_cfg_distill_pass_run_on_function(kernel);
+            expect(result.succeeded());
+            expect(result.scopes.size() == 3u);
+            if (result.scopes.size() == 3u) {
+                auto contains = [&](const auto &values) {
+                    return std::find(values.begin(), values.end(), state) != values.end();
+                };
+                expect(contains(result.scopes[1u].touched_values));
+                expect(contains(result.scopes[1u].live_in_values) == (common_exit || observe));
+                expect(contains(result.scopes[1u].live_out_values) == common_exit);
+                expect(contains(result.scopes[2u].live_in_values));
+            }
+        }
+    };
+
+    "conditional_first_assignment_does_not_fetch_an_unborn_local"_test = [] {
+        // A partially assigned local may require the old value on the bypass
+        // only when some predecessor supplied it. The read is guarded by the
+        // same immutable argument in the case without a prior definition.
+        for (auto seeded : {false, true}) {
+            Module m;
+            BasicBlock *entry;
+            auto *kernel = make_kernel_with_body(m, entry);
+            auto *enabled = kernel->create_value_argument(Type::of<bool>());
+            auto *middle = kernel->create_basic_block();
+            auto *update = kernel->create_basic_block();
+            auto *through = kernel->create_basic_block();
+            auto *last = kernel->create_basic_block();
+            auto *read = kernel->create_basic_block();
+            auto *done = kernel->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            auto *state = b.alloca_local(Type::of<uint>());
+            if (seeded) { b.store(state, m.create_constant_one(Type::of<uint>())); }
+            b.coro_suspend(211u, "prepare", nullptr);
+            b.set_insertion_point(middle);
+            b.coro_resume(211u, nullptr);
+            b.cond_br(enabled, update, through);
+            b.set_insertion_point(update);
+            b.store(state, m.create_constant_zero(Type::of<uint>()));
+            b.br(through);
+            b.set_insertion_point(through);
+            b.coro_suspend(212u, "resolve", nullptr);
+            b.set_insertion_point(last);
+            b.coro_resume(212u, nullptr);
+            if (seeded) {
+                b.br(read);
+            } else {
+                b.cond_br(enabled, read, done);
+            }
+            b.set_insertion_point(read);
+            static_cast<void>(b.load(Type::of<uint>(), state));
+            b.br(done);
+            b.set_insertion_point(done);
+            b.return_void();
+            expect(xir_verify_module(&m).succeeded());
+            auto result = coro_cfg_distill_pass_run_on_function(kernel);
+            expect(result.succeeded());
+            expect(result.scopes.size() == 3u);
+            if (result.scopes.size() == 3u) {
+                auto contains = [&](const auto &values) {
+                    return std::find(values.begin(), values.end(), state) != values.end();
+                };
+                expect(contains(result.scopes[1u].live_in_values) == seeded);
+                expect(contains(result.scopes[1u].live_out_values));
+                expect(contains(result.scopes[2u].live_in_values));
+            }
+        }
+    };
+
+    "private_load_requires_a_possible_reaching_store"_test = [] {
+        // A conditional definition and a later read share the same guard.
+        // When a seed exists, the read is unconditional and must recover
+        // it on the bypass. Without a seed there is no resident payload.
+        for (auto seeded : {false, true}) {
+            Module m;
+            BasicBlock *entry;
+            auto *kernel = make_kernel_with_body(m, entry);
+            auto *enabled = kernel->create_value_argument(Type::of<bool>());
+            auto *middle = kernel->create_basic_block();
+            auto *update = kernel->create_basic_block();
+            auto *merge = kernel->create_basic_block();
+            auto *read = kernel->create_basic_block();
+            auto *done = kernel->create_basic_block();
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            auto *state = b.alloca_local(Type::of<uint>());
+            if (seeded) { b.store(state, m.create_constant_one(Type::of<uint>())); }
+            b.coro_suspend(221u, "middle", nullptr);
+            b.set_insertion_point(middle);
+            b.coro_resume(221u, nullptr);
+            b.cond_br(enabled, update, merge);
+            b.set_insertion_point(update);
+            b.store(state, m.create_constant_zero(Type::of<uint>()));
+            b.br(merge);
+            b.set_insertion_point(merge);
+            if (seeded) {
+                b.br(read);
+            } else {
+                b.cond_br(enabled, read, done);
+            }
+            b.set_insertion_point(read);
+            static_cast<void>(b.load(Type::of<uint>(), state));
+            b.br(done);
+            b.set_insertion_point(done);
+            b.return_void();
+            expect(xir_verify_module(&m).succeeded());
+            auto result = coro_cfg_distill_pass_run_on_function(kernel);
+            expect(result.succeeded());
+            expect(result.scopes.size() == 2u);
+            if (result.scopes.size() == 2u) {
+                const auto &inputs = result.scopes[1u].live_in_values;
+                auto reload = std::find(inputs.begin(), inputs.end(), state) != inputs.end();
+                expect(reload == seeded);
+            }
+        }
+    };
+
+    "private_load_keeps_definitions_from_reentry"_test = [] {
+        Module m;
+        BasicBlock *entry;
+        auto *kernel = make_kernel_with_body(m, entry);
+        auto *stop = kernel->create_basic_block();
+        auto *resume = kernel->create_basic_block();
+        auto *read = kernel->create_basic_block();
+        auto *assign = kernel->create_basic_block();
+        auto *again = kernel->create_basic_block();
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *ready = b.alloca_local(Type::of<bool>());
+        auto *state = b.alloca_local(Type::of<uint>());
+        b.store(ready, m.create_constant_zero(Type::of<bool>()));
+        b.br(stop);
+        b.set_insertion_point(stop);
+        b.coro_suspend(231u, "check", nullptr);
+        b.set_insertion_point(resume);
+        b.coro_resume(231u, nullptr);
+        b.cond_br(b.load(Type::of<bool>(), ready), read, assign);
+        b.set_insertion_point(read);
+        static_cast<void>(b.load(Type::of<uint>(), state));
+        b.return_void();
+        b.set_insertion_point(assign);
+        b.store(state, m.create_constant_one(Type::of<uint>()));
+        b.coro_suspend(232u, "again", nullptr);
+        b.set_insertion_point(again);
+        b.coro_resume(232u, nullptr);
+        b.store(ready, m.create_constant_one(Type::of<bool>()));
+        b.br(stop);
+        expect(xir_verify_module(&m).succeeded());
+        auto result = coro_cfg_distill_pass_run_on_function(kernel);
+        expect(result.succeeded());
+        auto found = std::find_if(result.scopes.begin(), result.scopes.end(),
+                                  [](const auto &scope) { return scope.trigger_token == 231u; });
+        expect(found != result.scopes.end());
+        if (found != result.scopes.end()) {
+            const auto &inputs = found->live_in_values;
+            expect(std::find(inputs.begin(), inputs.end(), state) != inputs.end());
+        }
+    };
+
     "replay_cost_is_bounded_to_prevent_continuation_code_growth"_test = [] {
         Module m;
         BasicBlock *entry;
