@@ -192,6 +192,79 @@ int main(int argc, char *argv[]) {
         }
     };
 
+    "suspend_status_distinguishes_domains_callables_and_eliminated_cuts"_test = [] {
+        using Status = coro::CoroGraph::SuspendStatus;
+        ScopedTempDir dir{"coro_suspend_status"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        ScopedEnvVar split{"LUISA_CORO_DISABLE_TASK_FUSION", "1"};
+        auto make = [] {
+            Callable<uint(uint)> through = [](UInt x) {
+                Bool skip = false;
+                $while (skip) {
+                    $suspend("from_call_dead");
+                    skip = false;
+                };
+                $suspend("from_call");
+                return x + 1u;
+            };
+            return Coroutine<void(Buffer<uint>)>{[&](BufferUInt out) {
+                UInt id = dispatch_x();
+                UInt x = through(id);
+                Bool skip = false;
+                $while (skip) {
+                    $suspend("shared_name");
+                    $suspend("twice");
+                    skip = false;
+                };
+                $suspend("twice");
+                UInt left = 0u;
+                UInt right = 0u;
+                $await {
+                    $async_inline("local") {
+                        $suspend("local_cut");
+                        left = x * 3u;
+                    };
+                    $async("remote") {
+                        Bool absent = false;
+                        $while (absent) {
+                            $suspend("child_dead");
+                            absent = false;
+                        };
+                        $suspend("shared_name");
+                        $suspend("child_only");
+                        right = x * 5u;
+                    };
+                };
+                out.write(id, left + right);
+            }};
+        };
+        for (auto round = 0u; round < 2u; ++round) {
+            auto program = make();
+            auto &graph = program.graph();
+            auto *child = graph.node_by_name("child_only");
+            expect(child != nullptr && child->domain_id != 0u) << fatal;
+            auto check = [&](luisa::string_view name, size_t domain, Status expected) {
+                expect(static_cast<bool>(graph.suspend_status(name, domain) == expected))
+                    << name << " in domain " << domain << " round " << round;
+            };
+            check("from_call", 0u, Status::live);
+            check("from_call_dead", 0u, Status::eliminated);
+            check("local_cut", 0u, Status::live);
+            check("twice", 0u, Status::live);
+            check("shared_name", 0u, Status::eliminated);
+            check("shared_name", child->domain_id, Status::live);
+            check("child_only", 0u, Status::unknown);
+            check("child_dead", 0u, Status::unknown);
+            check("child_dead", child->domain_id, Status::eliminated);
+            check("from_call_dead", child->domain_id, Status::unknown);
+            check("typo", 0u, Status::unknown);
+            check("", 0u, Status::unknown);
+            check("shared_name", graph.frame_domain_count() + 1u, Status::unknown);
+        }
+    };
+
     "await_admission_respects_predicates_across_a_suspend"_test = [] {
         ScopedTempDir dir{"coro_predicate_await"};
         auto path = dir.narrow();

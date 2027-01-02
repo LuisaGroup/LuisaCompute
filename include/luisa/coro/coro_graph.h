@@ -39,6 +39,15 @@ class LUISA_CORO_API CoroGraph {
     friend struct luisa::compute::detail::CoroCompileCacheCodec;
 
 public:
+    /// Optional scheduling preferences can tolerate a cut eliminated by
+    /// optimization. An unknown name or a cut in another domain is distinct.
+    enum class SuspendStatus : uint8_t { unknown, live, eliminated };
+
+    struct EliminatedSuspend {
+        size_t domain_id{0u};
+        luisa::string name;
+    };
+
     /// A node in the coroutine graph — one per continuation scope.
     // The lowering module is temporary. Nodes retain only stable
     // identifiers. Coroutine::operator[](node.index) owns the executable
@@ -251,6 +260,7 @@ public:
 private:
     CoroCallGraph _call_graph;
     luisa::vector<FrameDomain> _frame_domains;
+    luisa::vector<EliminatedSuspend> _eliminated_suspends;
     luisa::vector<Node> _nodes;
     luisa::vector<Edge> _edges;
     luisa::vector<Boundary> _boundaries;
@@ -289,6 +299,12 @@ public:
 
     /// Lookup by suspend name within a specific FrameDomain. Returns nullptr if not found.
     [[nodiscard]] const Node *node_by_name(luisa::string_view name, size_t domain_id) const noexcept;
+
+    /// A live cut wins over any eliminated namesakes in the same domain.
+    [[nodiscard]] SuspendStatus suspend_status(luisa::string_view name, size_t domain_id) const noexcept;
+    [[nodiscard]] auto eliminated_suspends() const noexcept {
+        return luisa::span{_eliminated_suspends};
+    }
 
     /// Return all nodes matching a suspend name across all FrameDomains.
     [[nodiscard]] luisa::vector<const Node *> nodes_by_name(luisa::string_view name) const noexcept;
@@ -358,7 +374,8 @@ public:
     [[nodiscard]] static CoroGraph from_module(
         xir::Module &m, const xir::CoroMaterializeInfo &info,
         const xir::CoroCfgDistillResult &cfg,
-        const xir::CoroSplitInfo &split) noexcept;
+        const xir::CoroSplitInfo &split,
+        luisa::vector<EliminatedSuspend> eliminated = {}) noexcept;
 
     /// Construct a validated multi-domain CoroGraph from assembled domain
     /// descriptors, continuation nodes, edges, boundaries, and spawn/join edges.
@@ -369,7 +386,8 @@ public:
         luisa::vector<Edge> edges,
         luisa::vector<Boundary> boundaries,
         luisa::vector<SpawnEdge> spawn_edges,
-        luisa::vector<JoinEdge> join_edges) noexcept;
+        luisa::vector<JoinEdge> join_edges,
+        luisa::vector<EliminatedSuspend> eliminated = {}) noexcept;
 };
 
 }// namespace luisa::compute::coro

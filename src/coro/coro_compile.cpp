@@ -27,6 +27,7 @@
 #include <luisa/xir/passes/coro_rematerialize.h>
 #include <luisa/xir/passes/coro_reg2mem.h>
 #include <luisa/xir/passes/coro_split.h>
+#include <luisa/xir/passes/task_regions.h>
 #include <luisa/xir/passes/dce.h>
 #include <luisa/xir/passes/defer_local_aggregate_load.h>
 #include <luisa/xir/passes/destructure_cfg.h>
@@ -827,7 +828,29 @@ void verify_coro_xir_or_error(
         }
         return false;
     };
+    // Snapshot names after coroutine calls have been lowered, not at the
+    // DSL recording site. A nested task has no domain here until extraction.
+    luisa::unordered_map<uint32_t, luisa::string> source_cuts;
+    auto remember_cuts = [&](bool before_extraction) noexcept {
+        luisa::unordered_set<const xir::BasicBlock *> children;
+        if (before_extraction) {
+            auto regions = xir::collect_task_regions(coro_func->definition());
+            LUISA_ASSERT(regions.succeeded(), "Invalid coroutine task group: {}", regions.error);
+            for (auto &&region : regions.groups) {
+                for (auto &&task : region.tasks) {
+                    for (auto *block : task) { children.emplace(block); }
+                }
+            }
+        }
+        for (auto *bb : coro_func->definition()->basic_blocks()) {
+            if (!bb->is_terminated() || !bb->terminator()->isa<xir::CoroSuspendInst>() ||
+                children.contains(bb)) { continue; }
+            auto *cut = static_cast<xir::CoroSuspendInst *>(bb->terminator());
+            if (!cut->name().empty()) { source_cuts.try_emplace(cut->token(), cut->name()); }
+        }
+    };
     if (has_tasks()) {
+        remember_cuts(true);
         auto prepare = create_coro_pre_distill_pipeline(coro_func, true);
         auto stats = prepare.run(module.get());
         if (domain_id == 0u) {
@@ -845,6 +868,9 @@ void verify_coro_xir_or_error(
     nested_pass_boundary_verifier_count +=
         spawn_lowering.nested_pass_boundary_verifier_count;
     call_info.callable_count += spawn_lowering.extra_coro_call_count;
+    // Inline tasks now belong to this domain. Separate children will
+    // collect their own cuts when compiling their extracted regions.
+    remember_cuts(false);
 
     auto ordinary_callable_snapshots =
         verify_coro_pass_domain_enabled() ?
@@ -905,7 +931,8 @@ void verify_coro_xir_or_error(
     // Use the same certificate as the split pass and keep resolution of
     // every remaining site strict, including the parent's own join.
     auto &sites = spawn_lowering.sites;
-    if (!sites.empty()) {
+    luisa::vector<coro::CoroGraph::EliminatedSuspend> eliminated;
+    if (!sites.empty() || !source_cuts.empty()) {
         luisa::unordered_set<uint32_t> suspend_tokens;
         for (auto *bb : coro_func->definition()->basic_blocks()) {
             if (bb->is_terminated() && bb->terminator()->isa<xir::CoroSuspendInst>()) {
@@ -913,6 +940,20 @@ void verify_coro_xir_or_error(
             }
         }
         for (auto token : cfg.unreachable_resume_tokens) { suspend_tokens.erase(token); }
+        // Only record a cut removed from XIR or proven unreachable by
+        // distillation. A missing node for a surviving token is never excused.
+        for (auto &&[token, name] : source_cuts) {
+            if (!suspend_tokens.contains(token)) {
+                eliminated.emplace_back(coro::CoroGraph::EliminatedSuspend{0u, name});
+            }
+        }
+        std::sort(eliminated.begin(), eliminated.end(), [](auto &&a, auto &&b) noexcept {
+            return a.name < b.name;
+        });
+        eliminated.erase(std::unique(eliminated.begin(), eliminated.end(), [](auto &&a, auto &&b) noexcept {
+                             return a.name == b.name;
+                         }),
+                         eliminated.end());
         auto removed = [&](const auto &site) noexcept {
             if (suspend_tokens.contains(site.spawn_token)) { return false; }
             LUISA_ASSERT(!site.has_stolen_job || !suspend_tokens.contains(site.join_token),
@@ -1207,7 +1248,7 @@ void verify_coro_xir_or_error(
     }
 
     domain.graph = coro::CoroGraph::from_module(
-        *module, materialize_info, cfg, split_info);
+        *module, materialize_info, cfg, split_info, std::move(eliminated));
     domain.graph.set_call_graph(std::move(call_info.graph));
     if (domain_id == 0u) { profiler.checkpoint("graph transport metadata"); }
 

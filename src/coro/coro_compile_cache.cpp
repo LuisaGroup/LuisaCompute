@@ -45,12 +45,11 @@ namespace coro_compile_cache_detail {
 constexpr std::array<std::byte, 8u> kCacheMagic{
     std::byte{'L'}, std::byte{'C'}, std::byte{'C'}, std::byte{'O'},
     std::byte{'R'}, std::byte{'O'}, std::byte{'C'}, std::byte{0u}};
-// v5 removes the redundant parent-frame join counter. Real join
-// counters belong to the scheduler, keyed by dynamic group instance.
-constexpr uint32_t kCacheFormatVersion = 5u;
+// v6 retains per-domain evidence for optimized-away suspend names.
+constexpr uint32_t kCacheFormatVersion = 6u;
 // Invalidate materialized continuations when lowering semantics change,
 // independently of the serialized graph representation.
-constexpr uint32_t kCoroLoweringRevision = 31u;
+constexpr uint32_t kCoroLoweringRevision = 32u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr uint32_t kIndependentXirEntries = 1u;
@@ -1032,6 +1031,12 @@ struct CoroCompileCacheCodec {
             write_opt_u64(dom.parent_slot_field);
         }
 
+        body.write<uint32_t>(static_cast<uint32_t>(result.graph._eliminated_suspends.size()));
+        for (auto &&cut : result.graph._eliminated_suspends) {
+            body.write<uint64_t>(static_cast<uint64_t>(cut.domain_id));
+            body.write_string(cut.name);
+        }
+
         body.write<uint32_t>(static_cast<uint32_t>(result.graph._spawn_edges.size()));
         for (auto const &se : result.graph._spawn_edges) {
             body.write<uint64_t>(static_cast<uint64_t>(se.site_index));
@@ -1455,6 +1460,23 @@ struct CoroCompileCacheCodec {
             dom.domain_id = static_cast<size_t>(did);
             dom.depth = static_cast<size_t>(dep);
             dom.entry_node_index = static_cast<size_t>(eni);
+        }
+
+        uint32_t eliminated_count = 0u;
+        if (!r.read(eliminated_count) || eliminated_count > coro_compile_cache_detail::kMaxMetaCount) {
+            return false;
+        }
+        auto &eliminated = out_result.graph._eliminated_suspends;
+        for (uint32_t i = 0u; i < eliminated_count; ++i) {
+            uint64_t id = 0u;
+            luisa::string name;
+            if (!r.read(id) || id >= std::max(1u, domain_count) ||
+                !r.read_string(name) || name.empty()) { return false; }
+            if (!eliminated.empty() && (id < eliminated.back().domain_id ||
+                                        (id == eliminated.back().domain_id && name <= eliminated.back().name))) {
+                return false;
+            }
+            eliminated.emplace_back(coro::CoroGraph::EliminatedSuspend{static_cast<size_t>(id), std::move(name)});
         }
 
         uint32_t spawn_edge_count = 0u;

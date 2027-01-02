@@ -353,6 +353,17 @@ const CoroGraph::Node *CoroGraph::node_by_name(luisa::string_view name) const no
     return nullptr;
 }
 
+CoroGraph::SuspendStatus CoroGraph::suspend_status(luisa::string_view name, size_t domain_id) const noexcept {
+    if (name.empty()) { return SuspendStatus::unknown; }
+    if (node_by_name(name, domain_id)) { return SuspendStatus::live; }
+    for (auto &&cut : _eliminated_suspends) {
+        if (cut.domain_id == domain_id && cut.name == name) {
+            return SuspendStatus::eliminated;
+        }
+    }
+    return SuspendStatus::unknown;
+}
+
 [[nodiscard]] luisa::vector<const CoroGraph::Node *> CoroGraph::nodes_by_name(luisa::string_view name) const noexcept {
     luisa::vector<const CoroGraph::Node *> matches;
     for (auto &n : _nodes) {
@@ -482,10 +493,12 @@ const CoroGraph::Node *CoroGraph::node_by_name(luisa::string_view name) const no
 [[nodiscard]] CoroGraph CoroGraph::from_module(
     xir::Module &m, const xir::CoroMaterializeInfo &info,
     const xir::CoroCfgDistillResult &cfg,
-    const xir::CoroSplitInfo &split) noexcept {
+    const xir::CoroSplitInfo &split,
+    luisa::vector<EliminatedSuspend> eliminated) noexcept {
 
     static_cast<void>(m);
     CoroGraph graph;
+    graph._eliminated_suspends = std::move(eliminated);
 
     luisa::vector<xir::CallableFunction *> callables(cfg.scopes.size(), nullptr);
     luisa::vector<xir::Value *> frame_arguments(cfg.scopes.size(), nullptr);
@@ -981,8 +994,10 @@ CoroGraph CoroGraph::assemble_multi_domain(
     luisa::vector<Edge> edges,
     luisa::vector<Boundary> boundaries,
     luisa::vector<SpawnEdge> spawn_edges,
-    luisa::vector<JoinEdge> join_edges) noexcept {
+    luisa::vector<JoinEdge> join_edges,
+    luisa::vector<EliminatedSuspend> eliminated) noexcept {
     CoroGraph graph;
+    graph._eliminated_suspends = std::move(eliminated);
     graph._call_graph = std::move(call_graph);
     graph._frame_domains = std::move(frame_domains);
     graph._nodes = std::move(nodes);

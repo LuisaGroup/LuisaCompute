@@ -382,6 +382,7 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
     }
 
     luisa::vector<coro::CoroGraph::FrameDomain> dst_domains;
+    luisa::vector<coro::CoroGraph::EliminatedSuspend> eliminated;
     luisa::vector<coro::CoroGraph::Node> dst_nodes;
     luisa::vector<coro::CoroGraph::Edge> dst_edges;
     luisa::vector<coro::CoroGraph::Boundary> dst_boundaries;
@@ -416,6 +417,9 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
         fd.entry_node_index = domain_node_offset[d];
         fd.name = domain_names[d];
         fd.frame_desc = dom.frame_desc;
+        for (auto &&cut : dom.graph.eliminated_suspends()) {
+            eliminated.emplace_back(coro::CoroGraph::EliminatedSuspend{d, cut.name});
+        }
 
         const size_t offset = domain_node_offset[d];
         const size_t local_count = dom.graph.node_count();
@@ -571,7 +575,8 @@ MergedSpawnDomainsResult coro_spawn_finalize_and_merge(
         std::move(dst_edges),
         std::move(dst_boundaries),
         std::move(dst_spawn_edges),
-        std::move(dst_join_edges));
+        std::move(dst_join_edges),
+        std::move(eliminated));
     return out;
 }
 
