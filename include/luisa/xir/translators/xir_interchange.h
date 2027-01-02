@@ -49,4 +49,17 @@ xir_to_bitcode(const Module *module) noexcept;
 [[nodiscard]] LUISA_XIR_API XIRInterchangeParseResult
 xir_from_bitcode(luisa::span<const std::byte> bitcode) noexcept;
 
+// Compilation caches own their input modules. A single retained shader may
+// exceed the general interchange count budget. Only the cache path opts in
+// to a bounded working set for these records. The bitcode format, type,
+// payload, operand and string limits do not depend on the caller.
+namespace shader_cache {
+[[nodiscard]] LUISA_XIR_API XIRInterchangeBitcodeWriteResult
+encode(const Module *module) noexcept;
+[[nodiscard]] LUISA_XIR_API XIRInterchangeBitcodeWriteResult
+encode(const FunctionDefinition *entry, size_t &ordinal) noexcept;
+[[nodiscard]] LUISA_XIR_API XIRInterchangeParseResult
+decode(luisa::span<const std::byte> bitcode) noexcept;
+}// namespace shader_cache
+
 }// namespace luisa::compute::xir

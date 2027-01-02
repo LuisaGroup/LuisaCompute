@@ -7,7 +7,6 @@
 
 namespace luisa::compute::xir {
 class Module;
-class FunctionDefinition;
 }// namespace luisa::compute::xir
 
 namespace luisa::compute::detail {
@@ -30,8 +29,6 @@ struct CoroCompileCacheLookup {
 void coro_compile_cache_store(
     uint64_t key_hi,
     uint64_t key_lo,
-    const CoroutineCompileResult &result,
-    const xir::Module *xir_module,
-    luisa::span<const xir::FunctionDefinition *const> continuation_definitions) noexcept;
+    const CoroutineCompileResult &result) noexcept;
 
 }// namespace luisa::compute::detail

@@ -122,6 +122,22 @@ int main(int argc, char *argv[]) {
         expect(duplicated_stats.ast_function_translations == 2u);
         expect(xir::xir_verify_module(duplicated.get()).succeeded());
     };
+    "xir_cache_never_imports_an_unkeyed_dependency"_test = [] {
+        auto cached = make_cached_callable(true);
+        auto ordinary = make_cached_callable(false);
+        expect(cached->has_xir_cache());
+        expect(cached->custom_callables().size() == 1u && ordinary->custom_callables().size() == 1u) << fatal;
+        auto child = *cached->custom_callables().begin();
+        auto plain = *ordinary->custom_callables().begin();
+        expect(child->hash() == plain->hash());
+        expect(child->xir_cache_hash() == 0u);
+        expect(!child->has_xir_cache());
+        xir::AST2XIRTranslationStatistics stats;
+        auto ir = xir::ast_to_xir_translate(child->function(), {.statistics = &stats});
+        auto oracle = xir::ast_to_xir_translate(plain->function(), {});
+        expect(stats.cached_function_imports == 0u && stats.ast_function_translations == 1u);
+        expect(xir::xir_to_text_translate(ir.get(), false) == xir::xir_to_text_translate(oracle.get(), false));
+    };
     "duplicate_if_necessary_preserves_clean_callee_xir_cache"_test = [] {
         auto cached_callee = make_cached_callable(true);
         expect(cached_callee->has_xir_cache());
@@ -498,8 +514,9 @@ int main(int argc, char *argv[]) {
         auto re_lowered = xir::ast_to_xir_translate(retained_pipeline->function(), {.statistics = &pipeline_stats});
         expect(xir::xir_verify_module(re_lowered.get()).succeeded());
         // The root kernel containing RayQueryPipelineInst must re-lower from AST into a
-        // canonical RayQueryLoopInst, while its pure callback callees remain cacheable.
-        expect(pipeline_stats.ast_function_translations == 1u);
+        // canonical RayQueryLoopInst. Callbacks have no independent cache keys.
+        expect(pipeline_stats.ast_function_translations > 1u);
+        expect(pipeline_stats.cached_function_imports == 0u);
         expect(count_tags(re_lowered.get(), xir::DerivedInstructionTag::RAY_QUERY_PIPELINE) == 0u);
         expect(count_tags(re_lowered.get(), xir::DerivedInstructionTag::RAY_QUERY_LOOP) > 0u);
     };

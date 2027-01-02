@@ -543,12 +543,6 @@ private:
         bool propagate_nonlocal_loop_break{false};
     };
     luisa::vector<ControlScopeContext> _control_scope_stack;
-    // Only a translation root publishes its retained-XIR fingerprint. The
-    // snapshot closure already carries every dependency, and folding a
-    // dependency fingerprint into the structural hash would make an otherwise
-    // canonical ordinary callable hash differently from its ordinary AST
-    // lowering. Dependencies still keep their snapshot handle for import.
-    bool _retain_translation_root{false};
 
 private:
     void _verify_translation_input(
@@ -2327,17 +2321,12 @@ private:
             _cache_cloner = luisa::make_unique<AstXirCacheCloner>(*_cache_module);
         }
         auto *root = _cache_cloner->import(&f);
-    // Only a translation root publishes a retained-XIR fingerprint. The batch
-    // snapshot already carries every dependency, whose AST hash must stay
-    // identical to an ordinary AST lowering.
-        if (_retain_translation_root) {
-            builder->_xir_cache_hash = *fingerprint;
-        }
+        builder->_xir_cache_hash = *fingerprint;
         // The handle points at the cloned root and shares ownership of its module.
         builder->_xir_cache = {_cache_module, root};
     }
 
-    [[nodiscard]] luisa::shared_ptr<const ASTFunctionBuilder> _translate(const FunctionDefinition &f) noexcept {
+    [[nodiscard]] luisa::shared_ptr<const ASTFunctionBuilder> _translate(const FunctionDefinition &f, bool root) noexcept {
         auto build = [&] {
             if (f.find_metadata<NoInlineMD>() != nullptr) {
                 _current_builder()->mark_noinline();
@@ -2353,7 +2342,10 @@ private:
                 _predeclare_allocas(f.body_block(), predeclared_blocks);
             }
             _emit_block(f.body_block());
-            _retain_transformed_function(f);
+            // Importing a root clones its entire callable closure. Attaching
+            // an unkeyed snapshot to a dependency would also let an AST-only
+            // parent import it on a cold run, but lose it on graph reload.
+            if (root) { _retain_transformed_function(f); }
         };
         luisa::shared_ptr<const ASTFunctionBuilder> builder;
         switch (f.derived_function_tag()) {
@@ -2399,10 +2391,7 @@ private:
         if (auto statistics = _config.statistics) {
             statistics->function_translations++;
         }
-        auto retained_root = _retain_translation_root;
-            _retain_translation_root = false;
-        auto builder = _translate(f);
-        _retain_translation_root = retained_root;
+        auto builder = _translate(f, false);
         _value_map = std::move(_value_map_stack.back().map);
         _value_map_insertion_log =
             std::move(_value_map_stack.back().insertion_log);
@@ -2445,9 +2434,7 @@ public:
         if (auto statistics = _config.statistics) {
             statistics->function_translations++;
         }
-        _retain_translation_root = true;
-        auto builder = _translate(f);
-        _retain_translation_root = false;
+        auto builder = _translate(f, true);
         _translating_functions.erase(&f);
         auto [iter, inserted] = _function_map.emplace(&f, builder);
         LUISA_ASSERT(

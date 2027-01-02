@@ -1519,10 +1519,7 @@ CoroutineCompileResult compile_coroutine_pipeline(
             xir_to_ast_statistics.peak_value_map_size);
     }
     if (cache_lookup.store_allowed) {
-        coro_compile_cache_store(
-            cache_lookup.key_hi, cache_lookup.key_lo,
-            result, module.get(),
-            luisa::span{continuation_definitions});
+        coro_compile_cache_store(cache_lookup.key_hi, cache_lookup.key_lo, result);
         profiler.checkpoint("disk cache store");
     }
     profiler.finish();

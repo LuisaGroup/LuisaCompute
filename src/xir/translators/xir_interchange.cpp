@@ -7,6 +7,7 @@
 #include <limits>
 #include <type_traits>
 
+#include "ast_xir_cache_clone.h"
 #include <luisa/ast/type.h>
 #include <luisa/ast/subgroup_config.h>
 #include <luisa/ast/type_registry.h>
@@ -55,6 +56,18 @@ const size_t max_record_count = diagnostic_large_interchange ?
 const size_t max_type_description_size = diagnostic_large_interchange ?
     4u * 1024u * 1024u : 16u * 1024u;
 constexpr size_t max_string_payload_size = 1u * 1024u * 1024u;
+
+// These are local working-set ceilings, never values from a serialized
+// header. Only the per-function instruction list and cumulative budgets
+// differ. Keep all other count limits on individual arrays unchanged.
+struct RecordLimits {
+    size_t instructions;
+    size_t total;
+    size_t scratch_text;
+    size_t allocation;
+};
+const RecordLimits ordinary_limits{max_record_count, max_record_count, max_payload_size, max_payload_size};
+constexpr RecordLimits shader_limits{1u << 22u, 1u << 24u, 768u << 20u, 1u << 30u};
 
 [[nodiscard]] bool canonical_constant_size(
     const Type *type, size_t &size, size_t depth = 0u) noexcept {
@@ -600,10 +613,10 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool count(size_t &value) noexcept {
+    [[nodiscard]] bool count(size_t &value, size_t limit = max_record_count) noexcept {
         uint64_t parsed = 0u;
         if (!unsigned_integer(parsed)) { return false; }
-        if (parsed > max_record_count) { return _fail("Record count exceeds the supported limit."); }
+        if (parsed > limit) { return _fail("Record count exceeds the supported limit."); }
         value = static_cast<size_t>(parsed);
         return true;
     }
@@ -618,9 +631,11 @@ public:
 
 class ParseBudget {
 private:
-    size_t _remaining{max_record_count};
+    size_t _remaining;
 
 public:
+    explicit ParseBudget(size_t remaining) noexcept : _remaining{remaining} {}
+
     [[nodiscard]] bool consume(TextParser &parser, size_t count) noexcept {
         if (count > _remaining || count > parser.remaining_size()) {
             return parser.fail("Cumulative XIR record count exceeds the supported input budget.");
@@ -686,10 +701,10 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool count(size_t &value) noexcept {
+    [[nodiscard]] bool count(size_t &value, size_t limit = max_record_count) noexcept {
         uint64_t encoded = 0u;
         if (!uleb(encoded)) { return false; }
-        if (encoded > max_record_count) { return _fail("Record count exceeds the supported limit."); }
+        if (encoded > limit) { return _fail("Record count exceeds the supported limit."); }
         value = static_cast<size_t>(encoded);
         return true;
     }
@@ -704,9 +719,11 @@ public:
 
 class BinaryParseBudget {
 private:
-    size_t _remaining{max_record_count};
+    size_t _remaining;
 
 public:
+    explicit BinaryParseBudget(size_t remaining) noexcept : _remaining{remaining} {}
+
     [[nodiscard]] bool consume(BinaryReader &reader, size_t count) noexcept {
         if (count > _remaining || count > reader.remaining_size()) {
             return reader.fail("Cumulative XIR record count exceeds the supported binary budget.");
@@ -2697,7 +2714,7 @@ private:
     luisa::vector<std::byte> &_bytes;
     const luisa::vector<luisa::string> &_strings;
     luisa::string &_error;
-    size_t _records_remaining{max_record_count};
+    size_t _records_remaining;
 
 private:
     [[nodiscard]] bool _consume(size_t count) noexcept {
@@ -2712,14 +2729,14 @@ private:
 public:
     BinaryRecordWriter(luisa::vector<std::byte> &bytes,
                        const luisa::vector<luisa::string> &strings,
-                       luisa::string &error) noexcept
-        : _bytes{bytes}, _strings{strings}, _error{error} {}
+                       luisa::string &error, size_t record_budget) noexcept
+        : _bytes{bytes}, _strings{strings}, _error{error}, _records_remaining{record_budget} {}
 
     void integer(uint64_t value) noexcept { append_uleb(_bytes, value); }
     void signed_integer(int64_t value) noexcept { append_zigzag(_bytes, value); }
 
-    [[nodiscard]] bool count(size_t value) noexcept {
-        if (value > max_record_count || !_consume(value)) { return false; }
+    [[nodiscard]] bool count(size_t value, size_t limit = max_record_count) noexcept {
+        if (value > limit || !_consume(value)) { return false; }
         integer(value);
         return true;
     }
@@ -2831,13 +2848,13 @@ public:
 
 [[nodiscard]] bool encode_binary_module_record(
     const ModuleRecord &record, luisa::vector<std::byte> &bytes,
-    luisa::string &error) noexcept {
+    luisa::string &error, RecordLimits limits) noexcept {
     luisa::vector<luisa::string> strings;
     if (!collect_binary_strings(record, strings, error)) {
         if (error.empty()) { error = "XIR binary string table has too many entries."; }
         return false;
     }
-    BinaryRecordWriter writer{bytes, strings, error};
+    BinaryRecordWriter writer{bytes, strings, error, limits.total};
     if (!writer.count(strings.size())) { return false; }
     for (auto &&string : strings) {
         writer.integer(string.size());
@@ -2898,7 +2915,7 @@ public:
             if (!writer.metadata(block.metadata)) { return false; }
         }
         writer.signed_integer(function.body);
-        if (!writer.count(function.instructions.size())) { return false; }
+        if (!writer.count(function.instructions.size(), limits.instructions)) { return false; }
         for (auto &&instruction : function.instructions) {
             auto tag = binary_instruction_tag_id(instruction.tag);
             if (!tag) {
@@ -2937,7 +2954,7 @@ private:
     BinaryReader &_reader;
     BinaryParseBudget _records;
     luisa::vector<luisa::string> _strings;
-    size_t _allocation_remaining{max_payload_size};
+    size_t _allocation_remaining;
 
 private:
     [[nodiscard]] bool _allocate(size_t count, size_t element_size) noexcept {
@@ -2949,14 +2966,15 @@ private:
     }
 
 public:
-    explicit BinaryRecordReader(BinaryReader &reader) noexcept : _reader{reader} {}
+    BinaryRecordReader(BinaryReader &reader, RecordLimits limits) noexcept
+        : _reader{reader}, _records{limits.total}, _allocation_remaining{limits.allocation} {}
 
     [[nodiscard]] bool integer(uint64_t &value) noexcept { return _reader.uleb(value); }
     [[nodiscard]] bool signed_integer(int64_t &value) noexcept { return _reader.zigzag(value); }
 
     template<typename T>
-    [[nodiscard]] bool count(size_t &value) noexcept {
-        return _reader.count(value) && _records.consume(_reader, value) &&
+    [[nodiscard]] bool count(size_t &value, size_t limit = max_record_count) noexcept {
+        return _reader.count(value, limit) && _records.consume(_reader, value) &&
                _allocate(value, sizeof(T));
     }
 
@@ -3151,8 +3169,8 @@ public:
 };
 
 [[nodiscard]] bool decode_binary_module_record(
-    BinaryReader &reader, ModuleRecord &record) noexcept {
-    BinaryRecordReader decoder{reader};
+    BinaryReader &reader, ModuleRecord &record, RecordLimits limits) noexcept {
+    BinaryRecordReader decoder{reader, limits};
     if (!decoder.strings() || !decoder.metadata(record.metadata)) { return false; }
     size_t global_count = 0u;
     if (!decoder.count<GlobalRecord>(global_count)) { return false; }
@@ -3228,7 +3246,7 @@ public:
             return reader.fail("XIR binary body identifiers must be nonnegative or -1.");
         }
         size_t instruction_count = 0u;
-        if (!decoder.count<InstructionRecord>(instruction_count)) { return false; }
+        if (!decoder.count<InstructionRecord>(instruction_count, limits.instructions)) { return false; }
         function.instructions.reserve(instruction_count);
         for (auto i = 0u; i < instruction_count; i++) {
             InstructionRecord instruction{};
@@ -3285,8 +3303,8 @@ public:
     return true;
 }
 
-[[nodiscard]] bool parse_module_record(TextParser &parser, ModuleRecord &record) noexcept {
-    ParseBudget budget;
+[[nodiscard]] bool parse_module_record(TextParser &parser, ModuleRecord &record, RecordLimits limits) noexcept {
+    ParseBudget budget{limits.total};
     uint64_t version = 0u;
     if (!parser.keyword("xir.text") || !parser.unsigned_integer(version)) { return false; }
     if (version != interchange_version) { return parser.fail("Unsupported XIR text interchange version."); }
@@ -3372,7 +3390,7 @@ public:
         }
         if (!parser.keyword("instructions")) { return false; }
         size_t instruction_count = 0u;
-        if (!parser.count(instruction_count) || !budget.consume(parser, instruction_count)) { return false; }
+        if (!parser.count(instruction_count, limits.instructions) || !budget.consume(parser, instruction_count)) { return false; }
         function.instructions.reserve(instruction_count);
         for (auto i = 0u; i < instruction_count; i++) {
             InstructionRecord instruction{};
@@ -6093,7 +6111,8 @@ bool detail::interchange_instruction_semantics_valid(
         tag, op, type, operands, bindless_access);
 }
 
-XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noexcept {
+static XIRInterchangeTextWriteResult write_interchange_text(
+    const Module *module, xir_interchange_detail::RecordLimits limits) noexcept {
     XIRInterchangeTextWriteResult result;
     auto fail = [&](luisa::string message) noexcept {
         result.text.clear();
@@ -6112,7 +6131,7 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
         }
         return result;
     }
-    auto writer_records_remaining = xir_interchange_detail::max_record_count;
+    auto writer_records_remaining = limits.total;
     auto consume_writer_records = [&](size_t count) noexcept {
         if (count > writer_records_remaining) {
             return fail("Cumulative XIR record count exceeds the supported output budget.");
@@ -6139,7 +6158,7 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
         auto instruction_count = size_t{0u};
         for (auto block : function->basic_blocks()) {
             auto count = block->instructions().count_size();
-            if (count > xir_interchange_detail::max_record_count - instruction_count) {
+            if (count > limits.instructions - instruction_count) {
                 fail("XIR instruction count exceeds the supported limit.");
                 return result;
             }
@@ -6601,10 +6620,14 @@ XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noex
         result.text.append("  }\n");
     }
     result.text.append("}\n");
-    if (result.text.size() > xir_interchange_detail::max_payload_size) {
+    if (result.text.size() > limits.scratch_text) {
         fail("XIR text payload exceeds the supported size limit.");
     }
     return result;
+}
+
+XIRInterchangeTextWriteResult xir_to_interchange_text(const Module *module) noexcept {
+    return write_interchange_text(module, xir_interchange_detail::ordinary_limits);
 }
 
 XIRInterchangeParseResult xir_from_interchange_text(luisa::string_view text) noexcept {
@@ -6615,7 +6638,7 @@ XIRInterchangeParseResult xir_from_interchange_text(luisa::string_view text) noe
     }
     xir_interchange_detail::TextParser parser{text, result.diagnostics};
     xir_interchange_detail::ModuleRecord record;
-    if (!xir_interchange_detail::parse_module_record(parser, record)) {
+    if (!xir_interchange_detail::parse_module_record(parser, record, xir_interchange_detail::ordinary_limits)) {
         if (result.diagnostics.empty()) {
             result.diagnostics.emplace_back(xir_interchange_detail::diagnostic_at(text, parser.offset(), "Malformed XIR interchange text."));
         }
@@ -6624,16 +6647,17 @@ XIRInterchangeParseResult xir_from_interchange_text(luisa::string_view text) noe
     return xir_interchange_detail::build_module(record);
 }
 
-XIRInterchangeBitcodeWriteResult xir_to_bitcode(const Module *module) noexcept {
+static XIRInterchangeBitcodeWriteResult write_bitcode(
+    const Module *module, xir_interchange_detail::RecordLimits limits) noexcept {
     XIRInterchangeBitcodeWriteResult result;
-    auto text_result = xir_to_interchange_text(module);
+    auto text_result = write_interchange_text(module, limits);
     if (!text_result) {
         result.diagnostics = std::move(text_result.diagnostics);
         return result;
     }
     xir_interchange_detail::ModuleRecord record;
     xir_interchange_detail::TextParser parser{text_result.text, result.diagnostics};
-    if (!xir_interchange_detail::parse_module_record(parser, record)) {
+    if (!xir_interchange_detail::parse_module_record(parser, record, limits)) {
         if (result.diagnostics.empty()) {
             result.diagnostics.emplace_back(XIRInterchangeDiagnostic{
                 .message = "Internal error while lowering XIR to its binary module record."});
@@ -6642,7 +6666,7 @@ XIRInterchangeBitcodeWriteResult xir_to_bitcode(const Module *module) noexcept {
     }
     luisa::vector<std::byte> payload;
     luisa::string error;
-    if (!xir_interchange_detail::encode_binary_module_record(record, payload, error)) {
+    if (!xir_interchange_detail::encode_binary_module_record(record, payload, error, limits)) {
         result.diagnostics.emplace_back(XIRInterchangeDiagnostic{.message = std::move(error)});
         return result;
     }
@@ -6656,7 +6680,8 @@ XIRInterchangeBitcodeWriteResult xir_to_bitcode(const Module *module) noexcept {
     return result;
 }
 
-XIRInterchangeParseResult xir_from_bitcode(luisa::span<const std::byte> bitcode) noexcept {
+static XIRInterchangeParseResult read_bitcode(
+    luisa::span<const std::byte> bitcode, xir_interchange_detail::RecordLimits limits) noexcept {
     XIRInterchangeParseResult result;
     auto fail = [&](luisa::string message, size_t offset = 0u) noexcept {
         result.diagnostics.emplace_back(XIRInterchangeDiagnostic{
@@ -6708,13 +6733,51 @@ XIRInterchangeParseResult xir_from_bitcode(luisa::span<const std::byte> bitcode)
     }
     xir_interchange_detail::ModuleRecord record;
     xir_interchange_detail::BinaryReader reader{payload, xir_interchange_detail::bitcode_header_size, result.diagnostics};
-    if (!xir_interchange_detail::decode_binary_module_record(reader, record)) {
+    if (!xir_interchange_detail::decode_binary_module_record(reader, record, limits)) {
         if (result.diagnostics.empty()) {
             fail("Malformed XIR binary module record.", xir_interchange_detail::bitcode_header_size + reader.offset());
         }
         return result;
     }
     return xir_interchange_detail::build_module(record);
+}
+
+XIRInterchangeBitcodeWriteResult xir_to_bitcode(const Module *module) noexcept {
+    return write_bitcode(module, xir_interchange_detail::ordinary_limits);
+}
+
+XIRInterchangeParseResult xir_from_bitcode(luisa::span<const std::byte> bitcode) noexcept {
+    return read_bitcode(bitcode, xir_interchange_detail::ordinary_limits);
+}
+
+XIRInterchangeBitcodeWriteResult shader_cache::encode(const Module *module) noexcept {
+    return write_bitcode(module, xir_interchange_detail::shader_limits);
+}
+
+XIRInterchangeBitcodeWriteResult shader_cache::encode(
+    const FunctionDefinition *entry, size_t &ordinal) noexcept {
+    // Retain only this root and the callees it actually references.
+    Module module;
+    if (entry != nullptr) {
+        AstXirCacheCloner cloner{module};
+        auto *root = cloner.import(entry);
+        ordinal = 0u;
+        for (auto *f : module.function_list()) {
+            if (f == root) { return encode(&module); }
+            ++ordinal;
+        }
+    }
+    XIRInterchangeBitcodeWriteResult result;
+    result.diagnostics.emplace_back(XIRInterchangeDiagnostic{.message = "Missing shader entry."});
+    return result;
+}
+
+XIRInterchangeParseResult shader_cache::decode(luisa::span<const std::byte> bitcode) noexcept {
+    auto limits = xir_interchange_detail::shader_limits;
+    // A small or truncated input cannot claim a large allocation allowance.
+    limits.allocation = std::min(limits.allocation, std::max(size_t{1u << 20u},
+        std::min(bitcode.size(), limits.allocation / 32u) * 32u));
+    return read_bitcode(bitcode, limits);
 }
 
 }// namespace luisa::compute::xir

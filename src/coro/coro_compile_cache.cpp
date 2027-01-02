@@ -50,9 +50,13 @@ constexpr std::array<std::byte, 8u> kCacheMagic{
 constexpr uint32_t kCacheFormatVersion = 5u;
 // Invalidate materialized continuations when lowering semantics change,
 // independently of the serialized graph representation.
-constexpr uint32_t kCoroLoweringRevision = 30u;
+constexpr uint32_t kCoroLoweringRevision = 31u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
+constexpr uint32_t kIndependentXirEntries = 1u;
+// Bound the intermediate record stream. Small graphs retain a single
+// shared module. Larger ones clone each live root with its callees.
+constexpr size_t kJointSnapshotInstructions = size_t{1u} << 20u;
 constexpr size_t kMaxAstWalkDepth = 4096u;
 constexpr size_t kDefaultXirMaxInsts = std::numeric_limits<size_t>::max();
 
@@ -518,6 +522,12 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool skip_bytes(size_t n) noexcept {
+        if (n > remaining()) { return false; }
+        _ptr += n;
+        return true;
+    }
+
     [[nodiscard]] bool read_string(luisa::string &out) noexcept {
         uint32_t len = 0u;
         if (!read(len) || len > kMaxMetaCount || remaining() < len) { return false; }
@@ -570,6 +580,62 @@ class LazyCoroXirCacheProvider final : public FunctionBuilder::XIRCacheProvider 
     uint64_t _xir_size{0u};
     uint64_t _xir_checksum{0u};
     mutable std::once_flag _load_once;
+    size_t _entry_limit;
+    struct Entry {
+        size_t offset{};
+        size_t length{};
+        size_t ordinal{};
+        bool attempted{};
+        luisa::shared_ptr<const xir::FunctionDefinition> root{};
+    };
+    mutable std::mutex _entry_mutex;
+    mutable luisa::vector<Entry> _entries;
+    mutable luisa::vector<std::byte> _payload;
+    mutable size_t _unread{};
+
+    void _index_entries(luisa::vector<std::byte> bytes) const noexcept {
+        MetaReader reader{bytes};
+        uint64_t count{};
+        if (!reader.read(count) || count == 0u || count > _entry_limit ||
+            count > reader.remaining() / (2u * sizeof(uint64_t))) { return; }
+        luisa::vector<Entry> entries;
+        entries.reserve(static_cast<size_t>(count));
+        for (uint64_t i = 0u; i < count; ++i) {
+            uint64_t size{}, ordinal{};
+            if (!reader.read(ordinal) || !reader.read(size) || size == 0u ||
+                ordinal > kMaxMetaCount || size > reader.remaining()) { return; }
+            entries.emplace_back(Entry{bytes.size() - reader.remaining(),
+                                       static_cast<size_t>(size), static_cast<size_t>(ordinal)});
+            if (!reader.skip_bytes(static_cast<size_t>(size))) { return; }
+        }
+        if (reader.remaining()) { return; }
+        _unread = entries.size();
+        _entries = std::move(entries);
+        _payload = std::move(bytes);
+    }
+
+    [[nodiscard]] luisa::shared_ptr<const xir::FunctionDefinition>
+    _load_entry(size_t index) const noexcept {
+        // Avoid simultaneous scratch allocations for different large roots.
+        std::lock_guard lock{_entry_mutex};
+        if (index >= _entries.size()) { return nullptr; }
+        auto &entry = _entries[index];
+        if (entry.attempted) { return entry.root; }
+        entry.attempted = true;
+        auto parsed = xir::shader_cache::decode(
+            luisa::span<const std::byte>{_payload}.subspan(entry.offset, entry.length));
+        if (--_unread == 0u) { luisa::vector<std::byte>{}.swap(_payload); }
+        if (!parsed) { return nullptr; }
+        luisa::shared_ptr<xir::Module> owner{std::move(parsed.module)};
+        size_t ordinal = 0u;
+        for (auto *f : owner->function_list()) {
+            if (ordinal++ == entry.ordinal) {
+                if (auto def = f->definition()) { entry.root = {owner, def}; }
+                break;
+            }
+        }
+        return entry.root;
+    }
     mutable luisa::shared_ptr<const xir::Module> _module;
     mutable luisa::vector<const xir::FunctionDefinition *> _functions_by_index;
 
@@ -583,7 +649,11 @@ class LazyCoroXirCacheProvider final : public FunctionBuilder::XIRCacheProvider 
         }
         auto checksum = luisa::hash64(bytes.data(), bytes.size(), hash64_default_seed);
         if (checksum != _xir_checksum) { return; }
-        auto parsed = xir::xir_from_bitcode(bytes);
+        if (_entry_limit != 0u) {
+            _index_entries(std::move(bytes));
+            return;
+        }
+        auto parsed = xir::shader_cache::decode(bytes);
         if (!parsed.succeeded()) { return; }
         luisa::shared_ptr<xir::Module> shared_mod{std::move(parsed.module)};
         _functions_by_index.reserve(shared_mod->function_list().count_size());
@@ -598,15 +668,16 @@ public:
         luisa::filesystem::path file_path,
         uint64_t xir_offset,
         uint64_t xir_size,
-        uint64_t xir_checksum) noexcept
+        uint64_t xir_checksum, size_t entry_limit) noexcept
         : _file_path{std::move(file_path)},
           _xir_offset{xir_offset},
           _xir_size{xir_size},
-          _xir_checksum{xir_checksum} {}
+          _xir_checksum{xir_checksum}, _entry_limit{entry_limit} {}
 
     [[nodiscard]] luisa::shared_ptr<const xir::FunctionDefinition>
     load(size_t index) const noexcept override {
         std::call_once(_load_once, [this]() noexcept { _ensure_loaded(); });
+        if (_entry_limit != 0u) { return _load_entry(index); }
         if (!_module || index >= _functions_by_index.size()) { return nullptr; }
         auto *def = _functions_by_index[index];
         if (def == nullptr) { return nullptr; }
@@ -1508,6 +1579,8 @@ CoroCompileCacheLookup coro_compile_cache_try_load(
     std::memcpy(&hdr, header_bytes.data(), sizeof(hdr));
     if (hdr.magic != coro_compile_cache_detail::kCacheMagic ||
         hdr.format_version != coro_compile_cache_detail::kCacheFormatVersion ||
+        hdr.flags > coro_compile_cache_detail::kIndependentXirEntries ||
+        (hdr.flags != 0u && hdr.xir_size == 0u) ||
         hdr.key_hi != lookup.key_hi ||
         hdr.key_lo != lookup.key_lo) {
         return lookup;
@@ -1552,7 +1625,8 @@ CoroCompileCacheLookup coro_compile_cache_try_load(
     luisa::shared_ptr<const FunctionBuilder::XIRCacheProvider> xir_provider;
     if (hdr.xir_size != 0u) {
         xir_provider = luisa::make_shared<coro_compile_cache_detail::LazyCoroXirCacheProvider>(
-            cache_path, hdr.xir_offset, hdr.xir_size, hdr.xir_checksum);
+            cache_path, hdr.xir_offset, hdr.xir_size, hdr.xir_checksum,
+            hdr.flags == coro_compile_cache_detail::kIndependentXirEntries ? xir_func_indices.size() : 0u);
     }
 
     if (!CallableLibrary::deserialize_function_graph(
@@ -1574,12 +1648,85 @@ CoroCompileCacheLookup coro_compile_cache_try_load(
     return lookup;
 }
 
+// The cold builders own one translation snapshot containing retained
+// functions and their dependencies. Persist that same snapshot. The larger
+// lowering module also owns roots that cannot be imported as cached XIR
+// (e.g. ray query pipelines) and may exceed the interchange record budget.
+[[nodiscard]] static luisa::vector<std::byte> encode_retained_continuations(
+    const CoroutineCompileResult &result,
+    luisa::span<size_t> indices, uint32_t &flags) noexcept {
+    const xir::Module *snapshot = nullptr;
+    // A lazy provider can hand out an alias whose owner keeps the module alive.
+    luisa::vector<luisa::shared_ptr<const xir::FunctionDefinition>> roots(result.subroutines.size());
+    for (size_t i = 0u; i < roots.size(); ++i) {
+        auto &builder = result.subroutines[i];
+        if (builder->xir_cache_hash() == 0u) { continue; }
+        auto root = builder->resolve_xir_cache();
+        LUISA_ASSERT(root && root->parent_module(), "Missing retained continuation {}.", i);
+        if (!snapshot) { snapshot = root->parent_module(); }
+        LUISA_ASSERT(root->parent_module() == snapshot, "Inconsistent continuation snapshot.");
+        roots[i] = std::move(root);
+    }
+    if (!snapshot) { return {}; }
+
+    if (coro_compile_cache_detail::count_module_instructions(snapshot) >
+        coro_compile_cache_detail::kJointSnapshotInstructions) {
+        coro_compile_cache_detail::MetaWriter pack;
+        luisa::unordered_map<const xir::FunctionDefinition *, size_t> ordered;
+        for (auto &&root : roots) {
+            if (root) { ordered.try_emplace(root.get(), ordered.size()); }
+        }
+        pack.write<uint64_t>(ordered.size());
+        size_t next = 0u;
+        for (size_t i = 0u; i < roots.size(); ++i) {
+            if (!roots[i]) { continue; }
+            indices[i] = ordered.at(roots[i].get());
+            if (indices[i] != next) { continue; }
+            ++next;
+            size_t ordinal{};
+            auto entry = xir::shader_cache::encode(roots[i].get(), ordinal);
+            if (!entry || entry.bitcode.empty()) {
+                const auto reason = entry.diagnostics.empty()
+                    ? luisa::string_view{"empty bitcode"}
+                    : luisa::string_view{entry.diagnostics.front().message};
+                LUISA_WARNING("Could not encode retained shader {}: {}. Only the AST and graph will be cached.",
+                              i, reason);
+                std::fill(indices.begin(), indices.end(), static_cast<size_t>(-1));
+                return {};
+            }
+            pack.write<uint64_t>(ordinal);
+            pack.write<uint64_t>(entry.bitcode.size());
+            pack.write_bytes(entry.bitcode.data(), entry.bitcode.size());
+        }
+        flags = coro_compile_cache_detail::kIndependentXirEntries;
+        return std::move(pack.bytes);
+    }
+    auto encoded = xir::shader_cache::encode(snapshot);
+    if (!encoded.succeeded() || encoded.bitcode.empty()) {
+        auto reason = encoded.diagnostics.empty() ?
+                          luisa::string_view{"empty bitcode"} :
+                          luisa::string_view{encoded.diagnostics.front().message};
+        LUISA_WARNING("Could not encode the coroutine XIR snapshot ({} functions): {}. "
+                      "Only the AST and graph will be cached.",
+                      snapshot->function_list().count_size(), reason);
+        return {};
+    }
+    luisa::unordered_map<const xir::FunctionDefinition *, size_t> positions;
+    size_t index = 0u;
+    for (auto *function : snapshot->function_list()) {
+        if (auto *def = function->definition()) { positions.emplace(def, index); }
+        ++index;
+    }
+    for (size_t i = 0u; i < roots.size(); ++i) {
+        if (roots[i]) { indices[i] = positions.at(roots[i].get()); }
+    }
+    return std::move(encoded.bitcode);
+}
+
 void coro_compile_cache_store(
     uint64_t key_hi,
     uint64_t key_lo,
-    const CoroutineCompileResult &result,
-    const xir::Module *xir_module,
-    luisa::span<const xir::FunctionDefinition *const> continuation_definitions) noexcept {
+    const CoroutineCompileResult &result) noexcept {
 
     const auto cache_dir = coro_compile_cache_detail::resolve_cache_dir();
     if (cache_dir.empty()) { return; }
@@ -1601,33 +1748,8 @@ void coro_compile_cache_store(
 
     luisa::vector<size_t> xir_func_indices(
         result.subroutines.size(), static_cast<size_t>(-1));
-    luisa::vector<std::byte> xir_bytes;
-    const auto max_insts = coro_compile_cache_detail::xir_cache_max_insts();
-    if (max_insts > 0u && xir_module != nullptr &&
-        continuation_definitions.size() == result.subroutines.size() &&
-        (max_insts == std::numeric_limits<size_t>::max() ||
-         coro_compile_cache_detail::count_module_instructions(xir_module) <= max_insts)) {
-        luisa::unordered_map<const xir::FunctionDefinition *, size_t> def_to_idx;
-        size_t fn_idx = 0u;
-        for (auto *f : xir_module->function_list()) {
-            if (auto *def = f->definition()) {
-                def_to_idx.emplace(def, fn_idx);
-            }
-            ++fn_idx;
-        }
-        auto bitcode = xir::xir_to_bitcode(xir_module);
-        if (bitcode.succeeded() && !bitcode.bitcode.empty()) {
-            xir_bytes = std::move(bitcode.bitcode);
-            for (size_t i = 0u; i < continuation_definitions.size(); ++i) {
-                if (result.subroutines[i]->xir_cache_hash() != 0u) {
-                    if (auto it = def_to_idx.find(continuation_definitions[i]);
-                        it != def_to_idx.end()) {
-                        xir_func_indices[i] = it->second;
-                    }
-                }
-            }
-        }
-    }
+    uint32_t flags{};
+    auto xir_bytes = encode_retained_continuations(result, xir_func_indices, flags);
 
     luisa::vector<std::byte> meta_bytes;
     if (!CoroCompileCacheCodec::encode_meta(result, xir_func_indices, meta_bytes)) {
@@ -1637,7 +1759,7 @@ void coro_compile_cache_store(
     coro_compile_cache_detail::CoroCacheFileHeader hdr{};
     hdr.magic = coro_compile_cache_detail::kCacheMagic;
     hdr.format_version = coro_compile_cache_detail::kCacheFormatVersion;
-    hdr.flags = 0u;
+    hdr.flags = flags;
     hdr.key_hi = key_hi;
     hdr.key_lo = key_lo;
     hdr.meta_offset = sizeof(hdr);

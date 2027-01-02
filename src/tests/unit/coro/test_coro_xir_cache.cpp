@@ -14,10 +14,13 @@
 #include <luisa/core/stl/filesystem.h>
 #include <luisa/dsl/coro_func.h>
 #include <luisa/dsl/func.h>
+#include <luisa/dsl/rtx/ray_query.h>
 #include <luisa/dsl/sugar.h>
 #include <luisa/xir/builder.h>
 #include <luisa/xir/translators/ast2xir.h>
 #include <luisa/xir/translators/xir2ast.h>
+#include <luisa/xir/translators/xir2text.h>
+#include <luisa/xir/translators/xir_interchange.h>
 #include <luisa/xir/verifier.h>
 
 using namespace luisa;
@@ -433,6 +436,114 @@ int main(int argc, char *argv[]) {
         expect(deser_root->resolve_xir_cache() == nullptr);
         expect(deser_root->hash() == plain->hash());
         expect(deser_outer->hash() == outer_plain_fb->hash());
+    };
+
+    "coro_cache_bounded_large_entry_round_trip"_test = [] {
+        // Cross the cumulative record limit with a compact module. Ordinary
+        // interchange keeps its existing budget for unrelated input files.
+        xir::Module module;
+        auto type = Type::of<uint>();
+        auto unrelated = module.create_callable(type);
+        auto value = module.create_constant_one(type);
+        xir::XIRBuilder builder;
+        builder.set_insertion_point(unrelated->create_body_block());
+        builder.return_(value);
+        auto callee = module.create_callable(type);
+        auto first = callee->create_value_argument(type);
+        constexpr size_t arity = 512u;
+        for (size_t i = 1u; i < arity; ++i) { callee->create_value_argument(type); }
+        builder.set_insertion_point(callee->create_body_block());
+        builder.return_(first);
+        auto entry = module.create_callable(type);
+        builder.set_insertion_point(entry->create_body_block());
+        luisa::vector<xir::Value *> args(arity, value);
+        for (size_t i = 0; i < 2048u; ++i) {
+            args[0] = builder.call(type, callee, args);
+        }
+        builder.return_(args.front());
+
+        size_t ordinal{};
+        auto encoded = xir::shader_cache::encode(entry, ordinal);
+        expect(encoded.succeeded() && ordinal < 2u) << fatal;
+        auto parsed = xir::shader_cache::decode(encoded.bitcode);
+        expect(parsed.succeeded()) << fatal;
+        expect(parsed.module->function_list().count_size() == 2u);
+        size_t position{};
+        for (auto *f : parsed.module->function_list()) {
+            if (position++ != ordinal) { continue; }
+            size_t decoded_ordinal{};
+            auto checked = xir::shader_cache::encode(f->definition(), decoded_ordinal);
+            expect(checked.succeeded() && decoded_ordinal == ordinal) << fatal;
+            expect(std::equal(encoded.bitcode.begin(), encoded.bitcode.end(),
+                              checked.bitcode.begin(), checked.bitcode.end()));
+        }
+        auto *diagnostic = std::getenv("LUISA_XIR_DIAGNOSTIC_LARGE_INTERCHANGE");
+        if (luisa::string_view{diagnostic ? diagnostic : ""} != "1") {
+            expect(!xir::xir_to_bitcode(&module).succeeded());
+            expect(!xir::xir_from_bitcode(encoded.bitcode).succeeded());
+        }
+        encoded.bitcode.pop_back();
+        expect(!xir::shader_cache::decode(encoded.bitcode).succeeded());
+        expect(!xir::shader_cache::encode(nullptr, ordinal).succeeded());
+    };
+
+    "coro_cache_saves_the_retained_continuation_module"_test = [] {
+        ScopedTempDir dir{"coro_mixed_cache"};
+        auto path = dir.narrow();
+        ScopedEnvVar enable{"LUISA_CORO_COMPILE_CACHE", "1"};
+        ScopedEnvVar cache{"LUISA_CORO_COMPILE_CACHE_DIR", path.c_str()};
+        ScopedEnvVar limit{"LUISA_CORO_COMPILE_CACHE_XIR_MAX_INSTS", nullptr};
+        auto make = [] {
+            return Coroutine<void(Accel, Buffer<uint>)>{[](AccelVar accel, BufferUInt out) {
+                auto id = dispatch_id().x;
+                UInt v = out.read(id) + 5u;
+                $suspend("query");
+                auto ray = make_ray(make_float3(0.f, 0.f, 1.f), make_float3(0.f, 0.f, -1.f));
+                auto hit = accel.traverse(ray, {})
+                               .on_surface_candidate([](SurfaceCandidate &candidate) { candidate.commit(); })
+                               .trace();
+                v += ite(hit->miss(), 7u, 9u);
+                $suspend("store");
+                out.write(id, v * 3u);
+            }};
+        };
+        auto cold = make();
+        auto warm = make();
+        expect(cold.subroutine_count() == 3u && warm.subroutine_count() == 3u) << fatal;
+        size_t retained = 0u;
+        for (size_t i = 0; i < cold.subroutine_count(); ++i) {
+            expect(cold[i].function().custom_callables().size() == 1u &&
+                   warm[i].function().custom_callables().size() == 1u) << fatal;
+            auto first = *cold[i].function().custom_callables().begin();
+            auto second = *warm[i].function().custom_callables().begin();
+            expect(first->hash() == second->hash());
+            expect(first->xir_cache_hash() == second->xir_cache_hash());
+            if (first->xir_cache_hash() == 0u) {
+                // This continuation includes a ray query. Nested callbacks must
+                // take the same path before and after graph serialization.
+                xir::AST2XIRTranslationStatistics cold_stats, warm_stats;
+                auto x = xir::ast_to_xir_translate(first->function(), {.statistics = &cold_stats});
+                auto y = xir::ast_to_xir_translate(second->function(), {.statistics = &warm_stats});
+                expect(cold_stats.cached_function_imports == 0u);
+                expect(warm_stats.cached_function_imports == 0u);
+                expect(cold_stats.ast_function_translations == warm_stats.ast_function_translations);
+                expect(xir::xir_to_text_translate(x.get(), false) == xir::xir_to_text_translate(y.get(), false));
+                continue;
+            }
+            ++retained;
+            auto a = first->resolve_xir_cache();
+            auto b = second->resolve_xir_cache();
+            expect(a != nullptr && b != nullptr) << fatal;
+            // A large cache can shard its roots. Check the full reachable
+            // program for each entry, independently of module ownership.
+            size_t ordinal_a{}, ordinal_b{};
+            auto x = xir::shader_cache::encode(a.get(), ordinal_a);
+            auto y = xir::shader_cache::encode(b.get(), ordinal_b);
+            expect(x.succeeded() && y.succeeded()) << fatal;
+            expect(ordinal_a == ordinal_b && std::equal(x.bitcode.begin(), x.bitcode.end(),
+                                                        y.bitcode.begin(), y.bitcode.end()));
+        }
+        expect(retained == 2u);
     };
 
     "coro_compile_cache_cold_vs_warm_consistency_with_and_without_xir_tail"_test = [] {
