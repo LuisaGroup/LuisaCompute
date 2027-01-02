@@ -15,8 +15,10 @@
 
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <string_view>
 
 #include <luisa/core/clock.h>
 #include <luisa/core/logging.h>
@@ -316,6 +318,21 @@ bool CUDAEvent::is_completed(uint64_t value) noexcept {
 
 #ifdef LUISA_BACKEND_ENABLE_VULKAN_SWAPCHAIN
 CUDAEventManager::CUDAEventManager(const CUuuid &uuid, VkPhysicalDevice physical_device, VkDevice device) noexcept {
+
+#if !defined(LUISA_PLATFORM_WINDOWS)
+    if (!physical_device || !device) {
+        // On Linux NVIDIA drivers, opening an internal Vulkan VkDevice alongside
+        // CUDA solely for standalone timeline events degrades CUDA render
+        // throughput by 4-7x (and adds ~110 MiB host RAM / ~35 MiB VRAM). Use
+        // native CUevent timeline events unless an external Vulkan device was
+        // passed for interop or LUISA_CUDA_USE_VULKAN_EVENT=1 is explicitly set.
+        if (auto env = std::getenv("LUISA_CUDA_USE_VULKAN_EVENT");
+            env == nullptr || (std::string_view{env} != "1" && std::string_view{env} != "true")) {
+            LUISA_VERBOSE("Using native CUDA timeline events (no external Vulkan device provided).");
+            return;
+        }
+    }
+#endif
 
     auto uuid_string = [&uuid]() noexcept {
         char buffer[37u]{};
