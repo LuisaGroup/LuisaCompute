@@ -759,6 +759,88 @@ void test_await_lvalues(Device &device, Stream &stream) {
         }
     };
 
+    "await_replays_read_only_references_through_a_suspending_caller"_test = [&] {
+        // Before lowering the outer call the reader sees reference arguments,
+        // not the distinct allocations at the actual call site.
+        auto exercise = [&]<typename Parameters>(Parameters parameters) {
+            Callable<void(Parameters &, float &)> read = [](Var<Parameters> &p, Float &v) {
+                v += p.offset.x + cast<float>(p.limit);
+                if constexpr (std::is_same_v<Parameters, AsyncTransform>) {
+                    v += p.transform[0][0] + p.inverse[1][1];
+                } else {
+                    v += p.transform + p.inverse;
+                }
+            };
+            Callable<void(Parameters &, float &)> apply = [&](Var<Parameters> &p, Float &v) {
+                $suspend("read_parameters");
+                read(p, v);
+            };
+            Coroutine<void(Buffer<float>, Parameters)> task =
+                [&](BufferFloat out, Var<Parameters> p) {
+                    UInt lane = dispatch_x();
+                    Float v = cast<float>(lane);
+                    Float weight = 0.0f;
+                    $await {
+                        $async("weight") {
+                            $suspend("secondary");
+                            weight = cast<float>(lane % 3u);
+                        };
+                        $async("lookup") { apply(p, v); };
+                    };
+                    out.write(lane, weight + v);
+                };
+            constexpr uint count = 53u;
+            auto out = device.create_buffer<float>(count);
+            auto check = [&](auto &scheduler) {
+                luisa::vector<float> actual(count, -1.0f);
+                stream << out.copy_from(actual.data());
+                stream << scheduler(out, parameters).dispatch(count);
+                stream << out.copy_to(actual.data()) << synchronize();
+                for (uint i = 0u; i < count; ++i) {
+                    expect(actual[i] == 43.5f + static_cast<float>(i + i % 3u)) << i;
+                }
+            };
+            WavefrontCoroScheduler wave{
+                device, task,
+                WavefrontCoroSchedulerConfig{.thread_count = 17u, .child_frame_capacity = 3u}};
+            check(wave);
+            StateMachineCoroScheduler serial{device, task};
+            check(serial);
+            return continuation_layout(task);
+        };
+        auto narrow = exercise(AsyncScalars{2.0f, 0.5f, make_float4(4.0f), 37u});
+        auto wide = exercise(AsyncTransform{make_float4x4(2.0f), make_float4x4(0.5f),
+                                            make_float4(4.0f), 37u});
+        expect(narrow == wide) << "A nested reader must not spill unchanged uniform fields";
+    };
+
+    "a_nested_reader_must_observe_writes_to_an_aliased_argument"_test = [&] {
+        Callable<void(uint &, uint &)> update = [](UInt &source, UInt &destination) {
+            destination += 3u;
+            destination += source;
+        };
+        Callable<void(uint &, uint &)> apply = [&](UInt &source, UInt &destination) {
+            $suspend("apply");
+            update(source, destination);
+        };
+        Coroutine<void(Buffer<uint>)> task = [&](BufferUInt out) {
+            UInt lane = dispatch_x();
+            UInt value = lane + 1u;
+            apply(value, value);
+            out.write(lane, value);
+        };
+        constexpr uint count = 47u;
+        auto out = device.create_buffer<uint>(count);
+        WavefrontCoroScheduler wave{
+            device, task, WavefrontCoroSchedulerConfig{.thread_count = 11u}};
+        luisa::vector<uint> actual(count, 0u);
+        stream << wave(out).dispatch(count);
+        stream << out.copy_to(actual.data()) << synchronize();
+        for (uint lane = 0u; lane < count; ++lane) {
+            expect(actual[lane] == 2u * (lane + 4u)) << lane;
+        }
+    };
+
     "two_call_sites_replay_the_same_dispatch_fields"_test = [&] {
         constexpr uint count = 53u;
         auto exercise = [&]<typename Parameters>(Parameters inputs) {

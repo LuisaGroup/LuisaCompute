@@ -49,7 +49,7 @@ constexpr std::array<std::byte, 8u> kCacheMagic{
 constexpr uint32_t kCacheFormatVersion = 6u;
 // Invalidate materialized continuations when lowering semantics change,
 // independently of the serialized graph representation.
-constexpr uint32_t kCoroLoweringRevision = 36u;
+constexpr uint32_t kCoroLoweringRevision = 37u;
 constexpr uint32_t kMaxMetaCount = 1u << 24u;
 constexpr size_t kMaxCoroDepth = 64u;
 constexpr uint32_t kIndependentXirEntries = 1u;

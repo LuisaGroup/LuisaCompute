@@ -818,6 +818,18 @@ void verify_coro_xir_or_error(
             destructure_info.error_count, destructure_info.leaked_block_count);
     }
 
+    // Lowering a suspending call binds the caller's real storage to the
+    // remaining ordinary calls. Only now can some read-only references be
+    // proven disjoint from all writable arguments. Expose the loads before
+    // replay and capture analysis choose per-lane storage.
+    if (call_info.callable_count != 0u) {
+        auto extra = xir::promote_ref_arg_pass_run_on_module(module.get());
+        if (domain_id == 0u && environment_flag_enabled("LUISA_CORO_PROFILE_COMPILATION")) {
+            LUISA_INFO("Coroutine post-lowering reference promotion: promoted_ref_args={}.",
+                       extra.promoted_ref_arg_count);
+        }
+    }
+
     // Keep task bodies in their parent CFG for expression simplification,
     // dead-use removal, projection and replay. Form capture slots only from
     // the surviving accesses. The per-domain pipeline below cleans up the
