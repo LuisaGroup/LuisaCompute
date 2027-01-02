@@ -11,6 +11,8 @@
 #include <luisa/xir/instructions/coro.h>
 #include <luisa/xir/instructions/gep.h>
 #include <luisa/xir/instructions/load.h>
+#include <luisa/xir/instructions/phi.h>
+#include <luisa/xir/instructions/store.h>
 #include <luisa/xir/metadata/reg2mem_spill.h>
 #include <luisa/xir/module.h>
 #include <luisa/xir/passes/algebraic_simplify.h>
@@ -56,6 +58,95 @@ namespace {
 }// namespace
 
 void register_coro_rematerialize_tests() {
+
+    "dead_matrix_projections_end_at_resume_boundaries"_test = [] {
+        Module module;
+        BasicBlock *entry;
+        auto *kernel = make_kernel(module, entry);
+        auto *first = kernel->create_basic_block();
+        auto *last = kernel->create_basic_block();
+        auto *ty = Type::matrix(4u);
+        auto *in = kernel->create_argument(ty, false);
+        auto *out = kernel->create_argument(ty, true);
+        XIRBuilder b;
+        b.set_insertion_point(entry);
+        auto *dead = b.alloca_local(ty);
+        auto *live = b.alloca_local(ty);
+        b.store(dead, in);
+        b.store(live, in);
+        b.coro_suspend(9u, "prepare", nullptr);
+        b.set_insertion_point(first);
+        b.coro_resume(9u, nullptr);
+        auto *copy = b.alloca_local(ty);
+        b.store(copy, b.load(ty, dead));
+        b.coro_suspend(10u, "shade", nullptr);
+        b.set_insertion_point(last);
+        b.coro_resume(10u, nullptr);
+        static_cast<void>(b.load(ty, copy));
+        b.store(out, b.load(ty, live));
+        b.return_void();
+
+        expect(xir_verify_module(&module).succeeded()) << fatal;
+        auto dce = dce_pass_run_on_function(kernel);
+        expect(dce.removed_inst_count == 6u);
+        expect(count_loads_from(kernel, live) == 1u);
+        expect(count_loads_from(kernel, copy) == 0u);
+        expect(count_loads_from(kernel, dead) == 0u);
+        expect(!dce_pass_run_on_function(kernel).changed());
+        expect(xir_verify_module(&module).succeeded()) << fatal;
+        auto cfg = coro_cfg_distill_pass_run_on_function(kernel);
+        expect(cfg.succeeded()) << fatal;
+        auto spilled = [&](Value *value) noexcept {
+            return std::any_of(cfg.frame_values.begin(), cfg.frame_values.end(),
+                               [&](auto &field) noexcept { return field.value == value; });
+        };
+        expect(spilled(live));
+        expect(!spilled(dead));
+        expect(!spilled(copy));
+    };
+
+    "dce_repairs_resume_only_phi_after_branch_elimination"_test = [] {
+        for (bool dynamic : {false, true}) {
+            Module module;
+            BasicBlock *entry;
+            auto *kernel = make_kernel(module, entry);
+            auto *resume = kernel->create_basic_block();
+            auto *yes = kernel->create_basic_block();
+            auto *no = kernel->create_basic_block();
+            auto *merge = kernel->create_basic_block();
+            auto *ty = Type::of<uint>();
+            auto *out = kernel->create_argument(ty, true);
+            Value *condition = kernel->create_argument(Type::of<bool>(), false);
+            if (!dynamic) { condition = module.create_constant_one(Type::of<bool>()); }
+            XIRBuilder b;
+            b.set_insertion_point(entry);
+            b.coro_suspend(11u, "choose", nullptr);
+            b.set_insertion_point(resume);
+            b.coro_resume(11u, nullptr);
+            b.cond_br(condition, yes, no);
+            b.set_insertion_point(yes);
+            b.br(merge);
+            b.set_insertion_point(no);
+            b.br(merge);
+            b.set_insertion_point(merge);
+            auto *chosen = module.create_constant_one(ty);
+            auto *phi = b.phi(ty);
+            phi->add_incoming(chosen, yes);
+            phi->add_incoming(module.create_constant_zero(ty), no);
+            auto *store = b.store(out, phi);
+            b.return_void();
+
+            expect(xir_verify_module(&module).succeeded()) << fatal;
+            static_cast<void>(dce_pass_run_on_function(kernel));
+            expect(xir_verify_module(&module).succeeded()) << fatal;
+            if (dynamic) {
+                expect(store->value() == phi);
+                expect(phi->incoming_count() == 2u);
+            } else {
+                expect(store->value() == chosen);
+            }
+        }
+    };
 
     "local_passes_follow_token_only_resume_roots"_test = [] {
         Module module;

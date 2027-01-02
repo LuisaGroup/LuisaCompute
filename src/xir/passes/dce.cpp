@@ -147,15 +147,19 @@ public:
         // exposes precisely the next zero-user definitions. This computes the
         // least fixed point D = {i in R | U(i) is a subset of D} without a
         // candidate hash table or pre-counting every Use.
-        definition->traverse_instructions(
-            [&](Instruction *inst) noexcept {
+        // Suspend-to-resume transfers are absent from the ordinary CFG.
+        // The structural fixed point already removed unreachable code.
+        // Visit the remaining instructions once, including each resume root.
+        for (auto *block : definition->basic_blocks()) {
+            for (auto *inst : block->instructions()) {
                 ++_info.dead_code_instruction_scan_count;
                 _schedule_if_newly_unused(inst);
                 if (inst->isa<AllocaInst>()) {
                     _schedule_alloca(
                         static_cast<AllocaInst *>(inst));
                 }
-            });
+            }
+        }
     }
 
     void drain() noexcept {
@@ -471,22 +475,24 @@ void eliminate_unreachable_blocks_in_function(
 void fix_phi_nodes_in_function(Function *function, luisa::vector<PhiInst *> &phi_nodes) noexcept {
     if (auto definition = function->definition()) {
         luisa::unordered_set<BasicBlock *> predecessors;
-        definition->traverse_instructions([&](Instruction *inst) noexcept {
-            if (inst->isa<PhiInst>()) {
-                predecessors.clear();
-                auto phi = static_cast<PhiInst *>(inst);
-                phi_nodes.emplace_back(phi);
-                phi->parent_block()->traverse_predecessors(false, [&](auto block) noexcept {
-                    predecessors.emplace(block);
-                });
-                for (size_t i = phi->incoming_count(); i-- > 0u;) {
-                    if (auto incoming = phi->incoming(i); !predecessors.contains(incoming.block)) {
-                        phi->remove_incoming(i);
+        for (auto *block : definition->basic_blocks()) {
+            for (auto *inst : block->instructions()) {
+                if (inst->isa<PhiInst>()) {
+                    predecessors.clear();
+                    auto phi = static_cast<PhiInst *>(inst);
+                    phi_nodes.emplace_back(phi);
+                    phi->parent_block()->traverse_predecessors(false, [&](auto block) noexcept {
+                        predecessors.emplace(block);
+                    });
+                    for (size_t i = phi->incoming_count(); i-- > 0u;) {
+                        if (auto incoming = phi->incoming(i); !predecessors.contains(incoming.block)) {
+                            phi->remove_incoming(i);
+                        }
                     }
+                    LUISA_ASSERT(phi->incoming_count() == predecessors.size());
                 }
-                LUISA_ASSERT(phi->incoming_count() == predecessors.size());
             }
-        });
+        }
     }
 }
 
