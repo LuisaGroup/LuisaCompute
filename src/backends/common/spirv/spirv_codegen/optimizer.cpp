@@ -1285,6 +1285,9 @@ SpirvOptimizerReport optimize_spirv(
               luisa::compute::detail::promote_replicated_composites_after_spirv_opt(
                   optimized));
       }
+      static_cast<void>(
+          luisa::compute::detail::materialize_loop_phi_outer_backedges(
+              optimized));
 
       optimizer_clock.tic();
     // The transaction consumes the candidate, so it hands the rejected bytes back

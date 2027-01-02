@@ -938,4 +938,205 @@ inline size_t promote_expect_assume_after_spirv_opt(
     return promoted_count;
 }
 
+// Workaround for NVIDIA Vulkan SPIR-V compiler (libnvidia-glvkspirv.so 580.x,
+// `_nv014nvvm`) NULL-dereference SIGSEGV during `vkCreateComputePipelines`
+// when a loop header's `OpPhi` consumes a function-local SSA value from its
+// `OpLoopMerge` continue target whose definition resides in a block strictly
+// outside the loop (dominating the header). Materializing that value inside
+// the continue block via `OpCopyObject` is semantically identical (zero SASS
+// cost), preserves SPIR-V dominance by construction (the original `OpPhi`
+// incoming edge already requires the value to dominate the continue block),
+// and avoids the driver crash.
+[[nodiscard]] inline size_t materialize_loop_phi_outer_backedges(
+    std::vector<uint32_t> &words) {
+    using namespace spirv_opt_ext_detail;
+    if (!validate_word_stream(words.data(), words.size())) { return 0u; }
+    uint32_t id_bound = words[3u];
+    if (id_bound == 0u || id_bound >= 0x3ffffeu) { return 0u; }
+
+    struct BlockInfo {
+        uint32_t label{0u};
+        size_t copy_insert_word{0u};
+        uint32_t continue_target{0u};
+        std::vector<size_t> phi_offsets;
+    };
+    struct CopyInsertion {
+        uint32_t type_id{0u};
+        uint32_t copy_id{0u};
+        uint32_t src_id{0u};
+    };
+
+    std::unordered_map<size_t, uint32_t> phi_word_replacements;
+    std::unordered_map<size_t, std::vector<CopyInsertion>> block_insertions;
+    // Collect all module-scope OpType* IDs: in SPIR-V, any instruction inside a
+    // function block whose word[1] is a declared type ID and word_count >= 3
+    // produces a typed SSA result at word[2] (covering all core & extension ops).
+    std::unordered_set<uint32_t> declared_types;
+    size_t materialized_count = 0u;
+
+    const size_t n = words.size();
+    size_t offset = kHeaderWordCount;
+    while (offset < n) {
+        const uint32_t w = words[offset];
+        const size_t wc = static_cast<size_t>(w >> 16u);
+        const auto op = static_cast<spv::Op>(w & 0xffffu);
+        if (wc == 0u || offset + wc > n) { return 0u; }
+        if (op != spv::Op::OpFunction) {
+            // OpTypeVoid(19)..OpTypeForwardPointer(39), OpTypeAccelerationStructureKHR(5341),
+            // OpTypeRayQueryKHR(6016), OpTypeCooperativeMatrixKHR(4456), OpTypeCooperativeVectorNV(5288), etc.
+            if (wc >= 2u &&
+                ((static_cast<uint32_t>(op) >= static_cast<uint32_t>(spv::Op::OpTypeVoid) &&
+                  static_cast<uint32_t>(op) <= static_cast<uint32_t>(spv::Op::OpTypeForwardPointer)) ||
+                 op == spv::Op::OpTypeAccelerationStructureKHR ||
+                 op == spv::Op::OpTypeRayQueryKHR ||
+                 op == spv::Op::OpTypeCooperativeMatrixKHR ||
+                 op == spv::Op::OpTypeCooperativeMatrixNV ||
+                 op == spv::Op::OpTypeCooperativeVectorNV ||
+                 op == spv::Op::OpTypeUntypedPointerKHR ||
+                 op == spv::Op::OpTypeNodePayloadArrayAMDX)) {
+                declared_types.emplace(words[offset + 1u]);
+            }
+            offset += wc;
+            continue;
+        }
+        offset += wc;
+
+        // Track where each function-local SSA ID is defined:
+        //   -1 for OpFunctionParameter, [0..blocks.size()-1] for block-body defs.
+        // Module-scope constants/globals are intentionally absent and untouched.
+        std::unordered_map<uint32_t, int64_t> def_block_index;
+        while (offset < n) {
+            const uint32_t fw = words[offset];
+            const size_t fwc = static_cast<size_t>(fw >> 16u);
+            const auto fop = static_cast<spv::Op>(fw & 0xffffu);
+            if (fwc == 0u || offset + fwc > n) { return 0u; }
+            if (fop == spv::Op::OpFunctionParameter) {
+                if (fwc >= 3u) { def_block_index.emplace(words[offset + 2u], -1); }
+                offset += fwc;
+                continue;
+            }
+            break;
+        }
+
+        std::vector<BlockInfo> blocks;
+        std::unordered_map<uint32_t, size_t> label_to_block;
+        while (offset < n) {
+            const uint32_t bw = words[offset];
+            const size_t bwc = static_cast<size_t>(bw >> 16u);
+            const auto bop = static_cast<spv::Op>(bw & 0xffffu);
+            if (bwc == 0u || offset + bwc > n) { return 0u; }
+            if (bop == spv::Op::OpFunctionEnd) {
+                offset += bwc;
+                break;
+            }
+            if (bop != spv::Op::OpLabel || bwc < 2u) { return 0u; }
+            const size_t block_idx = blocks.size();
+            BlockInfo blk{};
+            blk.label = words[offset + 1u];
+            offset += bwc;
+            bool past_header_ops = false;
+            blk.copy_insert_word = offset;
+            while (offset < n) {
+                const uint32_t iw = words[offset];
+                const size_t iwc = static_cast<size_t>(iw >> 16u);
+                const auto iop = static_cast<spv::Op>(iw & 0xffffu);
+                if (iwc == 0u || offset + iwc > n) { return 0u; }
+                if (iop == spv::Op::OpLabel || iop == spv::Op::OpFunctionEnd) {
+                    break;
+                }
+                if (!past_header_ops) {
+                    if (iop == spv::Op::OpPhi || iop == spv::Op::OpVariable ||
+                        iop == spv::Op::OpLine || iop == spv::Op::OpNoLine) {
+                        blk.copy_insert_word = offset + iwc;
+                    } else {
+                        past_header_ops = true;
+                    }
+                }
+                if (iop == spv::Op::OpPhi && iwc >= 5u && ((iwc - 3u) % 2u == 0u)) {
+                    blk.phi_offsets.push_back(offset);
+                } else if (iop == spv::Op::OpLoopMerge && iwc >= 4u) {
+                    blk.continue_target = words[offset + 2u];
+                }
+                if (iwc >= 3u && declared_types.contains(words[offset + 1u])) {
+                    def_block_index.emplace(
+                        words[offset + 2u], static_cast<int64_t>(block_idx));
+                }
+                offset += iwc;
+            }
+            label_to_block.emplace(blk.label, block_idx);
+            blocks.push_back(std::move(blk));
+        }
+
+        std::unordered_map<uint64_t, uint32_t> dedup_copies;
+        for (size_t hdr_idx = 0u; hdr_idx < blocks.size(); ++hdr_idx) {
+            const auto &hdr = blocks[hdr_idx];
+            if (hdr.continue_target == 0u || hdr.phi_offsets.empty()) { continue; }
+            auto cont_it = label_to_block.find(hdr.continue_target);
+            if (cont_it == label_to_block.end()) { continue; }
+            const size_t cont_idx = cont_it->second;
+            if (cont_idx == hdr_idx) { continue; }
+            const size_t cont_insert_word = blocks[cont_idx].copy_insert_word;
+            for (size_t phi_off : hdr.phi_offsets) {
+                const size_t phi_wc = static_cast<size_t>(words[phi_off] >> 16u);
+                const uint32_t type_id = words[phi_off + 1u];
+                for (size_t k = 3u; k + 1u < phi_wc; k += 2u) {
+                    const uint32_t val_id = words[phi_off + k];
+                    const uint32_t pred_label = words[phi_off + k + 1u];
+                    if (pred_label != hdr.continue_target) { continue; }
+                    auto def_it = def_block_index.find(val_id);
+                    // SPIR-V dominance order guarantees every block strictly
+                    // dominating hdr_idx appears before hdr_idx, while every
+                    // block inside the loop (dominated by hdr_idx) appears at
+                    // or after hdr_idx.
+                    if (def_it == def_block_index.end() ||
+                        def_it->second >= static_cast<int64_t>(hdr_idx)) {
+                        continue;
+                    }
+                    const uint64_t key =
+                        (static_cast<uint64_t>(cont_idx) << 32u) |
+                        static_cast<uint64_t>(val_id);
+                    uint32_t copy_id = 0u;
+                    if (auto existing = dedup_copies.find(key);
+                        existing != dedup_copies.end()) {
+                        copy_id = existing->second;
+                    } else {
+                        if (id_bound >= 0x3ffffeu) { return 0u; }
+                        copy_id = id_bound++;
+                        dedup_copies.emplace(key, copy_id);
+                        block_insertions[cont_insert_word].push_back(
+                            CopyInsertion{type_id, copy_id, val_id});
+                        ++materialized_count;
+                    }
+                    phi_word_replacements[phi_off + k] = copy_id;
+                }
+            }
+        }
+    }
+
+    if (phi_word_replacements.empty()) { return 0u; }
+
+    std::vector<uint32_t> rewritten;
+    rewritten.reserve(words.size() + materialized_count * 4u);
+    rewritten.insert(rewritten.end(), words.begin(), words.begin() + kHeaderWordCount);
+    rewritten[3u] = id_bound;
+    for (size_t i = kHeaderWordCount; i < n; ++i) {
+        if (auto ins_it = block_insertions.find(i); ins_it != block_insertions.end()) {
+            for (const auto &c : ins_it->second) {
+                rewritten.push_back((4u << 16u) | static_cast<uint32_t>(spv::Op::OpCopyObject));
+                rewritten.push_back(c.type_id);
+                rewritten.push_back(c.copy_id);
+                rewritten.push_back(c.src_id);
+            }
+        }
+        if (auto repl_it = phi_word_replacements.find(i);
+            repl_it != phi_word_replacements.end()) {
+            rewritten.push_back(repl_it->second);
+        } else {
+            rewritten.push_back(words[i]);
+        }
+    }
+    words.swap(rewritten);
+    return materialized_count;
+}
+
 }// namespace luisa::compute::detail

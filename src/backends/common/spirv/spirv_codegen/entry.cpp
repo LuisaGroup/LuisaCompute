@@ -6,6 +6,7 @@
 #include "dialect.h"
 #include "dump.h"
 #include "optimizer.h"
+#include "spirv_opt_ext_rewrite.h"
 #include "texture_sampling.h"
 #include "utils.h"
 #include "../../backend_print_code.h"
@@ -791,6 +792,10 @@ void SpirvCodegenEntry::_build_stage(
     // Level 0 (and below) disables the optimizer, so the emitted words are the
     // final artifact and this stage is their only validation boundary.
     auto optimization_disabled = optimizer_options.level <= 0;
+    if (optimization_disabled) {
+        static_cast<void>(
+            luisa::compute::detail::materialize_loop_phi_outer_backedges(words));
+    }
     auto pre_optimization_validated = validate_all || optimization_disabled;
     if (pre_optimization_validated) {
         if (!_validate_stage(words, "pre-optimization", kernel.name(), kernel.hash())) { return; }
